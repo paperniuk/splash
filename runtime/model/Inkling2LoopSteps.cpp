@@ -95,10 +95,13 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(cursor, &Inkling2LoopScratch::gateCounters, 0, ops::MessageGate::kCountersBytes, false);
   append(cursor, &Inkling2LoopScratch::zeros, bytesFor<uint16_t>(hidden), 0, false);
   if (decode) {
+    if (g.loopCDAmateurPass) {
+      append(cursor, &Inkling2LoopScratch::amateurHidden, bytesFor<uint16_t>(hidden), 0, false);
+      append(cursor, &Inkling2LoopScratch::amateurLogits, bytesFor<float>(g.vocabularySize), 0, false);
+    }
     append(cursor, &Inkling2LoopScratch::tape, bytesFor<uint16_t>(schedule.stateColumns()), 0, false);
     append(cursor, &Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false);
   }
-
   const uint64_t transient = cursor;
   uint64_t gate = transient;
   append(gate, &Inkling2LoopScratch::mixed, bytesFor<float>(kMixerQueries * hidden), 0, false);
