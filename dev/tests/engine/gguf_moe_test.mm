@@ -979,6 +979,14 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     std::memset(buffer->contents(), kCanary, buffer->sizeBytes());
   CommandGraph graph;
   splash::test::addMoeStep(graph, b.moe, m.weights, plan);
+  for (const ComputeDispatch &dispatch : graph.dispatches()) {
+    const std::string_view pass = withoutSlices(dispatch.pipelineName);
+    if (!pass.ends_with("_gate_up") && !pass.ends_with("_gate_up_mixed")) continue;
+    const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
+    require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
+                dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
+            label + ": " + dispatch.pipelineName + " binds parameters or expert addresses at the wrong index");
+  }
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
   const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
@@ -1400,6 +1408,12 @@ int int8Experts(MetalBackend &backend) {
 
 int moe(MetalBackend &backend) {
   int failures = 0;
+  // Shader validation raises the two-partition staged gate/up dispatch to 34 KiB.
+  const char *validation = std::getenv("MTL_SHADER_VALIDATION");
+  const bool stagedSplitFits = !validation || std::strcmp(validation, "0") == 0 ||
+                               backend.capabilities().maxThreadgroupMemoryBytes >= 34 * 1024;
+  if (!stagedSplitFits)
+    printf("staged decode with two K partitions: skipped (34 KiB with shader validation exceeds device limit)\n");
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
@@ -1525,7 +1539,7 @@ int moe(MetalBackend &backend) {
     // one partition: each pass inside its fp64 interval and bitwise the passes apart in two partitions (runPlan), and
     // a row's output bitwise at every lane count, against the widest step in two partitions.
     MoeRun widestSplit;
-    for (uint32_t lanes = 4; lanes >= 1; --lanes) {
+    for (uint32_t lanes = 4; stagedSplitFits && lanes >= 1; --lanes) {
       MoeConfig split{MoeExpertTile::M8};
       split.gateUpPartitions = split.downPartitions = 2;
       const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, split);
@@ -1549,11 +1563,12 @@ int moe(MetalBackend &backend) {
       else
         compareTo(run, widest16, label);
     }
-    printf("%-20s staged   decode B1-%u (B1-4 also in two K partitions, 12 and 16 rows on 16-row tiles), prefill "
+    printf("%-20s staged   decode B1-%u (%s12 and 16 rows on 16-row tiles), prefill "
            "263/27/9/8: gate/up %.2f%% and down "
            "%.2f%% of outputs differ from "
            "bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile kinds %s\n",
-           formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
+           formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, stagedSplitFits ? "B1-4 also in two K partitions, " : "",
+           100.0 * stats.gateUpFlips / (stats.outputs / 2),
            100.0 * stats.downFlips / stats.outputs,
            stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     prefill32(m, products, formats);

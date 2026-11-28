@@ -174,11 +174,14 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
+  metal::BufferList gateUpBuffers{
+      (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+      direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+      up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
+  // Only staged kernels bind grouped routes in a separate slot.
+  if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
   graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
-            {(direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-             direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-             up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
-             scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes},
+            std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},

@@ -62,7 +62,8 @@ static_assert(sizeof(DraftConvBatchParams) == 8,
 // the value tiles, the split kernel returns wrong rows at random, and reports
 // no error, on an M5 Max under full MTL_SHADER_VALIDATION; without validation
 // its output is bitwise that of the run-time stride.
-#define SPLASH_DRAFT_ATTENTION_TILE 128u
+// With shader validation, 128 keys exceed Apple7's 32 KiB threadgroup limit.
+#define SPLASH_DRAFT_ATTENTION_TILE 64u
 #define SPLASH_DRAFT_ATTENTION_MOST_SPLITS (SPLASH_DRAFT_SLIDING_WINDOW / SPLASH_DRAFT_ATTENTION_TILE)
 struct DraftAttentionBatchParams {
   uint32_t value_stride;

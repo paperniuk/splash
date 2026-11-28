@@ -56,6 +56,7 @@ struct ConvPrecisionParams {
 // reduction, the score the dot times the inverse, each total by simd_sum, a
 // simdgroup's partial a lane, and the softmax in a simdgroup's lanes: here
 // every simdgroup's, the values of the tree's simdgroup 0). Grid: rows.
+[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device const float *current [[buffer(1)]],
                                device const float *query [[buffer(2)]], device float *weights [[buffer(3)]],
                                device float *output [[buffer(4)]], constant MixPrecisionParams &params [[buffer(5)]],
@@ -88,7 +89,7 @@ kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inverse[kStates], weight[kStates], maximum = -INFINITY;
     for (uint s = 0; s < kStates; ++s) {
-      inverse[s] = rsqrt(simd_sum(shared.partials[s * kSimdgroups + lane]) / p.hidden + kRmsEpsilon);
+      inverse[s] = precise::rsqrt(simd_sum(shared.partials[s * kSimdgroups + lane]) / p.hidden + kRmsEpsilon);
       weight[s] = simd_sum(shared.partials[(kStates + s) * kSimdgroups + lane]) * inverse[s];
       if (s < states) maximum = max(maximum, weight[s] * p.scale);
     }

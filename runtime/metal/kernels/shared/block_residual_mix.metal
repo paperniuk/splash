@@ -105,7 +105,7 @@ __attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Cur
     for (uint s = 0; s < kStates; ++s) {
       const float squares = block_residual_mix_total(shared.partials + s * kMixSimdgroups, lane);
       const float dot = block_residual_mix_total(shared.partials + (kStates + s) * kMixSimdgroups, lane);
-      inverse[s] = rsqrt(squares / p.hidden + kRmsEpsilon);
+      inverse[s] = precise::rsqrt(squares / p.hidden + kRmsEpsilon);
       weight[s] = dot * inverse[s];
       if (s < states) maximum = max(maximum, weight[s] * p.scale);
     }
@@ -337,6 +337,7 @@ kernel void block_residual_mix_chunks(device const bfloat *stack [[buffer(0)]],
 // message gate reads), Norm true as block_residual_mix_norm (`norm` its
 // norm, `normalized` its bf16 rows). Grid: (rows, 1).
 template <bool Norm>
+[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device float *out [[buffer(3)]], device const float *norm [[buffer(4)]],
