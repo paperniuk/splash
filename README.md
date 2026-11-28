@@ -4,12 +4,8 @@
 > does not run on: a kernel policy for those GPUs and Metal kernels written for them.
 > This is a community port, not an official Inco release.
 >
-> - **M1/M2:** prebuilt releases on [the releases page](https://github.com/paperniuk/splash/releases);
->   source in branch [`apple7-m1-1.6.1`](https://github.com/paperniuk/splash/tree/apple7-m1-1.6.1)
->   (upstream 1.6.1 plus the M1/M2 commits).
-> - **On M1/M2 this build runs** the models upstream 1.6.1 loads (GGUF, including Prism ML's Ternary
->   Bonsai `PQ2_0` and Qwen3.8-Flash-Next, and MLX checkpoints) on its own kernels, the vision
->   encoder included. Flash-Next `Q2_0` runs on a 64 GB Mac, about 77 tok/s on an M1 Max.
+> - **M1/M2:** this branch ports [Splash 1.7.4](docs/release-notes/1.7.4.md) to Apple7/8 GPUs.
+>   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
 >   Models you already downloaded run from their folder with `--model-dir`.
 > - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
 >   on an M1 Max. `--disable-ane` keeps everything on the GPU.
@@ -84,8 +80,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Reasoning follows the model default; `"reasoning_effort": "none"` turns it off
-in Chat. Anthropic Messages requests reason only when they set `thinking`.
-Some models decide for themselves whether to reason.
+in Chat. Anthropic Messages requests ask for reasoning with `thinking`.
+Flint and Inkling-2-Mini decide for themselves whether to reason: Inkling-2-Mini
+still reasons briefly when asked for none.
 [Reasoning settings](docs/server.md#default-reasoning-effort) ·
 [Tool calls](docs/api.md#tool-calls) ·
 [API details](docs/api.md)
