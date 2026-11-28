@@ -218,8 +218,7 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
-    case GGUF_FMT_IQ3S:
-    default: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
+    case GGUF_FMT_IQ3S: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
       device const uchar *qs = blk + 2 + 8 * j, *signs = blk + 74 + 4 * j;
       const uint qh = blk[66 + j], scale = (blk[106 + j / 2] >> (4 * (j % 2))) & 15;
       for (uint e = 0; e < 32; ++e) hi[quant_slot(e)] = (signs[e / 8] >> (e % 8)) & 1;
