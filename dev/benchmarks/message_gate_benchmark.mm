@@ -140,7 +140,7 @@ int main(int argc, const char *argv[]) {
           for (uint32_t g = 0; g < c.gates; ++g)
             inputs.push_back({ring[next++ % copies], {norms[g], true}, (c.gates == 3 ? g : 0) * kHidden, g * kHidden,
                               backend.view(outputs[g], 0, uint64_t{c.rows} * kHidden * 2)});
-          static_cast<void>(MessageGate::add(graph, buffers, inputs, kHidden, c.rows));
+          static_cast<void>(MessageGate::add(graph, buffers, inputs, kHidden, c.rows, false));
         }
         std::vector<metal::ComputeDispatch> dispatches;
         for (const metal::ComputeDispatch &d : graph.dispatches())

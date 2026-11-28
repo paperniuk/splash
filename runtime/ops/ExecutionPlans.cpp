@@ -172,7 +172,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // (BlockResidualMix::rowKernels).
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
-                                                       DecodeRowKernels kernels, uint32_t lanes) const {
+                                                       DecodeRowKernels kernels, uint32_t lanes,
+                                                       RelativeAttentionCap cap) const {
   if (mostRows > SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
     throw std::invalid_argument("a decode step holds at most a verify block of each of the most lanes");
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
@@ -194,6 +195,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
+    const uint32_t relativeCap = cap == RelativeAttentionCap::PerStep ? verifyLaneCap(rows, lanes) : SPLASH_TARGET_VERIFY_ROWS;
     const std::tuple key{height(passes.empty() ? plan : passes.front()),
                          passes.empty() ? std::pair{LinearTile{}, 0U} : height(passes.back()),
                          floats.neuralAccelerator && rows >= floats.minimumRows,
@@ -202,7 +204,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
                          kernels.relativeAttention
-                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
+                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, relativeCap})
                              : 0u};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;

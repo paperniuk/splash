@@ -29,6 +29,8 @@ struct DecodeRowKernels final {
   bool relativeAttention = false;
 };
 
+enum class RelativeAttentionCap { Maximum, PerStep };
+
 // The device's plans of every operator a model runs, at the runtime's
 // Int8Activations, which its Linear holds and its attention plans read too.
 // One runtime owns this object and production models borrow it; it never
@@ -103,7 +105,8 @@ public:
   // anchors leave (RelativeAttention::decodeLaneRows).
   [[nodiscard]] std::vector<uint32_t> decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
-                                                       DecodeRowKernels kernels = {}, uint32_t lanes = 1) const;
+                                                       DecodeRowKernels kernels = {}, uint32_t lanes = 1,
+                                                       RelativeAttentionCap cap = RelativeAttentionCap::Maximum) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it, in pieces of at

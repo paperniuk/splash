@@ -838,7 +838,13 @@ struct Runtime::Impl {
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
       } else {
-        stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
+        auto costClasses = stepClasses;
+        if (backend.capabilities().gpuClass() == GpuClass::Apple7 && rowKernels.relativeAttention) {
+          for (uint32_t lanes = 2; lanes <= kLaneCount; ++lanes)
+            costClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes,
+                                                                ops::RelativeAttentionCap::PerStep);
+        }
+        stepCosts.emplace(costClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
         // page 5 (Runtime::measureDecodeSteps): the most points today, a MoE
         // target's 14, take 37 of four lanes' 64 pages and 69 of eight
