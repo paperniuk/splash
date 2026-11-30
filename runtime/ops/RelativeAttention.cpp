@@ -176,7 +176,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
                            splitReads >= calibration.int8QueriesFromPages;
   const std::string format = int8Queries ? std::string("q8q") : kernelFormat(layout);
   // Apple7/8 run INT8 pages with bf16 queries on the register tile (AttentionCalibration::registerRelative).
-  plan.registerTile_ = calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
+  plan.registerTile_ = usesRegisterTile(layout.format, calibration, int8Queries);
   const std::string tile = plan.registerTile_ ? "_register" : "";
   if (decode) {
     // A lane's tile: under the narrow cap the smallest that holds the step's
@@ -187,9 +187,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     const bool wide = sequences.front().chunk_tokens > kv::kAttentionTileRows;
     const uint32_t cap = sequences.front().chunk_tokens;
     const uint32_t mostRows = laneRows && laneRows < cap ? laneRows : cap;
-    const uint32_t tileRows = wide                 ? SPLASH_TARGET_VERIFY_ROWS
-                              : plan.registerTile_ ? kv::kAttentionTileRows
-                                                   : decodeTileRows(mostRows);
+    const uint32_t tileRows = decodeDispatchTileRows(cap, mostRows, plan.registerTile_);
     const bool bounded =
         (wide ? SPLASH_TARGET_VERIFY_ROWS : kv::kAttentionTileRows) * kGroup <= calibration.boundedRescaleRows;
     plan.decodeLaneRows_ = wide ? cap : mostRows;

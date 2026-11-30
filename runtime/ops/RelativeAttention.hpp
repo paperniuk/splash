@@ -199,6 +199,17 @@ public:
   [[nodiscard]] static constexpr uint32_t decodeTileRows(const StepRows &step) {
     return decodeTileRows(decodeLaneRows(step));
   }
+  [[nodiscard]] static constexpr bool usesRegisterTile(kv::Format format, const AttentionCalibration &calibration,
+                                                        bool int8Queries) noexcept {
+    return calibration.registerRelative && format == kv::Format::Int8 && !int8Queries;
+  }
+  // A wide cap always runs the wide tile. The register tile has no smaller
+  // variants within the narrow cap.
+  [[nodiscard]] static constexpr uint32_t decodeDispatchTileRows(uint32_t cap, uint32_t laneRows, bool registerTile) {
+    return cap > kv::kAttentionTileRows ? SPLASH_TARGET_VERIFY_ROWS
+           : registerTile             ? kv::kAttentionTileRows
+                                      : decodeTileRows(laneRows);
+  }
   static constexpr uint64_t kProjectionWidth =
       uint64_t{kQueryHeads} * (2 * kHeadDimension + SPLASH_RELATIVE_ATTENTION_STATES + 1);
   // The projection's rows are whole tiles of GGUF_TILE_COLUMNS outputs

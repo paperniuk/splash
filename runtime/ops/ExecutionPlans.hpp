@@ -27,9 +27,8 @@ struct DecodeRowKernels final {
   bool messageGates = false;
   bool blockResidualMixes = false;
   bool relativeAttention = false;
+  kv::Format kvFormat = kv::Format::BFloat16;
 };
-
-enum class RelativeAttentionCap { Maximum, PerStep };
 
 // The device's plans of every operator a model runs, at the runtime's
 // Int8Activations, which its Linear holds and its attention plans read too.
@@ -92,8 +91,9 @@ public:
   // and the kernels `kernels` says its layers run that follow its rows: its
   // message gates' group of rows (MessageGate::groupRows), its block
   // residual mixes' launch (BlockResidualMix::rowKernels) and its relative
-  // attention's tile (RelativeAttention::decodeTileRows of the step at the
-  // wide cap, whose classes hold one tile at the narrow cap too).
+  // attention's tile. On Apple7/8 the gate's input path and the page format
+  // matter too, and a given lane cap selects that cap's attention classes.
+  // Without a cap the classes cover both caps, for pipeline preparation.
   // A decode step's paged attention and GDN kernels follow its lane cap, not
   // its rows; its norms and heads follow its projections' plans. The choice
   // of a cycle's rows prices a class by a step of its last rows
@@ -106,7 +106,7 @@ public:
   [[nodiscard]] std::vector<uint32_t> decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels = {}, uint32_t lanes = 1,
-                                                       RelativeAttentionCap cap = RelativeAttentionCap::Maximum) const;
+                                                       std::optional<uint32_t> laneCap = std::nullopt) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it, in pieces of at

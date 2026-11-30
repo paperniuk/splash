@@ -1328,7 +1328,11 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), dense,
             [&](uint32_t rows) { return linear.ggufFloatTile(rows, columns, format); });
-  const auto gateGroup = [](uint32_t rows) { return MessageGate::groupRows(rows); };
+  const bool simdgroup = plans.calibration().simdgroupMma;
+  const auto gateGroup = [simdgroup](uint32_t rows) {
+    const bool normalized = MessageGate::readsNormalized(rows, simdgroup);
+    return std::pair{simdgroup && !normalized ? MESSAGE_GATE_NARROW_ROWS : MessageGate::groupRows(rows), normalized};
+  };
   const auto mixLaunch = [](uint32_t rows) { return BlockResidualMix::rowKernels(rows); };
   const std::vector<uint32_t> looped = plans.decodeRowClasses(most, std::nullopt, {true, true});
   check("message gates", looped, gateGroup);
@@ -1338,14 +1342,13 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   // block a lane (verifyLaneCap), where the start prepares the class's last
   // rows or a draft's block a lane, the fewer (model::Runtime's
   // preparedSteps).
-  const auto attentionTile = [](uint32_t lanes, uint32_t cap) {
-    return [=](uint32_t rows) {
-      return RelativeAttention::decodeTileRows(StepRows{lanes, std::min(rows, lanes * cap), cap});
-    };
-  };
   const auto attentionTilesHold = [&](const std::string &at, std::span<const uint32_t> classes, uint32_t lanes) {
     for (const uint32_t cap : {kNarrowLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-      check("relative attention tile" + at + " cap " + std::to_string(cap), classes, attentionTile(lanes, cap));
+      check("relative attention tile" + at + " cap " + std::to_string(cap), classes, [&](uint32_t rows) {
+        const StepRows step{lanes, rows, cap};
+        return simdgroup ? RelativeAttention::decodeDispatchTileRows(cap, RelativeAttention::decodeLaneRows(step), false)
+                         : RelativeAttention::decodeTileRows(step);
+      });
   };
   for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
     attentionTilesHold(" B" + std::to_string(lanes),
@@ -1357,12 +1360,16 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       MoeShape shape = family.moeBlockShape();
       const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
       shape.int8Experts = int8Experts;
+      const bool attends = !family.relativeAttention().empty();
+      const DecodeRowKernels kernels{family.messageGates(), family.blockResidualMixes(), attends};
       // Each width's classes (a kernel may pick by a step's rows and lanes).
-      std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> widths;
+      std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> widths, wideWidths;
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-        const bool attends = !family.relativeAttention().empty();
         const std::vector<uint32_t> &classes = widths[lanes - 1] = plans.decodeRowClasses(
-            most, std::pair{shape, routerFormat}, {family.messageGates(), family.blockResidualMixes(), attends}, lanes);
+            most, std::pair{shape, routerFormat}, kernels, lanes);
+        if (simdgroup && attends)
+          wideWidths[lanes - 1] = plans.decodeRowClasses(most, std::pair{shape, routerFormat}, kernels, lanes,
+                                                        SPLASH_TARGET_VERIFY_ROWS);
         const std::string at = " " + f + " " + set.name + " B" + std::to_string(lanes);
         check("moe plan" + at, classes, [&](uint32_t rows) {
           const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Decode);
@@ -1376,7 +1383,10 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       // classes on the least startup runway its extents give it, from page 5
       // (model::Runtime's measureDecodeSteps), which refuses a table that
       // runs past it (StepCosts::requireRunway).
-      const model::StepCosts costs(widths, most, true);
+      // BF16's narrow cap can add tile boundaries that INT8's cannot.
+      const model::StepCosts costs(widths, most, true, simdgroup && attends
+                                                          ? std::optional<model::StepCosts::RowClasses>(wideWidths)
+                                                          : std::nullopt);
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
         try {
           costs.requireRunway(5, model::ExecutionLimits::runwayPages(1, lanes, 1), lanes);

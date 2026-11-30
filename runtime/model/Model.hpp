@@ -688,11 +688,9 @@ struct ExecutionLimits final {
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
   // pages a lane past the default's four. A start measures each lane count's
   // decode steps on it from page 5 (Runtime::measureDecodeSteps), a lane
-  // taking StepCosts::lanePages of its table's points: 8 pages for the 14
-  // points of a MoE target's table, the most today, so four lanes take 37 of
-  // the 64 pages and eight 69 of 128. 16 pages a lane hold tables of up to
-  // 28 points (StepCosts::requireRunway refuses more) and keep eight lanes'
-  // runway to 128 pages: one extent where extents are 128 pages or more.
+  // taking StepCosts::measurementLanePages of its table's points.
+  // StepCosts::requireRunway checks the fit. Eight lanes' runway is 128
+  // pages, one extent where extents are 128 pages or more.
   // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
   // block b takes the runway's pages from b x blockPages, its base page and
   // then its window unit's.

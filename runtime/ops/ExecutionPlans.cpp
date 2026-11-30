@@ -173,12 +173,18 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes,
-                                                       RelativeAttentionCap cap) const {
+                                                       std::optional<uint32_t> laneCap) const {
   if (mostRows > SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
     throw std::invalid_argument("a decode step holds at most a verify block of each of the most lanes");
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("a decode step takes one to the most lanes");
   const FloatTileCalibration &floats = calibration().floatTile;
+  const bool simdgroup = calibration().simdgroupMma;
+  // Apple7/8's calibration scores BF16 queries, including over INT8 pages.
+  const bool registerTile = RelativeAttention::usesRegisterTile(kernels.kvFormat, calibration().attention, false);
+  // The wide cap runs a single tile height. Preparing both caps needs the
+  // boundaries of the narrow cap alone.
+  const uint32_t relativeCap = simdgroup ? laneCap.value_or(kNarrowLaneRows) : SPLASH_TARGET_VERIFY_ROWS;
   // A plan's tile and the height that names its kernels.
   const auto height = [](const LinearPlan &plan) {
     const LinearTile tile = plan.configuration().tile;
@@ -188,24 +194,30 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   };
   std::vector<uint32_t> first;
   std::tuple<std::pair<LinearTile, uint32_t>, std::pair<LinearTile, uint32_t>, bool, uint32_t, bool,
-             uint32_t, uint32_t, uint32_t, bool, uint32_t> last{};
+             uint32_t, uint32_t, uint32_t, bool, bool, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
-    const std::span<const LinearPlan> passes = plan.passes();
+    const std::span<const LinearPlan> passes = simdgroup ? plan.passes() : std::span<const LinearPlan>{};
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const uint32_t relativeCap = cap == RelativeAttentionCap::PerStep ? verifyLaneCap(rows, lanes) : SPLASH_TARGET_VERIFY_ROWS;
+    const bool normalizedGates = simdgroup && kernels.messageGates && MessageGate::readsNormalized(rows, simdgroup);
+    const uint32_t gateRows = !kernels.messageGates ? 0u
+                              : simdgroup && !normalizedGates ? MESSAGE_GATE_NARROW_ROWS
+                                                              : MessageGate::groupRows(rows);
+    const StepRows step{lanes, rows, relativeCap};
+    const uint32_t relativeTile = !kernels.relativeAttention ? 0u
+                                 : simdgroup ? RelativeAttention::decodeDispatchTileRows(
+                                                   relativeCap, RelativeAttention::decodeLaneRows(step), registerTile)
+                                             : RelativeAttention::decodeTileRows(step);
     const std::tuple key{height(passes.empty() ? plan : passes.front()),
                          passes.empty() ? std::pair{LinearTile{}, 0U} : height(passes.back()),
                          floats.neuralAccelerator && rows >= floats.minimumRows,
                          uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
-                         kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
+                         gateRows, normalizedGates,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
-                         kernels.relativeAttention
-                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, relativeCap})
-                             : 0u};
+                         relativeTile};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }

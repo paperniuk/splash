@@ -816,10 +816,11 @@ struct Runtime::Impl {
     mostStepRows = geometry.target.stepRows();
     if (model.expertStore())
       mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
-    const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
+    const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
-                                   .relativeAttention = !layout.relativeAttention().empty()};
+                                   .relativeAttention = !layout.relativeAttention().empty(),
+                                   .kvFormat = geometry.target.kvLayout.format};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
@@ -838,17 +839,17 @@ struct Runtime::Impl {
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
       } else {
-        auto costClasses = stepClasses;
-        if (backend.capabilities().gpuClass() == GpuClass::Apple7 && rowKernels.relativeAttention) {
-          for (uint32_t lanes = 2; lanes <= kLaneCount; ++lanes)
-            costClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes,
-                                                                ops::RelativeAttentionCap::PerStep);
+        const bool rising = geometry.target.ffnKind == QwenFfnKind::SparseMoe;
+        if (operators.calibration().simdgroupMma && rowKernels.relativeAttention) {
+          std::array<std::vector<uint32_t>, kLaneCount> wideClasses;
+          for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
+            wideClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes, kDecodeRows);
+          stepCosts.emplace(stepClasses, mostStepRows, rising, wideClasses);
+        } else {
+          stepCosts.emplace(stepClasses, mostStepRows, rising);
         }
-        stepCosts.emplace(costClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
-        // page 5 (Runtime::measureDecodeSteps): the most points today, a MoE
-        // target's 14, take 37 of four lanes' 64 pages and 69 of eight
-        // lanes' 128 (ExecutionLimits::runwayPages).
+        // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
         stepCosts->requireRunway(5,
                                  ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
                                                               value.kvPages.layout().blockPages()) /
@@ -4677,7 +4678,7 @@ void Runtime::measureDecodeSteps(uint32_t width) {
   constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
-  const uint32_t lanePages = StepCosts::lanePages(steps.size());
+  const uint32_t lanePages = impl_->stepCosts->measurementLanePages(width);
   const auto stateLane = [&](uint32_t lane) { return impl_->geometry.target.lanes - 1 - lane; };
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;

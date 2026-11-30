@@ -23,7 +23,8 @@
 // stay as measured.
 //
 // A step's lane cap follows its rows: the wide cap where the lanes' chances
-// give a lane more than a draft's block of them, priced at what the wide cap
+// give a lane more than a draft's block of them. Apple7/8 relative attention
+// prices each cap on its own classes. Other tables add what the wide cap
 // adds at a draft's block a lane. On a 48 GB M5 Pro that is within 1.1% on
 // Qwen3.8-27B and Qwen3.6-35B-A3B, but the wide cap adds 1.7% to 2.6% to the
 // 35B's steps of a row a lane, so a step no lane needs it for keeps the
@@ -50,6 +51,7 @@ namespace splash::model {
 class StepCosts final {
 public:
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+  using RowClasses = std::span<const std::vector<uint32_t>, kLanes>;
   // The narrow lane cap, a draft's block, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
   static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
@@ -114,18 +116,19 @@ public:
   // (ops::ExecutionPlans::decodeRowClasses), of up to `mostRows` rows, the
   // rows a step runs in one pass, a verify block a lane (a streamed-expert
   // store's cycles take no table: CostLine); `rising` where a class's cost
-  // rises with its rows (a MoE target's). The second form gives every lane
-  // count the same classes.
-  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising);
+  // rises with its rows (a MoE target's). With `wideClasses`, each cap has
+  // its own classes over the rows that can choose it. The second form gives
+  // every lane count the same classes.
+  StepCosts(RowClasses classes, uint32_t mostRows, bool rising,
+            std::optional<RowClasses> wideClasses = std::nullopt);
   StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
 
   // A class of a lane count's steps, or of a rising class the rows past its
-  // first: its rows from `first` to `last`, at the lane cap `cap` its last
-  // rows need, and its point's cost, the wall milliseconds of a step of its
+  // first: its rows from `first` to `last`, at lane cap `cap`, and its
+  // point's cost, the wall milliseconds of a step of its
   // last rows (none until measured). Where it `rises`, a step inside it costs
-  // the line from the point before it, its class's first rows, to its own.
-  // From two lanes, one more point is the wide cap's at a draft's block a
-  // lane.
+  // the line from its class's first rows to its own. Tables that share
+  // classes add the wide cap's point at a draft's block a lane from two lanes.
   struct Point final {
     uint32_t first = 0;
     uint32_t last = 0;
@@ -141,6 +144,9 @@ public:
   // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
   // its prompt's token, a verify block a point and one more.
   static uint32_t lanePages(size_t points);
+  // A measurement's pages, using each point's cap where the caps have their
+  // own tables.
+  [[nodiscard]] uint32_t measurementLanePages(uint32_t lanes) const;
   // Throws where the measurement of a lane count up to `lanes`, its lanes laid
   // from page `first`, runs past the `runway` pages it is measured on.
   void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;
@@ -209,11 +215,10 @@ private:
   [[nodiscard]] const std::vector<Point> &table(uint32_t lanes) const;
 
   std::array<std::vector<Point>, kLanes> tables_;
-  // The table's price of a step of `rows` rows at `cap` over `lanes` lanes,
-  // as choose weighs it: its class's point, or a rising class's line, plus
-  // what the wide cap adds at a draft's block a lane where a narrow class's
-  // step takes it.
-  [[nodiscard]] double price(uint32_t lanes, uint32_t rows, uint32_t cap) const;
+  bool separateCaps_ = false;
+  // A step's class point or rising class's line, at its cap where the table
+  // measures each cap separately.
+  [[nodiscard]] double price(const ops::StepRows &step) const;
   // The decayed sums of passes over history times wall less price, and of
   // its square, and their slope k.
   double passesTimesExcess_ = 0.0;
