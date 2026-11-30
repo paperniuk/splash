@@ -370,9 +370,9 @@ int main(int argc, char **argv) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         const std::string line = "R" + std::to_string(rows);
         const LinearConfig policy = linear.plan(w, ring.front(), pairGate).configuration();
-        // The column tile at every K split that keeps a group per simdgroup.
+        // The column tile unsplit, and at every K split that keeps a group per simdgroup.
         for (uint32_t splits = 1; rows <= GGUF_COLUMN_ROWS && splits <= LinearConfig::kMaximumSplits &&
-                                  K / 32 >= splits * GGUF_COLUMN_SPLITS;
+                                  (splits == 1 || K / 32 >= splits * GGUF_COLUMN_SPLITS);
              splits *= 2) {
           const LinearConfig column{.tile = LinearTile::GgufColumn, .splits = splits,
                                     .oneGateUpPass = pairGate != nullptr};
@@ -458,6 +458,7 @@ int main(int argc, char **argv) {
                                            [&](const std::string &x) { return c.label.rfind(x, 0) == 0; });
         });
       }
+      if (cases.empty()) throw std::invalid_argument("no projection plan to measure for these rows");
       // Buffers of the widest plan; the scratch of the plan that needs the most.
       LinearScratchSize size;
       uint64_t rows = 0;
