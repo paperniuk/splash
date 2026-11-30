@@ -43,7 +43,7 @@
 // from every chunk's sums, a thread a value, so that a row's values spread over threadgroups of every core. A
 // one-row Inkling-2-Mini decode step's 72 plain mixes took 1.67 ms on an M1 Max against 4.59 ms at a threadgroup a
 // row and query, whose few threadgroups each walked their whole row (the step 36.99 -> 36.10 ms). Only Apple7/8
-// pass the scratch (model::Inkling2LoopTarget::mixSums): on an M3 Ultra the chunks' mixes took 2.37-2.45 ms against
+// pass the scratch (model::Inkling2LoopScratch::mixSums): on an M3 Ultra the chunks' mixes took 2.37-2.45 ms against
 // 1.92, the two dispatches costing more than a quick threadgroup a row saves.
 #define BLOCK_RESIDUAL_MIX_CHUNK 256u
 #define BLOCK_RESIDUAL_MIX_SUMS 32u

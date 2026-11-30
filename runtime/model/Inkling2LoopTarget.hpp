@@ -133,7 +133,6 @@ private:
   // A decode step's sums for the chunked plain mixes on Apple7/8; empty on
   // Apple9+, whose mixes of a threadgroup a row run faster
   // (metal/abi/BlockResidualMix.h).
-  [[nodiscard]] metal::MetalBuffer mixSums(const Inkling2LoopScratch &s) const;
   // One of the application's convolutions over the step's rows: its state
   // columns in each lane's matrix, the sequences' states in and out, the
   // states captured inside them, and a decode step's tree and tape.

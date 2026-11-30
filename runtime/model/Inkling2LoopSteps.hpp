@@ -79,9 +79,10 @@ public:
   // Scratch for prefill commands of up to `prefillChunks` chunks of a
   // target of `geometry` whose loop is `shape`.
   Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopShape &shape, metal::MetalBackend &backend,
-                    uint32_t prefillChunks);
+                    uint32_t prefillChunks, bool simdgroupMma);
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
-                                                           const Inkling2LoopShape &shape, uint32_t prefillChunks);
+                                                           const Inkling2LoopShape &shape, uint32_t prefillChunks,
+                                                           bool simdgroupMma);
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
   // Chunk `index`'s scratch of a prefill command.

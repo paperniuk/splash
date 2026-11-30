@@ -45,7 +45,7 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
                                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                        uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights), schedule_(weights.layout.schedule()),
-      steps_(geometry_, schedule_.shape, backend, prefillChunks) {
+      steps_(geometry_, schedule_.shape, backend, prefillChunks, operators.calibration().simdgroupMma) {
   static_assert(!Inkling2LoopLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   // A step runs an application a layer, each with its KV layer, and the
@@ -172,6 +172,7 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Inkling2LoopScratch &s = step.scratch;
   const uint32_t hidden = geometry_.hiddenSize;
+  const bool simdgroupMma = operators_.calibration().simdgroupMma;
   if (schedule_.restarts(application)) addRestart(step);
   const metal::MetalBuffer input = rows(step, schedule_.input(application));
   // Its drafts read the rows passed into an application, its block
@@ -217,16 +218,14 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .queries = layer.ffnQuery,
         .shape = shape,
         .output = s.mixed,
-        .normalized = ops::MessageGate::readsNormalized(step.rows, operators_.calibration().simdgroupMma) ? s.normalizedMixed : metal::MetalBuffer{}};
-    if (!mix.normalized && !states.convolution && mixSums(s))
-      ops::BlockResidualMix::addMix(step.graph, states, mix.queries, mix.output, shape, step.rows, mixSums(s));
-    else
-      ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows);
+        .normalized = ops::MessageGate::readsNormalized(step.rows, simdgroupMma) ? s.normalizedMixed
+                                                                               : metal::MetalBuffer{}};
+    ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows, simdgroupMma);
     const Gate gate{.message = 3, .column = 0, .norm = layer.ffnNorm, .output = b.normalized};
     addGates(step, application, 1, std::span(&gate, 1));
   } else {
     ops::BlockResidualMix::addMixNorm(step.graph, states, layer.ffnQuery, std::span(&layer.ffnNorm, 1),
-                                      std::span(&b.normalized, 1), shape, step.rows);
+                                      std::span(&b.normalized, 1), shape, step.rows, simdgroupMma);
   }
   // The MoE's weighted sum alone (added to zero rows), into the rows its
   // convolution reads after the layer's load, or a decode step's straight
@@ -243,7 +242,7 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
 // through its own norm. In a later pass each input is first gated by its
 // message, the pass before's states mixed by the layer's message queries
 // (Inkling2LoopTextModel.forward's message_input), the two mixes, which read
-// nothing of each other's, in one dispatch.
+// nothing of each other's, in one dispatch where they do not run in chunks.
 std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep &step, uint32_t application,
                                                                     metal::MetalBuffer input) const {
   const uint32_t weightLayer = schedule_.weightLayer(application);
@@ -251,6 +250,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
   const QwenTargetPrefillBuffers &b = step.buffers;
   const Inkling2LoopScratch &s = step.scratch;
   const uint32_t hidden = geometry_.hiddenSize, queries = weights_.layout.mixerQueries(weightLayer);
+  const bool simdgroupMma = operators_.calibration().simdgroupMma;
   const bool full = schedule_.full(application);
   const std::array<ops::NormWeights, 3> norms = std::visit(
       [](const auto &inputs) -> std::array<ops::NormWeights, 3> {
@@ -270,7 +270,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
     // mix's current rows; the gates read both mixes' rows normalized where the
     // mixes write them.
     const uint32_t planes = schedule_.previousPlanes();
-    const bool normalize = ops::MessageGate::readsNormalized(step.rows, operators_.calibration().simdgroupMma);
+    const bool normalize = ops::MessageGate::readsNormalized(step.rows, simdgroupMma);
     const std::array<ops::BlockResidualMixInput, 2> mixes{
         {{.states = {.stack = s.previous,
                      .planeRows = s.planeRows,
@@ -284,12 +284,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
           .shape = shape,
           .output = s.mixed,
           .normalized = normalize ? s.normalizedMixed : metal::MetalBuffer{}}}};
-    if (!normalize && !ops::BlockResidualMix::rowKernels(step.rows) && mixSums(s)) {
-      for (const auto &mix : mixes)
-        ops::BlockResidualMix::addMix(step.graph, mix.states, mix.queries, mix.output, mix.shape, step.rows, mixSums(s));
-    } else {
-      ops::BlockResidualMix::addMix(step.graph, mixes, step.rows);
-    }
+    ops::BlockResidualMix::addMix(step.graph, mixes, step.rows, simdgroupMma, s.mixSums);
     std::array<Gate, 3> gates;
     for (uint32_t index = 0; index < 3; ++index)
       gates[index] = {.message = index, .column = full ? index : 0, .norm = norms[index], .output = separate[index]};
@@ -301,7 +296,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
     return shared;
   }
   ops::BlockResidualMix::addMixNorm(step.graph, states, layer.mixerQueries, std::span(norms).first(queries),
-                                    std::span(separate).first(queries), shape, step.rows);
+                                    std::span(separate).first(queries), shape, step.rows, simdgroupMma);
   return full ? separate : shared;
 }
 
@@ -335,10 +330,6 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                          .counters = s.gateCounters},
                         std::span(inputs).first(gates.size()), hidden, step.rows,
                         operators_.calibration().simdgroupMma);
-}
-
-metal::MetalBuffer Inkling2LoopTarget::mixSums(const Inkling2LoopScratch &s) const {
-  return operators_.calibration().simdgroupMma ? s.mixSums : metal::MetalBuffer{};
 }
 
 // A prompt sequence's history through the command's reads of spilled K/V
@@ -512,7 +503,8 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
   ops::BlockResidualMix::addMixNorm(
       step.graph, {.stack = s.stack, .planeRows = s.planeRows, .current = last},
       weights_.outputQuery, std::span(&weights_.finalNorm, 1), std::span(&output, 1),
-      {.hidden = geometry_.hiddenSize, .stack = schedule_.headStates(), .queries = 1}, step.rows);
+      {.hidden = geometry_.hiddenSize, .stack = schedule_.headStates(), .queries = 1}, step.rows,
+      operators_.calibration().simdgroupMma);
   addDraftCapture(step, schedule_.applications(), output);
   if (const QwenTargetDecodeBuffers *d = step.decode)
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch, {});
@@ -561,8 +553,8 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Inkling2LoopWeights &weights, c
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Inkling2LoopLayout &layout, const QwenTargetGeometry &geometry,
-                                              uint32_t prefillChunks, uint64_t) {
-  return Inkling2LoopSteps::scratchBytes(geometry, layout.loopShape(), prefillChunks);
+                                              uint32_t prefillChunks, uint64_t, bool simdgroupMma) {
+  return Inkling2LoopSteps::scratchBytes(geometry, layout.loopShape(), prefillChunks, simdgroupMma);
 }
 
 ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Inkling2LoopLayout &, const ops::ExecutionPlans &,

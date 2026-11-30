@@ -871,7 +871,7 @@ template <class Layout, class Layer>
                                                          uint32_t prefillChunks);
 template <class Layout>
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Layout &, const QwenTargetGeometry &, uint32_t,
-                                                            uint64_t) {
+                                                            uint64_t, bool) {
   return {};
 }
 // The attention workspace a target of its layout's steps take: a prompt

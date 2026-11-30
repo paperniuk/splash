@@ -41,6 +41,7 @@ inline float total_of(threadgroup const float *partials, uint slot) {
 struct MixPrecisionParams {
   struct BlockResidualMixParams mix;
   uint32_t one_pass;
+  uint32_t precise_scores;
 };
 struct ConvPrecisionParams {
   uint32_t channels;
@@ -89,7 +90,8 @@ kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inverse[kStates], weight[kStates], maximum = -INFINITY;
     for (uint s = 0; s < kStates; ++s) {
-      inverse[s] = precise::rsqrt(simd_sum(shared.partials[s * kSimdgroups + lane]) / p.hidden + kRmsEpsilon);
+      const float mean = simd_sum(shared.partials[s * kSimdgroups + lane]) / p.hidden + kRmsEpsilon;
+      inverse[s] = params.precise_scores ? precise::rsqrt(mean) : rsqrt(mean);
       weight[s] = simd_sum(shared.partials[(kStates + s) * kSimdgroups + lane]) * inverse[s];
       if (s < states) maximum = max(maximum, weight[s] * p.scale);
     }

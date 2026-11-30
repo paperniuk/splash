@@ -70,8 +70,8 @@ struct RuntimeGeometry final {
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
   // Whether the target's experts stream from the SSD.
   bool streamedExperts = false;
-  // The step scratch the target keeps itself beside the arenas.
-  QwenTargetScratchBytes targetScratch{};
+  // The bytes in a streamed table's row, zero where no table streams.
+  uint64_t tableRowBytes = 0;
   // The target's layout, whose family sizes what its own operators take
   // (qwenTargetAttentionWorkspace).
   TargetLayout layout{};
@@ -143,14 +143,19 @@ struct RuntimeGeometry final {
         result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
-    // Sized from the geometry, once it is valid.
     result.layout = descriptor.target;
-    result.targetScratch = std::visit(
-        [&](const auto &layout) {
-          return qwenTargetScratchBytes(layout, result.target, result.prefillChunks, parts.tableRowBytes);
-        },
-        descriptor.target);
+    result.tableRowBytes = parts.tableRowBytes;
     return result;
+  }
+
+  // The step scratch the target keeps itself beside the arenas.
+  [[nodiscard]] QwenTargetScratchBytes targetScratch(const ops::ExecutionPlans &operators) const {
+    return std::visit(
+        [&](const auto &layout) {
+          return qwenTargetScratchBytes(layout, target, prefillChunks, tableRowBytes,
+                                        operators.calibration().simdgroupMma);
+        },
+        layout);
   }
 
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {

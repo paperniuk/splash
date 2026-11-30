@@ -477,7 +477,7 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen4ExpWeights &weights, const
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &, const QwenTargetGeometry &geometry,
-                                              uint32_t prefillChunks, uint64_t tableRowBytes) {
+                                              uint32_t prefillChunks, uint64_t tableRowBytes, bool) {
   return Qwen4Steps::scratchBytes(geometry, tableRowBytes, prefillChunks);
 }
 

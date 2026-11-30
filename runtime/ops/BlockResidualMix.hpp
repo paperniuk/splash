@@ -92,10 +92,10 @@ struct BlockResidualMix final {
   // current rows) of `rows` rows into its output, in one dispatch: mixes that
   // read nothing another writes (a gated application's messages and its
   // mixer's inputs) run side by side.
-  static void addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes, uint32_t rows);
-  static void addMix(metal::CommandGraph &graph, const BlockResidualStates &states, metal::MetalBuffer queries,
-                     metal::MetalBuffer output, BlockResidualShape shape, uint32_t rows,
-                     const metal::MetalBuffer &sums);
+  // Apple7/8 use precise scoring in the row and query kernels. With sums
+  // scratch, their decode message and mixer-input mixes run in chunks.
+  static void addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes, uint32_t rows,
+                     bool simdgroupMma, const metal::MetalBuffer &sums = {});
   [[nodiscard]] static uint64_t sumsBytes(uint32_t hidden, uint32_t rows) noexcept;
   // Each query's output through its own weighted RMS norm (F32, as a GGUF
   // stores norms) into its own bf16 rows [rows][hidden], one norm and output
@@ -104,7 +104,7 @@ struct BlockResidualMix final {
   static PreparedInput addMixNorm(metal::CommandGraph &graph, const BlockResidualStates &states,
                                   metal::MetalBuffer queries, std::span<const NormWeights> norms,
                                   std::span<const metal::MetalBuffer> outputs, BlockResidualShape shape,
-                                  uint32_t rows);
+                                  uint32_t rows, bool simdgroupMma);
 };
 
 } // namespace splash::ops

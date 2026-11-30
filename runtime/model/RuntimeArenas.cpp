@@ -196,7 +196,7 @@ uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
   return checkedAdd(prefillArenaBytes(geometry, operators),
-                    geometry.targetScratch.prefill,
+                    geometry.targetScratch(operators).prefill,
                     "prefill scratch");
 }
 
@@ -415,7 +415,7 @@ uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::Execut
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,
                            const ops::ExecutionPlans &operators) {
   return checkedAdd(decodeArenaBytes(geometry, operators),
-                    geometry.targetScratch.decode,
+                    geometry.targetScratch(operators).decode,
                     "decode scratch");
 }
 

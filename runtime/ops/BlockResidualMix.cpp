@@ -1,6 +1,7 @@
 #include "ops/BlockResidualMix.hpp"
 
 #include "metal/abi/BlockResidualMix.h"
+#include "metal/abi/MessageGate.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
@@ -56,8 +57,10 @@ metal::MetalBuffer stackBinding(const BlockResidualStates &states, BlockResidual
 }
 
 // The instance of the launch's shape for the current rows' type.
-std::string instance(const char *name, const MixLaunch &launch, const BlockResidualStates &states) {
-  return std::string(name) + launch.suffix + (states.currentFloat ? "_f32" : "");
+std::string instance(const char *name, const MixLaunch &launch, const BlockResidualStates &states,
+                     uint32_t rows, bool simdgroupMma) {
+  return std::string(name) + launch.suffix + (states.currentFloat ? "_f32" : "") +
+         (simdgroupMma && !BlockResidualMix::rowKernels(rows) ? "_precise" : "");
 }
 
 // A call's one mix of one query whose fp32 current rows are its
@@ -70,7 +73,7 @@ std::string instance(const char *name, const MixLaunch &launch, const BlockResid
 void addConvolved(metal::CommandGraph &graph, const char *name, const BlockResidualStates &states,
                   BlockResidualShape shape, uint32_t rows, const metal::MetalBuffer &queries,
                   const metal::MetalBuffer &output, const metal::MetalBuffer &norm,
-                  const metal::MetalBuffer &normalized) {
+                  const metal::MetalBuffer &normalized, bool simdgroupMma) {
   const ShortConvVerify &c = *states.convolution;
   if (shape.queries != 1 || !states.currentFloat || c.shape.channels != shape.hidden || c.rows.rows != rows ||
       !c.buffers.output.sameView(states.current))
@@ -85,12 +88,27 @@ void addConvolved(metal::CommandGraph &graph, const char *name, const BlockResid
                                      ShortConvOutput::Sum)};
   const auto in = laneBindings(c.stateIn);
   const MixLaunch convolved = launch(shape, rows);
-  graph.add(std::string(name) + "_convolved",
+  graph.add(std::string(name) + (simdgroupMma ? "_convolved_precise" : "_convolved"),
             {stackBinding(states, shape), states.current, queries, output ? output : states.current,
              norm ? norm : queries, normalized ? normalized : states.current, c.buffers.input, in[0], in[1], in[2],
              in[3], in[4], in[5], in[6], in[7], c.buffers.taps, c.buffers.residual ? c.buffers.residual : states.current,
              c.layout, c.tree, c.tape},
             p, convolved.groups, convolved.threads);
+}
+
+void addChunks(metal::CommandGraph &graph, const BlockResidualMixInput &mix, uint32_t rows,
+               const metal::MetalBuffer &sums) {
+  const uint32_t chunks = (mix.shape.hidden + BLOCK_RESIDUAL_MIX_CHUNK - 1) / BLOCK_RESIDUAL_MIX_CHUNK;
+  const std::string suffix = mix.states.currentFloat ? "_f32" : "";
+  const BlockResidualMixParams params = mixParams(mix.states, mix.shape, rows);
+  const metal::MetalBuffer stack = stackBinding(mix.states, mix.shape);
+  graph.add("block_residual_mix_sums" + suffix, {stack, mix.states.current, mix.queries, sums}, params,
+            {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
+  graph.add("block_residual_mix_chunks" + suffix, {stack, mix.states.current, sums, mix.output}, params,
+            {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
+  if (mix.normalized)
+    graph.add("block_residual_mix_chunks_normalize", {mix.output, mix.normalized}, params,
+              {rows, mix.shape.queries, 1}, {MESSAGE_GATE_THREADS, 1, 1});
 }
 
 } // namespace
@@ -100,31 +118,8 @@ uint64_t BlockResidualMix::sumsBytes(uint32_t hidden, uint32_t rows) noexcept {
          BLOCK_RESIDUAL_MIX_SUMS * sizeof(float);
 }
 
-void BlockResidualMix::addMix(metal::CommandGraph &graph, const BlockResidualStates &states,
-                              metal::MetalBuffer queries, metal::MetalBuffer output, BlockResidualShape shape,
-                              uint32_t rows, const metal::MetalBuffer &sums) {
-  requireShape(shape, states, rows);
-  requireStates(states, shape, rows);
-  requireBytes(queries, uint64_t{shape.queries} * shape.hidden * sizeof(float), "block residual mix queries");
-  requireBytes(output, uint64_t{rows} * shape.queries * shape.hidden * sizeof(float), "block residual mix output");
-  if (sums && rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS) {
-    requireBytes(sums, sumsBytes(shape.hidden, rows), "block residual mix sums");
-    const uint32_t chunks = (shape.hidden + BLOCK_RESIDUAL_MIX_CHUNK - 1) / BLOCK_RESIDUAL_MIX_CHUNK;
-    const std::string suffix = states.currentFloat ? "_f32" : "";
-    const BlockResidualMixParams params = mixParams(states, shape, rows);
-    graph.add("block_residual_mix_sums" + suffix, {stackBinding(states, shape), states.current, queries, sums}, params,
-              {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
-    graph.add("block_residual_mix_chunks" + suffix, {stackBinding(states, shape), states.current, sums, output},
-              params, {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
-    return;
-  }
-  const BlockResidualMixInput mix{.states = states, .queries = std::move(queries), .shape = shape,
-                                  .output = std::move(output), .normalized = {}};
-  addMix(graph, std::span(&mix, 1), rows);
-}
-
 void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes,
-                              uint32_t rows) {
+                              uint32_t rows, bool simdgroupMma, const metal::MetalBuffer &sums) {
   if (mixes.empty() || mixes.size() > BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES)
     throw std::invalid_argument("a block residual mix call takes 1 to 2 mixes");
   const BlockResidualMixInput &first = mixes.front();
@@ -146,7 +141,12 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockR
   if (std::ranges::any_of(mixes, [](const BlockResidualMixInput &mix) { return mix.states.convolution; })) {
     if (mixes.size() != 1) throw std::invalid_argument("a block residual mix of a convolution's rows is its call's one");
     addConvolved(graph, "block_residual_mix", first.states, first.shape, rows, first.queries, first.output, {},
-                 first.normalized);
+                 first.normalized, simdgroupMma);
+    return;
+  }
+  if (simdgroupMma && sums && !rowKernels(rows)) {
+    requireBytes(sums, sumsBytes(first.shape.hidden, rows), "block residual mix sums");
+    for (const BlockResidualMixInput &mix : mixes) addChunks(graph, mix, rows, sums);
     return;
   }
   // The second mix's slots bind the first's where the call has one, and the
@@ -165,13 +165,14 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockR
   // of each mix.
   MixLaunch mix = launch(first.shape, rows);
   mix.groups.y = BlockResidualMix::rowKernels(rows) ? p.mixes : queries;
-  graph.add(instance("block_residual_mix", mix, first.states), std::move(bindings), p, mix.groups, mix.threads);
+  graph.add(instance("block_residual_mix", mix, first.states, rows, simdgroupMma), std::move(bindings), p,
+            mix.groups, mix.threads);
 }
 
 PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const BlockResidualStates &states,
                                            metal::MetalBuffer queries, std::span<const NormWeights> norms,
                                            std::span<const metal::MetalBuffer> outputs, BlockResidualShape shape,
-                                           uint32_t rows) {
+                                           uint32_t rows, bool simdgroupMma) {
   requireShape(shape, states, rows);
   if (shape.queries > BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS || norms.size() != shape.queries ||
       outputs.size() != shape.queries)
@@ -194,12 +195,12 @@ PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const Blo
   }
   if (states.convolution) {
     addConvolved(graph, "block_residual_mix_norm", states, shape, rows, bindings[2], {}, norms[0].buffer,
-                 outputs[0]);
+                 outputs[0], simdgroupMma);
     return {};
   }
   const BlockResidualMixParams mix = mixParams(states, shape, rows);
   const MixLaunch norm = launch(shape, rows);
-  graph.add(instance("block_residual_mix_norm", norm, states), std::move(bindings),
+  graph.add(instance("block_residual_mix_norm", norm, states, rows, simdgroupMma), std::move(bindings),
             BlockResidualMixesParams{{mix, mix}, 1, 0}, norm.groups, norm.threads);
   return {};
 }

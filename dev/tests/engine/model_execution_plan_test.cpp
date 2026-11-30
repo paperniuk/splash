@@ -6,6 +6,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/BlockResidualMix.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -602,6 +603,29 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
   }
 }
 
+void checkInklingMixScratch() {
+  const model::Inkling2LoopLayout layout;
+  model::RuntimeGeometry geometry;
+  geometry.layout = layout;
+  geometry.target = model::QwenTargetGeometry(layout, {});
+  for (const uint32_t lanes : {1u, 8u}) {
+    geometry.target.lanes = lanes;
+    const auto scratch = [&](uint32_t family) {
+      const ops::ExecutionPlans operators({.appleGpuFamily = family}, ops::Int8Activations::Off);
+      return geometry.targetScratch(operators);
+    };
+    const auto upstream = scratch(9);
+    require(upstream.decode == (lanes == 1 ? 17'088'512u : 107'069'440u),
+            "Apple9's Inkling decode scratch has the upstream size");
+    const uint64_t sums = alignUp(ops::BlockResidualMix::sumsBytes(layout.hiddenSize, model::decodeStorageRows(lanes)));
+    for (const uint32_t family : {7u, 8u, 9u, 10u, 11u}) {
+      const auto bytes = scratch(family);
+      require(bytes.prefill == upstream.prefill && bytes.decode == upstream.decode + (family < 9 ? sums : 0),
+              "Inkling's mix sums belong only to Apple7 and Apple8 decode scratch");
+    }
+  }
+}
+
 // A model served with YaRN reaches the runtime's geometry with its scaling
 // and the window it serves, which everything sized by the context follows; a
 // descriptor whose window is not the one its scaling serves is refused.
@@ -883,6 +907,7 @@ int main() {
     checkDenseHalves();
     checkPrefillInt8Scratch();
     checkAneFfnSplitScratch();
+    checkInklingMixScratch();
     checkFamilyActivations();
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());

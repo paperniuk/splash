@@ -36,6 +36,7 @@
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/ops/BlockResidualMix.hpp"
+#include "../../../runtime/ops/KernelCalibration.hpp"
 #include "../../../runtime/ops/LogitFinish.hpp"
 #include "../../../runtime/ops/MessageGate.hpp"
 #include "../../../runtime/ops/MoE.hpp"
@@ -52,6 +53,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -800,6 +802,7 @@ std::vector<double> mixReference(const MixCase &m, uint32_t row) {
 // BLOCK_RESIDUAL_MIX_QUERY_ROWS, a threadgroup a row and query, or more, a
 // threadgroup a row (the _rows kernels).
 void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool currentFloat, uint32_t rows) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   std::mt19937 rng(stack * 10 + queries + (currentFloat ? 100 : 0) + rows * 1000);
   MixCase m;
   m.hidden = 2304;
@@ -834,8 +837,12 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
   const std::array<ops::BlockResidualMixInput, 2> calls{
       ops::BlockResidualMixInput{states, queryBuffer, shape, output, {}},
       ops::BlockResidualMixInput{states, queryBuffer, shape, outputBeside, normalizedRows}};
-  ops::BlockResidualMix::addMix(graph, std::span(&calls[0], 1), m.rows);
-  ops::BlockResidualMix::addMix(graph, std::span(&calls[1], 1), m.rows);
+  ops::BlockResidualMix::addMix(graph, std::span(&calls[0], 1), m.rows, simdgroupMma);
+  ops::BlockResidualMix::addMix(graph, std::span(&calls[1], 1), m.rows, simdgroupMma);
+  const std::string suffix = std::string(rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS ? "_rows" : "") +
+                             (currentFloat ? "_f32" : "") +
+                             (rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS && simdgroupMma ? "_precise" : "");
+  check(graph.dispatches()[0].pipelineName == "block_residual_mix" + suffix, scope + ", scoring instance");
   run(backend, graph);
   const auto got = download<float>(output, size_t{m.rows} * queries * m.hidden);
   const auto gotNormalized = download<uint16_t>(normalizedRows, size_t{m.rows} * queries * m.hidden);
@@ -856,12 +863,13 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
   check(ok, scope);
   check(okNormalized && download<float>(outputBeside, size_t{m.rows} * queries * m.hidden) == got,
         scope + ", each query's output normalized for the message gates beside it");
-  if (rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS) {
+  if (simdgroupMma && rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS) {
     // The same call given scratch for its sums: the _chunks kernels, a threadgroup a chunk of a row.
     const MetalBuffer sums = scratch(backend, ops::BlockResidualMix::sumsBytes(m.hidden, m.rows)),
                       chunked = scratch(backend, size_t{m.rows} * queries * m.hidden * 4);
     CommandGraph chunks;
-    ops::BlockResidualMix::addMix(chunks, states, queryBuffer, chunked, shape, m.rows, sums);
+    const ops::BlockResidualMixInput mix{states, queryBuffer, shape, chunked, {}};
+    ops::BlockResidualMix::addMix(chunks, std::span(&mix, 1), m.rows, simdgroupMma, sums);
     run(backend, chunks);
     const auto gotChunks = download<float>(chunked, size_t{m.rows} * queries * m.hidden);
     bool okChunks = true;
@@ -881,7 +889,8 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
     outputs.push_back(scratch(backend, size_t{m.rows} * m.hidden * 2));
   }
   CommandGraph normed;
-  ops::BlockResidualMix::addMixNorm(normed, states, queryBuffer, norms, outputs, shape, m.rows);
+  ops::BlockResidualMix::addMixNorm(normed, states, queryBuffer, norms, outputs, shape, m.rows, simdgroupMma);
+  check(normed.dispatches()[0].pipelineName == "block_residual_mix_norm" + suffix, scope + ", weighted norm instance");
   run(backend, normed);
   bool okNorm = true;
   for (uint32_t r = 0; r < m.rows; ++r) {
@@ -990,11 +999,13 @@ void normEpilogueTest(MetalBackend &backend) {
 struct MixPrecisionParams {
   BlockResidualMixParams mix;
   uint32_t onePass;
+  uint32_t preciseScores;
 };
 struct ConvPrecisionParams {
   uint32_t channels, ordered;
 };
 void mixConvPrecisionTest(MetalBackend &backend) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   constexpr uint32_t hidden = 2304, rows = 32, stack = 4, channels = 2304;
   std::printf("op precision against fp64: magnitude, 1.7.4's and this tree's max / mean error\n");
   bool noWorse = true;
@@ -1022,7 +1033,7 @@ void mixConvPrecisionTest(MetalBackend &backend) {
                         output = scratch(backend, size_t{rows} * hidden * 4);
       CommandGraph graph;
       graph.add("mix_precision_test", {stackBuffer, current, query, weights, output},
-                MixPrecisionParams{p, onePass}, {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1});
+                MixPrecisionParams{p, onePass, simdgroupMma}, {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1});
       run(backend, graph);
       const auto got = download<float>(output, size_t{rows} * hidden);
       const auto gotWeights = download<float>(weights, size_t{rows} * BLOCK_RESIDUAL_MIX_MAXIMUM_STATES);
@@ -1110,7 +1121,8 @@ void mixConvPrecisionTest(MetalBackend &backend) {
 // lanes of 9 rows, past BLOCK_RESIDUAL_MIX_QUERY_ROWS (the _rows kernels),
 // which do not convolve: the two dispatches, and the mix asked to convolve
 // them refused (ops::BlockResidualMix::convolves).
-void convolvedMixTest(MetalBackend &backend, bool exact) {
+void convolvedMixTest(MetalBackend &backend, bool exact, std::ostream *bits = nullptr) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   struct Case {
     std::string name;
     std::vector<ops::LaneRows> lanes;
@@ -1174,10 +1186,15 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
         const ops::BlockResidualStates states{stackRows, planeRows, r.current, true, fused ? &convolution : nullptr};
         if (normed) {
           ops::BlockResidualMix::addMixNorm(graph, states, queries, std::span(&norm, 1), std::span(&r.normalized, 1),
-                                            mixShape, rows);
+                                            mixShape, rows, simdgroupMma);
         } else {
           const ops::BlockResidualMixInput mix{states, queries, mixShape, r.output, r.normalized};
-          ops::BlockResidualMix::addMix(graph, std::span(&mix, 1), rows);
+          ops::BlockResidualMix::addMix(graph, std::span(&mix, 1), rows, simdgroupMma);
+        }
+        if (fused) {
+          const std::string pipeline = std::string(normed ? "block_residual_mix_norm" : "block_residual_mix") +
+                                       (simdgroupMma ? "_convolved_precise" : "_convolved");
+          check(graph.dispatches().front().pipelineName == pipeline, pipeline + " selected");
         }
         r.dispatches = graph.dispatches().size();
         run(backend, graph);
@@ -1209,6 +1226,15 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
       const auto gotOutput = download<float>(fused.output, values), wantOutput = download<float>(before.output, values);
       const auto gotNormalized = download<uint16_t>(fused.normalized, values),
                  wantNormalized = download<uint16_t>(before.normalized, values);
+      if (bits) {
+        const auto write = [&](const auto &v) {
+          bits->write(reinterpret_cast<const char *>(v.data()), std::streamsize(v.size() * sizeof(v.front())));
+        };
+        write(gotCurrent);
+        write(gotTape);
+        if (!normed) write(gotOutput);
+        write(gotNormalized);
+      }
       // The tape holds copies of the inputs, and its columns past the
       // convolution's their sentinels: bit for bit either way.
       bool same = gotTape == wantTape, untouched = true;
@@ -1241,6 +1267,7 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
 // of BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3 (a threadgroup a row and mix): each
 // output bit for bit, the one kernel's either way.
 void mixPairTest(MetalBackend &backend) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   for (const uint32_t queries : {1u, 3u})
     for (const uint32_t rows : {5u, BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3}) {
       std::mt19937 rng(71 + queries + rows);
@@ -1256,7 +1283,7 @@ void mixPairTest(MetalBackend &backend) {
                          scratch(backend, size_t{rows} * shape.queries * hidden * 4), {}});
       }
       CommandGraph pair;
-      ops::BlockResidualMix::addMix(pair, mixes, rows);
+      ops::BlockResidualMix::addMix(pair, mixes, rows, simdgroupMma);
       check(pair.dispatches().size() == 1, "two block residual mixes in one call: one dispatch");
       run(backend, pair);
       std::vector<std::vector<float>> together;
@@ -1265,13 +1292,71 @@ void mixPairTest(MetalBackend &backend) {
       bool same = true;
       for (size_t m = 0; m < mixes.size(); ++m) {
         CommandGraph alone;
-        ops::BlockResidualMix::addMix(alone, std::span(&mixes[m], 1), rows);
+        ops::BlockResidualMix::addMix(alone, std::span(&mixes[m], 1), rows, simdgroupMma);
         run(backend, alone);
         same &= download<float>(mixes[m].output, size_t{rows} * mixes[m].shape.queries * hidden) == together[m];
       }
       check(same, "two block residual mixes in one call, 4 and " + std::to_string(queries) + " queries of " +
                       std::to_string(rows) + " rows: each output bit for bit as its own call's");
     }
+}
+
+// A gated application's two mixes share the sums scratch. The narrow gate
+// reads FP32 rows, and the wider fused gate also reads their BF16 norms.
+void mixChunkPairTest(MetalBackend &backend) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  constexpr uint32_t hidden = 2304;
+  for (const uint32_t rows : {4u, 5u, 8u, BLOCK_RESIDUAL_MIX_QUERY_ROWS, BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1}) {
+    const bool normalized = ops::MessageGate::readsNormalized(rows, simdgroupMma);
+    const bool chunked = simdgroupMma && rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS;
+    const std::string scope = "gated message and mixer-input mixes of " + std::to_string(rows) + " rows";
+    std::mt19937 rng(630 + rows);
+    std::array<ops::BlockResidualMixInput, 2> mixes, plain;
+    for (uint32_t m = 0; m < mixes.size(); ++m) {
+      const uint32_t queries = 4 - m, stack = 1 + m;
+      const size_t values = size_t{rows} * queries * hidden;
+      mixes[m] = {{upload(backend, bf16s(randoms(rng, size_t{rows} * stack * hidden, 1.0f))), rows,
+                   upload(backend, bf16s(randoms(rng, size_t{rows} * hidden, 3.0f)))},
+                  upload(backend, randoms(rng, queries * hidden, 0.2f)), {hidden, stack, queries},
+                  scratch(backend, values * sizeof(float)),
+                  normalized ? scratch(backend, values * sizeof(uint16_t)) : MetalBuffer{}};
+      plain[m] = mixes[m];
+      plain[m].output = scratch(backend, values * sizeof(float));
+      if (normalized) plain[m].normalized = scratch(backend, values * sizeof(uint16_t));
+    }
+    const MetalBuffer sums = scratch(backend, ops::BlockResidualMix::sumsBytes(hidden, rows));
+    CommandGraph graph;
+    ops::BlockResidualMix::addMix(graph, mixes, rows, simdgroupMma, sums);
+    std::vector<std::string> names;
+    for (const auto &dispatch : graph.dispatches()) names.emplace_back(dispatch.pipelineName);
+    std::vector<std::string> expected;
+    if (chunked) {
+      for (size_t m = 0; m < mixes.size(); ++m) {
+        expected.insert(expected.end(), {"block_residual_mix_sums", "block_residual_mix_chunks"});
+        if (normalized) expected.emplace_back("block_residual_mix_chunks_normalize");
+      }
+    } else {
+      expected.emplace_back(rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS ? "block_residual_mix_rows" : "block_residual_mix");
+    }
+    check(names == expected, scope + ": selected dispatches");
+    ops::BlockResidualMix::addMix(graph, plain, rows, simdgroupMma);
+    run(backend, graph);
+    bool same = true, norms = true;
+    for (size_t m = 0; m < mixes.size(); ++m) {
+      const size_t values = size_t{rows} * mixes[m].shape.queries * hidden;
+      const auto got = download<float>(mixes[m].output, values), want = download<float>(plain[m].output, values);
+      for (size_t i = 0; i < values; ++i) same &= chunked ? closeF32(got[i], want[i]) : got[i] == want[i];
+      if (!normalized) continue;
+      const auto norm = download<uint16_t>(mixes[m].normalized, values);
+      for (size_t row = 0; row < values; row += hidden) {
+        double squares = 0;
+        for (size_t d = row; d < row + hidden; ++d) squares += double(got[d]) * got[d];
+        const double inverse = 1 / std::sqrt(squares / hidden + 1e-6);
+        for (size_t d = row; d < row + hidden; ++d) norms &= closeBf16(f32(norm[d]), got[d] * inverse);
+      }
+    }
+    check(same && norms, scope + ": FP32 mixes and BF16 gate inputs");
+  }
 }
 
 // A call's gates on the same rows (MessageGateInput): x rows of a mix of
@@ -1665,8 +1750,19 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      if (argc != 2 && !bitwise) throw std::runtime_error("usage: convolution-mix-kernels METALLIB [bitwise]");
+      const bool writeBits = argc == 4 && std::string(argv[2]) == "--write-convolved-bits";
+      if (argc != 2 && !bitwise && !writeBits)
+        throw std::runtime_error("usage: convolution-mix-kernels METALLIB [bitwise | --write-convolved-bits FILE]");
       MetalBackend backend(argv[1]);
+      if (writeBits) {
+        if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
+        std::ofstream bits(argv[3], std::ios::binary);
+        if (!bits) throw std::runtime_error("cannot open convolved mix output");
+        convolvedMixTest(backend, true, &bits);
+        bits.close();
+        if (!bits) throw std::runtime_error("cannot write convolved mix output");
+        return failures ? 1 : 0;
+      }
       if (bitwise) {
         // Uninstrumented: the combine's convolution and the pair's alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
@@ -1698,6 +1794,7 @@ int main(int argc, const char *argv[]) {
         for (const uint32_t rows : {5u, BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3}) mixTest(backend, 0, 1, currentFloat, rows);
       }
       mixPairTest(backend);
+      mixChunkPairTest(backend);
       convolvedMixTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       mixConvPrecisionTest(backend);
       normEpilogueTest(backend);
