@@ -1488,7 +1488,8 @@ int moe(MetalBackend &backend) {
   if (kShape.selectionBias) {
     for (const auto &[gate, up, down] : {std::array<const char *, 3>{"nvfp4", "nvfp4", "nvfp464"},
                                          std::array<const char *, 3>{"q5k", "q5k", "q80"},
-                                         std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
+                                         std::array<const char *, 3>{"q5k", "nvfp4", "q80"},
+                                         std::array<const char *, 3>{"iq4nl", "iq4nl", "iq4nl"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)
@@ -1502,6 +1503,19 @@ int moe(MetalBackend &backend) {
     Stats stats;
     MoeRun widest;
     uint32_t compared = 0, acrossKinds = 0;
+    // The IQ4_NL column tile is reached by a one- or two-row route; the lanes' passes above check 8+
+    // rows. Run the all-IQ4_NL case at 1 and 2 rows against fp64 and require the column path to run.
+    if (kShape.selectionBias && formats.find("iq4nl") != std::string::npos) {
+      for (const uint32_t rows : {1u, 2u}) {
+        const MoePlan plan = MoE::plan(shape, rows, moeConfig(backend, MoeExpertTile::M8));
+        const std::string label = formats + " IQ4_NL rows=" + std::to_string(rows);
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        const bool column = std::find(run.column.begin(), run.column.end(), true) != run.column.end();
+        printf("%-20s IQ4_NL rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
+               column ? "ran" : "did not run", column ? "ok" : "FAIL");
+        if (!column) ++failures;
+      }
+    }
     // The rows of a run that differ from the widest dispatch's where their routes ran the same tile kinds.
     const auto compareTo = [&](const MoeRun &run, const MoeRun &widest, const std::string &label) {
       const RowComparison c =
