@@ -1475,6 +1475,68 @@ void checkInkling2(const std::filesystem::path &directory) {
               {"loop_attn_down.weight (missing)", "loop_q_ctrl_down.weight (unused)",
                "loop_res_query.weight (missing)"}),
         "planner reads Unsloth's layout by its own names");
+
+  // The experts' width, which the converter's layout also writes as feed_forward_length and other converters
+  // of it leave out (as in a gguf-split --merge output of split.count 0 seen in the wild):
+  // without that key it plans as with it, image for image; written, it is held to the experts' width whatever its
+  // type; the experts' width itself is required; and Unsloth's layout still requires feed_forward_length.
+  const auto without = [](std::vector<test_gguf::Key> keys, std::string_view name) {
+    std::erase_if(keys, [&](const test_gguf::Key &key) { return key.name == name; });
+    return keys;
+  };
+  const std::string generic = "inkling2_loop.feed_forward_length", experts = "inkling2_loop.expert_feed_forward_length";
+  const std::string width = std::to_string(g.expertIntermediateSize);
+  {
+    std::vector<test_gguf::Key> merged = without(inkling2Metadata(g), generic);
+    for (test_gguf::Key &key : test_gguf::splitKeys(0, 0, int32_t(tensors.size()))) merged.push_back(std::move(key));
+    const auto genericless = directory / "inkling2-genericless.gguf";
+    splash::test::writeFile(path, test_gguf::file(inkling2Metadata(g), tensors));
+    splash::test::writeFile(genericless, test_gguf::file(merged, tensors));
+    model::WeightSource withSource(path), withoutSource(genericless);
+    const model::GgufFile with(withSource), withoutGeneric(withoutSource);
+    for (const bool stream : {false, true})
+      check(samePlannedImages(model::ggufTargetPlan(g).images(with, {.streamExperts = stream}),
+                              model::ggufTargetPlan(g).images(withoutGeneric, {.streamExperts = stream})),
+            std::string("planner plans a merged converter-layout GGUF without feed_forward_length as with it") +
+                (stream ? ", experts streamed" : ""));
+  }
+  const Plan genericless = planned(without(inkling2Metadata(g), generic), tensors);
+  check(!genericless.error && genericless.images.size() == g.weightLayers + 2,
+        "planner plans the converter's layout without feed_forward_length" +
+            (genericless.error ? ": " + *genericless.error : ""));
+  check(names(planned(withKey(test_gguf::uint32Key(generic, g.expertIntermediateSize + 64)), tensors),
+              {"feed_forward_length " + std::to_string(g.expertIntermediateSize + 64) + " (expected " + width + ")"}),
+        "planner names a feed_forward_length other than the experts' width");
+  check(names(planned(withKey(test_gguf::uint32Key(generic, 0)), tensors),
+              {"feed_forward_length 0 (expected " + width + ")"}),
+        "planner names a feed_forward_length of 0");
+  check(names(planned(withKey(test_gguf::float32Key(generic, float(g.expertIntermediateSize))), tensors),
+              {"feed_forward_length of another type (expected " + width + ")"}),
+        "planner refuses a float feed_forward_length of the experts' width");
+  check(names(planned(withKey(test_gguf::stringKey(generic, width)), tensors),
+              {"feed_forward_length of another type (expected " + width + ")"}),
+        "planner refuses a string feed_forward_length");
+  check(names(planned(withKey(test_gguf::int32ArrayKey(generic, {int32_t(g.expertIntermediateSize)})), tensors),
+              {"feed_forward_length of another type (expected " + width + ")"}),
+        "planner refuses an array feed_forward_length");
+  check(names(planned(withKey(test_gguf::boolKey(generic, true)), tensors),
+              {"feed_forward_length 1 (expected " + width + ")"}),
+        "planner refuses a bool feed_forward_length");
+  check(names(planned(without(inkling2Metadata(g), experts), tensors),
+              {"expert_feed_forward_length missing (expected " + width + ")"}),
+        "planner requires the experts' width beside feed_forward_length");
+  check(names(planned(without(without(inkling2Metadata(g), experts), generic), tensors),
+              {"expert_feed_forward_length missing (expected " + width + ")"}),
+        "planner requires the experts' width without feed_forward_length");
+  check(names(planned(withKey(test_gguf::uint32Key(experts, g.expertIntermediateSize + 64)), tensors),
+              {"expert_feed_forward_length " + std::to_string(g.expertIntermediateSize + 64)}),
+        "planner names another experts' width");
+  check(names(planned(withKey(test_gguf::float32Key(experts, float(g.expertIntermediateSize))), tensors),
+              {"expert_feed_forward_length of another type (expected " + width + ")"}),
+        "planner refuses a float experts' width");
+  check(names(planned(without(inkling2Metadata(g, true), "inkling2.feed_forward_length"), unslothTensors),
+              {"feed_forward_length missing (expected " + width + ")"}),
+        "planner still requires feed_forward_length in Unsloth's layout");
 }
 
 // A family's Values section gathered from rows of other tensors

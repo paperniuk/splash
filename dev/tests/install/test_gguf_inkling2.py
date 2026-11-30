@@ -434,6 +434,35 @@ class Inkling2GgufTests(unittest.TestCase):
             gguf.model_config(self.metadata()),
         )
 
+    def test_a_merged_header_without_the_generic_ffn_width_derives_the_same_config(self):
+        # A converter-layout header as gguf-split --merge writes it
+        # (split.count 0, its first part's split.no and split.tensors.count),
+        # its experts' width without the redundant
+        # inkling2_loop.feed_forward_length. The config reads the experts'
+        # width alone, as the engine's check holds feed_forward_length to it
+        # only where it is written: the config is the full header's.
+        values = header_values()
+        self.assertEqual(
+            values["inkling2_loop.feed_forward_length"],
+            values["inkling2_loop.expert_feed_forward_length"],
+        )
+        merged = {
+            key: value
+            for key, value in values.items()
+            if key != "inkling2_loop.feed_forward_length"
+        } | {"split.no": 0, "split.count": 0, "split.tensors.count": 704}
+        self.assertEqual(
+            gguf.model_config(self.metadata(merged)),
+            gguf.model_config(self.metadata()),
+        )
+
+    def test_the_experts_width_stays_required(self):
+        values = header_values()
+        del values["inkling2_loop.expert_feed_forward_length"]
+        with self.assertRaises(Exception) as raised:
+            gguf.model_config(self.metadata(values))
+        self.assertIn("expert_feed_forward_length", str(raised.exception))
+
     def test_unsloth_s_layout_maps_applications_to_weight_layers(self):
         # Two passes of layers 4-19 of 24: 40 applications. A weight layer past
         # the loop reads its application's value (layer 20's at 36), and the
