@@ -434,7 +434,9 @@ class Inkling2GgufTests(unittest.TestCase):
             gguf.model_config(self.metadata()),
         )
 
-    def test_a_merged_header_without_the_generic_ffn_width_derives_the_same_config(self):
+    def test_a_merged_header_without_the_generic_ffn_width_derives_the_same_config(
+        self,
+    ):
         # A converter-layout header as gguf-split --merge writes it
         # (split.count 0, its first part's split.no and split.tensors.count),
         # its experts' width without the redundant
