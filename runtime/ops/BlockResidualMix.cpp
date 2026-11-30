@@ -1,7 +1,6 @@
 #include "ops/BlockResidualMix.hpp"
 
 #include "metal/abi/BlockResidualMix.h"
-#include "metal/abi/MessageGate.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
@@ -106,9 +105,6 @@ void addChunks(metal::CommandGraph &graph, const BlockResidualMixInput &mix, uin
             {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
   graph.add("block_residual_mix_chunks" + suffix, {stack, mix.states.current, sums, mix.output}, params,
             {chunks, rows, 1}, {BLOCK_RESIDUAL_MIX_CHUNK, 1, 1});
-  if (mix.normalized)
-    graph.add("block_residual_mix_chunks_normalize", {mix.output, mix.normalized}, params,
-              {rows, mix.shape.queries, 1}, {MESSAGE_GATE_THREADS, 1, 1});
 }
 
 } // namespace
@@ -144,7 +140,9 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockR
                  first.normalized, simdgroupMma);
     return;
   }
-  if (simdgroupMma && sums && !rowKernels(rows)) {
+  // Apple7/8's chunks serve the mixes whose gates read their fp32 rows; the
+  // paired kernel normalizes the rows the fused gates read.
+  if (simdgroupMma && sums && !normalized && !rowKernels(rows)) {
     requireBytes(sums, sumsBytes(first.shape.hidden, rows), "block residual mix sums");
     for (const BlockResidualMixInput &mix : mixes) addChunks(graph, mix, rows, sums);
     return;

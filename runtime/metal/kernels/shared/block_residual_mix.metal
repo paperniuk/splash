@@ -3,7 +3,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/block_residual_mix_row.h"
 #include "metal/kernels/common/lane_bindings.h"
-#include "metal/kernels/common/message_gate_normalize.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 #include <metal_stdlib>
@@ -331,21 +330,6 @@ kernel void block_residual_mix_chunks(device const bfloat *stack [[buffer(0)]],
     for (uint s = 0; s < states; ++s) value += scores[s] / total * (v[s] * inverse[s]);
     output[(ulong(row) * p.queries + k) * p.hidden + d] = value;
   }
-}
-
-// A chunk writes only its own columns. The gates' normalization reads the
-// whole row of a query after all the chunks have written it.
-[[max_total_threads_per_threadgroup(MESSAGE_GATE_THREADS)]]
-kernel void block_residual_mix_chunks_normalize(device const float *output [[buffer(0)]],
-                                                device bfloat *normalized [[buffer(1)]],
-                                                constant BlockResidualMixParams &p [[buffer(2)]],
-                                                uint2 group [[threadgroup_position_in_grid]],
-                                                uint tid [[thread_index_in_threadgroup]],
-                                                uint lane [[thread_index_in_simdgroup]],
-                                                uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partials[kMessageGateNormalizeSlots];
-  const ulong at = (ulong(group.x) * p.queries + group.y) * p.hidden;
-  message_gate_normalize<MESSAGE_GATE_THREADS>(output + at, normalized + at, p.hidden, tid, lane, sg, partials);
 }
 
 // A decode step's mix of one query whose fp32 current rows are its mixer's

@@ -93,7 +93,8 @@ struct BlockResidualMix final {
   // read nothing another writes (a gated application's messages and its
   // mixer's inputs) run side by side.
   // Apple7/8 use precise scoring in the row and query kernels. With sums
-  // scratch, their decode message and mixer-input mixes run in chunks.
+  // scratch, their decode message and mixer-input mixes whose gates read the
+  // fp32 rows run in chunks.
   static void addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes, uint32_t rows,
                      bool simdgroupMma, const metal::MetalBuffer &sums = {});
   [[nodiscard]] static uint64_t sumsBytes(uint32_t hidden, uint32_t rows) noexcept;

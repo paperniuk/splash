@@ -1308,7 +1308,7 @@ void mixChunkPairTest(MetalBackend &backend) {
   constexpr uint32_t hidden = 2304;
   for (const uint32_t rows : {4u, 5u, 8u, BLOCK_RESIDUAL_MIX_QUERY_ROWS, BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1}) {
     const bool normalized = ops::MessageGate::readsNormalized(rows, simdgroupMma);
-    const bool chunked = simdgroupMma && rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS;
+    const bool chunked = simdgroupMma && !normalized && rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS;
     const std::string scope = "gated message and mixer-input mixes of " + std::to_string(rows) + " rows";
     std::mt19937 rng(630 + rows);
     std::array<ops::BlockResidualMixInput, 2> mixes, plain;
@@ -1333,10 +1333,11 @@ void mixChunkPairTest(MetalBackend &backend) {
     if (chunked) {
       for (size_t m = 0; m < mixes.size(); ++m) {
         expected.insert(expected.end(), {"block_residual_mix_sums", "block_residual_mix_chunks"});
-        if (normalized) expected.emplace_back("block_residual_mix_chunks_normalize");
       }
     } else {
-      expected.emplace_back(rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS ? "block_residual_mix_rows" : "block_residual_mix");
+      expected.emplace_back(rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS ? "block_residual_mix_rows"
+                            : simdgroupMma                       ? "block_residual_mix_precise"
+                                                                 : "block_residual_mix");
     }
     check(names == expected, scope + ": selected dispatches");
     ops::BlockResidualMix::addMix(graph, plain, rows, simdgroupMma);
