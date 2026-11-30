@@ -3,6 +3,7 @@
 #include "TestGguf.hpp"
 #include "model/GgufFile.hpp"
 
+#include <array>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -125,6 +126,115 @@ void checkMetadataPart(const std::filesystem::path &directory) {
             "split GGUF tensor " + expected.name + " is not read from the part after the metadata");
   }
 }
+
+// A key of `type` whose encoded value is `value`'s bytes.
+template <class T> gguf::Key typedKey(std::string name, uint32_t type, T value) {
+  gguf::Key key{std::move(name), type, {}};
+  gguf::append(key.value, value);
+  return key;
+}
+
+// The split.* keys of the first file, as GgufFile holds them to the files
+// read: gguf-split --merge's one file (split.count 0, its first part's
+// split.no and split.tensors.count kept), as llama.cpp's loader reads it, of
+// its whole contents and of its header alone; an ordinary file, of
+// split.count 1 or of none; a part whose split.count names files not read; a
+// first file of another split.no; a split.tensors.count of another number;
+// split.count 0 of two files or without split.no or split.tensors.count; and
+// split.* of a type other than a whole number's, negative ones included.
+void checkSplitMetadata(const std::filesystem::path &directory) {
+  const std::vector<gguf::Tensor> tensors{filled("a", 8, 0xa1), filled("b", 16, 0xb2)};
+  const auto path = directory / "merged.gguf", second = directory / "merged-second.gguf";
+  const gguf::Key architecture = gguf::stringKey("general.architecture", "fixture");
+  const auto opened = [&](const std::vector<gguf::Key> &keys, splash::model::GgufContents contents) {
+    splash::test::writeFile(path, gguf::file(keys, tensors));
+    splash::model::WeightSource source(path);
+    const std::array<splash::model::WeightSource *, 1> sources{&source};
+    const splash::model::GgufFile file(sources, contents);
+    return file.tensors().size();
+  };
+  const auto accepts = [&](const std::vector<gguf::Key> &keys, const std::string &what) {
+    for (const auto contents : {splash::model::GgufContents::Files, splash::model::GgufContents::Headers})
+      require(opened(keys, contents) == tensors.size(),
+              what + (contents == splash::model::GgufContents::Files ? "" : ", header alone") + " was not read");
+  };
+  const auto refuses = [&](const std::vector<gguf::Key> &keys, std::string_view expected, const std::string &what) {
+    for (const auto contents : {splash::model::GgufContents::Files, splash::model::GgufContents::Headers})
+      splash::test::rejects([&] { (void)opened(keys, contents); }, expected,
+                            "accepted " + what +
+                                (contents == splash::model::GgufContents::Files ? "" : ", header alone"));
+  };
+  const auto keysWith = [&](std::vector<gguf::Key> split) {
+    split.insert(split.begin(), architecture);
+    return split;
+  };
+  // gguf-split --merge: split.count 0 (uint16), split.no 0 (uint16), split.tensors.count (int32).
+  accepts(keysWith(gguf::splitKeys(0, 0, 2)), "a merged GGUF of split.count 0");
+  {
+    splash::test::writeFile(path, gguf::file(keysWith(gguf::splitKeys(0, 0, 2)), tensors));
+    const splash::model::OpenGguf merged({path});
+    const splash::model::GgufFile &file = merged.file();
+    for (const gguf::Tensor &expected : tensors) {
+      const splash::model::GgufTensor &tensor = file.require(expected.name);
+      gguf::Bytes read(tensor.bytes);
+      file.source(tensor.file).readData(tensor.offset, read);
+      require(tensor.file == 0 && read == expected.data, "a merged GGUF's tensor " + expected.name + " was misread");
+    }
+    require(file.metadata().contains("split.count") && file.metadata().integerValue("split.count") == 0 &&
+                file.metadata().types.at("split.count") == gguf::kUint16,
+            "a merged GGUF's split.count was not kept as a uint16 0");
+  }
+  accepts({architecture}, "a GGUF of no split.*");
+  accepts(keysWith(gguf::splitKeys(0, 1, 2)), "a GGUF of split.count 1");
+  // Any whole-number type: uint32 and uint64 counts, an int32 split.no.
+  accepts(keysWith({gguf::uint32Key("split.count", 0), typedKey<int32_t>("split.no", gguf::kInt32, 0),
+                    typedKey<uint64_t>("split.tensors.count", gguf::kUint64, 2)}),
+          "a merged GGUF of other whole-number types");
+
+  const std::string_view merged = "a merged GGUF (split.count 0) is one file that states its split.no and "
+                                  "split.tensors.count";
+  refuses(keysWith(gguf::splitKeys(0, 2, 2)), "the GGUF's split.count does not match its 1 file",
+          "the first part of two read alone");
+  refuses(keysWith(gguf::splitKeys(1, 2, 2)), "the GGUF's first file is split part 1, not the first",
+          "a second part read as the first");
+  refuses(keysWith(gguf::splitKeys(1, 0, 2)), "the GGUF's first file is split part 1, not the first",
+          "a merged GGUF of split.no 1");
+  refuses(keysWith(gguf::splitKeys(0, 0, 3)),
+          "the GGUF's split files hold another number of tensors than split.tensors.count",
+          "a merged GGUF of another split.tensors.count");
+  refuses(keysWith(gguf::splitKeys(0, 1, 1)),
+          "the GGUF's split files hold another number of tensors than split.tensors.count",
+          "a GGUF of split.count 1 and another split.tensors.count");
+  refuses(keysWith({gguf::splitKeys(0, 0, 2)[1], gguf::splitKeys(0, 0, 2)[2]}), merged,
+          "a merged GGUF without split.no");
+  refuses(keysWith({gguf::splitKeys(0, 0, 2)[0], gguf::splitKeys(0, 0, 2)[1]}), merged,
+          "a merged GGUF without split.tensors.count");
+  refuses(keysWith({gguf::stringKey("split.count", "0")}), "invalid split.count: not a whole number",
+          "a string split.count");
+  refuses(keysWith({gguf::float32Key("split.count", 1.0F)}), "invalid split.count: not a whole number",
+          "a float split.count");
+  refuses(keysWith({gguf::boolKey("split.count", true)}), "invalid split.count: not a whole number",
+          "a bool split.count");
+  refuses(keysWith({gguf::int32ArrayKey("split.count", {1})}), "invalid split.count: not a whole number",
+          "an array split.count");
+  refuses(keysWith({typedKey<int16_t>("split.count", 3 /* int16 */, -1)}), "invalid split.count: not a whole number",
+          "a negative split.count");
+  refuses(keysWith({gguf::splitKeys(0, 0, 2)[1], typedKey<int32_t>("split.no", gguf::kInt32, -1),
+                    gguf::splitKeys(0, 0, 2)[2]}),
+          "invalid split.no: not a whole number", "a negative split.no");
+  refuses(keysWith({gguf::splitKeys(0, 0, 2)[0], gguf::splitKeys(0, 0, 2)[1],
+                    typedKey<int32_t>("split.tensors.count", gguf::kInt32, -2)}),
+          "invalid split.tensors.count: not a whole number", "a negative split.tensors.count");
+  refuses(keysWith({gguf::splitKeys(0, 0, 2)[0], gguf::splitKeys(0, 0, 2)[1],
+                    gguf::stringKey("split.tensors.count", "2")}),
+          "invalid split.tensors.count: not a whole number", "a string split.tensors.count");
+
+  // split.count 0 of two files: each is a part, neither a merged GGUF.
+  splash::test::writeFile(path, part({architecture}, 0, 0, 4, tensors));
+  splash::test::writeFile(second, part({}, 1, 0, 4, {filled("c", 8, 0xc3), filled("d", 8, 0xd4)}));
+  splash::test::rejects([&] { splash::model::OpenGguf split({path, second}); }, merged,
+                        "accepted split.count 0 of two files");
+}
 } // namespace
 
 int main() {
@@ -190,6 +300,7 @@ int main() {
     rejects("excessive nesting", array(nested), "nesting is too deep");
     checkSplit(directory.path());
     checkMetadataPart(directory.path());
+    checkSplitMetadata(directory.path());
     std::cout << "GGUF parser bounds tests passed\n";
     return 0;
   } catch (const std::exception &error) {

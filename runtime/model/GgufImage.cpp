@@ -1198,10 +1198,18 @@ MetadataCheck::MetadataCheck(const GgufFile &file, std::string_view architecture
 void MetadataCheck::mismatch(const std::string &text) { mismatched_ += (mismatched_.empty() ? "" : ", ") + text; }
 
 void MetadataCheck::expect(std::string_view key, uint64_t value) {
-  const std::optional<uint64_t> found = file_.metadata().unsignedValue(prefix_ + std::string(key));
+  const std::string name = prefix_ + std::string(key);
+  const std::optional<uint64_t> found = file_.metadata().unsignedValue(name);
   if (found != value)
-    mismatch(std::string(key) + " " + (found ? std::to_string(*found) : "missing") + " (expected " +
-             std::to_string(value) + ")");
+    mismatch(std::string(key) + " " +
+             (found                               ? std::to_string(*found)
+              : file_.metadata().contains(name) ? std::string("of another type")
+                                                : std::string("missing")) +
+             " (expected " + std::to_string(value) + ")");
+}
+
+void MetadataCheck::expectIfPresent(std::string_view key, uint64_t value) {
+  if (file_.metadata().contains(prefix_ + std::string(key))) expect(key, value);
 }
 
 // A float equal to value up to its F32 rounding.

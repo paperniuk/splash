@@ -80,7 +80,10 @@ gguf::Section messageQueries(const Inkling2LoopLayout &layout, const GgufLayout 
 // loop (its start, end, passes, gate rank, and the same passes for every
 // token: loop.varying false), the softcaps, the experts and their routing's
 // scale (expert_weights_scale), and the experts' width, which it also
-// writes as feed_forward_length (every FFN is a MoE). It writes no shared
+// writes as feed_forward_length (every FFN is a MoE); other converters of
+// its layout leave that redundant key out, so the experts' width is
+// required and feed_forward_length held to it only where it is written.
+// It writes no shared
 // expert's keys and no gating function. Unsloth's layout states the same
 // under its own architecture but its layer count and arrays per application
 // and its loop's keys (GgufLayout). Every mismatch is named at once.
@@ -132,7 +135,8 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
   check.expect("expert_count", layout.experts);
   check.expect("expert_used_count", layout.expertsPerToken);
   check.expect("expert_feed_forward_length", layout.expertIntermediateSize);
-  check.expect("feed_forward_length", layout.expertIntermediateSize);
+  if (gguf.perApplication) check.expect("feed_forward_length", layout.expertIntermediateSize);
+  else check.expectIfPresent("feed_forward_length", layout.expertIntermediateSize);
   check.expectFloat("expert_weights_scale", layout.expertRoutedScale);
   check.finish();
 }

@@ -396,6 +396,9 @@ class MetadataCheck final {
 public:
   MetadataCheck(const GgufFile &file, std::string_view architecture);
   void expect(std::string_view key, uint64_t value);
+  // As expect, where the GGUF states the key at all: a key some converters
+  // omit, held to the value wherever it is written, of any type.
+  void expectIfPresent(std::string_view key, uint64_t value);
   void expectFloat(std::string_view key, double value);
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches);
   // Names `text` among the mismatches.

@@ -164,13 +164,32 @@ GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents
     : sources_(sources.begin(), sources.end()) {
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
   for (uint32_t file = 0; file < sources_.size(); ++file) parse(*sources_[file], file, contents);
-  // The first file's split.count and split.tensors.count, where it states
-  // them, describe the files read: a part of a split GGUF read alone is
-  // refused here rather than as the other parts' tensors missing.
-  if (metadata_.unsignedValue("split.count").value_or(1) != sources_.size())
+  // The first file's split.*, where it states them, describe the files read,
+  // each a whole number (llama.cpp's gguf-split writes split.no and
+  // split.count as uint16 and split.tensors.count as int32; its loader
+  // refuses another type), its split.no 0. A split.count of 0 is
+  // gguf-split --merge's output: the parts merged into one file, which keeps
+  // the first part's split.no and split.tensors.count and which llama.cpp's
+  // loader reads as one file. Any other split.count is the number of files, 1
+  // where none is stated: a part of a split GGUF read alone is refused here
+  // rather than as the other parts' tensors missing.
+  const auto split = [&](std::string_view key) {
+    if (metadata_.contains(key) && !metadata_.integerValue(key))
+      throw GgufError("invalid " + std::string(key) + ": not a whole number");
+    return metadata_.integerValue(key);
+  };
+  const std::optional<uint64_t> count = split("split.count"), number = split("split.no"),
+                                declared = split("split.tensors.count");
+  if (number.value_or(0) != 0)
+    throw GgufError("the GGUF's first file is split part " + std::to_string(*number) + ", not the first");
+  if (count == 0) {
+    if (sources_.size() != 1 || !number || !declared)
+      throw GgufError("a merged GGUF (split.count 0) is one file that states its split.no and split.tensors.count");
+  } else if (count.value_or(1) != sources_.size()) {
     throw GgufError("the GGUF's split.count does not match its " + std::to_string(sources_.size()) +
                     (sources_.size() == 1 ? " file" : " files"));
-  if (metadata_.unsignedValue("split.tensors.count").value_or(tensors_.size()) != tensors_.size())
+  }
+  if (declared.value_or(tensors_.size()) != tensors_.size())
     throw GgufError("the GGUF's split files hold another number of tensors than split.tensors.count");
   rotation_ = readRotation();
 }
@@ -194,6 +213,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, GgufContents contents)
     const std::string key = reader.string();
     if (!keys.insert(key).second) throw GgufError("duplicate GGUF metadata key: " + key);
     const uint32_t type = reader.scalar<uint32_t>();
+    if (first) metadata_.types.emplace(key, type);
     if (!first) {
       if (key == "split.no") {
         if (type != kUint16 && type != kUint32) throw GgufError("invalid split.no");
@@ -366,6 +386,20 @@ std::optional<GgufRotation> GgufFile::readRotation() const {
   for (const std::string &name : rotation.tables)
     if (rotation.weights.contains(name)) throw GgufError("rotation names a tensor twice: " + name);
   return rotation;
+}
+
+std::optional<uint64_t> GgufMetadata::integerValue(std::string_view key) const {
+  const auto type = types.find(key);
+  if (type == types.end()) return std::nullopt;
+  switch (type->second) {
+  case kUint8: case kUint16: case kUint32: case kUint64: return unsignedValue(key);
+  case kInt8: case kInt16: case kInt32: case kInt64: {
+    // Kept as its two's complement: a negative value is no whole number of anything.
+    const std::optional<uint64_t> value = unsignedValue(key);
+    return value && static_cast<int64_t>(*value) >= 0 ? value : std::nullopt;
+  }
+  default: return std::nullopt;
+  }
 }
 
 std::optional<uint64_t> GgufMetadata::unsignedValue(std::string_view key) const {
