@@ -226,7 +226,8 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+  const auto tile = calibration().simdgroupMma ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits, tile);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {

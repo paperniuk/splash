@@ -22,7 +22,6 @@ constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 constexpr uint32_t kWindowThreads = SPLASH_DRAFT_CONTEXT_SIMDGROUPS * 32;
 // Each split leaves a partial of its attention rows x (head dimensions + max
 // + sum) fp32 values behind the grouped queries.
-constexpr uint32_t kMostSplits = SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
 constexpr uint64_t kPartialBytes = uint64_t{SPLASH_DRAFT_ATTENTION_ROWS} *
                                    (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
 
@@ -93,6 +92,10 @@ void requireCompiledShape(DraftAttentionShape shape) {
 
 } // namespace
 
+std::string_view DraftAttentionPlan::splitPipeline() const noexcept {
+  return tile_ == DraftAttentionTile::K64 ? "draft_attention_bf16_split_k64" : "draft_attention_bf16_split";
+}
+
 DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * kRows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
@@ -102,12 +105,13 @@ DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
 
-DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits) {
+DraftAttentionPlan DraftAttention::plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits,
+                                       DraftAttentionTile tile) {
   requireLanes(lanes);
   requireCompiledShape(shape);
-  if (!splits || splits > kMostSplits)
+  if (!splits || splits > maximumSplits(tile))
     throw std::invalid_argument("a draft attention plan splits a ring into 1 to its tiles");
-  return {shape, lanes, splits};
+  return {shape, lanes, splits, tile};
 }
 
 void DraftAttention::addConvolution(metal::CommandGraph &graph,
@@ -197,7 +201,7 @@ void DraftAttention::addDecode(
                      buffers.persistentValues);
   bindings.push_back(buffers.queryKeys);
   bindings.push_back(buffers.queryValues);
-  graph.add("draft_attention_bf16_split", std::move(bindings), params,
+  graph.add(plan.splitPipeline(), std::move(bindings), params,
             {shape.kvHeads, lanes, plan.splits()});
   graph.add("draft_attention_bf16_reduce", {buffers.groupedQueries}, params,
             {shape.kvHeads, lanes, 1});

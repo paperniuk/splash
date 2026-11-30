@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -134,11 +135,6 @@ void baselinePlans() {
         covers(stride, scaled.workspace(), 1, attentionFields);
       }
     }
-    for (auto shape : draftShapes) {
-      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        covers(stride, plans.draftAttention(shape, lanes).workspace(), lanes, draftFields);
-    }
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
@@ -158,6 +154,36 @@ void baselinePlans() {
                                                                                             : 8U),
                 "MoE decode baseline changed");
       }
+    }
+  }
+}
+
+void draftAttentionPlans() {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool small = family < 9;
+    const auto tile = small ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+    const uint32_t mostSplits = small ? 32 : 16;
+    const std::string_view pipeline = small ? "draft_attention_bf16_split_k64" : "draft_attention_bf16_split";
+    require(static_cast<uint32_t>(tile) == (small ? 64U : 128U) && DraftAttention::maximumSplits(tile) == mostSplits,
+            "the draft's ring tile or split limit changed");
+    for (auto shape : draftShapes) {
+      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const auto plan = plans.draftAttention(shape, lanes);
+        require(plan.tile() == tile && plan.splitPipeline() == pipeline && plan.splits() == 4,
+                "a draft decode took the wrong split tile or count for its GPU");
+        const auto workspace = plan.workspace();
+        covers(stride, workspace, lanes, draftFields);
+        require(workspace.groupedQueriesBytes == uint64_t{lanes} * (65536 + 8 * 4 * 16640),
+                "a draft decode changed its grouped queries or partials");
+      }
+      const auto bounded = DraftAttention::plan(shape, 1, mostSplits, tile);
+      require(bounded.workspace().groupedQueriesBytes == 65536 + uint64_t{mostSplits} * 8 * 16640,
+              "the draft workspace does not hold its maximum split count");
+      for (const uint32_t splits : {0U, mostSplits + 1})
+        rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
+                "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
     }
   }
 }
@@ -643,6 +669,7 @@ int main() {
     int8ActivationsSetting();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
+    draftAttentionPlans();
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
