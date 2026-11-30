@@ -57,45 +57,70 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
 
 } // namespace
 
-StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising) {
-  if (classes.empty() || classes.front() != 1 || !std::ranges::is_sorted(classes) || !mostRows)
+namespace {
+
+// The same classes for every lane count.
+std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> everyLane(std::span<const uint32_t> classes) {
+  std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> each;
+  each.fill({classes.begin(), classes.end()});
+  return each;
+}
+
+// Throws unless each lane count's classes start a step of one row and rise.
+void requireClasses(std::span<const std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> classes) {
+  for (const std::vector<uint32_t> &each : classes)
+    if (each.empty() || each.front() != 1 || !std::ranges::is_sorted(each))
+      throw std::invalid_argument("invalid step classes");
+}
+
+} // namespace
+
+StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
+    : StepCosts(everyLane(classes), mostRows, rising) {}
+
+StepCosts::StepCosts(RowClasses classesOf, uint32_t mostRows, bool rising, std::optional<RowClasses> wideClasses)
+    : separateCaps_(wideClasses.has_value()) {
+  requireClasses(classesOf);
+  if (wideClasses)
+    requireClasses(*wideClasses);
+  if (!mostRows)
     throw std::invalid_argument("invalid step classes");
   for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+    const std::vector<uint32_t> &classes = classesOf[lanes - 1];
     std::vector<Point> &points = tables_[lanes - 1];
     // The narrow cap's last step: a draft's block a lane, or the most rows
     // where they hold less (the tables of more lanes than a runtime of few
-    // runs, whose steps hold its most rows), where the wide cap's point is
-    // measured too.
+    // runs, whose steps hold its most rows).
     const uint32_t most = std::min(lanes * kWideCap, mostRows), narrow = std::min(lanes * kNarrowCap, most);
     if (most <= lanes)
       throw std::invalid_argument("a step's most rows hold nothing past its lanes' anchors");
-    // A class starts where the kernels change and where the cap does.
-    std::vector<uint32_t> starts(classes.begin(), classes.end());
-    starts.push_back(narrow + 1);
-    std::ranges::sort(starts);
-    const auto [end, last] = std::ranges::unique(starts);
-    starts.erase(end, last);
-    for (size_t i = 0; i < starts.size(); ++i) {
-      const uint32_t first = std::max(starts[i], lanes);
-      const uint32_t lastRow = std::min(i + 1 < starts.size() ? starts[i + 1] - 1 : most, most);
-      // A class of the anchors alone yields a token a lane: the next class
-      // beats it wherever a lane's best row has a chance of a few percent.
-      if (first > lastRow || lastRow == lanes)
-        continue;
-      const uint32_t cap = lastRow <= narrow ? kNarrowCap : kWideCap;
-      if (rising && first < lastRow) {
-        points.push_back({.first = first, .last = first, .cap = cap});
-        points.push_back({.first = first + 1, .last = lastRow, .cap = cap, .rises = true});
-      } else {
-        points.push_back({.first = first, .last = lastRow, .cap = cap});
+    const auto add = [&](const std::vector<uint32_t> &starts, uint32_t from, uint32_t to, uint32_t cap) {
+      for (size_t i = 0; i < starts.size(); ++i) {
+        const uint32_t first = std::max(starts[i], from);
+        const uint32_t last = std::min(i + 1 < starts.size() ? starts[i + 1] - 1 : to, to);
+        // An anchors-only class yields a token a lane and needs no point.
+        if (first > last || last == lanes)
+          continue;
+        if (rising && first < last) {
+          points.push_back({.first = first, .last = first, .cap = cap});
+          points.push_back({.first = first + 1, .last = last, .cap = cap, .rises = true});
+        } else {
+          points.push_back({.first = first, .last = last, .cap = cap});
+        }
       }
+    };
+    add(classes, lanes, narrow, kNarrowCap);
+    if (wideClasses) {
+      // The first step that can give one lane a ninth row leaves an anchor
+      // in each other lane.
+      add((*wideClasses)[lanes - 1], lanes + kNarrowCap, most, kWideCap);
+      std::ranges::sort(points, {}, [](const Point &point) { return std::pair{point.last, point.cap}; });
+    } else {
+      // Measure what the wide cap adds at a draft's block a lane.
+      if (lanes > 1 && points.back().last == narrow)
+        points.push_back({.first = narrow, .last = narrow, .cap = kWideCap});
+      add(classes, narrow + 1, most, kWideCap);
     }
-    // What the wide cap adds to a step of a draft's block a lane, where a
-    // lane takes more than a draft's block: from two lanes, after the narrow
-    // cap's point there.
-    const auto atNarrow = std::ranges::find(points, narrow, &Point::last);
-    if (lanes > 1 && atNarrow != points.end())
-      points.insert(atNarrow + 1, {.first = narrow, .last = narrow, .cap = kWideCap});
   }
 }
 
@@ -125,9 +150,19 @@ uint32_t StepCosts::lanePages(size_t points) {
                                SPLASH_TARGET_KV_BLOCK_TOKENS);
 }
 
+uint32_t StepCosts::measurementLanePages(uint32_t lanes) const {
+  const std::vector<Point> &points = table(lanes);
+  if (!separateCaps_)
+    return lanePages(points.size());
+  uint32_t tokens = 1 + kWideCap;
+  for (const Point &point : points)
+    tokens += point.cap;
+  return (tokens + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS;
+}
+
 void StepCosts::requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const {
   for (uint32_t count = 1; count <= lanes; ++count)
-    if (first + count * lanePages(table(count).size()) > runway)
+    if (first + count * measurementLanePages(count) > runway)
       throw std::logic_error("a lane count's step costs take more pages than the startup runway");
 }
 
@@ -219,36 +254,37 @@ bool StepCosts::measured(uint32_t lanes) const {
   return !points.empty() && std::ranges::all_of(points, [](const Point &point) { return point.milliseconds > 0.0; });
 }
 
-double StepCosts::price(uint32_t lanes, uint32_t rows, uint32_t cap) const {
+double StepCosts::price(const ops::StepRows &step) const {
+  const auto [lanes, rows, cap] = step;
   const std::vector<Point> &points = table(lanes);
-  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
-  // What the wide cap adds at a draft's block a lane (or the most rows), which a narrow class's
-  // step at the wide cap adds to its point (none at one lane, whose narrow
-  // steps hold no lane past the narrow cap). The wide cap runs the narrow
-  // cap's kernels over more rows a lane, so it adds no less than none: a
-  // measurement below that is noise (Qwen3.6-35B-A3B's three lanes, -0.4%).
-  const auto atNarrow = [&](uint32_t c) {
-    return std::ranges::find_if(points, [&](const Point &p) { return p.last == narrow && p.cap == c; });
-  };
-  const double wider = atNarrow(kWideCap) == points.end()
-                           ? 0.0
-                           : std::max(atNarrow(kWideCap)->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
   // The anchors alone, a class no table measures, cost at most the lowest
   // point.
   if (rows <= lanes)
     return points.front().milliseconds;
-  auto point = points.begin();
-  while (point != points.end() && point->last < rows)
-    ++point;
+  auto previous = points.end(), point = points.begin();
+  for (; point != points.end(); ++point) {
+    if (separateCaps_ && point->cap != cap)
+      continue;
+    if (point->last >= rows)
+      break;
+    previous = point;
+  }
   if (point == points.end())
     throw std::invalid_argument("a step of more rows than its lane count's table");
   // A rising class's step costs the line from its first rows' point.
-  const double atRows = point->rises && point != points.begin()
-                            ? std::prev(point)->milliseconds +
-                                  (point->milliseconds - std::prev(point)->milliseconds) *
-                                      (double(rows) - std::prev(point)->last) / (point->last - std::prev(point)->last)
+  const double atRows = point->rises
+                            ? previous->milliseconds + (point->milliseconds - previous->milliseconds) *
+                                  (double(rows) - previous->last) / (point->last - previous->last)
                             : point->milliseconds;
-  return atRows + (cap > point->cap ? wider : 0.0);
+  if (separateCaps_ || cap <= point->cap)
+    return atRows;
+  // A shared table adds the measured wide-cap cost at a draft's block a lane.
+  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
+  const auto atNarrow = std::ranges::find(points, narrow, &Point::last);
+  const auto wide = std::next(atNarrow);
+  return atRows + (wide != points.end() && wide->last == narrow
+                       ? std::max(wide->milliseconds - atNarrow->milliseconds, 0.0)
+                       : 0.0);
 }
 
 void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
@@ -264,7 +300,7 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
   // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
   // counted one: dropped, every cycle at a history whose passes the table
   // lacks would read as a stall from a k of none, which would never learn.
-  const double table = price(step.lanes, step.rows, step.laneCap);
+  const double table = price(step);
   const double wall = std::min(milliseconds, 2.0 * (table + perPass_ * passes));
   passesTimesExcess_ = kContextDecay * passesTimesExcess_ + passes * (wall - table);
   passesSquared_ = kContextDecay * passesSquared_ + passes * passes;
@@ -291,12 +327,12 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
-              .milliseconds = price(lanes, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
+              .milliseconds = price({lanes, lanes, kNarrowCap}) + perPass_ * pool.passes[0]};
   for (uint32_t rows = lanes + 1; rows <= std::min(bound, points.back().last); ++rows) {
-    const uint32_t cap = capOf(rows);
-    const double milliseconds = price(lanes, rows, cap) + perPass_ * pool.passes[rows - lanes];
+    const ops::StepRows step{lanes, rows, capOf(rows)};
+    const double milliseconds = price(step) + perPass_ * pool.passes[rows - lanes];
     if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
-      best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
+      best = {.step = step, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
   }
   return best;
 }
@@ -321,9 +357,11 @@ constexpr std::array<std::array<double, 4>, CostLine::kLanes> kSeed{{
 
 } // namespace
 
-CostLine::CostLine(std::span<const uint32_t> classes) : classes_(classes.begin(), classes.end()) {
-  if (classes_.empty() || classes_.front() != 1 || !std::ranges::is_sorted(classes_))
-    throw std::invalid_argument("invalid step classes");
+CostLine::CostLine(std::span<const uint32_t> classes) : CostLine(everyLane(classes)) {}
+
+CostLine::CostLine(std::span<const std::vector<uint32_t>, kLanes> classes) {
+  requireClasses(classes);
+  std::ranges::copy(classes, classes_.begin());
 }
 
 double CostLine::seed(uint32_t lanes, uint32_t rows) {
@@ -406,7 +444,7 @@ StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chanc
     passed += std::min({1 + static_cast<uint32_t>(above), holds[lane], kBlockRows});
   }
   passed = std::max(passed, kBlockRows);
-  if (const auto next = std::ranges::upper_bound(classes_, passed); next != classes_.end())
+  if (const auto next = std::ranges::upper_bound(classes_[lanes - 1], passed); next != classes_[lanes - 1].end())
     choice.step.rows = std::min(choice.step.rows, *next - 1);
   return choice;
 }

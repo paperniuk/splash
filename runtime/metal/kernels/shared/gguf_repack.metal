@@ -196,7 +196,8 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];
       break;
     }
-    case GGUF_FMT_BF16: case GGUF_FMT_F16: {   // 256 values, element e of group j value 32 j + e; no scale: g = 1
+    case GGUF_FMT_BF16: case GGUF_FMT_F16: case GGUF_FMT_BF1664: case GGUF_FMT_F1664: {
+      // 256 values (64 in the 64-element forms), element e of group j value 32 j + e; no scale: g = 1
       device const ushort *values = (device const ushort *)blk + 32 * j;
       for (uint e = 0; e < 32; ++e) ((device ushort *)out0)[quant_slot(e)] = values[e];
       if (j == 0) *((device float *)meta) = 1.0f;
@@ -217,8 +218,7 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
-    case GGUF_FMT_IQ3S:
-    default: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
+    case GGUF_FMT_IQ3S: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
       device const uchar *qs = blk + 2 + 8 * j, *signs = blk + 74 + 4 * j;
       const uint qh = blk[66 + j], scale = (blk[106 + j / 2] >> (4 * (j % 2))) & 15;
       for (uint e = 0; e < 32; ++e) hi[quant_slot(e)] = (signs[e / 8] >> (e % 8)) & 1;

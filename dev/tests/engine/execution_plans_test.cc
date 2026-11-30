@@ -1,7 +1,10 @@
 #include "TestChecks.hpp"
 #include "metal/abi/HyperConnection.h"
+#include "model/StepCosts.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/MessageGate.hpp"
+#include "TestFamilies.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -133,11 +137,6 @@ void baselinePlans() {
         covers(stride, scaled.workspace(), 1, attentionFields);
       }
     }
-    for (auto shape : draftShapes) {
-      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        covers(stride, plans.draftAttention(shape, lanes).workspace(), lanes, draftFields);
-    }
     for (auto shape : moeShapes) {
       // A bound holds the plan of every step up to its rows: a decode step's
       // and a prompt chunk's.
@@ -146,14 +145,124 @@ void baselinePlans() {
         for (uint32_t rows = 1; rows <= most; ++rows)
           covers(bound, plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace(), 1, kMoeWorkspaceFields);
       }
-      // A decode step's plan is its rows': 8-row tiles while they route at
-      // most once per expert, as the routed shape's 32 rows do and the tiny
-      // shapes' 8 do not.
+      // A decode step's plan is its rows': a verify block's 9 to 16 rows on
+      // 16-row tiles, each expert's routes one tile; otherwise 8-row tiles
+      // while they route at most once per expert, as the routed shape's 32
+      // rows do and the tiny shapes' 8 do not.
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const auto selected = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-        require(selected.tileRows() == (lanes * 8 * shape.expertsPerToken > shape.experts ? 32U : 8U),
+        require(selected.tileRows() == (lanes == 2                                         ? 16U
+                                        : lanes * 8 * shape.expertsPerToken > shape.experts ? 32U
+                                                                                            : 8U),
                 "MoE decode baseline changed");
       }
+    }
+  }
+}
+
+void draftAttentionPlans() {
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool small = family < 9;
+    const auto tile = small ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
+    const uint32_t mostSplits = small ? 32 : 16;
+    const std::string_view pipeline = small ? "draft_attention_bf16_split_k64" : "draft_attention_bf16_split";
+    require(static_cast<uint32_t>(tile) == (small ? 64U : 128U) && DraftAttention::maximumSplits(tile) == mostSplits,
+            "the draft's ring tile or split limit changed");
+    for (auto shape : draftShapes) {
+      const auto stride = plans.draftAttentionWorkspacePerLane(shape);
+      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        const auto plan = plans.draftAttention(shape, lanes);
+        require(plan.tile() == tile && plan.splitPipeline() == pipeline && plan.splits() == 4,
+                "a draft decode took the wrong split tile or count for its GPU");
+        const auto workspace = plan.workspace();
+        covers(stride, workspace, lanes, draftFields);
+        require(workspace.groupedQueriesBytes == uint64_t{lanes} * (65536 + 8 * 4 * 16640),
+                "a draft decode changed its grouped queries or partials");
+      }
+      const auto bounded = DraftAttention::plan(shape, 1, mostSplits, tile);
+      require(bounded.workspace().groupedQueriesBytes == 65536 + uint64_t{mostSplits} * 8 * 16640,
+              "the draft workspace does not hold its maximum split count");
+      for (const uint32_t splits : {0U, mostSplits + 1})
+        rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
+                "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
+    }
+  }
+}
+
+void inklingDecodeClasses() {
+  const model::Inkling2LoopLayout inkling;
+  const auto moe = std::pair{inkling.moeBlockShape(), kRouterFormat};
+  kv::Layout layout = inkling.kvLayout();
+  const DecodeRowKernels kernels{true, true, true, kv::Format::Int8};
+  for (uint32_t family : {7U, 8U, 9U, 10U, 11U}) {
+    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const bool registerTile = family <= 8;
+    const std::string where = "Apple" + std::to_string(family) + ": ";
+    const auto oneLane = plans.decodeRowClasses(16, moe, kernels);
+    require(std::ranges::binary_search(oneLane, 5U) == registerTile, where + "wrong 4/5-row gate boundary");
+    if (!registerTile) {
+      // The Inkling classes of upstream 1.7.4 at the assumed core count.
+      auto upstream = std::vector<uint32_t>{1, 2, 3, 6, 9};
+      if (family >= 10) upstream.push_back(16);
+      require(oneLane == upstream, where + "the upstream Inkling classes changed");
+    }
+    require(MessageGate::groupRows(4) == MessageGate::groupRows(5) &&
+                MessageGate::readsNormalized(4, plans.calibration().simdgroupMma) != registerTile &&
+                MessageGate::readsNormalized(5, plans.calibration().simdgroupMma),
+            where + "wrong 4/5-row gate variants");
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      layout.format = format;
+      DecodeRowKernels attention{.relativeAttention = true, .kvFormat = format};
+      const auto narrow = plans.decodeRowClasses(16, std::nullopt, attention, 4, kNarrowLaneRows);
+      const auto wide = plans.decodeRowClasses(16, std::nullopt, attention, 4, SPLASH_TARGET_VERIFY_ROWS);
+      if (!registerTile) {
+        const auto legacy = plans.decodeRowClasses(16, std::nullopt, {.relativeAttention = true}, 4);
+        require(narrow == legacy && wide == legacy, where + "cap or page format changed upstream classes");
+        continue;
+      }
+      if (format == kv::Format::Int8) {
+        require(narrow == wide && narrow == plans.decodeRowClasses(16, std::nullopt),
+                where + "register attention added a boundary within a cap");
+      } else {
+        require(std::ranges::binary_search(narrow, 6U) && !std::ranges::binary_search(wide, 6U),
+                where + "BF16 attention lost the narrow cap's 2/5-row boundary");
+      }
+      for (const StepRows step : {StepRows{4, 11, 8}, StepRows{4, 12, 8}, StepRows{4, 12, 16}}) {
+        std::array<kv::ChunkedPrefillParams, 4> sequences;
+        sequences.fill(sequenceOf(512, step.laneCap));
+        const auto plan = RelativeAttention::plan(sequences, layout, plans.calibration().attention,
+                                                  Int8Activations::On, RelativeAttention::workspace(128, layout),
+                                                  inkling.fullAttention(), StepKind::Decode,
+                                                  RelativeAttention::decodeLaneRows(step));
+        const std::string base = format == kv::Format::Int8 ? "relative_attention_q8_decode_register"
+                                                            : "relative_attention_bf16_decode";
+        const std::string wideSuffix = format == kv::Format::Int8 ? "_r16" : "_r16_unbounded";
+        require(plan.decodePipeline() == base + (step.laneCap == 16 ? wideSuffix : "") + "_scaled",
+                where + "wrong relative-attention pipeline for the step's cap: " + plan.decodePipeline());
+      }
+    }
+    if (!registerTile) continue;
+    std::array<std::vector<uint32_t>, model::StepCosts::kLanes> narrow, wide;
+    for (uint32_t lanes = 1; lanes <= narrow.size(); ++lanes) {
+      narrow[lanes - 1] = plans.decodeRowClasses(64, moe, kernels, lanes);
+      wide[lanes - 1] = plans.decodeRowClasses(64, moe, kernels, lanes, SPLASH_TARGET_VERIFY_ROWS);
+    }
+    model::StepCosts costs(narrow, 64, true, wide);
+    const auto price = [](uint32_t rows, uint32_t cap) { return 9.0 + rows * 0.25 + (cap == 16 ? 0.125 : 0); };
+    std::vector<double> replay;
+    for (const auto &point : costs.points(4))
+      replay.push_back(price(point.last, point.cap));
+    costs.measure(4, std::array{replay});
+    for (const auto &holds : {std::array{8, 1, 1, 1}, std::array{8, 2, 1, 1}, std::array{9, 1, 1, 1}}) {
+      const uint32_t rows = holds[0] + holds[1] + holds[2] + holds[3], cap = holds[0] == 9 ? 16 : 8;
+      const std::array<float, 8> sure{1, 1, 1, 1, 1, 1, 1, 1};
+      std::array<std::span<const float>, 4> chances;
+      for (size_t lane = 0; lane < holds.size(); ++lane)
+        chances[lane] = std::span(sure).first(holds[lane] - 1);
+      const auto choice = costs.choose(chances);
+      require(choice.step.rows == rows && choice.step.laneCap == cap && choice.milliseconds == price(rows, cap),
+              where + "a four-lane Inkling step did not take its cap's price");
     }
   }
 }
@@ -225,7 +334,7 @@ void draftPlans() {
 
 // A decode step's plans take no int8 prefill path whatever its rows
 // (StepKind): at 65, 96 and 128 rows, five to eight lanes, a 27B-shaped
-// af4g64 projection runs the staged tile's row groups in bf16 activations in
+// af4g64 projection runs the matrix tile's row groups in bf16 activations in
 // each epilogue where a prefill chunk of those rows runs the int8 prefill tile
 // on Apple10 and Apple11, and a
 // block of top 8 of 128 experts, six routes an expert from 96 rows, the
@@ -242,7 +351,7 @@ void decodeStepsRoundNoActivations() {
     for (const uint32_t rows : {65U, 96U, 128U}) {
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         require(plans.linear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
-                    plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufStaged,
+                    plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
                 "a decode step's projection took the int8 prefill tile, or a chunk's did not");
       require(plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).configuration().int8Passes == (rows >= 96) &&
                   !plans.moe(shape, kRouterFormat, rows, StepKind::Decode).configuration().int8Passes,
@@ -261,9 +370,10 @@ void decodeStepsRoundNoActivations() {
   }
 }
 
-// MoE plans run the three expert passes on staged tiles on every GPU: 8-row
-// tiles while a step's routes average at most one row per expert, as a
-// decode step's of up to four lanes do, 32-row tiles past that.
+// MoE plans run the three expert passes on staged tiles on every GPU: a
+// verify block's 9 to 16 rows on 16-row tiles, each expert's routes one tile;
+// otherwise 8-row tiles while a step's routes average at most one row per
+// expert, as a decode step's of up to four lanes do, 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
   // A GPU family, the cores its device reports (none: kAssumedGpuCores) and its tile.
@@ -282,8 +392,9 @@ void ggufMoePlans() {
             "GGUF expert tile is not the MMA tile below Apple9 and the staged tile from it");
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-      require(plan.tileRows() == 8 && plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
-              "GGUF MoE decode plan left its 8-row tiles");
+      const uint32_t tileRows = family >= 9 && lanes == 2 ? 16U : 8U;
+      require(plan.tileRows() == tileRows && plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
+              "GGUF MoE decode plan left its family's tile");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
     }
     // Prefill: 8-row tiles while the routes average at most one row per
@@ -501,11 +612,10 @@ void invalidLookupsAndContextEdges() {
 // A draft's gate and up, af4g64 planes (DraftCheckpoint), run as one pair
 // over its block's rows, 8 a lane, on the tile their format takes, which the
 // shape gateUpWorkspace sizes by does not name. Where the pair runs two
-// passes, below ProjectionCalibration::onePassFromCores or by the wave law,
-// its gate pass writes the rows its tile stores: 16 at one lane's 8 on the
-// 16-row tile, which Inkling-2-Mini's draft takes on an M5 of 10 GPU cores
-// (a start at one lane threw "projection gate scratch buffer holds 114688
-// bytes, needs 221184") and Ornith's on an M5 Pro of 16.
+// passes, its gate pass writes the rows its tile stores: 16 at one lane's 8 on
+// the matrix tile's 16-row fragment, which Inkling-2-Mini's draft takes on an
+// M5 of 10 GPU cores (on the staged tile's 16-row lane a start at one lane
+// threw "projection gate scratch buffer holds 114688 bytes, needs 221184").
 void draftGateUpScratch() {
   // Inkling-2-Mini's, Qwen3.6-35B-A3B's and Flint's, Qwen3.8-27B's,
   // Qwen3.8-Flash-Next's and Ornith's.
@@ -545,18 +655,101 @@ void draftGateUpScratch() {
   const ExecutionPlans plans(m5, Int8Activations::On);
   const Projection up = planes(pairs[0]);
   const LinearPlan pair = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
-  require(pair.configuration().sixteenRows && !pair.configuration().oneGateUpPass &&
-              pair.gateScratchBytes() == 221184 &&
+  require(pair.configuration().tile == LinearTile::GgufMatrix && pair.storageRows() == 16 &&
+              !pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 221184 &&
               plans.gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
           "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
+}
+
+// The start's precision line (activationsDescription) names, of each family
+// the goldens know on Apple9, Apple10 and Apple11 rows, only what its plans
+// select: no projection path before a plan took one; the prefill clause once
+// its attention input's 2048-row chunk took the int8 prefill tile in af4g64,
+// as Apple10 and Apple11 do; INT8 queries where its own attention, paged or
+// relative over its pages, scores them in a chunk of 8 or 64 rows after
+// 128K tokens: never for a block-sparse target, nor over BF16 pages, nor on
+// Apple9. Off, it is bf16. A rotated PQ2_0 unit's decode tiles need its sign
+// buffer: linear-plan's rotatedPrecisionClause checks theirs.
+void precisionLineNamesWhatThePlansSelect() {
+  constexpr uint32_t context = 131072;
+  const auto names = [](const std::string &line, const char *clause) {
+    return line.find(clause) != std::string::npos;
+  };
+  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 7>{
+           {{9, 40}, {10, 10}, {10, 16}, {10, 32}, {11, 12}, {11, 20}, {10, 20}}}) {
+    DeviceCapabilities gpu = device(family);
+    gpu.gpuCoreCount = cores;
+    model::forEachFamily([&](const auto &model) {
+      const std::string where = std::string(model.family) + " on " + std::to_string(family) + "," +
+                                std::to_string(cores) + ": ";
+      const auto variants = model.relativeAttention();
+      const std::vector<RelativeAttentionVariant> relative(variants.begin(), variants.end());
+      // Each attention layer's variant, where they attend through paged
+      // attention (QwenTargetGeometry::attentionVariant).
+      std::vector<AttentionVariant> paged;
+      for (uint32_t a = 0; relative.empty() && a < model.kvLayout().attentionLayers; ++a) {
+        const AttentionVariant v{.rotated = a >= 64 || !(model.unrotatedLayers >> a & 1),
+                                 .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
+        if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
+      }
+      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+        kv::Layout layout = model.kvLayout();
+        layout.format = format;
+        const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
+        // What the target's own attention plans select at the context's end;
+        // a layout no kernel attends over in this format is no target's.
+        bool queries = false;
+        try {
+        for (const uint32_t rows : {8U, 64U}) {
+          const std::array sequence{sequenceOf(context - rows, rows)};
+          for (const AttentionVariant &variant : paged)
+            queries |= plans.attention(sequence, model.attentionQueryHeads, layout,
+                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout), variant)
+                           .splitPipeline()
+                           .find("q8q") != std::string::npos;
+          for (const RelativeAttentionVariant &variant : relative)
+            queries |= RelativeAttention::plan(sequence, layout, plans.calibration().attention,
+                                               Int8Activations::On, RelativeAttention::sequenceWorkspace(layout),
+                                               variant)
+                           .splitPipeline()
+                           .find("q8q") != std::string::npos;
+        }
+        } catch (const std::exception &error) {
+          std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
+          continue;
+        }
+        require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),
+                where + "a plan scored INT8 queries where none may");
+        const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
+        require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&
+                    names(before, "attention queries") == queries &&
+                    (queries || before == "auto, bf16 throughout for this model on this GPU") &&
+                    off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
+                where + "the precision line named what no plan selected: " + before);
+        const Projection af4(model.packedFullWidth, model.hiddenSize,
+                             BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, model.packedFullWidth,
+                                                                    model.hiddenSize, {}, {}, {})}});
+        const bool tile =
+            plans.linear().plan(af4, 2048, LinearEpilogue::None).configuration().tile == LinearTile::GgufPrefillInt8;
+        static_cast<void>(off.linear().plan(af4, 2048, LinearEpilogue::None));
+        const std::string after = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
+        require(tile == (family >= 10) && names(after, "prefill chunks of more than 64 rows") == tile &&
+                    !names(after, "PQ2_0") && off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
+                where + "the precision line's prefill clause is not the 2048-row plan's tile: " + after);
+      }
+    });
+  }
 }
 } // namespace
 
 int main() {
   try {
     baselinePlans();
+    inklingDecodeClasses();
     int8ActivationsSetting();
+    precisionLineNamesWhatThePlansSelect();
     draftPlans();
+    draftAttentionPlans();
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();

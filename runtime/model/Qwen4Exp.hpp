@@ -195,7 +195,7 @@ struct Qwen4ExpWeights final : QwenTargetWeightsBase {
                                                          uint32_t prefillChunks);
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout,
                                                             const QwenTargetGeometry &geometry,
-                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes, bool);
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeights &weights);
 // The rows of its PLE table, when it streams, that a step stages and the
 // read-ahead may have queued (SparseRowStoreOptions::stageRows and

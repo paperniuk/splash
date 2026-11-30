@@ -98,7 +98,16 @@ struct GgufMetadata {
   std::map<std::string, uint64_t, std::less<>> unsigneds;
   std::map<std::string, double, std::less<>> floats;
   std::map<std::string, std::string, std::less<>> strings;
+  // Every key of the first file by its GGUF value type, whether or not a map
+  // above keeps its value (an array's is not): a key is told present though
+  // its value is not kept, and of another type than a check expects rather
+  // than missing.
+  std::map<std::string, uint32_t, std::less<>> types;
 
+  [[nodiscard]] bool contains(std::string_view key) const { return types.contains(key); }
+  // The value of a key of a GGUF integer type (no bool, float, string or
+  // array) that is not negative; none for any other key.
+  [[nodiscard]] std::optional<uint64_t> integerValue(std::string_view key) const;
   [[nodiscard]] std::optional<uint64_t> unsignedValue(std::string_view key) const;
   [[nodiscard]] std::optional<double> floatValue(std::string_view key) const;
   [[nodiscard]] std::optional<std::string> stringValue(std::string_view key) const;

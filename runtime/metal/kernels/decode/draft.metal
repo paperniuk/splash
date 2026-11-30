@@ -183,17 +183,17 @@ kernel void draft_context_window_commit(
 // over its tiles, the last split adds the eight current rows, and the
 // unnormalized fp32 accumulator with its row maxima and sums lands in
 // `partial` for the fixed-order reduce.
+template <ushort N>
 inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
     device bfloat *query_keys, device bfloat *query_values,
-    device float *partial, uint value_stride, uint cache_length, uint split,
+    device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
     threadgroup float *score_storage, threadgroup float *row_max,
     threadgroup float *row_sum, threadgroup float *previous_scale,
     uint thread_index, uint lane, uint simd_group) {
-  constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS, N = 128,
+  constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS,
                    D = SPLASH_DRAFT_HEAD_DIMENSION, TileK = 64;
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW,
-                 Splits = SPLASH_DRAFT_ATTENTION_SPLITS;
+  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW;
   uint common_start =
       cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
   uint old_count = cache_length - common_start;
@@ -209,7 +209,7 @@ inline void draft_attention_split_phase(
   // A split with no tile that is not the last one has nothing to add: it
   // leaves only row maxima of -inf, which the reduce skips, instead of
   // loading Q and storing a zero accumulator at short contexts.
-  if (split >= live_tiles && split + 1 != Splits) {
+  if (split >= live_tiles && split + 1 != splits) {
     if (thread_index < M)
       partial[M * D + thread_index] = -INFINITY;
     return;
@@ -237,7 +237,7 @@ inline void draft_attention_split_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint tile = split; tile < live_tiles; tile += Splits) {
+  for (uint tile = split; tile < live_tiles; tile += splits) {
     uint slot = (tile < wrapped ? tile : resume + tile - wrapped) * N;
     auto kt =
         tensor(keys + slot * D, dextents<int, 2>{D, N}, array<int, 2>{1, D});
@@ -267,9 +267,9 @@ inline void draft_attention_split_phase(
       uint row_start =
           query_position >= Window - 1 ? query_position - (Window - 1) : 0;
       uint hidden_prefix = row_start - common_start;
-      float local_scores[4];
+      float local_scores[N / 32];
       float tile_max = -INFINITY;
-      for (ushort i = 0; i < 4; ++i) {
+      for (ushort i = 0; i < N / 32; ++i) {
         uint column = lane + i * 32;
         uint key = slot + column;
         uint logical_key = key >= physical_start
@@ -287,7 +287,7 @@ inline void draft_attention_split_phase(
       bool empty = next_max == -INFINITY;
       float scale = empty ? 1.0f : fast::exp(row_max[matrix_row] - next_max);
       float tile_sum = 0.0f;
-      for (ushort i = 0; i < 4; ++i) {
+      for (ushort i = 0; i < N / 32; ++i) {
         local_scores[i] = empty ? 0.0f : fast::exp(local_scores[i] - next_max);
         tile_sum += local_scores[i];
       }
@@ -297,7 +297,7 @@ inline void draft_attention_split_phase(
         row_sum[matrix_row] = row_sum[matrix_row] * scale + tile_sum;
         row_max[matrix_row] = next_max;
       }
-      for (ushort i = 0; i < 4; ++i) {
+      for (ushort i = 0; i < N / 32; ++i) {
         uint column = lane + i * 32;
         score_storage[matrix_row * N + column] = local_scores[i];
       }
@@ -330,7 +330,7 @@ inline void draft_attention_split_phase(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if (split + 1 == Splits) {
+  if (split + 1 == splits) {
     // Persistent query K/V contains exactly eight rows.  The K=16 padding
     // required by the MPP value product exists only in threadgroup memory.
     constexpr ushort CurrentN = Rows;
@@ -437,23 +437,22 @@ inline void draft_attention_split_phase(
 // [proposal row][query head][dim] rows, the output projection's input, which
 // take the place of the grouped query rows the splits have read.
 inline void draft_attention_reduce_phase(device const float *partials,
-                                         device bfloat *output, uint kv_head,
+                                         device bfloat *output, uint kv_head, uint splits,
                                          uint thread_index) {
   constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
                  Rows = SPLASH_DRAFT_QUERY_ROWS,
-                 QHeads = SPLASH_DRAFT_QUERY_HEADS, Stride = M * D + 2 * M,
-                 Splits = SPLASH_DRAFT_ATTENTION_SPLITS;
+                 QHeads = SPLASH_DRAFT_QUERY_HEADS, Stride = M * D + 2 * M;
   constexpr uint Chunk = D / 8;
   uint row = thread_index / 8;
   uint dim = (thread_index % 8) * Chunk;
   float maximum = -INFINITY;
-  for (uint split = 0; split < Splits; ++split)
+  for (uint split = 0; split < splits; ++split)
     maximum = max(maximum, partials[split * Stride + M * D + row]);
   float total = 0.0f;
   float accumulated[Chunk];
   for (uint i = 0; i < Chunk; ++i)
     accumulated[i] = 0.0f;
-  for (uint split = 0; split < Splits; ++split) {
+  for (uint split = 0; split < splits; ++split) {
     device const float *partial = partials + split * Stride;
     float split_max = partial[M * D + row];
     // A split with no visible key contributes nothing rather than
@@ -528,6 +527,7 @@ kernel void draft_attention_qkv(
 // ring tiles of its head and the last one adds the eight current rows.
 // Partials follow the grouped queries in the same allocation, one 32 x 130
 // fp32 block per (lane, head, split).
+template <ushort AttentionN>
 kernel void draft_attention_bf16_split(
     device bfloat *queries [[buffer(0)]],
     device bfloat *keys0 [[buffer(1)]], device bfloat *keys1 [[buffer(2)]],
@@ -543,7 +543,7 @@ kernel void draft_attention_bf16_split(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128,
+  constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS,
                  KVHeads = SPLASH_DRAFT_KV_HEADS;
   constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr ulong Attention = SPLASH_DRAFT_ATTENTION_WIDTH;
@@ -556,21 +556,31 @@ kernel void draft_attention_bf16_split(
   device float *partials =
       reinterpret_cast<device float *>(queries +
                                        params.lanes * Rows * Attention) +
-      ((batch * KVHeads + group.x) * SPLASH_DRAFT_ATTENTION_SPLITS + group.z) *
+      ((batch * KVHeads + group.x) * params.splits + group.z) *
           PartialFloats;
   threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];
-  draft_attention_split_phase(
+  draft_attention_split_phase<AttentionN>(
       queries + batch * Rows * Attention + group.x * AttentionM * HeadDim,
       keys + group.x * Window * HeadDim, values + group.x * Window * HeadDim,
       query_keys + batch * KVHeads * Rows * HeadDim + group.x * Rows * HeadDim,
       query_values + batch * KVHeads * HeadDim * Rows +
           group.x * Rows * HeadDim,
-      partials, params.value_stride, params.cache_length[batch], group.z,
+      partials, params.value_stride, params.cache_length[batch], group.z, params.splits,
       workspace, workspace + AttentionM * AttentionN,
       workspace + AttentionM * AttentionN + AttentionM,
       workspace + AttentionM * AttentionN + 2 * AttentionM, thread_index,
       lane, simd_group);
 }
+
+using DraftAttentionSplitKernel = void(
+    device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *,
+    device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *,
+    device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *, device bfloat *,
+    device bfloat *, constant DraftAttentionBatchParams &, uint3, uint, uint, uint);
+template [[host_name("draft_attention_bf16_split")]] kernel DraftAttentionSplitKernel
+    draft_attention_bf16_split<SPLASH_DRAFT_ATTENTION_TILE>;
+template [[host_name("draft_attention_bf16_split_k64")]] kernel DraftAttentionSplitKernel
+    draft_attention_bf16_split<SPLASH_DRAFT_ATTENTION_TILE_K64>;
 
 kernel void draft_attention_bf16_reduce(
     device bfloat *queries [[buffer(0)]],
@@ -586,8 +596,8 @@ kernel void draft_attention_bf16_reduce(
   device const float *partials =
       reinterpret_cast<device const float *>(queries +
                                              params.lanes * Rows * Attention) +
-      (batch * KVHeads + group.x) * SPLASH_DRAFT_ATTENTION_SPLITS *
+      (batch * KVHeads + group.x) * params.splits *
           PartialFloats;
   draft_attention_reduce_phase(partials, queries + batch * Rows * Attention,
-                               group.x, thread_index);
+                               group.x, params.splits, thread_index);
 }

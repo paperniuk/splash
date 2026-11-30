@@ -112,7 +112,7 @@ inline void moe_mma_split_column(uint format, RowInput row_input, uint rows, uin
                                  uint lane, threadgroup half2 *table, thread float (&sums)[GGUF_COLUMN_ROWS]) {
   const uint groups = K / 32, which = lane / kSplitWidth;
   moe_mma_grid_column<Rows, Count>(format, [&](auto f) {
-    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, rows, K, s.w0, s.w1, s.meta,
+    column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, rows, K, s.w0, s.w1, s.meta,
                                                         column + lane % kSplitWidth, which * groups / MOE_MMA_SPLIT,
                                                         (which + 1) * groups / MOE_MMA_SPLIT, table, sums);
   });
@@ -157,9 +157,10 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
   // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
   // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile. Only the formats of
-  // moe_mma_column_format, which have no pair table: measured on M1 Max, the column tile halves these tiles' time on
-  // Q2_0 but runs ~11% slower than the staged MMA on IQ3_XXS, whose heavier weights and dequant outweigh the stage it
-  // skips; formats not measured stay on the staged MMA.
+  // moe_mma_column_format, each with its pair table (Q2_0's constant table, NVFP4's and IQ4_NL's codebooks):
+  // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
+  // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
+  // staged MMA.
   if (moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
     float sums[GGUF_COLUMN_ROWS];
     column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
@@ -170,12 +171,12 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   }
   if (moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
-    // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's pair table,
-    // which every thread fills first.
+    // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
+    // pair tables, which every thread fills first.
     float sums[GGUF_COLUMN_ROWS];
     moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
       quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
-      column_dot_rows<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
+      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
                                                            tile.rows, p.input_size, s.w0, s.w1, s.meta,
                                                            origin + simd_lane, 0, p.input_size / 32, tl, sums);
     });
@@ -345,7 +346,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                                table, sums);
     } else if (on_grid) {
       moe_mma_grid_column<Rows, 4>(s.format, [&](auto f) {
-        column_dot_rows<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
+        column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
                                                              origin + simd_lane, 0, K / 32, table, sums);
       });
     } else {

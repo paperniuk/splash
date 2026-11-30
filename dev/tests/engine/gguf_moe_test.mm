@@ -29,7 +29,9 @@
 //   tile; the rows so compared are counted) and at every repeat of a run (a
 //   set's first plan also on fresh scratch, where every row must compare), the
 //   output of the live tiles' grids bitwise that of every tile's with the gate
-//   and up passes apart (gguf_moe_test.metal, on the down pass's expert tile),
+//   and up passes apart (gguf_moe_test.metal, on the down pass's expert tile;
+//   a narrow step's, whose gate/up pass reads its rows in place, on the rows a
+//   gather writes),
 //   and the grouping: tiles as each expert's routes fill them, their rows
 //   packed in tile order, every route's grouped row naming it back in a tile
 //   of its expert, and the rows past the tiles' unwritten, though a last
@@ -734,11 +736,13 @@ std::string_view withoutSlices(std::string_view name) {
 // could fill, with a gate/up pass split into the gate and up passes
 // (gguf_moe_test.metal's gguf_moe_test_m<rows>_gate and _up, on the down
 // pass's expert tile), the gate parked in `gate`, of the intermediate's size;
-// the passes' parameters live in `passes`. Apple7/8's MMA gate/up pass
-// (moe_expert_gguf_mma_m<rows>_gate_up), whose numerics the reference's
-// staged tile does not share, runs merged on its full grid.
+// the passes' parameters live in `passes`. A narrow step's gate/up pass reads
+// its rows in place (MoeGgufGateUpParams::input_rows): its two passes read
+// the tiles' grouped rows, which a gather (moe_gather_rows, of `gathers`)
+// writes into `grouped` before them.
 std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const MetalBuffer &gate,
-                                                std::deque<MoeGgufExpertParams> &passes) {
+                                                std::deque<MoeGgufExpertParams> &passes, CommandGraph &gathers,
+                                                const MetalBuffer &grouped) {
   constexpr std::string_view kMerged = "moe_expert_gguf_m";
   std::vector<ComputeDispatch> dispatches;
   for (ComputeDispatch dispatch : graph.dispatches()) {
@@ -749,12 +753,22 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       continue;
     }
     // Input, tiles, tile count, gate's and up's shared planes, output, slot
-    // table, expert scales, parameters and the routed experts' chunks (an
-    // address table); a pass binds one projection's shared planes, its
-    // output, the gate, the slot table and the expert scales, and reaches the
-    // same chunks for its projection.
+    // table, expert scales, grouped routes, parameters and the routed
+    // experts' chunks (an address table); a pass binds one projection's
+    // shared planes, its output, the gate, the slot table and the expert
+    // scales, and reaches the same chunks for its projection.
     require(dispatch.pipelineName.starts_with(kMerged), "a gate/up pass is not the GGUF experts'");
     const std::string rows = dispatch.pipelineName.substr(kMerged.size(), merged - kMerged.size());
+    MoeGgufGateUpParams both;
+    std::memcpy(&both, dispatch.bytes[0].data, sizeof(both));
+    if (both.input_rows) {
+      gathers.add("moe_gather_rows",
+                  {dispatch.buffers[0].buffer, dispatch.buffers[12].buffer, dispatch.buffers[1].buffer,
+                   dispatch.buffers[2].buffer, grouped},
+                  MoeGatherParams{both.input_size, both.routes_per_row},
+                  {dispatch.threadgroups.y, both.input_size / 256, 1});
+      dispatches.push_back(gathers.dispatches().back());
+    }
     for (const bool up : {false, true}) {
       ComputeDispatch pass = dispatch;
       pass.pipelineName = "gguf_moe_test_m" + rows + (up ? "_up" : "_gate") +
@@ -763,6 +777,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       // The reference decodes every format, of no function constants.
       pass.constants.clear();
       pass.buffers.resize(3);
+      if (both.input_rows) pass.buffers[0].buffer = grouped;
       for (uint32_t plane = 0; plane < 3; ++plane)
         pass.buffers.push_back({3 + plane, dispatch.buffers[(up ? 6 : 3) + plane].buffer});
       pass.buffers.push_back({6, up ? dispatch.buffers[9].buffer : gate});
@@ -771,8 +786,6 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       pass.buffers.push_back({9, dispatch.buffers[11].buffer});
       // The pass's own parameters: the passes' sizes, floor and chunk slots, and
       // this pass's formats (its projection is its kernel's).
-      MoeGgufGateUpParams both;
-      std::memcpy(&both, dispatch.bytes[0].data, sizeof(both));
       const MoeGgufExpertParams &params = passes.emplace_back(MoeGgufExpertParams{
           both.input_size, both.output_size, both.experts, up ? both.up_routed_format : both.gate_routed_format,
           up ? both.up_shared_format : both.gate_shared_format, both.floor_slots, both.chunk_slots, both.tiles});
@@ -966,6 +979,14 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     std::memset(buffer->contents(), kCanary, buffer->sizeBytes());
   CommandGraph graph;
   splash::test::addMoeStep(graph, b.moe, m.weights, plan);
+  for (const ComputeDispatch &dispatch : graph.dispatches()) {
+    const std::string_view pass = withoutSlices(dispatch.pipelineName);
+    if (!pass.ends_with("_gate_up") && !pass.ends_with("_gate_up_mixed")) continue;
+    const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
+    require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
+                dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
+            label + ": " + dispatch.pipelineName + " binds parameters or expert addresses at the wrong index");
+  }
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
   const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
@@ -1157,7 +1178,11 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   if (!twoPasses) return result;
   std::deque<MoeGgufExpertParams> passes;
   const MetalBuffer gate = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes(), "moe-two-pass-gate");
-  const std::vector<ComputeDispatch> reference = fullGridsTwoPasses(graph, gate, passes);
+  // The grouped rows of the steps' tiles, as many as a gather writes into a grouped input.
+  const MetalBuffer grouped = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes() / kIntermediate * kHidden,
+                                    "moe-two-pass-grouped");
+  CommandGraph gathers;
+  const std::vector<ComputeDispatch> reference = fullGridsTwoPasses(graph, gate, passes, gathers, grouped);
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   static_cast<void>(backend.submitCommandAsync(reference).wait());
   require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
@@ -1383,6 +1408,12 @@ int int8Experts(MetalBackend &backend) {
 
 int moe(MetalBackend &backend) {
   int failures = 0;
+  // Shader validation raises the two-partition staged gate/up dispatch to 34 KiB.
+  const char *validation = std::getenv("MTL_SHADER_VALIDATION");
+  const bool stagedSplitFits = !validation || std::strcmp(validation, "0") == 0 ||
+                               backend.capabilities().maxThreadgroupMemoryBytes >= 34 * 1024;
+  if (!stagedSplitFits)
+    printf("staged decode with two K partitions: skipped (34 KiB with shader validation exceeds device limit)\n");
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
@@ -1457,7 +1488,8 @@ int moe(MetalBackend &backend) {
   if (kShape.selectionBias) {
     for (const auto &[gate, up, down] : {std::array<const char *, 3>{"nvfp4", "nvfp4", "nvfp464"},
                                          std::array<const char *, 3>{"q5k", "q5k", "q80"},
-                                         std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
+                                         std::array<const char *, 3>{"q5k", "nvfp4", "q80"},
+                                         std::array<const char *, 3>{"iq4nl", "iq4nl", "iq4nl"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)
@@ -1471,8 +1503,21 @@ int moe(MetalBackend &backend) {
     Stats stats;
     MoeRun widest;
     uint32_t compared = 0, acrossKinds = 0;
+    // The IQ4_NL column tile is reached by a one- or two-row route; the lanes' passes above check 8+
+    // rows. Run the all-IQ4_NL case at 1 and 2 rows against fp64 and require the column path to run.
+    if (kShape.selectionBias && formats.find("iq4nl") != std::string::npos) {
+      for (const uint32_t rows : {1u, 2u}) {
+        const MoePlan plan = MoE::plan(shape, rows, moeConfig(backend, MoeExpertTile::M8));
+        const std::string label = formats + " IQ4_NL rows=" + std::to_string(rows);
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        const bool column = std::find(run.column.begin(), run.column.end(), true) != run.column.end();
+        printf("%-20s IQ4_NL rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
+               column ? "ran" : "did not run", column ? "ok" : "FAIL");
+        if (!column) ++failures;
+      }
+    }
     // The rows of a run that differ from the widest dispatch's where their routes ran the same tile kinds.
-    const auto compareWidest = [&](const MoeRun &run, const std::string &label) {
+    const auto compareTo = [&](const MoeRun &run, const MoeRun &widest, const std::string &label) {
       const RowComparison c =
           compareRows(run, widest, uint32_t(std::min(run.output.size(), widest.output.size()) / kHidden));
       compared += c.compared;
@@ -1482,6 +1527,7 @@ int moe(MetalBackend &backend) {
         ++failures;
       }
     };
+    const auto compareWidest = [&](const MoeRun &run, const std::string &label) { compareTo(run, widest, label); };
     for (uint32_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH; lanes >= 1; --lanes) {
       const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, moeConfig(backend, MoeExpertTile::M8));
       const std::string label = formats + " staged decode B" + std::to_string(lanes);
@@ -1503,9 +1549,40 @@ int moe(MetalBackend &backend) {
       const std::string label = formats + " staged prefill rows=" + std::to_string(chunk);
       compareWidest(runPlan(backend, m, b, plan, products, stats, label), label);
     }
-    printf("%-20s staged   decode B1-%u, prefill 263/27/9/8: gate/up %.2f%% and down %.2f%% of outputs differ from "
+    // Decode steps in two K partitions (MoeConfig::gateUpPartitions, downPartitions), which sum a row's products in another order than
+    // one partition: each pass inside its fp64 interval and bitwise the passes apart in two partitions (runPlan), and
+    // a row's output bitwise at every lane count, against the widest step in two partitions.
+    MoeRun widestSplit;
+    for (uint32_t lanes = 4; stagedSplitFits && lanes >= 1; --lanes) {
+      MoeConfig split{MoeExpertTile::M8};
+      split.gateUpPartitions = split.downPartitions = 2;
+      const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, split);
+      const std::string label = formats + " staged decode B" + std::to_string(lanes) + " in two K partitions";
+      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+      if (widestSplit.output.empty())
+        widestSplit = run;
+      else
+        compareTo(run, widestSplit, label);
+    }
+    // Steps of 16 and 12 rows on 16-row tiles (selectMoe's decode tile past 8 rows): each pass inside its fp64
+    // interval and bitwise the passes apart (runPlan, gguf_moe_test_m16_*), a row bitwise where its routes ran the
+    // same tile kinds as in the widest step.
+    MoeRun widest16;
+    for (const uint32_t rows : {16u, 12u}) {
+      const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M16});
+      const std::string label = formats + " decode rows=" + std::to_string(rows) + " on 16-row tiles";
+      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+      if (widest16.output.empty())
+        widest16 = run;
+      else
+        compareTo(run, widest16, label);
+    }
+    printf("%-20s staged   decode B1-%u (%s12 and 16 rows on 16-row tiles), prefill "
+           "263/27/9/8: gate/up %.2f%% and down "
+           "%.2f%% of outputs differ from "
            "bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile kinds %s\n",
-           formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
+           formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, stagedSplitFits ? "B1-4 also in two K partitions, " : "",
+           100.0 * stats.gateUpFlips / (stats.outputs / 2),
            100.0 * stats.downFlips / stats.outputs,
            stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     prefill32(m, products, formats);

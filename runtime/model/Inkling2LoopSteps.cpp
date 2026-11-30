@@ -24,6 +24,9 @@ constexpr uint32_t kMessages = 4;
 // chunk's single rows, which hold those of the most rows the fused gates
 // take; a longer chunk's tiled gates keep each gate's gated rows in its own
 // of the forget, gain and concatenation rows, fp32 rows of hiddenSize each.
+// The fused gates' calls, of at most kFusedRows rows, read their mixes' and
+// messages' normalized rows, which their mixes write
+// (ops::MessageGate::readsNormalized): rows of the most rows they take.
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
 static_assert(kChunkRows >= kMixerQueries * ops::MessageGate::kFusedRows,
               "a prompt chunk's gated rows hold its fused gates' of their most rows");
@@ -48,7 +51,8 @@ struct Tensor final {
 // step's rows and, each sequence's rows taking whole KV blocks, the rest of a
 // block per lane (RuntimeArenas.cpp targetTensorBytes); a decode step's
 // prepares them in its single pass.
-std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode) {
+std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode,
+                            bool simdgroupMma) {
   const Inkling2LoopSchedule schedule(shape);
   const uint64_t hidden = g.hiddenSize, kv = shape.kvWidth;
   // A full layer's dynamic taps, as their projection writes them: whole
@@ -73,7 +77,10 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape
       {&Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false},
       {&Inkling2LoopScratch::convolvedKeys, bytesFor<uint16_t>(kv), 0, false},
       {&Inkling2LoopScratch::convolvedValues, bytesFor<uint16_t>(kv), 0, false},
-      {&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false},
+      {&Inkling2LoopScratch::normalizedMixed, 0,
+       bytesFor<uint16_t>(uint64_t{ops::MessageGate::kFusedRows} * kMixerQueries * hidden), false},
+      {&Inkling2LoopScratch::normalizedMessages, 0,
+       bytesFor<uint16_t>(uint64_t{ops::MessageGate::kFusedRows} * kMessages * hidden), false},
       {&Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false},
       {&Inkling2LoopScratch::gateForget, bytesFor<float>((decode ? kMixerQueries : 1) * hidden), 0, false},
       {&Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false},
@@ -86,10 +93,14 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, const Inkling2LoopShape
   // counters (ops::RelativeAttention::addDecode).
   if (decode) {
     result.push_back({&Inkling2LoopScratch::keyValues, bytesFor<uint16_t>(2 * kv), 0, false});
-    result.push_back({&Inkling2LoopScratch::mixSums, ops::BlockResidualMix::sumsBytes(hidden, 1), 0, false});
+    if (simdgroupMma)
+      result.push_back({&Inkling2LoopScratch::mixSums, ops::BlockResidualMix::sumsBytes(hidden, 1), 0, false});
     result.push_back({&Inkling2LoopScratch::tape, bytesFor<uint16_t>(schedule.stateColumns()), 0, false});
     result.push_back({&Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false});
   } else {
+    // A prompt chunk's of more rows than the fused gates take: the tiled
+    // gates' third gated rows.
+    result.push_back({&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false});
     result.push_back({&Inkling2LoopScratch::relativeStates, bytesFor<float>(relative),
                       bytesFor<float>(stagedLaneRows * relative), false});
     result.push_back({&Inkling2LoopScratch::rowSinks, bytesFor<float>(g.attentionQueryHeads),
@@ -106,10 +117,10 @@ uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
 
 // The tensors placed one after another, a carried one's once per chunk.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode,
-                                             uint32_t chunks, uint64_t &bytes) {
+                                             uint32_t chunks, uint64_t &bytes, bool simdgroupMma) {
   std::vector<Inkling2LoopSteps::Placed> placed;
   bytes = 0;
-  for (const Tensor &tensor : tensors(g, shape, decode)) {
+  for (const Tensor &tensor : tensors(g, shape, decode, simdgroupMma)) {
     placed.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, bytes});
     bytes += alignUp(bytesOf(tensor, stepRows(g, decode))) * (tensor.carried && !decode ? chunks : 1);
   }
@@ -135,15 +146,15 @@ void requireStaging(const Inkling2LoopScratch &scratch, const QwenTargetGeometry
 } // namespace
 
 Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopShape &shape,
-                                     metal::MetalBackend &backend, uint32_t prefillChunks)
+                                     metal::MetalBackend &backend, uint32_t prefillChunks, bool simdgroupMma)
     : geometry_(geometry), shape_(shape), backend_(backend), prefillChunks_(prefillChunks) {
   // The layers a step runs are the loop's applications.
   const Inkling2LoopSchedule schedule(shape_);
   if (!prefillChunks_ || !schedule.valid() || schedule.applications() != geometry_.layers)
     throw std::invalid_argument("invalid Inkling-2-Mini step geometry");
   uint64_t prefillBytes = 0, decodeBytes = 0;
-  prefillTensors_ = place(geometry_, shape_, false, prefillChunks_, prefillBytes);
-  decodeTensors_ = place(geometry_, shape_, true, 1, decodeBytes);
+  prefillTensors_ = place(geometry_, shape_, false, prefillChunks_, prefillBytes, simdgroupMma);
+  decodeTensors_ = place(geometry_, shape_, true, 1, decodeBytes, simdgroupMma);
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
   // The rows the MoE adds its weighted sum to, which nothing writes, and the
@@ -158,10 +169,11 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
 }
 
 QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry &geometry,
-                                                       const Inkling2LoopShape &shape, uint32_t prefillChunks) {
+                                                       const Inkling2LoopShape &shape, uint32_t prefillChunks,
+                                                       bool simdgroupMma) {
   QwenTargetScratchBytes bytes;
-  static_cast<void>(place(geometry, shape, false, prefillChunks, bytes.prefill));
-  static_cast<void>(place(geometry, shape, true, 1, bytes.decode));
+  static_cast<void>(place(geometry, shape, false, prefillChunks, bytes.prefill, simdgroupMma));
+  static_cast<void>(place(geometry, shape, true, 1, bytes.decode, simdgroupMma));
   return bytes;
 }
 

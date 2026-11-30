@@ -608,6 +608,41 @@ void choiceOverTheTable() {
   }
 }
 
+void pricesEachLaneCap() {
+  std::array<std::vector<uint32_t>, StepCosts::kLanes> narrow, wide;
+  narrow.fill({1, 9, 14, 26});
+  wide.fill({1, 16, 33});
+  StepCosts costs(narrow, 64, true, wide);
+  std::vector<double> replay;
+  for (const StepCosts::Point &point : costs.points(4)) {
+    replay.push_back(point.cap == StepCosts::kNarrowCap ? 9.0 + 0.25 * point.last
+                                                       : 10.625 + 0.125 * point.last);
+  }
+  costs.measure(4, std::vector<std::vector<double>>{replay});
+  const auto check = [&](const std::array<uint32_t, 4> &laneRows, uint32_t rows, uint32_t cap, double price) {
+    std::vector<std::vector<float>> curves;
+    for (uint32_t held : laneRows)
+      curves.emplace_back(held - 1, 1.0F);
+    const StepCosts::Choice choice = costs.choose(spansOf(curves));
+    require(choice.step.rows == rows && choice.step.laneCap == cap && choice.milliseconds == price,
+            "a four-lane step did not take its cap's price at " + std::to_string(rows) + " rows, cap " +
+                std::to_string(cap));
+    costs.observeContext(choice.step, laneRows, std::array<uint64_t, 4>{1000, 1000, 1000, 1000}, price);
+    require(costs.contextCost() == 0.0, "context fitting used a different cap's price");
+  };
+  check({8, 1, 1, 1}, 11, StepCosts::kNarrowCap, 11.75);
+  check({8, 2, 1, 1}, 12, StepCosts::kNarrowCap, 12.0);
+  check({9, 1, 1, 1}, 12, StepCosts::kWideCap, 12.125);
+  check({10, 1, 1, 1}, 13, StepCosts::kWideCap, 12.25);
+
+  StepCosts recalled(narrow, 64, true, wide);
+  recalled.recall(4, costs.text(4));
+  require(recalled.measured(4) && recalled.text(4) == costs.text(4), "cap-specific points did not round trip");
+  StepCosts shared(narrow, 64, true);
+  shared.recall(4, costs.text(4));
+  require(!shared.measured(4), "a shared table recalled cap-specific points");
+}
+
 // A measured lane count's line gives its costs back to another table of the
 // same classes; a line of other rows or caps, of a cost that is not above
 // none, of a point short or one more, gives none and changes nothing; an
@@ -1108,15 +1143,15 @@ void invalidSteps() {
   // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
   // row makes runs past eight lanes' and is refused.
   using splash::model::ExecutionLimits;
-  static_assert(ExecutionLimits::runwayPages(32, 1) == 64 && ExecutionLimits::runwayPages(32, 4) == 64 &&
-                ExecutionLimits::runwayPages(32, 8) == 128 && ExecutionLimits::runwayPages(128, 5) == 128);
+  static_assert(ExecutionLimits::runwayPages(32, 1, 1) == 64 && ExecutionLimits::runwayPages(32, 4, 1) == 64 &&
+                ExecutionLimits::runwayPages(32, 8, 1) == 128 && ExecutionLimits::runwayPages(128, 5, 1) == 128);
   std::vector<uint32_t> everyRow;
   for (uint32_t row = 1; row <= 128; ++row) everyRow.push_back(row);
   const StepCosts every(everyRow, 128, false), moe(kClasses, 128, true), four(kClasses, 64, true);
-  rejects([&] { every.requireRunway(5, ExecutionLimits::runwayPages(128, 8), 8); }, "startup runway",
+  rejects([&] { every.requireRunway(5, ExecutionLimits::runwayPages(128, 8, 1), 8); }, "startup runway",
           "a table whose measurement runs past the startup runway was taken");
-  moe.requireRunway(5, ExecutionLimits::runwayPages(32, 8), 8);
-  four.requireRunway(5, ExecutionLimits::runwayPages(32, 4), 4);
+  moe.requireRunway(5, ExecutionLimits::runwayPages(32, 8, 1), 8);
+  four.requireRunway(5, ExecutionLimits::runwayPages(32, 4, 1), 4);
   StepCosts costs(kClasses, 64, false);
   const size_t points = costs.points(2).size();
   for (const std::vector<std::vector<double>> &replays :
@@ -1172,6 +1207,7 @@ int main() {
     replaysMedian();
     risingPoints();
     choiceOverTheTable();
+    pricesEachLaneCap();
     unmeasuredAndBounds();
     laneChancesBound();
     recallsTheTable();

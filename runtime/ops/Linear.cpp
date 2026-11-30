@@ -219,8 +219,10 @@ std::span<const LinearPlan> LinearPlan::passes() const noexcept {
   return passes_ ? std::span<const LinearPlan>(*passes_) : std::span<const LinearPlan>{};
 }
 
-Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step) noexcept
-    : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step) {}
+Linear::Linear(const DeviceCapabilities &device, Int8Activations int8Activations, StepKind step,
+               std::shared_ptr<Int8PathsTaken> taken) noexcept
+    : calibration_(KernelCalibration::of(device)), int8Activations_(int8Activations), step_(step),
+      taken_(std::move(taken)) {}
 
 LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFormats &unit,
                             std::span<const UnitFormats> pairTensors, FloatOutput destination, bool rotated,
@@ -239,6 +241,10 @@ LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFo
   // kernel (requireLeadingInputs): it runs the prefill tile unsplit.
   if (p && p->planeInputs() && result.config_.tile == LinearTile::GgufPrefill) result.config_.splits = 1;
   result.rotated_ = rotated;
+  if (const LinearConfig &config = result.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
+    Int8PathsTaken::mark(taken_->prefillTile);
+  else if (taken_ && config.decodeInt8)
+    Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
   return result;
 }
 
@@ -322,10 +328,11 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (a decode step's kMaximumStagedRows, a chunk's kMaximumDecodeTileRows),
-  // the prefill tiles' whole 128-row tiles.
+  // the staged tile's or the matrix tile's fragments, the prefill tiles'
+  // whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
   const uint32_t storage = rows <= (step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows)
-                               ? std::max(rows, stagedStorageRows(rows, true))
+                               ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // The most rows' plan, whose codes and scales the int8 prefill tile holds
