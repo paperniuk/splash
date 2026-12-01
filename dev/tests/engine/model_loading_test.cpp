@@ -3,6 +3,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestGguf.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
@@ -1567,6 +1568,72 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
     }
 }
 
+void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
+    namespace gg = splash::test::gguf;
+    using namespace splash::model;
+    const auto path = root / "lora.gguf";
+    const std::vector<gg::Key> keys{
+        gg::stringKey("general.architecture", "inkling2_loop"),
+        gg::stringKey("general.type", "adapter"), gg::stringKey("adapter.type", "lora"),
+        gg::float32Key("adapter.lora.alpha", 4.0f)};
+    const std::vector<float> aValues{1, 2, 3, 4, 5, 6, 7, 8};
+    gg::Bytes aBytes(aValues.size() * sizeof(float));
+    std::memcpy(aBytes.data(), aValues.data(), aBytes.size());
+    const std::vector<uint16_t> bValues{0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600};
+    gg::Bytes bBytes(bValues.size() * sizeof(uint16_t));
+    std::memcpy(bBytes.data(), bValues.data(), bBytes.size());
+    std::vector<gg::Tensor> tensors{
+        {"blk.0.attn_q.weight.lora_a", {4, 2}, ggml::kF32, aBytes},
+        {"blk.0.attn_q.weight.lora_b", {2, 3}, ggml::kF16, bBytes}};
+    const auto write = [&](const auto &metadata, const auto &ts) {
+        const auto bytes = gg::file(metadata, ts);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    };
+    const auto weights = [] {
+        Inkling2LoopWeights w;
+        w.layout.weightLayers = 1;
+        w.layout.hiddenSize = 4;
+        w.layout.attentionWidth = 3;
+        w.layers.resize(1);
+        return w;
+    };
+    write(keys, tensors);
+    auto w = weights();
+    const auto digest = loadInkling2LoopLora(backend, w, path);
+    const auto &lora = *w.layers[0].loraQ;
+    require(lora.rank == 2 && lora.scale == 2 && !w.layers[0].loraK &&
+                !w.layers[0].loraV && !w.layers[0].loraO &&
+                std::memcmp(lora.b.contents(), bBytes.data(), bBytes.size()) == 0,
+            "partial LoRA pair or F16 values changed");
+    const auto *a = static_cast<const _Float16 *>(lora.a.contents());
+    for (size_t i = 0; i < aValues.size(); ++i)
+        require(static_cast<float>(a[i]) == aValues[i], "F32 LoRA conversion changed values");
+    tensors[0].data[0] ^= 1;
+    write(keys, tensors);
+    auto changed = weights();
+    require(loadInkling2LoopLora(backend, changed, path) != digest, "LoRA digest missed changed bytes");
+    tensors.pop_back();
+    write(keys, tensors);
+    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
+            "incomplete", "unpaired LoRA accepted");
+    tensors.push_back({"blk.0.attn_q.weight.lora_b", {2, 4}, ggml::kF16, gg::Bytes(16)});
+    write(keys, tensors);
+    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
+            "shape or type", "wrong LoRA shape accepted");
+    tensors[1] = {"blk.0.attn_q.weight.lora_b", {2, 3}, ggml::kF16, bBytes};
+    tensors.push_back({"unexpected", {1}, ggml::kF16, gg::Bytes(2)});
+    write(keys, tensors);
+    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
+            "tensor name", "unknown LoRA tensor accepted");
+    auto badKeys = keys;
+    badKeys.push_back(gg::stringKey("adapter.variant", "dora"));
+    tensors.pop_back();
+    write(badKeys, tensors);
+    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
+            "metadata", "unsupported adapter metadata accepted");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -1576,6 +1643,7 @@ int main(int argc, const char *argv[]) {
         testStartupCapabilities();
         MetalBackend backend(argv[1]);
         TempDirectory temporary;
+        testInklingLora(backend, temporary.path());
         testWeightImages(backend, temporary.path());
         testReservedImages(backend, temporary.path());
         testRestoreAdmission(backend, temporary.path());

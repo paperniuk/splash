@@ -1,13 +1,19 @@
 #include "model/Inkling2Loop.hpp"
 
 #include "model/GgufImage.hpp"
+#include "model/GgufFile.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
+
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -188,6 +194,87 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
+}
+
+std::string loadInkling2LoopLora(metal::MetalBackend &backend, Inkling2LoopWeights &weights,
+                                 const std::filesystem::path &path) {
+  WeightSource source(path);
+  GgufFile file(source);
+  const auto &metadata = file.metadata();
+  const auto architecture = metadata.stringValue("general.architecture");
+  if (!architecture || (*architecture != "inkling2_loop" && *architecture != "inkling2") ||
+      metadata.stringValue("general.type") != std::optional<std::string>("adapter") ||
+      metadata.stringValue("adapter.type") != std::optional<std::string>("lora"))
+    throw GgufError("unsupported Inkling LoRA metadata");
+  const auto alpha = metadata.floatValue("adapter.lora.alpha");
+  if (!alpha || !std::isfinite(*alpha) || *alpha <= 0)
+    throw GgufError("invalid Inkling LoRA alpha");
+  const std::set<std::string, std::less<>> stringKeys{
+      "general.architecture", "general.type", "adapter.type", "general.name"};
+  const std::set<std::string, std::less<>> integerKeys{"general.alignment", "general.quantization_version"};
+  for (const auto &[key, value] : metadata.strings)
+    if (!stringKeys.contains(key)) throw GgufError("unsupported Inkling LoRA metadata: " + key);
+  for (const auto &[key, value] : metadata.unsigneds)
+    if (!integerKeys.contains(key)) throw GgufError("unsupported Inkling LoRA metadata: " + key);
+  for (const auto &[key, value] : metadata.floats)
+    if (key != "adapter.lora.alpha") throw GgufError("unsupported Inkling LoRA metadata: " + key);
+  if (!file.arrayKeys().empty()) throw GgufError("unsupported Inkling LoRA array metadata");
+
+  const uint64_t baseline = backend.memoryStats().allocatedBytes;
+  size_t consumed = 0;
+  auto upload = [&](const GgufTensor &tensor) {
+    const uint64_t count = tensor.elements();
+    auto buffer = backend.allocateBuffer(count * sizeof(uint16_t), metal::BufferStorage::Shared, tensor.name);
+    if (tensor.type == ggml::kF16) {
+      source.readData(tensor.offset, {static_cast<uint8_t *>(buffer.contents()), static_cast<size_t>(tensor.bytes)});
+    } else {
+      std::vector<float> input(count);
+      source.readData(tensor.offset, {reinterpret_cast<uint8_t *>(input.data()), static_cast<size_t>(tensor.bytes)});
+      auto *output = static_cast<_Float16 *>(buffer.contents());
+      for (size_t i = 0; i < input.size(); ++i) output[i] = static_cast<_Float16>(input[i]);
+    }
+    return buffer;
+  };
+  for (uint32_t layer = 0; layer < weights.layout.weightLayers; ++layer) {
+    auto &w = weights.layers.at(layer);
+    const std::array<std::string_view, 4> names{"attn_q", "attn_k", "attn_v", "attn_output"};
+    const std::array<std::optional<Inkling2LoopLora> *, 4> slots{&w.loraQ, &w.loraK, &w.loraV, &w.loraO};
+    const uint32_t hidden = weights.layout.hiddenSize;
+    const std::array<uint32_t, 4> inputs{hidden, hidden, hidden, weights.layout.attentionWidth};
+    const std::array<uint32_t, 4> outputs{weights.layout.attentionWidth, weights.layout.kvWidth(),
+                                          weights.layout.kvWidth(), hidden};
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::string prefix = "blk." + std::to_string(layer) + "." + std::string(names[i]) + ".weight.lora_";
+      const GgufTensor *a = file.find(prefix + "a"), *b = file.find(prefix + "b");
+      if (!a && !b) continue;
+      if (!a || !b) throw GgufError("incomplete Inkling LoRA pair: " + prefix);
+      if ((a->type != ggml::kF16 && a->type != ggml::kF32) ||
+          (b->type != ggml::kF16 && b->type != ggml::kF32) ||
+          a->dims.size() != 2 || b->dims.size() != 2 || a->dims[0] != inputs[i] ||
+          !a->dims[1] || a->dims[1] > hidden || b->dims[0] != a->dims[1] || b->dims[1] != outputs[i])
+        throw GgufError("unsupported Inkling LoRA tensor shape or type: " + prefix);
+      const uint32_t rank = static_cast<uint32_t>(a->dims[1]);
+      const float scale = static_cast<float>(*alpha / rank);
+      if (!std::isfinite(scale) || scale == 0) throw GgufError("invalid Inkling LoRA scale");
+      *slots[i] = Inkling2LoopLora{upload(*a), upload(*b), rank, scale};
+      consumed += 2;
+    }
+  }
+  if (!consumed || consumed != file.tensors().size()) throw GgufError("unsupported Inkling LoRA tensor name");
+  CC_SHA256_CTX context;
+  CC_SHA256_Init(&context);
+  std::array<uint8_t, 65536> bytes;
+  for (uint64_t offset = 0; offset < source.bytes();) {
+    const size_t count = static_cast<size_t>(std::min<uint64_t>(bytes.size(), source.bytes() - offset));
+    source.readFile(offset, std::span(bytes).first(count));
+    CC_SHA256_Update(&context, bytes.data(), static_cast<CC_LONG>(count));
+    offset += count;
+  }
+  std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> digest;
+  CC_SHA256_Final(digest.data(), &context);
+  source.checkUnchanged();
+  weights.actualAllocatedBytes += metal::allocationDelta(baseline, backend.memoryStats().allocatedBytes);
+  return digestHex(digest);
 }
 
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWeights &weights) {

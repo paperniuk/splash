@@ -51,8 +51,10 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -579,6 +581,12 @@ struct Inkling2LoopAttentionWeights final {
   metal::MetalBuffer outputConvolution;
 };
 
+struct Inkling2LoopLora final {
+  metal::MetalBuffer a, b;
+  uint32_t rank;
+  float scale;
+};
+
 // A weight layer, which each of its applications runs: the block mix queries
 // of its mixer's input ([mixerQueries(layer)][hiddenSize] F32, none in layer
 // 0), its input norms by kind, its attention, the block mix query of its
@@ -596,6 +604,7 @@ struct Inkling2LoopLayerWeights final {
   ops::BlockMoeWeights ffn;
   metal::MetalBuffer ffnConvolution;
   std::optional<Inkling2LoopMessageWeights> messages;
+  std::optional<Inkling2LoopLora> loraQ, loraK, loraV, loraO;
 };
 
 // The target's weights: its weightLayers layers, the norm of the token
@@ -621,6 +630,10 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout);
 // head's and the embedding's.
 [[nodiscard]] Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
                                                           const QwenTargetFiles &files);
+
+// Loads an adapter from the assembly root, returning its content digest.
+[[nodiscard]] std::string loadInkling2LoopLora(metal::MetalBackend &backend, Inkling2LoopWeights &weights,
+                                               const std::filesystem::path &path);
 
 // How its GGUFs plan: its weightLayers layer images, then the head's and the
 // embedding's, its metadata checked key by key (model/Inkling2LoopGguf.cpp).

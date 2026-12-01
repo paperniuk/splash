@@ -150,6 +150,15 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
   result.target = loadTarget(backend, images, root, result.descriptor, options);
+  const auto adapterPath = root / "lora.gguf";
+  std::string adapterDigest;
+  if (std::filesystem::exists(adapterPath)) {
+    auto *inkling = std::get_if<Inkling2LoopWeights>(&result.target);
+    if (!inkling) throw std::invalid_argument("lora.gguf is supported only for Inkling-2-Mini");
+    adapterDigest = loadInkling2LoopLora(backend, *inkling, adapterPath);
+    inkling->manifestFingerprintSha256 =
+        weightDigest(inkling->manifestFingerprintSha256 + " lora.gguf " + adapterDigest);
+  }
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
 
@@ -160,6 +169,8 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (!adapterDigest.empty())
+    result.manifestFingerprintSha256 = weightDigest(result.manifestFingerprintSha256 + " lora.gguf " + adapterDigest);
   requireCompatibleModel(result);
   return result;
 }

@@ -38,6 +38,7 @@
 #include "../../../runtime/ops/BlockResidualMix.hpp"
 #include "../../../runtime/ops/KernelCalibration.hpp"
 #include "../../../runtime/ops/LogitFinish.hpp"
+#include "../../../runtime/ops/Lora.hpp"
 #include "../../../runtime/ops/MessageGate.hpp"
 #include "../../../runtime/ops/MoE.hpp"
 #include "../../../runtime/ops/Normalization.hpp"
@@ -1724,6 +1725,45 @@ void gateRefusalTest(MetalBackend &backend) {
         "hidden of 96");
 }
 
+// A rank crossing a simdgroup, unequal input/output widths and a nonzero slice of a fused KV projection.
+void loraTest(MetalBackend &backend) {
+  constexpr uint32_t rows = 5, from = 67, to = 19, rank = 35, stride = 43, column = 21;
+  constexpr float scale = 0.5f;
+  const auto weights = [](uint32_t count, uint32_t period) {
+    std::vector<_Float16> out(count);
+    for (uint32_t i = 0; i < count; ++i) out[i] = (int(i % period) - int(period / 2)) / 16.0f;
+    return out;
+  };
+  std::mt19937 rng(7);
+  const auto x = bf16s(randoms(rng, rows * from, 1));
+  const auto y = bf16s(randoms(rng, rows * stride, 1));
+  const auto a = weights(rank * from, 17), b = weights(to * rank, 11);
+  const auto out = upload(backend, y);
+  CommandGraph graph;
+  ops::addLora(graph, upload(backend, x), upload(backend, a), upload(backend, b),
+               scratch(backend, rows * rank * sizeof(float)), out, rows, {from, to, stride, column, rank, scale});
+  run(backend, graph);
+  const auto got = download<uint16_t>(out, y.size());
+  bool ok = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t j = 0; j < stride; ++j) {
+      const auto i = r * stride + j;
+      if (j < column || j >= column + to) {
+        ok &= got[i] == y[i];
+        continue;
+      }
+      double want = f32(y[i]);
+      for (uint32_t k = 0; k < rank; ++k) {
+        double low = 0;
+        for (uint32_t d = 0; d < from; ++d) low += f32(x[r * from + d]) * double(a[k * from + d]);
+        want += scale * low * double(b[(j - column) * rank + k]);
+      }
+      ok &= closeBf16(f32(got[i]), want);
+    }
+  }
+  check(ok, "strided LoRA projection matches fp64 and preserves adjacent columns");
+}
+
 // The finish of rows of logits: the softcap below `tokens`, -inf past it.
 void logitFinishTest(MetalBackend &backend) {
   std::mt19937 rng(3);
@@ -1832,6 +1872,7 @@ int main(int argc, const char *argv[]) {
       gatePathsTest(backend);
       gateGroupBitsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       gateRefusalTest(backend);
+      loraTest(backend);
       logitFinishTest(backend);
     } catch (const std::exception &error) {
       std::cerr << "convolution and mix kernel test error: " << error.what() << '\n';
