@@ -866,7 +866,7 @@ void ExpertStore::Impl::fill() {
       threadgroups[2] = 3;
       metal::CommandGraph graph;
       ops::MoE::addExpertLoad(graph, staging, size.chunks, jobs, sources, size.load, experts,
-                              metal::IndirectGrid{grid, 0});
+                              metal::IndirectGrid{grid, 0}, backend.capabilities().gpuClass());
       static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
     }
     block.resident = shape.experts;
@@ -1381,7 +1381,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
     ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
-                            metal::IndirectGrid{impl.grid, 0});
+                            metal::IndirectGrid{impl.grid, 0}, impl.backend.capabilities().gpuClass());
   }
   // A long chunk routes nearly every expert of the next block too: once the
   // GPU has repacked the last round, the next block's experts are read ahead

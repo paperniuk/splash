@@ -37,7 +37,7 @@ struct HyperConnection final {
   // the kernel for an injecting mix of the quarters' rows.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                      HyperShape shape, uint32_t rows, HyperNormTile tile = HyperNormTile::Quarters);
+                      HyperShape shape, uint32_t rows, HyperNormTile tile);
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was.
   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,

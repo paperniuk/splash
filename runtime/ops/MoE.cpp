@@ -1,5 +1,6 @@
 #include "ops/MoE.hpp"
 
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
@@ -456,14 +457,14 @@ uint32_t MoE::expertLoadGroups(const MoeExpertLoadParams &params) noexcept {
 void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                         const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                         const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                        const metal::IndirectGrid &grid) {
+                        const metal::IndirectGrid &grid, GpuClass gpu) {
   if (chunks.empty()) throw std::invalid_argument("MoE expert chunks have no slots");
   if (params.source_planes != 1 && params.source_planes != 3)
     throw std::invalid_argument("a MoE expert load's jobs name 1 or 3 staged planes a projection");
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
   load.chunk_slots = chunks.chunkSlots();
-  graph.add("moe_expert_load", {staging, slots, sources}, load, {expertLoadGroups(params), jobs, 3}, grid,
+  graph.add(metal::expertLoadPipeline(gpu), {staging, slots, sources}, load, {expertLoadGroups(params), jobs, 3}, grid,
             {MOE_EXPERT_LOAD_THREADS, 1, 1});
   graph.addresses(chunks.planes(), true);
 }

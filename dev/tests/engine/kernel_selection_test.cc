@@ -24,6 +24,7 @@
 #include "TestFamilies.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -1507,6 +1508,17 @@ void ropeSelections() {
   }
 }
 
+void repackSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const GpuClass gpu = device(family, cores).gpuClass();
+    const std::string suffix = family < 9 ? "_apple7_8" : "";
+    test::require(metal::ggufRepackPipeline(gpu) == "gguf_repack" + suffix,
+                  "wrong GGUF repack pipeline for Apple" + std::to_string(family));
+    test::require(metal::expertLoadPipeline(gpu) == "moe_expert_load" + suffix,
+                  "wrong expert load pipeline for Apple" + std::to_string(family));
+  }
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -1616,6 +1628,9 @@ int main(int argc, char **argv) {
     }
     ropeSelections();
     std::cout << "PASS kernel selection: only Apple7/8 select the precise RoPE pipelines\n";
+    repackSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the shader validation variants for GGUF repacks and "
+                 "expert loads\n";
     int8ActivationsOff();
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";

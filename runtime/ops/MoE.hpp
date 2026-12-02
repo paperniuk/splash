@@ -574,7 +574,7 @@ struct MoE final {
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                             const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                             const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
-                            const metal::IndirectGrid &grid);
+                            const metal::IndirectGrid &grid, GpuClass gpu);
   // The threadgroups that repack one job's largest projection.
   [[nodiscard]] static uint32_t expertLoadGroups(const MoeExpertLoadParams &params) noexcept;
 };

@@ -369,7 +369,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
                                   ops::HyperNormTile::Staged);
     graph.add(other, {xs, nw.buffer, inject, normalizedOther, weightsOther}, params, {rows, 1, 1},
               {otherThreads, 1, 1});
-    ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows);
+    ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows, tile);
     run(backend, graph);
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
     const bool kernels = same(normalized, normalizedOther, rowBytes) && same(weights, weightsOther, weightBytes, true);
@@ -2122,7 +2122,7 @@ void hyperExtentsTest(MetalBackend &backend) {
                                        {4, weightBytes, 4, "hyper-connection weight"}},
                                [&](CommandGraph &graph, const Buffers &b) {
                                  ops::HyperConnection::addNorm(graph, b[0], {b[1], true}, b[2], b[3], b[4], shape,
-                                                               rows);
+                                                               rows, hyperNormQuarters(backend));
                                });
   splash::test::requireExtents(backend, Extents{{0, uint64_t{rows} * rank * 2, 2, "hyper-connection low"}},
                                [&](CommandGraph &graph, const Buffers &b) {
@@ -2155,7 +2155,8 @@ void hyperExtentsTest(MetalBackend &backend) {
       [&] {
         ops::HyperConnection::addNorm(refused, scratch(backend, streamBytes), {scratch(backend, width * 4), false},
                                       scratch(backend, uint64_t{streams} * width * 4),
-                                      scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows);
+                                      scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows,
+                                      hyperNormQuarters(backend));
       },
       "the hyper-connection norm is not F32", "a hyper-connection norm of bf16 weights was encoded");
   check(refused.empty(), "hyper-connection buffers at their extents, and bf16 norm weights refused");
