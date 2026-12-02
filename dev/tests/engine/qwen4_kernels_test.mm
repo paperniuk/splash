@@ -36,6 +36,7 @@
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 
 #import <Foundation/Foundation.h>
@@ -144,6 +145,11 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
 // values, the hyper-connections' low rank of 320.
 constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
 
+ops::HyperNormTile hyperNormQuarters(const MetalBackend &backend) {
+  const bool mma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  return mma ? ops::HyperNormTile::QuartersMma : ops::HyperNormTile::Quarters;
+}
+
 void hyperTest(MetalBackend &backend) {
   std::mt19937 rng(7);
   const uint32_t rows = 5, hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
@@ -157,7 +163,8 @@ void hyperTest(MetalBackend &backend) {
               weights = scratch(backend, rows * streams * 4);
   const NormWeights nw{upload(backend, normPlus), true};
   CommandGraph graph;
-  ops::HyperConnection::addNorm(graph, xs, nw, upload(backend, inject), normalized, weights, shape, rows);
+  ops::HyperConnection::addNorm(graph, xs, nw, upload(backend, inject), normalized, weights, shape, rows,
+                                hyperNormQuarters(backend));
   run(backend, graph);
   const auto gotN = download<uint16_t>(normalized, rows * width);
   const auto gotW = download<float>(weights, rows * streams);
@@ -272,7 +279,7 @@ void hyperTableTest(MetalBackend &backend) {
   const MetalBuffer xs = upload(backend, x), inject = upload(backend, randoms(rng, streams * width, 0.02f));
   MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
   CommandGraph norm;
-  ops::HyperConnection::addNorm(norm, xs, nw, inject, normalized, weights, shape, rows);
+  ops::HyperConnection::addNorm(norm, xs, nw, inject, normalized, weights, shape, rows, hyperNormQuarters(backend));
   run(backend, norm);
 
   const std::vector<uint16_t> low = bf16s(randoms(rng, rows * rank, 2.0f));
@@ -304,7 +311,7 @@ void hyperTableTest(MetalBackend &backend) {
 // on the loaded one, which sum alike: at decode's row counts and past them,
 // the two write bit for bit the same normalized rows and injection weights,
 // and a mix that injects nothing the same normalized rows. Apple7/8's staged
-// kernel (addNorm's `staged`, run here on every family) writes the quarters
+// kernel (also exercised on newer devices) writes the quarters
 // kernel's bits. Shader validation's instrumentation compiles the kernels
 // apart, which can move a bf16 value by its last bit; under it (`exact`
 // false) they agree within that, and test-engine-metal runs the exact
@@ -343,10 +350,13 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     return buffer;
   };
   bool okKernels = true, okPlain = true, okStaged = true;
+  const auto tile = hyperNormQuarters(backend);
+  const char *quarterKernel = tile == ops::HyperNormTile::QuartersMma ? "hyper_connection_norm_quarters_mma"
+                                                                     : "hyper_connection_norm_quarters";
   for (const uint32_t rows : {1u, 3u, 8u, 16u, 24u, 32u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     // addNorm's kernel, and the other one on the same rows.
     const bool quarters = rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-    const std::string other = quarters ? "hyper_connection_norm_loaded" : "hyper_connection_norm_quarters";
+    const char *other = quarters ? "hyper_connection_norm_loaded" : quarterKernel;
     const uint32_t otherThreads = quarters ? HYPER_CONNECTION_ROW_THREADS : HYPER_CONNECTION_NORM_QUARTER_THREADS;
     const HyperConnectionParams params{rows, hidden, streams, rank, 1};
     MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
@@ -354,11 +364,12 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     MetalBuffer normalizedPlain = zeroed(rows * width * 2);
     MetalBuffer normalizedStaged = zeroed(rows * width * 2), weightsStaged = zeroed(rows * streams * 4);
     CommandGraph graph;
-    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized, weights, shape, rows);
-    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalizedStaged, weightsStaged, shape, rows, true);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized, weights, shape, rows, tile);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalizedStaged, weightsStaged, shape, rows,
+                                  ops::HyperNormTile::Staged);
     graph.add(other, {xs, nw.buffer, inject, normalizedOther, weightsOther}, params, {rows, 1, 1},
               {otherThreads, 1, 1});
-    ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows);
+    ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows, tile);
     run(backend, graph);
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
     const bool kernels = same(normalized, normalizedOther, rowBytes) && same(weights, weightsOther, weightBytes, true);
@@ -604,7 +615,8 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
   const std::vector<BlockIndexerBlock> records = qsaRecords(from, rows);
   ops::BlockIndexer::addPool(
       graph, {upload(backend, records), static_cast<uint32_t>(records.size()), keys, lane.pending[0]}, keyNorm,
-      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0});
+      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0},
+      ops::KernelCalibration::of(backend.capabilities()).simdgroupMma);
   ops::BlockIndexer::addPending(graph, keys, lane.pending[0], lane.pending[1], from, rows);
   std::swap(lane.pending[0], lane.pending[1]);
 }
@@ -710,11 +722,13 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   // Apple7/8 take the register tile.
   const ops::AttentionTile scoreTile =
       backend.capabilities().appleGpuFamily < 9 ? ops::AttentionTile::Register : ops::AttentionTile::Mpp;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  const char *pool = backend.capabilities().appleGpuFamily < 9 ? "block_indexer_pool_precise" : "block_indexer_pool";
   std::vector<ops::LaneRows> blocks;
   for (uint32_t l = 0; l < lanes; ++l) blocks.push_back({l * rows, rows});
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, invFreqBuffer, draftRope, cosT, sinT,
-                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
+                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows, precise);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
   constexpr uint32_t scoreRows = 8;
@@ -731,7 +745,9 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
     ops::BlockIndexer::addPool(graph,
                                {upload(backend, records), static_cast<uint32_t>(records.size()),
                                 rowsOfLane(keys, D * 2), lane[l].pending[0]},
-                               keyNorm, invFreqBuffer, ropeScale, sequence);
+                               keyNorm, invFreqBuffer, ropeScale, sequence, precise);
+    if (!records.empty())
+      splash::test::require(graph.dispatches().back().pipelineName == pool, "unexpected prefill indexer pool pipeline");
     ops::BlockIndexer::addSelect(graph, rowsOfLane(queries, H * D * 2), scores, scoreRows,
                                  rowsOfLane(mask, uint64_t{words} * 4), sequence);
   }
@@ -990,16 +1006,20 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   // The score's tile production runs on this GPU: Apple7/8 take the register tile.
   const ops::AttentionTile scoreTile =
       backend.capabilities().appleGpuFamily < 9 ? ops::AttentionTile::Register : ops::AttentionTile::Mpp;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   const ops::IndexerTreeRows treeRowsOf{laneRows, treeRows, rows,  laneCap, anchors, {tables, 0},
                                         top,      words,    stride, scoreTile};
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, weights.invFreq, draftRope, cosT, sinT,
-                       draftRope, draftRope, {rows, 0, 1.0F}, rows);
+                       draftRope, draftRope, {rows, 0, 1.0F}, rows, precise);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, key), weights.queryNorm, cosT, sinT,
                                 result.queries, result.keys, laneRows,
                                 {static_cast<uint32_t>(lanes.size()), rows, laneCap});
   ops::BlockIndexer::addTreePool(graph, {upload(backend, records), counts, kLaneRecords, result.keys, pending},
-                                 result.blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+                                 result.blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf, precise);
+  const char *pool = backend.capabilities().appleGpuFamily < 9 ? "block_indexer_pool_tree_precise"
+                                                              : "block_indexer_pool_tree";
+  splash::test::require(graph.dispatches().back().pipelineName == pool, "unexpected tree indexer pool pipeline");
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
                                    result.rowMasks, treeRowsOf);
   if (!paths.empty()) {
@@ -2102,7 +2122,7 @@ void hyperExtentsTest(MetalBackend &backend) {
                                        {4, weightBytes, 4, "hyper-connection weight"}},
                                [&](CommandGraph &graph, const Buffers &b) {
                                  ops::HyperConnection::addNorm(graph, b[0], {b[1], true}, b[2], b[3], b[4], shape,
-                                                               rows);
+                                                               rows, hyperNormQuarters(backend));
                                });
   splash::test::requireExtents(backend, Extents{{0, uint64_t{rows} * rank * 2, 2, "hyper-connection low"}},
                                [&](CommandGraph &graph, const Buffers &b) {
@@ -2135,7 +2155,8 @@ void hyperExtentsTest(MetalBackend &backend) {
       [&] {
         ops::HyperConnection::addNorm(refused, scratch(backend, streamBytes), {scratch(backend, width * 4), false},
                                       scratch(backend, uint64_t{streams} * width * 4),
-                                      scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows);
+                                      scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows,
+                                      hyperNormQuarters(backend));
       },
       "the hyper-connection norm is not F32", "a hyper-connection norm of bf16 weights was encoded");
   check(refused.empty(), "hyper-connection buffers at their extents, and bf16 norm weights refused");

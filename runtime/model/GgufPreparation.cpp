@@ -1,5 +1,6 @@
 #include "model/GgufPreparation.hpp"
 
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
 #include "model/Bfloat16.hpp"
@@ -598,6 +599,7 @@ std::vector<uint8_t> paramBytes(const Params &params) {
 // GPU writes their planes in place into image.
 void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &image, const gguf::Repack &repack,
                      const RepackChunk &chunk, std::vector<GpuChunk> &chunks) {
+  const char *pipeline = metal::ggufRepackPipeline(backend.capabilities().gpuClass());
   const QuantFormat &format = kQuantFormats[repack.format];
   const auto offsets = planeOffsets(repack);
   for (uint64_t firstRow = 0; firstRow < repack.rows; firstRow += chunk.rows) {
@@ -656,7 +658,7 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
       // One thread per row and 32-column group, rounded up to whole
       // threadgroups: an odd number of 64-row tiles by an odd number of
       // 64-column spans leaves half a threadgroup, which the kernel bounds.
-      chunks.push_back({stage, "gguf_repack", 0, {{1, backend.view(image, at[0], extent)}}, 2, paramBytes(params),
+      chunks.push_back({stage, pipeline, 0, {{1, backend.view(image, at[0], extent)}}, 2, paramBytes(params),
                         rows * (columns / 32)});
     }
   }
