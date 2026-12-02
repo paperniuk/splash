@@ -37,6 +37,7 @@
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
+#include "ops/RoPE.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -55,6 +56,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -1486,6 +1488,25 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 // ---- Golden file ----------------------------------------------------------
 
+void ropeSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const bool precise = plans.calibration().simdgroupMma;
+    const std::string suffix = family < 9 ? "_precise" : "";
+    const auto check = [&](std::string_view selected, const char *upstream) {
+      test::require(selected == upstream + suffix,
+                    "Apple" + std::to_string(family) + " selected " + std::string(selected) + " for " + upstream);
+    };
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, false, precise), "rope_build_tables");
+    check(RoPE::tablePipeline(64, false, precise), "rope_build_tables_p64");
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, true, precise), "rope_build_tree_tables");
+    check(RoPE::tablePipeline(64, true, precise), "rope_build_tree_tables_p64");
+    check(RoPE::draftRangePipeline(precise), "rope_build_draft_range_tables");
+    check(BlockIndexer::poolPipeline(false, precise), "block_indexer_pool");
+    check(BlockIndexer::poolPipeline(true, precise), "block_indexer_pool_tree");
+  }
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -1593,6 +1614,8 @@ int main(int argc, char **argv) {
       throw std::runtime_error(std::to_string(differ.size()) + " of " + std::to_string(computed.groups().size()) +
                                " selection groups differ from the golden");
     }
+    ropeSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the precise RoPE pipelines\n";
     int8ActivationsOff();
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";

@@ -36,6 +36,7 @@
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 
 #import <Foundation/Foundation.h>
@@ -604,7 +605,8 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
   const std::vector<BlockIndexerBlock> records = qsaRecords(from, rows);
   ops::BlockIndexer::addPool(
       graph, {upload(backend, records), static_cast<uint32_t>(records.size()), keys, lane.pending[0]}, keyNorm,
-      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0});
+      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0},
+      ops::KernelCalibration::of(backend.capabilities()).simdgroupMma);
   ops::BlockIndexer::addPending(graph, keys, lane.pending[0], lane.pending[1], from, rows);
   std::swap(lane.pending[0], lane.pending[1]);
 }
@@ -710,11 +712,13 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   // Apple7/8 take the register tile.
   const ops::AttentionTile scoreTile =
       backend.capabilities().appleGpuFamily < 9 ? ops::AttentionTile::Register : ops::AttentionTile::Mpp;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  const char *pool = backend.capabilities().appleGpuFamily < 9 ? "block_indexer_pool_precise" : "block_indexer_pool";
   std::vector<ops::LaneRows> blocks;
   for (uint32_t l = 0; l < lanes; ++l) blocks.push_back({l * rows, rows});
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, invFreqBuffer, draftRope, cosT, sinT,
-                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
+                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows, precise);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
   constexpr uint32_t scoreRows = 8;
@@ -731,7 +735,9 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
     ops::BlockIndexer::addPool(graph,
                                {upload(backend, records), static_cast<uint32_t>(records.size()),
                                 rowsOfLane(keys, D * 2), lane[l].pending[0]},
-                               keyNorm, invFreqBuffer, ropeScale, sequence);
+                               keyNorm, invFreqBuffer, ropeScale, sequence, precise);
+    if (!records.empty())
+      splash::test::require(graph.dispatches().back().pipelineName == pool, "unexpected prefill indexer pool pipeline");
     ops::BlockIndexer::addSelect(graph, rowsOfLane(queries, H * D * 2), scores, scoreRows,
                                  rowsOfLane(mask, uint64_t{words} * 4), sequence);
   }
@@ -990,16 +996,20 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   // The score's tile production runs on this GPU: Apple7/8 take the register tile.
   const ops::AttentionTile scoreTile =
       backend.capabilities().appleGpuFamily < 9 ? ops::AttentionTile::Register : ops::AttentionTile::Mpp;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   const ops::IndexerTreeRows treeRowsOf{laneRows, treeRows, rows,  laneCap, anchors, {tables, 0},
                                         top,      words,    stride, scoreTile};
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, weights.invFreq, draftRope, cosT, sinT,
-                       draftRope, draftRope, {rows, 0, 1.0F}, rows);
+                       draftRope, draftRope, {rows, 0, 1.0F}, rows, precise);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, key), weights.queryNorm, cosT, sinT,
                                 result.queries, result.keys, laneRows,
                                 {static_cast<uint32_t>(lanes.size()), rows, laneCap});
   ops::BlockIndexer::addTreePool(graph, {upload(backend, records), counts, kLaneRecords, result.keys, pending},
-                                 result.blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+                                 result.blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf, precise);
+  const char *pool = backend.capabilities().appleGpuFamily < 9 ? "block_indexer_pool_tree_precise"
+                                                              : "block_indexer_pool_tree";
+  splash::test::require(graph.dispatches().back().pipelineName == pool, "unexpected tree indexer pool pipeline");
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
                                    result.rowMasks, treeRowsOf);
   if (!paths.empty()) {
