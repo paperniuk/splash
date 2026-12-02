@@ -288,6 +288,8 @@ struct IQ3XXSSignTable {
 template <class F> struct F32Format { typedef F type; };
 template <> struct F32Format<FmtQ40> { typedef ZeroAsMin<FmtQ40> type; };
 template <> struct F32Format<FmtQ50> { typedef ZeroAsMin<FmtQ50> type; };
+template <> struct SpanCoefficients<ZeroAsMin<FmtPQ20>> { static constexpr constant bool value = true; };
+template <> struct NibbleSpan<ZeroAsMin<FmtPQ20>> { static constexpr constant bool value = true; };
 template <> struct F32Format<FmtPQ20> { typedef ZeroAsMin<FmtPQ20> type; };
 template <> struct F32Format<FmtQ20> { typedef ZeroAsMin<FmtQ20> type; };
 template <> struct F32Format<FmtIQ3XXS> { typedef IQ3XXSSignTable type; };
