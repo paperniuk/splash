@@ -137,7 +137,6 @@ public:
   [[nodiscard]] std::optional<std::span<const double>> numericArray(std::string_view key) const;
   // The rotation the metadata declares, if any.
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return rotation_; }
-  [[nodiscard]] const std::set<std::string, std::less<>> &arrayKeys() const noexcept { return arrayKeys_; }
 
   [[nodiscard]] const std::vector<GgufTensor> &tensors() const noexcept { return tensors_; }
   [[nodiscard]] const GgufTensor *find(std::string_view name) const noexcept;
@@ -148,7 +147,6 @@ private:
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
   std::map<std::string, std::vector<double>, std::less<>> arrays_;
-  std::set<std::string, std::less<>> arrayKeys_;
   // The string arrays of the rotation keys, the only ones kept.
   std::map<std::string, std::vector<std::string>, std::less<>> names_;
   std::optional<GgufRotation> rotation_;

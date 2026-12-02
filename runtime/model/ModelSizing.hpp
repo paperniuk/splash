@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace splash::model {
@@ -39,6 +40,8 @@ struct StreamableWeights final {
   // Why the table cannot stream (gguf::tableRows), which then loads with
   // the weights: among loadedBytes, with no part of its own.
   std::string tableRefusal;
+  // The same sidecar (or its absence) must reach the load we sized.
+  std::optional<Inkling2LoopAdapter> adapter = {};
 };
 
 // The model's weights in `root`, planned from its files' metadata as its

@@ -103,6 +103,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
+  if (const auto *inkling = std::get_if<Inkling2LoopLayout>(&descriptor.target)) {
+    result.adapter.emplace(root, *inkling);
+    result.loadedBytes += result.adapter->bytes();
+  }
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0
   // projections make its image 329 MiB against the BF16 one's 610.

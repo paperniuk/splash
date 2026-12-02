@@ -23,6 +23,9 @@ void readWeightBytes(int descriptor, uint64_t offset, std::span<uint8_t> bytes);
 class WeightSource final {
 public:
   explicit WeightSource(const std::filesystem::path &path);
+  // Takes a private file-backed snapshot of a bounded source. Reading and
+  // restoring an image can never race a write to the original inode.
+  WeightSource(const std::filesystem::path &path, uint64_t maximumSnapshotBytes);
   ~WeightSource();
   WeightSource(const WeightSource &) = delete;
   WeightSource &operator=(const WeightSource &) = delete;

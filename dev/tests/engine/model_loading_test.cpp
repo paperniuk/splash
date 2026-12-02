@@ -695,6 +695,8 @@ void testSyntheticModel(MetalBackend &backend,
     const VisionLayout vision = syntheticVision();
     SyntheticAccounting expected =
         writeSyntheticModel(root, target, draft, vision);
+    // Sidecars do not participate in discovery, sizing or identity for Qwen.
+    std::ofstream(root / "lora.gguf") << "not a GGUF";
     uint64_t baseline = backend.memoryStats().allocatedBytes;
     uint64_t actualTrackedBytes = 0;
     {
@@ -1598,40 +1600,104 @@ void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
         w.layers.resize(1);
         return w;
     };
-    write(keys, tensors);
     auto w = weights();
-    const auto digest = loadInkling2LoopLora(backend, w, path);
+    WeightImages images(backend, "fixture");
+    const uint64_t baseline = backend.memoryStats().allocatedBytes;
+    Inkling2LoopAdapter absent(root, w.layout);
+    absent.load(images, w);
+    require(!absent.bytes() && !w.loraRank && w.files.empty(), "absent adapter allocated an image");
+    write(keys, tensors);
+    const Inkling2LoopAdapter plan(root, w.layout);
+    const auto digest = weightDigest(gg::file(keys, tensors));
+    require(plan.bytes() == 3 * kWeightFileAlignment && backend.memoryStats().allocatedBytes == baseline,
+            "adapter sizing allocated weights or missed image alignment");
+
+    // Replace the path after planning but before upload; later also change
+    // the original inode. Neither can alter this plan or its restore.
+    const auto original = root / "original.gguf";
+    std::filesystem::rename(path, original);
+    const float replacement = -3;
+    std::memcpy(tensors[0].data.data(), &replacement, sizeof(replacement));
+    write(keys, tensors);
+    std::ofstream(original, std::ios::binary | std::ios::trunc) << "changed";
+    plan.load(images, w);
+    require(w.layers[0].loraQ && !w.layers[0].loraK && !w.layers[0].loraV && !w.layers[0].loraO &&
+                w.loraRank == 2 && w.files.size() == 1 && w.files[0].contentIdentity == digest &&
+                declaredBytes(w.files) == plan.bytes() && backend.memoryStats().allocatedBytes == baseline + plan.bytes(),
+            "adapter plan, loaded image and manifest disagree");
     const auto &lora = *w.layers[0].loraQ;
-    require(lora.rank == 2 && lora.scale == 2 && !w.layers[0].loraK &&
-                !w.layers[0].loraV && !w.layers[0].loraO &&
-                std::memcmp(lora.b.contents(), bBytes.data(), bBytes.size()) == 0,
-            "partial LoRA pair or F16 values changed");
-    const auto *a = static_cast<const _Float16 *>(lora.a.contents());
-    for (size_t i = 0; i < aValues.size(); ++i)
-        require(static_cast<float>(a[i]) == aValues[i], "F32 LoRA conversion changed values");
-    tensors[0].data[0] ^= 1;
+    const auto checkValues = [&] {
+        require(lora.rank == 2 && lora.scale == 2 && lora.a.contents() && lora.b.contents() &&
+                    std::memcmp(lora.b.contents(), bBytes.data(), bBytes.size()) == 0,
+                "partial LoRA pair or F16 values changed");
+        const auto *a = static_cast<const _Float16 *>(lora.a.contents());
+        for (size_t i = 0; i < aValues.size(); ++i)
+            require(static_cast<float>(a[i]) == aValues[i], "F32 LoRA conversion changed values");
+    };
+    checkValues();
+    images.release();
+    require(!lora.a.contents() && !lora.b.contents() && backend.memoryStats().allocatedBytes == baseline,
+            "weight release kept the adapter resident");
+    splash::test::restoreWeights(images);
+    checkValues();
+    images.release();
+    // Geometry reads a reserved image: its views have sizes and ranks, but
+    // their bytes are not allocated until restore.
+    tensors.push_back({"blk.0.attn_output.weight.lora_a", {3, 1}, ggml::kF16, gg::Bytes(6)});
+    tensors.push_back({"blk.0.attn_output.weight.lora_b", {1, 4}, ggml::kF16, gg::Bytes(8)});
     write(keys, tensors);
+    tensors.resize(2);
+    WeightImages reserved(backend, "fixture");
+    reserved.release();
     auto changed = weights();
-    require(loadInkling2LoopLora(backend, changed, path) != digest, "LoRA digest missed changed bytes");
-    tensors.pop_back();
-    write(keys, tensors);
-    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
-            "incomplete", "unpaired LoRA accepted");
-    tensors.push_back({"blk.0.attn_q.weight.lora_b", {2, 4}, ggml::kF16, gg::Bytes(16)});
-    write(keys, tensors);
-    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
-            "shape or type", "wrong LoRA shape accepted");
-    tensors[1] = {"blk.0.attn_q.weight.lora_b", {2, 3}, ggml::kF16, bBytes};
-    tensors.push_back({"unexpected", {1}, ggml::kF16, gg::Bytes(2)});
-    write(keys, tensors);
-    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
-            "tensor name", "unknown LoRA tensor accepted");
-    auto badKeys = keys;
-    badKeys.push_back(gg::stringKey("adapter.variant", "dora"));
-    tensors.pop_back();
-    write(badKeys, tensors);
-    rejects([&] { auto invalid = weights(); (void)loadInkling2LoopLora(backend, invalid, path); },
-            "metadata", "unsupported adapter metadata accepted");
+    Inkling2LoopAdapter(root, changed.layout).load(reserved, changed);
+    require(changed.files[0].contentIdentity != digest && changed.loraRank == 2 && changed.layers[0].loraQ &&
+                changed.layers[0].loraO && changed.layers[0].loraO->rank == 1 &&
+                !changed.layers[0].loraQ->a.contents() && changed.layers[0].loraQ->a.sizeBytes() == 16 &&
+                backend.memoryStats().allocatedBytes == baseline, "reserved adapter lost its geometry or identity");
+    const auto invalid = [&](const char *why) {
+        rejects([&] { (void)Inkling2LoopAdapter(root, w.layout); }, why, "invalid LoRA passed planning");
+    };
+    const auto bad = [&](const auto &metadata, const auto &ts, const char *why) { write(metadata, ts); invalid(why); };
+    auto ts = tensors;
+    ts.pop_back();
+    bad(keys, ts, "incomplete");
+    ts.push_back({"blk.0.attn_q.weight.lora_b", {2, 4}, ggml::kF16, gg::Bytes(16)});
+    bad(keys, ts, "shape");
+    ts = tensors;
+    ts[1].type = ggml::kBF16;
+    bad(keys, ts, "tensor type");
+    ts = tensors;
+    ts.push_back({"unexpected", {1}, ggml::kF16, gg::Bytes(2)});
+    bad(keys, ts, "tensor name");
+    ts = tensors;
+    ts[1].displacement = uint64_t{0} - gg::kAlignment;
+    bad(keys, ts, "overlapping");
+    ts[1].displacement = gg::kAlignment;
+    bad(keys, ts, "end of the file");
+    for (const uint16_t bits : {0x7c00, 0xfc00, 0x7e00}) {
+        ts = tensors;
+        std::memcpy(ts[1].data.data(), &bits, sizeof(bits));
+        bad(keys, ts, "non-finite");
+    }
+    for (float invalidFloat : {65505.0f, -70000.0f, std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()}) {
+        ts = tensors;
+        std::memcpy(ts[0].data.data(), &invalidFloat, sizeof(invalidFloat));
+        bad(keys, ts, "finite F16 range");
+    }
+    for (const auto &key : {gg::stringKey("adapter.variant", "dora"), gg::boolKey("general.quantization_version", true),
+                            gg::stringArrayKey("general.name", {"not a scalar"})}) {
+        auto metadata = keys;
+        metadata.push_back(key);
+        bad(metadata, tensors, "metadata");
+    }
+    auto metadata = keys;
+    metadata.back() = gg::float32Key("adapter.lora.alpha", -1.0f);
+    bad(metadata, tensors, "alpha");
+    // A sparse file changes only the declared length, not fixture memory.
+    std::filesystem::resize_file(path, (256ull << 20) + 1);
+    invalid("size limit");
 }
 
 int main(int argc, const char *argv[]) {

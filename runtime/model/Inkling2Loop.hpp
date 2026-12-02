@@ -64,6 +64,7 @@ namespace splash::model {
 struct GgufTargetPlan;
 struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
+class WeightImages;
 
 // Where an application reads its input rows and writes its output rows, bf16
 // rows of hiddenSize values: buffers.hidden[index] of the step, plane `index`
@@ -614,9 +615,24 @@ struct Inkling2LoopLayerWeights final {
 struct Inkling2LoopWeights final : QwenTargetWeightsBase {
   Inkling2LoopLayout layout;
   std::vector<Inkling2LoopLayerWeights> layers;
+  uint32_t loraRank = 0; // Largest rank of any loaded projection.
   ops::NormWeights embeddingNorm;
   metal::MetalBuffer outputQuery;
   ops::NormWeights finalNorm;
+};
+
+// The validated optional lora.gguf in an Inkling assembly. Its private,
+// file-backed snapshot is shared by sizing, geometry and the image writer.
+class Inkling2LoopAdapter final {
+public:
+  Inkling2LoopAdapter() = default;
+  Inkling2LoopAdapter(const std::filesystem::path &root, const Inkling2LoopLayout &layout);
+  [[nodiscard]] uint64_t bytes() const noexcept;
+  void load(WeightImages &images, Inkling2LoopWeights &weights) const;
+
+private:
+  struct Plan;
+  std::shared_ptr<const Plan> plan_;
 };
 
 // Throws unless the layout's values agree with each other, with the shared
@@ -629,11 +645,8 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout);
 // (model/Inkling2LoopSections.hpp): a layer image a weight layer, then the
 // head's and the embedding's.
 [[nodiscard]] Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
-                                                          const QwenTargetFiles &files);
-
-// Loads an adapter from the assembly root, returning its content digest.
-[[nodiscard]] std::string loadInkling2LoopLora(metal::MetalBackend &backend, Inkling2LoopWeights &weights,
-                                               const std::filesystem::path &path);
+                                                          const QwenTargetFiles &files, WeightImages &images,
+                                                          const Inkling2LoopAdapter &adapter);
 
 // How its GGUFs plan: its weightLayers layer images, then the head's and the
 // embedding's, its metadata checked key by key (model/Inkling2LoopGguf.cpp).
