@@ -954,6 +954,7 @@ int runCycleRows(Loaded &loaded) {
 // and overlays the non-overlapping gate and attention phases so both prefill
 // and decode allocate less than placing all tensors end to end.
 int runScratchLayout(metal::MetalBackend &backend) {
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
   const model::Inkling2LoopLayout layout;
   const model::Inkling2LoopShape shape = layout.loopShape();
   struct Span final {
@@ -983,8 +984,8 @@ int runScratchLayout(metal::MetalBackend &backend) {
       geometry.lanes = lanes;
       geometry.kvLayout = layout.kvLayout();
       geometry.stateLayout = layout.gdnStateLayout();
-      const model::QwenTargetScratchBytes planned = model::Inkling2LoopSteps::scratchBytes(geometry, shape, chunks);
-      model::Inkling2LoopSteps steps(geometry, shape, backend, chunks);
+      const auto planned = model::Inkling2LoopSteps::scratchBytes(geometry, shape, chunks, simdgroupMma);
+      model::Inkling2LoopSteps steps(geometry, shape, backend, chunks, simdgroupMma);
       const model::QwenTargetScratchBytes allocated = steps.allocatedBytes();
       require(allocated.prefill == planned.prefill && allocated.decode == planned.decode,
               "Inkling-2-Mini step scratch planned bytes do not match allocated bytes");
@@ -1043,8 +1044,9 @@ int runScratchLayout(metal::MetalBackend &backend) {
           spanOf(d.stack),      spanOf(d.previous),          spanOf(d.residual),         spanOf(d.messages),
           spanOf(d.normalizedMessages), spanOf(d.keyInput),  spanOf(d.valueInput),       spanOf(d.gateCounters),
           spanOf(d.zeros),      spanOf(d.tape),              spanOf(d.attentionCounters)};
-      const std::array<Span, 5> decodeGate{spanOf(d.mixed), spanOf(d.normalizedMixed), spanOf(d.gateForget),
-                                           spanOf(d.gateGain), spanOf(d.gateLow)};
+      std::vector<Span> decodeGate{spanOf(d.mixed), spanOf(d.normalizedMixed), spanOf(d.gateForget),
+                                   spanOf(d.gateGain), spanOf(d.gateLow)};
+      if (simdgroupMma) decodeGate.push_back(spanOf(d.mixSums));
       const std::array<Span, 6> decodeAttentionSplit{spanOf(d.keys),      spanOf(d.values),        spanOf(d.keyTaps),
                                                      spanOf(d.valueTaps), spanOf(d.convolvedKeys), spanOf(d.convolvedValues)};
       const std::array<Span, 5> decodeAttentionPaired{spanOf(d.keyValues), spanOf(d.keyTaps), spanOf(d.valueTaps),

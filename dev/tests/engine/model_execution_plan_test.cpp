@@ -660,7 +660,7 @@ void checkInklingMixScratch() {
       return geometry.targetScratch(operators);
     };
     const auto upstream = scratch(9);
-    require(upstream.decode == (lanes == 1 ? 17'088'512u : 107'069'440u),
+    require(upstream.decode == (lanes == 1 ? 13'123'584u : 104'300'544u),
             "Apple9's Inkling decode scratch has the upstream size");
     const uint64_t sums = alignUp(ops::BlockResidualMix::sumsBytes(layout.hiddenSize, model::decodeStorageRows(lanes)));
     for (const uint32_t family : {7u, 8u, 9u, 10u, 11u}) {

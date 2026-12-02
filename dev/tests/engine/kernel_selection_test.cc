@@ -662,7 +662,7 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          const bool inPlace = rows <= 8 || family >= 10;
+          const bool inPlace = (family == 9 && rows <= 8) || family >= 10;
           const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
           test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
