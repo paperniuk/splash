@@ -76,14 +76,6 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
       throw std::invalid_argument("Inkling-2-Mini layer " + std::to_string(index) + ": " + error.what());
     }
   }
-  // The adapter is one fact of the weights, which the step scratch is planned
-  // by (the geometry's) and the attention chosen by.
-  uint32_t adapterRank = 0;
-  for (const Inkling2LoopLayerWeights &layer : weights_.layers)
-    for (const std::optional<Inkling2LoopLora> *adapter : {&layer.loraQ, &layer.loraK, &layer.loraV, &layer.loraO})
-      if (*adapter) adapterRank = std::max(adapterRank, (*adapter)->rank);
-  if (adapterRank != weights_.loraRank || geometry_.loraRank != weights_.loraRank)
-    throw std::invalid_argument("Inkling-2-Mini's LoRA rank does not match its layers and its step scratch");
   for (const Inkling2LoopLayerWeights &layer : weights_.layers) keyValues_.push_back(keyValueProjection(layer));
 }
 

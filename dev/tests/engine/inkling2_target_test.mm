@@ -1273,8 +1273,10 @@ void checkLoraTarget(const char *metallib) {
                                         gg::float32Key("adapter.lora.alpha", 32)};
   metal::MetalBackend backend(metallib);
   const auto forward = [&](size_t lanes) {
-    auto model = model::loadModel(backend, f.root, descriptor);
-    Harness harness(backend, model);
+    auto loaded = model::loadModel(backend, f.root, descriptor);
+    require(model::keyValueProjection(std::get<model::Inkling2LoopWeights>(loaded.target).layers.at(3)).has_value(),
+            "sliding fixture does not exercise the paired K/V projection");
+    Harness harness(backend, loaded);
     std::vector<std::vector<uint32_t>> prompts{{11, 48, 85, 122}, {24, 61, 98, 135, 172}};
     prompts.resize(lanes);
     return harness.runLanes(prompts, 16);
