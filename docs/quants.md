@@ -56,8 +56,10 @@ Speed is reported per Mac, with that Mac's method, against the model's MLX
 - **Short on memory: `ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S`.** 3.4 GB
   smaller, about as close to bf16 as the MLX 4-bit, but slower on both Macs.
 
-On the M1 Pro (32 GB) the MLX 4-bit serves with
-`--language-only --max-context 64K --max-memory 21G`.
+On the M1 Pro (32 GB) the MLX 4-bit and the GPTQ file serve with
+`--language-only --max-memory 21G`: the budget leaves room for other
+applications and holds 90,097 tokens of context (1.7.3-m1). A larger
+`--max-context` stops startup with the most the budget allows.
 
 ```bash
 splash serve --model mlx-community/Qwen3.8-27B-GPTQ-4bit
