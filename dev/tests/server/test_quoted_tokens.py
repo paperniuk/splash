@@ -12,6 +12,7 @@ import re
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from unittest import mock
@@ -1179,7 +1180,7 @@ OUTPUTS = {
 }
 
 
-class SpelledTagTests(fixtures.HarnessTestCase):
+class SpelledTagTests(unittest.TestCase):
     """A tag the model spells with other tokens, as its reasoning or its
     answer does where it quotes the tag, is text wherever the output is read,
     as a tag a request's text spells is: only the tag's own token closes the
@@ -1216,15 +1217,16 @@ class SpelledTagTests(fixtures.HarnessTestCase):
         )
 
     def respond(self, family, output, path, stream, thinking, **extra):
-        harness = self.harness(
+        body = weather_request(path, stream, thinking) | extra
+        harness = fixtures.Harness(
             fixtures.FakeRuntime(fixtures.Plan([[token] for token in output])),
             tokenizer=family.tokenizer,
             chat_format=family.chat_format,
             max_context=1 << 20,
             vision=family.vision,
         )
-        body = weather_request(path, stream, thinking) | extra
-        status, _, payload = harness.request("POST", path, body)
+        with closing(harness):
+            status, _, payload = harness.request("POST", path, body)
         self.assertEqual(status, 200, payload)
         items, _ = OUTPUTS[path](payload, stream)
         return {
