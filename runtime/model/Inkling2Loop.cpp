@@ -278,6 +278,7 @@ std::string loadInkling2LoopLora(metal::MetalBackend &backend, Inkling2LoopWeigh
 }
 
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWeights &weights) {
+  geometry.loraRank = weights.loraRank;
   for (const Inkling2LoopLayerWeights &layer : weights.layers) {
     geometry.include(layer.mixer.key);
     geometry.include(layer.mixer.value);
