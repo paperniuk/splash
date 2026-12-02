@@ -166,6 +166,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
+    } else if (option == "--cache-history-spacing") {
+      if (!parsePositive(value, result.cacheHistorySpacingTokens) ||
+          result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
+        throw UsageError("--cache-history-spacing requires a token count of at least " +
+                         std::to_string(Cache::kSparseHistoryFloorTokens));
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -254,6 +259,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--ane-ffn-minimum-rows requires --ane-ffn-share");
   if (result.aneFfnShare && !result.neuralEngine)
     throw UsageError("--ane-ffn-share requires --ane on");
+  if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
+      !result.maxCacheDisk.bytes)
+    throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);

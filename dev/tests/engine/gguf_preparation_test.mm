@@ -1869,14 +1869,16 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
     }
     return digests;
   };
+  // The release's and its GGUF's images as published, which the checks after
+  // the two passes compare with: the Q8_0 pass writes other images.
   std::vector<std::string> publishedRelease, publishedGguf;
   const std::array<const char *, kNamings> namings{"its release's", "oMLX's", "mlx-vlm's", "mlx-lm's"};
   const auto path = directory / "inkling2.gguf";
   splash::test::writeFile(path, test_gguf::file(inkling2Metadata(g), gguf));
   using model::gguf::Float16Weights;
   for (const Float16Weights weights : {Float16Weights::Published, Float16Weights::Q8_0}) {
-    std::vector<std::string> release;
     const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
+    std::vector<std::string> release;
     for (int naming = 0; naming < kNamings; ++naming) {
       const auto root = directory / ("inkling2-" + std::to_string(naming));
       splash::test::writeSyntheticShard(root / "target" / "model.safetensors", shards[naming]);
@@ -1920,7 +1922,8 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                 mode);
     }
     model::WeightSource source(path);
-    const auto converted = written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
+    const std::vector<std::string> converted =
+        written(model::ggufTargetPlan(g).images(model::GgufFile(source), {.weights = weights}));
     bool same = converted.size() == release.size();
     for (size_t image = 0; same && image < converted.size(); ++image)
       same = converted[image] == release[image] ||
