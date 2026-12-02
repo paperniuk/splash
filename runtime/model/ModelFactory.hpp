@@ -55,6 +55,9 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // Reuse the sizing pass's snapshot (including an absent sidecar); without
+  // that pass a direct Inkling load discovers the adapter itself.
+  std::optional<Inkling2LoopAdapter> adapter = {};
 };
 
 struct LoadedModel final {
@@ -200,7 +203,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       std::optional<Inkling2LoopAdapter> adapter = {});
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

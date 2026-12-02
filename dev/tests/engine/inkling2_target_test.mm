@@ -218,9 +218,11 @@ public:
   // Each prompt on its own lane, their rows in one prefill command (a chunk of
   // several sequences), then one decode step of every lane: each lane's
   // logits after its prompt and after the token its prompt selected.
-  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts) {
+  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts,
+                                                           uint32_t verifyRows = 0) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     model::Runtime executor(context);
+    if (verifyRows) model::RuntimeInstrumentation::skipDraft(executor, verifyRows);
     const auto lanes = static_cast<uint32_t>(prompts.size());
     std::vector<std::vector<uint32_t>> tables(lanes);
     BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
@@ -229,7 +231,7 @@ public:
       EngineRequest request;
       request.id = ++id_;
       request.prompt = prompts[lane];
-      request.maxNewTokens = 2;
+      request.maxNewTokens = verifyRows ? verifyRows + 1 : 2;
       executor.beginColdRequest(request.modelView(), lane);
       tables[lane].resize(lanePages_);
       std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
@@ -254,7 +256,9 @@ public:
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       require(decoded[lane].failure.empty(), "a lane's decode step failed: " + decoded[lane].failure);
       const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, lane);
-      result[lane][1].assign(logits.begin(), logits.begin() + vocabulary_);
+      if (verifyRows)
+        require(model::RuntimeInstrumentation::lastVerifyRows(executor, lane) == verifyRows, "short verify step");
+      result[lane][1].assign(logits.begin(), logits.begin() + std::max(1u, verifyRows) * vocabulary_);
       result[lane][0].push_back(static_cast<float>(*prefilled[lane].firstToken));
       executor.end(items[lane].requestId);
     }
@@ -1250,11 +1254,88 @@ int runBitwise(Loaded &loaded) {
   return failures;
 }
 
+// Layer 3 slides: its first visit pairs K/V in decode, but later visits gate
+// their inputs separately. The reference has no adapter. Its Q8 matrix copies
+// the selected inputs directly, so merging introduces no quantization error.
+void checkLoraTarget(const char *metallib) {
+  namespace gg = test::gguf;
+  test::TemporaryDirectory dir("inkling2-lora");
+  Fixture f{.root = dir.path()};
+  const auto target = f.root / "target" / "fixture.gguf";
+  std::filesystem::create_directories(target.parent_path());
+  const auto descriptor = f.descriptor(captureIds(1));
+  test::writeSyntheticShard(f.root / "draft" / "model.safetensors",
+                            test::draftTensors(draftReading(f.layout, captureIds(1))));
+  auto tensors = gguf_fixtures::inkling2Tensors(f.layout, kSeed);
+  const auto metadata = gguf_fixtures::inkling2Metadata(f.layout);
+  const std::vector<gg::Key> adapterKeys{gg::stringKey("general.architecture", "inkling2_loop"),
+                                        gg::stringKey("general.type", "adapter"), gg::stringKey("adapter.type", "lora"),
+                                        gg::float32Key("adapter.lora.alpha", 32)};
+  metal::MetalBackend backend(metallib);
+  const auto forward = [&](size_t lanes) {
+    auto loaded = model::loadModel(backend, f.root, descriptor);
+    require(model::keyValueProjection(std::get<model::Inkling2LoopWeights>(loaded.target).layers.at(3)).has_value(),
+            "sliding fixture does not exercise the paired K/V projection");
+    Harness harness(backend, loaded);
+    std::vector<std::vector<uint32_t>> prompts{{11, 48, 85, 122}, {24, 61, 98, 135, 172}};
+    prompts.resize(lanes);
+    return harness.runLanes(prompts, 16);
+  };
+  constexpr uint32_t rank = 32;
+  for (const std::string projection : {"q", "k", "v", "output"}) {
+    const auto name = "blk.3.attn_" + projection + ".weight";
+    auto &w = *std::find_if(tensors.begin(), tensors.end(), [&](const auto &t) { return t.name == name; });
+    auto original = w.data;
+    const auto in = w.dims.at(0), out = w.dims.at(1);
+    const auto input = [&](uint64_t k) { return (13 * k + 7) % in; };
+    gg::Tensor a{name + ".lora_a", {in, rank}, model::ggml::kF32, gg::Bytes(in * rank * 4)};
+    gg::Tensor b{name + ".lora_b", {rank, out}, model::ggml::kF32, gg::Bytes(rank * out * 4)};
+    for (uint32_t k = 0; k < rank; ++k) gguf_fixtures::storeFloat(a.data, k * in + input(k), 1);
+    const uint64_t blocks = in / 32;
+    for (uint64_t j = 0; j < out; j += 2) {
+      const uint32_t k = (j / 2) % rank;
+      gguf_fixtures::storeFloat(b.data, j * rank + k, 1);
+      auto *row = w.data.data() + j * blocks * 34;
+      std::fill_n(row, blocks * 34, uint8_t{0});
+      for (uint64_t block = 0; block < blocks; ++block) {
+        const uint16_t one = 0x3c00;
+        std::memcpy(row + block * 34, &one, sizeof(one));
+      }
+    }
+    test::writeFile(target, gg::file(metadata, tensors));
+    const size_t lanes = 2;
+    const auto noAdapter = forward(lanes);
+    test::writeFile(f.root / "lora.gguf", gg::file(adapterKeys, {a, b}));
+    const auto adapted = forward(lanes);
+    const auto single = projection == "q" ? forward(1) : decltype(adapted){};
+    std::filesystem::remove(f.root / "lora.gguf");
+    for (uint64_t j = 0; j < out; j += 2) {
+      const uint64_t i = input((j / 2) % rank);
+      w.data[(j * blocks + i / 32) * 34 + 2 + i % 32] = 1;
+    }
+    test::writeFile(target, gg::file(metadata, tensors));
+    const auto merged = forward(lanes);
+    for (size_t lane = 0; lane < lanes; ++lane)
+      for (size_t phase = 0; phase < 2; ++phase) {
+        const auto where = name + " lane " + std::to_string(lane) + (phase ? " verify" : " prefill");
+        require(merged[lane][phase] != noAdapter[lane][phase], where + ": ineffective reference");
+        require(adapted[lane][phase] == merged[lane][phase], where + ": differs from merged Q8");
+      }
+    if (!single.empty()) require(single == forward(1), name + ": one-lane full verify differs from merged Q8");
+    w.data = std::move(original);
+  }
+  std::cout << "Inkling LoRA Q/K/V/O: prefill and 16-row verify against merged Q8 PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
+      if (argc == 3 && std::string_view(argv[2]) == "--lora") {
+        checkLoraTarget(argv[1]);
+        return 0;
+      }
       if (argc == 4 && std::string_view(argv[2]) == "--write-fixture") {
         const std::filesystem::path directory(argv[3]);
         const Fixture fixture = writeFixture(directory);

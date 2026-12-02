@@ -1920,6 +1920,32 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
                 planned < header,
             "an Inkling-2-Mini checkpoint is sized as its plan loads it, its F32 gates of BF16's values as BF16" +
                 mode);
+      if (weights == Float16Weights::Published) {
+        // A streamed store's budget loses the entire aligned image, not
+        // just its tensor payloads; the experts themselves did not change.
+        const model::gguf::PlanOptions streams{.streamExperts = true, .weights = weights};
+        const auto stock = model::streamableWeights(root, descriptor, streams);
+        const auto adapterPath = root / "lora.gguf";
+        splash::test::writeFile(adapterPath, test_gguf::file(
+            {test_gguf::stringKey("general.architecture", "inkling2"), test_gguf::stringKey("general.type", "adapter"),
+             test_gguf::stringKey("adapter.type", "lora"), test_gguf::float32Key("adapter.lora.alpha", 1)},
+            {{"blk.0.attn_q.weight.lora_a", {g.hiddenSize, 1}, model::ggml::kF16, test_gguf::Bytes(2 * g.hiddenSize)},
+             {"blk.0.attn_q.weight.lora_b", {1, g.attentionWidth}, model::ggml::kF16,
+              test_gguf::Bytes(2 * g.attentionWidth)}}));
+        const auto adapted = model::streamableWeights(root, descriptor, streams);
+        std::filesystem::remove(adapterPath);
+        const auto before = backend.memoryStats().allocatedBytes;
+        model::WeightImages images(backend, "sizing");
+        model::Inkling2LoopWeights target;
+        target.layout = g;
+        target.layers.resize(g.weightLayers);
+        adapted.adapter.value().load(images, target);
+        const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+        check(allocated == 3 * model::kWeightFileAlignment && adapted.loadedBytes == stock.loadedBytes + allocated &&
+                  adapted.expertBytes == stock.expertBytes && adapted.expertMinimumBytes == stock.expertMinimumBytes &&
+                  target.loraRank == 1,
+              "streamed expert sizing charges the allocated adapter image independently of the experts");
+      }
     }
     model::WeightSource source(path);
     const std::vector<std::string> converted =

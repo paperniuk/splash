@@ -124,6 +124,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  // The largest rank of the LoRA adapter its weights carry, zero without one:
+  // a family that applies adapters plans its fp32 low-rank scratch rows by it.
+  uint32_t loraRank = 0;
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
