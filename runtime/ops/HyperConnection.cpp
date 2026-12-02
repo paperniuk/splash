@@ -43,7 +43,7 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 
 void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                              HyperShape shape, uint32_t rows, bool staged) {
+                              HyperShape shape, uint32_t rows, HyperNormTile tile) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || shape.hidden != HYPER_CONNECTION_NORM_HIDDEN)
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -63,9 +63,14 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   // stream each (staged on Apple7/8 at few enough rows), the rest one of
   // kThreads (kernels/shared/hyper_connection.metal).
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  const char *kernel = !quarters ? "hyper_connection_norm_loaded"
-                       : staged  ? "hyper_connection_norm_staged"
-                                 : "hyper_connection_norm_quarters";
+  const char *kernel = "hyper_connection_norm_loaded";
+  if (quarters) {
+    switch (tile) {
+      case HyperNormTile::Quarters: kernel = "hyper_connection_norm_quarters"; break;
+      case HyperNormTile::QuartersMma: kernel = "hyper_connection_norm_quarters_mma"; break;
+      case HyperNormTile::Staged: kernel = "hyper_connection_norm_staged"; break;
+    }
+  }
   graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1},
             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
 }

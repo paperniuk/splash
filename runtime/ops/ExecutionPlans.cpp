@@ -23,9 +23,10 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
       attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
-bool ExecutionPlans::hyperNormStaged(uint32_t rows) const noexcept {
+HyperNormTile ExecutionPlans::hyperNormTile(uint32_t rows) const noexcept {
+  if (!calibration().simdgroupMma) return HyperNormTile::Quarters;
   // The Apple7/8 staged kernel is faster while its rows fit in one wave.
-  return calibration().simdgroupMma && rows * 4 <= calibration().cores * 3;
+  return rows * 4 <= calibration().cores * 3 ? HyperNormTile::Staged : HyperNormTile::QuartersMma;
 }
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,

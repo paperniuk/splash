@@ -145,6 +145,11 @@ ops::StepRows stepOf(std::span<const ops::LaneRows> lanes) {
 // values, the hyper-connections' low rank of 320.
 constexpr uint32_t kHidden = HYPER_CONNECTION_NORM_HIDDEN, kStreams = HYPER_CONNECTION_MAXIMUM_STREAMS, kRank = 320;
 
+ops::HyperNormTile hyperNormQuarters(const MetalBackend &backend) {
+  const bool mma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  return mma ? ops::HyperNormTile::QuartersMma : ops::HyperNormTile::Quarters;
+}
+
 void hyperTest(MetalBackend &backend) {
   std::mt19937 rng(7);
   const uint32_t rows = 5, hidden = kHidden, streams = kStreams, rank = kRank, width = hidden * streams;
@@ -158,7 +163,8 @@ void hyperTest(MetalBackend &backend) {
               weights = scratch(backend, rows * streams * 4);
   const NormWeights nw{upload(backend, normPlus), true};
   CommandGraph graph;
-  ops::HyperConnection::addNorm(graph, xs, nw, upload(backend, inject), normalized, weights, shape, rows);
+  ops::HyperConnection::addNorm(graph, xs, nw, upload(backend, inject), normalized, weights, shape, rows,
+                                hyperNormQuarters(backend));
   run(backend, graph);
   const auto gotN = download<uint16_t>(normalized, rows * width);
   const auto gotW = download<float>(weights, rows * streams);
@@ -273,7 +279,7 @@ void hyperTableTest(MetalBackend &backend) {
   const MetalBuffer xs = upload(backend, x), inject = upload(backend, randoms(rng, streams * width, 0.02f));
   MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
   CommandGraph norm;
-  ops::HyperConnection::addNorm(norm, xs, nw, inject, normalized, weights, shape, rows);
+  ops::HyperConnection::addNorm(norm, xs, nw, inject, normalized, weights, shape, rows, hyperNormQuarters(backend));
   run(backend, norm);
 
   const std::vector<uint16_t> low = bf16s(randoms(rng, rows * rank, 2.0f));
@@ -305,7 +311,7 @@ void hyperTableTest(MetalBackend &backend) {
 // on the loaded one, which sum alike: at decode's row counts and past them,
 // the two write bit for bit the same normalized rows and injection weights,
 // and a mix that injects nothing the same normalized rows. Apple7/8's staged
-// kernel (addNorm's `staged`, run here on every family) writes the quarters
+// kernel (also exercised on newer devices) writes the quarters
 // kernel's bits. Shader validation's instrumentation compiles the kernels
 // apart, which can move a bf16 value by its last bit; under it (`exact`
 // false) they agree within that, and test-engine-metal runs the exact
@@ -344,10 +350,13 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     return buffer;
   };
   bool okKernels = true, okPlain = true, okStaged = true;
+  const auto tile = hyperNormQuarters(backend);
+  const char *quarterKernel = tile == ops::HyperNormTile::QuartersMma ? "hyper_connection_norm_quarters_mma"
+                                                                     : "hyper_connection_norm_quarters";
   for (const uint32_t rows : {1u, 3u, 8u, 16u, 24u, 32u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     // addNorm's kernel, and the other one on the same rows.
     const bool quarters = rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-    const std::string other = quarters ? "hyper_connection_norm_loaded" : "hyper_connection_norm_quarters";
+    const char *other = quarters ? "hyper_connection_norm_loaded" : quarterKernel;
     const uint32_t otherThreads = quarters ? HYPER_CONNECTION_ROW_THREADS : HYPER_CONNECTION_NORM_QUARTER_THREADS;
     const HyperConnectionParams params{rows, hidden, streams, rank, 1};
     MetalBuffer normalized = zeroed(rows * width * 2), weights = zeroed(rows * streams * 4);
@@ -355,8 +364,9 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact) {
     MetalBuffer normalizedPlain = zeroed(rows * width * 2);
     MetalBuffer normalizedStaged = zeroed(rows * width * 2), weightsStaged = zeroed(rows * streams * 4);
     CommandGraph graph;
-    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized, weights, shape, rows);
-    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalizedStaged, weightsStaged, shape, rows, true);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized, weights, shape, rows, tile);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalizedStaged, weightsStaged, shape, rows,
+                                  ops::HyperNormTile::Staged);
     graph.add(other, {xs, nw.buffer, inject, normalizedOther, weightsOther}, params, {rows, 1, 1},
               {otherThreads, 1, 1});
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalizedPlain, MetalBuffer{}, shape, rows);

@@ -137,7 +137,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, operators_.hyperNormStaged(step.rows));
+                                step.rows, operators_.hyperNormTile(step.rows));
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
              linear.plan(hyper.down, step.rows));
   const ops::LinearPlan upPlan = linear.plan(hyper.up, step.rows);

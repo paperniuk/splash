@@ -538,13 +538,15 @@ void hyperNormPlans() {
   };
   for (const auto [family, reportedCores, stagedRows] :
        {Device{7, 38, 28}, Device{8, 38, 28}, Device{8, 10, 7}, Device{8, 0, DeviceCapabilities::kAssumedGpuCores * 3 / 4},
-        Device{9, 38, 0}, Device{10, 38, 0}}) {
+        Device{9, 38, 0}, Device{10, 38, 0}, Device{11, 38, 0}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = reportedCores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
     for (uint32_t r = 1; r <= HYPER_CONNECTION_NORM_QUARTER_ROWS; ++r)
-      require(plans.hyperNormStaged(r) == (r <= stagedRows),
-              "the staged hyper norm is not gated on Apple7/8 and three quarters of the cores");
+      require(plans.hyperNormTile(r) == (r <= stagedRows ? HyperNormTile::Staged
+                                        : family < 9   ? HyperNormTile::QuartersMma
+                                                       : HyperNormTile::Quarters),
+              "the hyper norm tile disagrees with the GPU family and row count");
   }
 }
 
