@@ -100,33 +100,39 @@ inline void relative_attention_split_phase(
   const ulong slot = tile.first_slot + split;
   device float *own = partials + slot * M * HeadDim;
   constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;
-  const auto publish = [&](thread auto &running, bool) {
-    if constexpr (RegisterTile) {
+  if constexpr (RegisterTile) {
+    const auto publish = [&](thread auto &running, bool) {
       for (ushort index = 0; index < running.get_capacity(); ++index) {
         const uint2 coordinates = running.get_multidimensional_index(index);
         if (coordinates.y < M)
           own[coordinates.y * HeadDim + coordinates.x] = running[index];
       }
-    } else {
-      auto target = tensor(own, dextents<int, 2>{HeadDim, M}, array<int, 2>{1, HeadDim});
-      running.store(target.slice<HeadDim, M>(0, 0));
-    }
-    if (thread_index < M) {
-      statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
-      statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
-    }
-  };
-  device const float *states = relative_states + tile.offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
-  const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, tile.first_position);
-  if constexpr (RegisterTile)
+      if (thread_index < M) {
+        statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
+        statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
+      }
+    };
+    device const float *states = relative_states + tile.offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
+    const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, tile.first_position);
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement>(
         queries + tile.offset, states, relative_bias, page_table, params.kv, kv_head, tile.first_position,
         tile.active_rows, run, scores, row_max, row_sum, path, thread_index, publish);
-  else
+  } else {
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement, Int8Queries, true>(
-        queries + tile.offset, reinterpret_cast<device int8_t *>(own), states, relative_bias, page_table, params.kv,
-        kv_head, tile.first_position, tile.active_rows, run, scores, probabilities, row_max, row_sum,
-        previous_scale, rescale, path, thread_index, publish);
+        queries + tile.offset, reinterpret_cast<device int8_t *>(own),
+        relative_states + tile.offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES, relative_bias, page_table,
+        params.kv, kv_head, tile.first_position, tile.active_rows, run, scores, probabilities, row_max, row_sum,
+        previous_scale, rescale, splash_attention_tree(params, sequence, rows, tree, tile.first_position),
+        thread_index,
+        [&](thread auto &running, bool) {
+          auto target = tensor(own, dextents<int, 2>{HeadDim, M}, array<int, 2>{1, HeadDim});
+          running.store(target.slice<HeadDim, M>(0, 0));
+          if (thread_index < M) {
+            statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
+            statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
+          }
+        });
+  }
 }
 
 // The paged attention's split bindings, then the relative states' staging
@@ -350,18 +356,19 @@ inline void relative_attention_direct_phase(
           relative_attention_gated(float(value), gate);
     }
   };
-  device const bfloat *tile_queries = queries + offset;
-  device const float *states = relative_states + offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
-  const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, first_position);
-  if constexpr (RegisterTile)
+  if constexpr (RegisterTile) {
+    device const bfloat *tile_queries = queries + offset;
+    device const float *states = relative_states + offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES;
+    const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, first_position);
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement>(
         tile_queries, states, relative_bias, page_table, params.kv, kv_head, first_position, active_rows, run,
         scores, row_max, row_sum, path, thread_index, combine);
-  else
+  } else
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, Rows, HeadDim, Window, CacheElement, Int8Queries, false>(
-        queries + offset, reinterpret_cast<device int8_t *>(codes), states, relative_bias, page_table, params.kv,
+        queries + offset, reinterpret_cast<device int8_t *>(codes),
+        relative_states + offset / HeadDim * SPLASH_RELATIVE_ATTENTION_STATES, relative_bias, page_table, params.kv,
         kv_head, first_position, active_rows, run, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-        path, thread_index, combine);
+        splash_attention_tree(params, sequence, rows, tree, first_position), thread_index, combine);
 }
 
 // The split's bindings without its statistics, then the plain reduce's: the
@@ -517,16 +524,16 @@ inline void relative_attention_decode_phase(
       row_statistics[1] = row_sum[thread_index];
     }
   };
-  const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, first);
-  if constexpr (RegisterTile)
+  if constexpr (RegisterTile) {
+    const SplashAttentionTree path = splash_attention_tree(params, sequence, rows, tree, first);
     relative_attention_register_loop<KVHeads, QueryHeadsPerKVHead, RowsPerTile, D, Window, CacheElement>(
         queries, states, relative_bias, page_table, params.kv, kv_head, first, rows.rows, run, scores, row_max,
         row_sum, path, thread_index, publish);
-  else
+  } else
     relative_attention_page_loop<KVHeads, QueryHeadsPerKVHead, RowsPerTile, D, Window, CacheElement, Int8Queries, BoundedRescale>(
         queries, reinterpret_cast<device int8_t *>(staging), states, relative_bias, page_table, params.kv, kv_head,
-        first, rows.rows, run, scores, probabilities, row_max, row_sum, previous_scale, rescale, path, thread_index,
-        publish);
+        first, rows.rows, run, scores, probabilities, row_max, row_sum, previous_scale, rescale,
+        splash_attention_tree(params, sequence, rows, tree, first), thread_index, publish);
   device atomic_uint *counter = counters + (params.first_sequence + s) * KVHeads + kv_head;
   if (!split_arrive_last(counter, run.written, thread_index, arrival))
     return;

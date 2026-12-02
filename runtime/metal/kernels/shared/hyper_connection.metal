@@ -85,7 +85,70 @@ inline void hyper_norm_loaded_row(device const float *streams, device const floa
 // loaded row's threadgroup in stream q's sum and in injection weight q's dot:
 // each of its threads sums its values of stream q, then runs injection dot q
 // over every stream's values in order, and writes stream q's normalized
-// values. Staged (Apple7/8's, hyper_connection_norm_staged) works out each
+// values.
+inline void hyper_norm_quarter_row(device const float *streams, device const float *norm,
+                                   device const float *inject, device bfloat *normalized,
+                                   device float *weights, constant HyperConnectionParams &p, uint row,
+                                   uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
+                                   threadgroup float *scales) {
+  if (row >= p.rows) return;
+  const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
+  const uint width = kStreams * kNormHidden;
+  device const float *x = streams + ulong(row) * width;
+  float mine[kNormValues];
+  for (uint i = 0; i < kNormValues; ++i) mine[i] = x[q * kNormHidden + tid + i * kRowThreads];
+  float sum = 0.0f;
+  for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];
+  // The threadgroup's simdgroup `simdgroup` is quarter q's simdgroup
+  // simdgroup % kSimdgroups.
+  sum = simd_sum(sum);
+  if (lane == 0) scratch[simdgroup] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+    scales[q] = rsqrt(total / kNormHidden + kRmsEpsilon);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device bfloat *out = normalized + ulong(row) * width;
+  float dot = 0.0f;
+  if (!p.inject) {
+    for (uint i = 0; i < kNormValues; ++i) {
+      const uint c = q * kNormHidden + tid + i * kRowThreads;
+      out[c] = bfloat(mine[i] * scales[q] * norm[c]);
+    }
+  } else {
+    device const float *w = inject + ulong(q) * width;
+    for (uint s = 0; s < kStreams; ++s) {
+      const float scale = scales[s];
+      float xv[kNormValues], ns[kNormValues], ws[kNormValues];
+      for (uint i = 0; i < kNormValues; ++i) {
+        const uint c = s * kNormHidden + tid + i * kRowThreads;
+        xv[i] = x[c];
+        ns[i] = norm[c];
+        ws[i] = w[c];
+      }
+      for (uint i = 0; i < kNormValues; ++i) {
+        const uint c = s * kNormHidden + tid + i * kRowThreads;
+        const float v = xv[i] * scale * ns[i];
+        if (s == q) out[c] = bfloat(v);
+        dot += ws[i] * v;
+      }
+    }
+  }
+  if (!p.inject) return;
+  dot = simd_sum(dot);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) scratch[simdgroup] = dot;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  float total = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+  weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
+}
+
+// On Apple7/8 the quarters reload their values to fit the register budget.
+// The staged variant works out each
 // stream's values once instead of in every quarter: stream s's quarter leaves
 // them in threadgroup memory, kStagedStreams streams at a time (all four would
 // be 40 KB, over the 32 KB a threadgroup has), where each quarter's thread tid
@@ -93,7 +156,7 @@ inline void hyper_norm_loaded_row(device const float *streams, device const floa
 // both kernels' outputs are bit for bit the same.
 constant constexpr uint kStagedStreams = 2;
 template <bool Staged>
-inline void hyper_norm_quarter_row(device const float *streams, device const float *norm,
+inline void hyper_norm_quarter_mma_row(device const float *streams, device const float *norm,
                                    device const float *inject, device bfloat *normalized,
                                    device float *weights, constant HyperConnectionParams &p, uint row,
                                    uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
@@ -185,14 +248,26 @@ kernel void hyper_connection_norm_loaded(HYPER_NORM_ARGUMENTS, constant HyperCon
   hyper_norm_loaded_row(streams, norm, inject, normalized, weights, p, row, tid, lane, sg, scratch);
 }
 
-[[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]] kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
+[[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]]
+kernel void hyper_connection_norm_quarters(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
                                            uint row [[threadgroup_position_in_grid]],
                                            uint thread_id [[thread_index_in_threadgroup]],
                                            uint lane [[thread_index_in_simdgroup]],
                                            uint simdgroup [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kStreams * kSimdgroups];
   threadgroup float scales[kStreams];
-  hyper_norm_quarter_row<false>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup,
+  hyper_norm_quarter_row(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup, scratch,
+                         scales);
+}
+
+[[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]] kernel void hyper_connection_norm_quarters_mma(HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint thread_id [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kStreams * kSimdgroups];
+  threadgroup float scales[kStreams];
+  hyper_norm_quarter_mma_row<false>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup,
                                 scratch, scales, nullptr);
 }
 
@@ -203,7 +278,7 @@ kernel void hyper_connection_norm_loaded(HYPER_NORM_ARGUMENTS, constant HyperCon
   threadgroup float scratch[kStreams * kSimdgroups];
   threadgroup float scales[kStreams];
   threadgroup float staged[kStagedStreams * kNormHidden];
-  hyper_norm_quarter_row<true>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup,
+  hyper_norm_quarter_mma_row<true>(streams, norm, inject, normalized, weights, p, row, thread_id, lane, simdgroup,
                                scratch, scales, staged);
 }
 
@@ -231,15 +306,15 @@ inline void hyper_low_table(device const bfloat *low, device typename Table::Ele
   }
 }
 
-#define HYPER_LOW_TABLE(Name, Table)                                                                             \
+#define HYPER_LOW_TABLE(Name, Table, Inline)                                                                   \
   kernel void Name(device const bfloat *low [[buffer(0)]], device Table::Elem *table [[buffer(1)]],              \
                    device float *sums [[buffer(2)]], constant HyperConnectionParams &p [[buffer(3)]],             \
                    uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],           \
                    uint sg [[simdgroup_index_in_threadgroup]]) {                                                 \
-    hyper_low_table<Table>(low, table, sums, p, row, lane, sg);                                                 \
+    Inline hyper_low_table<Table>(low, table, sums, p, row, lane, sg);                                         \
   }
-HYPER_LOW_TABLE(hyper_connection_low_table16, gguf_sg::Table16)
-HYPER_LOW_TABLE(hyper_connection_low_table16f, gguf_sg::Table16F)
+HYPER_LOW_TABLE(hyper_connection_low_table16, gguf_sg::Table16, [[clang::always_inline]])
+HYPER_LOW_TABLE(hyper_connection_low_table16f, gguf_sg::Table16F, )
 #undef HYPER_LOW_TABLE
 
 // The block's input: the mean over the streams of the normalized streams
@@ -283,17 +358,17 @@ inline void hyper_mix_table(device const bfloat *normalized, device const bfloat
                              values[k + 1]);
 }
 
-#define HYPER_MIX_TABLE(Name, Table)                                                                             \
+#define HYPER_MIX_TABLE(Name, Table, Inline)                                                                   \
   kernel void Name(device const bfloat *normalized [[buffer(0)]], device const bfloat *gate [[buffer(1)]],       \
                    device bfloat *mixed [[buffer(2)]], device Table::Elem *table [[buffer(3)]],                  \
                    device float *sums [[buffer(4)]], constant HyperConnectionParams &p [[buffer(5)]],             \
                    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],       \
                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {        \
     threadgroup bfloat values[kRowThreads];                                                                     \
-    hyper_mix_table<Table>(normalized, gate, mixed, table, sums, p, group, tid, lane, sg, values);              \
+    Inline hyper_mix_table<Table>(normalized, gate, mixed, table, sums, p, group, tid, lane, sg, values);      \
   }
-HYPER_MIX_TABLE(hyper_connection_mix_table16, gguf_sg::Table16)
-HYPER_MIX_TABLE(hyper_connection_mix_table16f, gguf_sg::Table16F)
+HYPER_MIX_TABLE(hyper_connection_mix_table16, gguf_sg::Table16, [[clang::always_inline]])
+HYPER_MIX_TABLE(hyper_connection_mix_table16f, gguf_sg::Table16F, )
 #undef HYPER_MIX_TABLE
 
 // Every stream plus the block's output scaled by the stream's injection weight.

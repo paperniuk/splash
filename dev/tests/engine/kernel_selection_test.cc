@@ -8,9 +8,11 @@
 // its golden plan in bf16 activations (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
-// step of any rows selects its class's plans (decodeClassesHold), and that a
-// rotated PQ2_0 unit's decode plans run int8 activations from 16 rows within
-// the decode arena's bound (rotatedDecodePlansHold).
+// step of any rows selects its class's plans (decodeClassesHold), that a
+// MoE step reads its rows in place up to the device's narrow rows
+// (narrowMoeSteps), and that a rotated PQ2_0 unit's decode plans run int8
+// activations from 16 rows within the decode arena's bound
+// (rotatedDecodePlansHold).
 // With --library, every pipeline those plans name on each device, with int8
 // activations on and off, must be a function of the metallib (Pipelines).
 //
@@ -22,6 +24,7 @@
 #include "TestFamilies.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -35,6 +38,7 @@
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
+#include "ops/RoPE.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -53,6 +57,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -642,6 +647,34 @@ void int8ExpertRoutings() {
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
   });
+}
+
+// A MoE step of at most the device's narrow rows reads its rows in place
+// (MoeCalibration::narrowRows): every family's decode step of 9 to 16 rows, a
+// verify block, does on 16-row tiles on Apple10 and Apple11, and on Apple9
+// gathers them onto 8-row tiles, 1.7.3's path, as its rows route at most once
+// per expert; a step of up to 8 rows reads them in place on every GPU, and a
+// prefill chunk of 9 to 16 rows runs 8-row tiles, in place where a decode
+// step of its rows is.
+void narrowMoeSteps() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      const MoeShape shape = f.moeBlockShape();
+      for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+          const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
+          const bool inPlace = (family == 9 && rows <= 8) || family >= 10;
+          const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
+          test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
+                        std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                            (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
+                            std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
+                            (plan.narrow() ? "in place" : "gathered"));
+        }
+    });
+  }
 }
 
 std::string describe(const MoePlan &plan) {
@@ -1456,6 +1489,36 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 // ---- Golden file ----------------------------------------------------------
 
+void ropeSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const bool precise = plans.calibration().simdgroupMma;
+    const std::string suffix = family < 9 ? "_precise" : "";
+    const auto check = [&](std::string_view selected, const char *upstream) {
+      test::require(selected == upstream + suffix,
+                    "Apple" + std::to_string(family) + " selected " + std::string(selected) + " for " + upstream);
+    };
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, false, precise), "rope_build_tables");
+    check(RoPE::tablePipeline(64, false, precise), "rope_build_tables_p64");
+    check(RoPE::tablePipeline(SPLASH_TARGET_ROPE_PAIRS, true, precise), "rope_build_tree_tables");
+    check(RoPE::tablePipeline(64, true, precise), "rope_build_tree_tables_p64");
+    check(RoPE::draftRangePipeline(precise), "rope_build_draft_range_tables");
+    check(BlockIndexer::poolPipeline(false, precise), "block_indexer_pool");
+    check(BlockIndexer::poolPipeline(true, precise), "block_indexer_pool_tree");
+  }
+}
+
+void repackSelections() {
+  for (const auto [family, cores] : kDevices) {
+    const GpuClass gpu = device(family, cores).gpuClass();
+    const std::string suffix = family < 9 ? "_apple7_8" : "";
+    test::require(metal::ggufRepackPipeline(gpu) == "gguf_repack" + suffix,
+                  "wrong GGUF repack pipeline for Apple" + std::to_string(family));
+    test::require(metal::expertLoadPipeline(gpu) == "moe_expert_load" + suffix,
+                  "wrong expert load pipeline for Apple" + std::to_string(family));
+  }
+}
+
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
   for (const auto [family, cores] : kDevices) {
@@ -1563,12 +1626,21 @@ int main(int argc, char **argv) {
       throw std::runtime_error(std::to_string(differ.size()) + " of " + std::to_string(computed.groups().size()) +
                                " selection groups differ from the golden");
     }
+    ropeSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the precise RoPE pipelines\n";
+    repackSelections();
+    std::cout << "PASS kernel selection: only Apple7/8 select the shader validation variants for GGUF repacks and "
+                 "expert loads\n";
     int8ActivationsOff();
     std::cout << "PASS kernel selection: " << computed.groups().size() << " groups of " << std::size(kDevices)
               << " devices match the golden; with int8 activations off every plan is its plan in bf16 activations\n";
     int8ExpertRoutings();
     std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
                  "alone, Q8_0 ones under none\n";
+    narrowMoeSteps();
+    std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
+                 "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
+              << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})

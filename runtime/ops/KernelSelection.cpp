@@ -604,7 +604,15 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t smallTileRoutes = step == StepKind::Prefill && shape.gateSoftcap
                                        ? calibration.moe.softcapPrefillSmallTileRoutes
                                        : 1;
-  config.expertTile = !calibration.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= MOE_NARROW_ROWS
+  // A step of at most the device's narrow rows reads its rows in place
+  // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
+  // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
+  // Apple11), runs 16-row tiles: an expert takes at most one route a row, so
+  // each expert's routes are one tile and its weights are read once, where
+  // 8-row tiles read them again for each further 8 routes (a block's rows
+  // route alike).
+  config.narrowRows = calibration.moe.narrowRows;
+  config.expertTile = !calibration.simdgroupMma && step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= smallTileRoutes * shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&

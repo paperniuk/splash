@@ -23,9 +23,10 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
       attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
-bool ExecutionPlans::hyperNormStaged(uint32_t rows) const noexcept {
+HyperNormTile ExecutionPlans::hyperNormTile(uint32_t rows) const noexcept {
+  if (!calibration().simdgroupMma) return HyperNormTile::Quarters;
   // The Apple7/8 staged kernel is faster while its rows fit in one wave.
-  return calibration().simdgroupMma && rows * 4 <= calibration().cores * 3;
+  return rows * 4 <= calibration().cores * 3 ? HyperNormTile::Staged : HyperNormTile::QuartersMma;
 }
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
@@ -119,11 +120,11 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // kernel is the most rows', at 129. Every other
 // kernel a chunk's rows pick today changes once along them (selectFloatTile,
 // a MoE router's among them, a narrow MoE step's in-place gate/up reads, to
-// MOE_NARROW_ROWS rows, the staged norm, the hyper-connection norm's
-// quarters, the block residual mix's, a threadgroup a row from
-// BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's message
-// gates', message_gate_rows from MessageGate::kFusedRows + 1 (129), and the
-// Neural Engine split, which takes no class's first chunk:
+// the device's MoeCalibration::narrowRows, the staged norm, the
+// hyper-connection norm's quarters, the block residual mix's, a threadgroup
+// a row from BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's
+// message gates', message_gate_rows from MessageGate::kFusedRows + 1 (129),
+// and the Neural Engine split, which takes no class's first chunk:
 // AneFfn::kMinimumRows), so a chunk of one row and one of the most take both
 // sides. A class no warmup ran created its kernels while its request waited:
 // 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan.

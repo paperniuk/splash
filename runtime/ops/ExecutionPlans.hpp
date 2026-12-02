@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/DraftAttention.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -52,9 +53,8 @@ public:
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
   [[nodiscard]] AttentionTile attentionTile() const noexcept { return attentionTile_; }
-  // Whether an injecting hyper-connection norm of `rows` rows runs the staged
-  // kernel (ops::HyperConnection::addNorm).
-  [[nodiscard]] bool hyperNormStaged(uint32_t rows) const noexcept;
+  // The tile for an injecting hyper-connection norm at decode's row counts.
+  [[nodiscard]] HyperNormTile hyperNormTile(uint32_t rows) const noexcept;
   // What the target's plans round to int8 activations, as the start's
   // precision line names it: `bf16` with int8 activations off; else `auto`
   // and the int8 paths its plans have selected so far (Int8PathsTaken),

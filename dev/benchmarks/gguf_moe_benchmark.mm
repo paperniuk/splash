@@ -43,6 +43,7 @@
 #include "../tests/engine/MoeFixture.hpp"
 #include "DispatchReplay.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/GgufRepackPipelines.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/GgufRepack.h"
 #include "metal/abi/MoE.h"
@@ -368,6 +369,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
 
 // The repack of native expert rows into slot planes (moe_expert_load) and into an image (gguf_repack).
 int repackTiming(MetalBackend &backend, uint32_t rounds) {
+  const auto gpu = backend.capabilities().gpuClass();
   struct Case {
     const char *shape;
     Fmt gateUp, down;
@@ -447,7 +449,7 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
       for (uint32_t l = 0; l < layers; ++l) {
         std::vector<uint32_t> ids(jobs);
         std::iota(ids.begin(), ids.end(), l * jobs);
-        graph.add("moe_expert_load",
+        graph.add(splash::metal::expertLoadPipeline(gpu),
                   {staging, upload(backend, ids.data(), ids.size() * 4, "repack-slots"),
                    upload(backend, sources.data() + uint64_t{l} * jobs * 3, jobs * 3 * 8, "repack-sources")},
                   load, {MoE::expertLoadGroups(params), jobs, 3}, {MOE_EXPERT_LOAD_THREADS, 1, 1});
@@ -504,7 +506,8 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
       p.dst_plane1 = bytes1 ? static_cast<uint32_t>(bytes0) : 0;
       p.dst_meta = static_cast<uint32_t>(bytes0 + bytes1);
       CommandGraph graph;
-      graph.add("gguf_repack", {src, dst}, p, {(uint64_t{n} * (K / 32) + 255) / 256, 1, 1}, {256, 1, 1});
+      graph.add(splash::metal::ggufRepackPipeline(gpu), {src, dst}, p, {(uint64_t{n} * (K / 32) + 255) / 256, 1, 1},
+                {256, 1, 1});
       std::memset(dst.contents(), 0xA5, dst.sizeBytes());
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       const uint8_t *image = static_cast<const uint8_t *>(dst.contents());
