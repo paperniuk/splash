@@ -321,6 +321,11 @@ SGF_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g12_vt, 2, 12, int8_t)
 SGF_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g12_vt, 2, 12, bfloat)
 SGF_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g12_vt, 2, 12, int8_t)
 SGF_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12_vt, 2, 12, bfloat)
+// Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
+SGF_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g8_vt, 2, 8, int8_t)
+SGF_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g8_vt, 2, 8, bfloat)
+SGF_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g8_vt, 2, 8, int8_t)
+SGF_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g8_vt, 2, 8, bfloat)
 #undef SGF_SPARSE_LOCATED_SPLIT
 #undef SGF_SPARSE_SPLIT
 #undef SGF_SPARSE_SPLIT_BODY
