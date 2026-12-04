@@ -1368,17 +1368,17 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   };
   // Each step's read-ahead starts once the GPU went on (startAhead).
   const auto startAhead = [impl = impl_] { impl->startAhead(); };
-  // The first round's step runs beside the passes over the experts resident
-  // before it, whose slots route() leaves as they are (it touches every routed
-  // resident slot before it claims any): they read the grouping's copy of the
-  // slot table, no line of what a load's step writes.
+  const bool runResidentAfterLoad = use == LoadUse::Decode && impl.backend.capabilities().gpuClass() == GpuClass::Apple7;
+  // Passes over resident experts read the grouping's copy of the slot table.
+  // route() touches every routed resident slot before it claims any.
   for (uint32_t round = 0; round < rounds; ++round) {
     graph.host(
         [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed] {
           impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
         },
-        timed, gpu, startAhead, round ? std::function<void()>{} : beside,
+        timed, gpu, startAhead, round || runResidentAfterLoad ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
+    if (runResidentAfterLoad && !round && beside) beside();
     ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0}, impl.backend.capabilities().gpuClass());
