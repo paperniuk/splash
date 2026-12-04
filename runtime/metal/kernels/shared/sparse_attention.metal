@@ -5,8 +5,9 @@
 
 // Sparse attention (metal/abi/PagedAttention.h): the block lists a tile's rows'
 // block masks make, and the split and reduce entries that attend through
-// them, for the GQA group of twelve over two KV heads on a KV layout that
-// keeps values token-major (Qwen3.8-Flash-Next's, for one).
+// them, for the GQA groups of twelve and eight over two KV heads on a KV
+// layout that keeps values token-major (Qwen3.8-Flash-Next's and
+// Qwen4-35B-A3B's).
 
 // Threadgroup per tile, group.x the tile and group.y the sequence
 // (SplashAttentionBlockListParams), whose rows are its entry of the
@@ -217,10 +218,15 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
                       location_pages, places)                                  \
   }
-SPARSE_SPLIT(attention_q8_sparse_kv2_g12, 2, 12, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g12, 2, 12, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12, 2, 12, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat)
+SPARSE_SPLIT(attention_q8_sparse_kv2_g12_vt, 2, 12, 256, int8_t)
+SPARSE_SPLIT(attention_bf16_sparse_kv2_g12_vt, 2, 12, 256, bfloat)
+SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t)
+SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat)
+// Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
+SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
+SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
+SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
+SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
@@ -311,10 +317,10 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12, 2, 12, 256, bfloat)
     SGF_SPARSE_SPLIT_BODY(Heads, Group, CacheElement, true, locations,         \
                           location_pages)                                      \
   }
-SGF_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g12, 2, 12, int8_t)
-SGF_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g12, 2, 12, bfloat)
-SGF_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g12, 2, 12, int8_t)
-SGF_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12, 2, 12, bfloat)
+SGF_SPARSE_SPLIT(attention_q8_sparse_sgf_kv2_g12_vt, 2, 12, int8_t)
+SGF_SPARSE_SPLIT(attention_bf16_sparse_sgf_kv2_g12_vt, 2, 12, bfloat)
+SGF_SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_sgf_kv2_g12_vt, 2, 12, int8_t)
+SGF_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12_vt, 2, 12, bfloat)
 #undef SGF_SPARSE_LOCATED_SPLIT
 #undef SGF_SPARSE_SPLIT
 #undef SGF_SPARSE_SPLIT_BODY
@@ -372,6 +378,7 @@ SGF_SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_sgf_kv2_g12, 2, 12, bfloa
                        SplashAttentionTable16)                                 \
   SPARSE_REDUCE_KERNEL(Name##_table16f, Heads, Group, HeadDim,                 \
                        SplashAttentionTable16F)
-SPARSE_REDUCE(attention_sparse_reduce_kv2_g12, 2, 12, 256)
+SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
+SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
 #undef SPARSE_REDUCE
 #undef SPARSE_REDUCE_KERNEL

@@ -38,6 +38,12 @@ UNUSABLE = {
         "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
     },
+    "Qwen4-35B-A3B": {
+        "--disable-ane",
+        "--ane-ffn-share",
+        "--ane-ffn-minimum-rows",
+        "--recalibrate-ane",
+    },
     "Flint": {
         "--language-only",
         "--state-format",
@@ -72,10 +78,12 @@ UNUSABLE = {
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
-# window, 1048576 tokens, is served up to the most --max-context takes.
+# window, 1048576 tokens, is served up to the 1010000 it was validated at;
+# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
+    "Qwen4-35B-A3B": (1048576, 1048576),
 }
 
 
@@ -99,7 +107,10 @@ class OptionReportTests(unittest.TestCase):
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
-            {name: "bf16" if name == "Inkling-2-Mini" else "auto" for name in UNUSABLE},
+            {
+                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                for name in UNUSABLE
+            },
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.
@@ -113,7 +124,7 @@ class OptionReportTests(unittest.TestCase):
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
-            serve_options.MAX_YARN_CONTEXT_TOKENS,
+            serve_options.MAX_CONTEXT_TOKENS,
             max(facts["max_context_tokens"] for facts in engine_facts.values()),
         )
 

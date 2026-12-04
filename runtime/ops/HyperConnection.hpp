@@ -4,8 +4,8 @@
 // several parallel fp32 streams per row, which a mix (norm, low, mix) joins
 // into a block's input in place of a norm, and to which the block's output
 // is added back, scaled by each stream's injection weight (combine).
-// Qwen3.8-Flash-Next's (model/Qwen4ExpTarget.cpp) composes them with the
-// mixes' projections, which run through ops::Linear.
+// The Qwen4 architecture's target (model/Qwen4ExpTarget.cpp) composes them
+// with the mixes' projections, which run through ops::Linear.
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/HyperConnection.h"
@@ -13,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace splash::ops {
 
@@ -24,17 +25,24 @@ struct HyperShape final {
   [[nodiscard]] constexpr uint32_t width() const noexcept { return hidden * streams; }
 };
 
+// The quarters kernel an injecting mix of the quarters' rows runs on the
+// device's family (ExecutionPlans::hyperNormTile): upstream's, or one of the
+// two the Apple7/8 port adds for its registers and threadgroup memory.
 enum class HyperNormTile { Quarters, QuartersMma, Staged };
+
+// The mix norm kernel addNorm runs for `hidden` values per stream: the loaded
+// one, or at the quarters' shape the one `tile` names.
+[[nodiscard]] std::string hyperNormKernel(HyperNormTile tile, bool quarters, uint32_t hidden);
 
 struct HyperConnection final {
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
                       HyperShape shape, uint32_t rows);
   // The normalized streams (bf16) and, with inject, the injection weights
-  // (fp32 [rows][streams]), of the shape its kernels are compiled for
-  // (HYPER_CONNECTION_NORM_HIDDEN). A register-tile projection reading the
-  // output prepares its own table. ExecutionPlans::hyperNormTile selects
-  // the kernel for an injecting mix of the quarters' rows.
+  // (fp32 [rows][streams]), of a shape its kernels are compiled for
+  // (hyper_connection_norm_compiled). A register-tile projection reading the
+  // output prepares its own table. An injecting mix of the quarters' rows runs
+  // the kernel `tile` names (ExecutionPlans::hyperNormTile).
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, HyperNormTile tile);
