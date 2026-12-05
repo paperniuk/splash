@@ -28,6 +28,7 @@ from dev.tests.installer_fixtures import (
     MODEL,
     MOE,
     PROCESSOR,
+    QWEN4,
     FakeHub,
     blob_bytes,
     cached_snapshot,
@@ -44,6 +45,7 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
     tensor_table,
+    tokenizer_release,
     write_target,
 )
 from install import assembly, families, hub, models, paths, upstream
@@ -965,13 +967,15 @@ class UpstreamTest(unittest.TestCase):
                     in str(refused.exception),
                     missing == "preprocessor_config.json",
                 )
-                # Without a processor, the config alone is read: its family
-                # says whether it needs one (family.vision).
+                # The config alone is read where the family decides the
+                # refusal: whether it needs a processor (family.vision), and
+                # whether its release stands in for a missing tokenizer.json
+                # (ModelFamily.tokenizer_source). The preprocessor case reads
+                # the config too, but the tokenizer case ran before it and
+                # left it in the Hub cache, where a fetch is not a download.
                 self.assertEqual(
                     fake.downloads,
-                    ["user/custom/config.json"]
-                    if missing == "preprocessor_config.json"
-                    else [],
+                    ["user/custom/config.json"] if missing == "tokenizer.json" else [],
                 )
                 self.assertFalse(chosen.models_root.exists())
                 fake.downloads.clear()
@@ -985,6 +989,71 @@ class UpstreamTest(unittest.TestCase):
         fake.publish("user/custom", "b" * 40, unserved)
         with self.assertRaisesRegex(models.ModelError, "no supported model"):
             self.prepare(selection(self.root, "user/custom", language_only=False))
+
+    def test_an_mlx_target_without_a_tokenizer_takes_its_familys_release(self):
+        # Qwen4's tokenizer is tiktoken-based, and a conversion may ship no
+        # tokenizer.json: the tokenizer its family releases (Qwen's
+        # tokenizer-compat/) stands in, as the pair a server loads.
+        fake = FakeHub(self, self.cache)
+        source = QWEN4.tokenizer_source
+
+        def without_tokenizer(root):
+            mlx_target(root, QWEN4)
+            (root / "tokenizer.json").unlink()
+
+        fake.publish("user/qwen4-mlx", "a" * 40, without_tokenizer)
+        fake.publish(source.repo, "b" * 40, lambda p: tokenizer_release(p, QWEN4))
+        fake.publish(QWEN4.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, "user/qwen4-mlx")
+        self.prepare(chosen)
+        installed = assembly.verify(chosen.link)
+        self.assertEqual(installed["family"], QWEN4.name)
+        self.assertEqual(
+            sorted(installed["files"]),
+            [
+                "config.json",
+                "draft/config.json",
+                "draft/model.safetensors",
+                "target/model.safetensors",
+                "tokenizer/chat_template.jinja",
+                "tokenizer/config.json",
+                "tokenizer/tokenizer.json",
+                "tokenizer/tokenizer_config.json",
+            ],
+        )
+        # The tokenizer comes from the release, and the target's own
+        # tokenizer files are not linked beside it.
+        for name in ("tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json"):
+            self.assertIn(
+                source.repo.replace("/", "--"), installed["files"][name]["path"]
+            )
+        self.assertEqual(
+            [name for name in fake.downloads if name.startswith(source.repo)],
+            [
+                f"{source.repo}/{source.subfolder}/tokenizer.json",
+                f"{source.repo}/{source.subfolder}/tokenizer_config.json",
+                f"{source.repo}/{source.subfolder}/chat_template.jinja",
+            ],
+        )
+
+    def test_a_missing_tokenizer_whose_release_cannot_be_read_names_it(self):
+        # Where no release stands in, the refusal names the one the family
+        # publishes, and nothing is installed.
+        fake = FakeHub(self, self.cache)
+
+        def without_tokenizer(root):
+            mlx_target(root, QWEN4)
+            (root / "tokenizer.json").unlink()
+
+        fake.publish("user/qwen4-mlx", "a" * 40, without_tokenizer)
+        chosen = selection(self.root, "user/qwen4-mlx")
+        with self.assertRaises(models.ModelError) as refused:
+            self.prepare(chosen)
+        message = str(refused.exception)
+        self.assertIn("target repository user/qwen4-mlx is missing: tokenizer.json", message)
+        self.assertIn("Qwen/Qwen4-35B-A3B", message)
+        self.assertIn("tokenizer-compat", message)
+        self.assertFalse(chosen.models_root.exists())
 
     def test_a_draft_that_ships_its_mask_embedding_installs_it(self):
         # A release may ship its mask token's embedding beside its weights,

@@ -76,6 +76,21 @@ def mlx_target(root, family, *, changes=None):
     return root
 
 
+def tokenizer_release(root, family):
+    """A family's tokenizer source (ModelFamily.tokenizer_source) as its
+    release publishes it: the subfolder of conventional tokenizer files a
+    conversion may not ship, the pair a server loads and a chat template."""
+    source = family.tokenizer_source
+    folder = root / source.subfolder
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "tokenizer.json").write_text('{"tokenizer": "json"}')
+    (folder / "tokenizer_config.json").write_text(
+        '{"tokenizer_class": "TokenizersBackend"}'
+    )
+    (folder / "chat_template.jinja").write_text("{{ message.content }}")
+    return root
+
+
 def draft_dir(root, family, **changes):
     """A DFlash2 release of family's draft: its config.json, with changes
     (dotted keys), and weights."""

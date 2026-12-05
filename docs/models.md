@@ -1039,7 +1039,17 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 ## Tokenizer and chat templates
 
 An MLX target's configuration, tokenizer files and chat template come from its
-resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
+resolved snapshot. Where an MLX conversion ships no `tokenizer.json`, the
+tokenizer its family releases stands in: the family's `tokenizer_source`
+(`install/families.py`) names the Hub repository and subfolder holding the
+conventional tokenizer files — Qwen4-35B-A3B's is the source model's
+`tokenizer-compat/`, its tokenizer being tiktoken-based, so a conversion's
+`tiktoken.model`, which holds the vocabulary but no merges, cannot supply one.
+The release supplies the pair a server loads and its chat template, where it
+holds one; the target's own tokenizer files are not linked beside it. A start
+takes the release from the Hub; preparing local files reads it from the Hub
+cache alone, and a refusal of both names the release and how to fetch it.
+For GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
 come from that file; the supported profiles supply the pre-tokenization
@@ -1311,7 +1321,10 @@ must name a local compatible DFlash2 draft directory; without one, the
 family's released draft must already be in the Hub cache at the commit its
 default branch records, as `hf download REPO` or `splash serve` leaves it. A
 missing draft is refused with its download instruction; it is never downloaded
-implicitly.
+implicitly. An MLX target that ships no `tokenizer.json` takes its family's
+released tokenizer the same way, from the Hub cache alone
+([Tokenizer and chat templates](#tokenizer-and-chat-templates)); a missing one
+is refused with its download instruction.
 
 `--mmproj` supplies a local BF16, F32 or F16 GGUF vision projector (or Q8_0,
 for Inkling 2). Without

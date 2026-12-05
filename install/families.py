@@ -53,6 +53,25 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
+class TokenizerSource:
+    """Where a family's models share their tokenizer, published as a
+    conventional Hugging Face one, for the conversions that do not ship it:
+    the Hub repository and the subfolder of its tokenizer files. Qwen4's
+    tokenizer is tiktoken-based (the Qwen3.5 BPE vocabulary): a conversion's
+    tiktoken.model holds the vocabulary but no merges, from which no
+    tokenizer.json can be built, so the family's release supplies the
+    tokenizer instead (upstream._family_tokenizer)."""
+
+    repo: str
+    subfolder: str
+    # The files the release must hold for its tokenizer to stand in for a
+    # target's, and the files it may hold beside them, taken where it has
+    # them.
+    required: tuple[str, ...] = ("tokenizer.json", "tokenizer_config.json")
+    optional: tuple[str, ...] = ("chat_template.jinja",)
+
+
+@dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
     # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
@@ -84,6 +103,10 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # Where the family's models share their tokenizer, published
+    # conventionally, for a conversion that ships no tokenizer.json
+    # (upstream.mlx_target); None where every conversion ships its own.
+    tokenizer_source: TokenizerSource | None = None
 
 
 FAMILIES = (
@@ -104,11 +127,15 @@ FAMILIES = (
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
     # draft is RadixArk's, whose attention is causal over 16 query heads.
+    # Its tokenizer is tiktoken-based, and a conversion may ship only its
+    # tiktoken.model, which holds no merges: the source model's release
+    # (tokenizer-compat/) supplies the conventional tokenizer instead.
     ModelFamily(
         "Qwen4-35B-A3B",
         "RadixArk/Qwen4-35B-A3B-Dflash2",
         QWEN,
         QWEN_SAMPLING,
+        tokenizer_source=TokenizerSource("Qwen/Qwen4-35B-A3B", "tokenizer-compat"),
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),

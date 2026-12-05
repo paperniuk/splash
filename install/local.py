@@ -129,6 +129,7 @@ def _prepare(target, draft, mmproj, language_only, models_root):
         repo = _draft(inspected.family, draft)
         files = upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
+    files |= inspected.derived
     record = upstream.assembly_record(str(target), inspected, source, repo)
     return upstream.publish(models_root, link, record, files)
 

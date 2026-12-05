@@ -17,6 +17,7 @@ from dev.tests.installer_fixtures import (
     GGML,
     MOE,
     PROCESSOR,
+    QWEN4,
     FakeHub,
     cached_snapshot,
     draft_dir,
@@ -27,6 +28,7 @@ from dev.tests.installer_fixtures import (
     prepared_towers,
     selection,
     tensor_table,
+    tokenizer_release,
     vision_fixture,
     write_gguf,
     write_target,
@@ -473,6 +475,37 @@ class LocalModelTest(unittest.TestCase):
             "projector; an MLX target keeps its vision tower in its checkpoint",
         ):
             self.prepare(target, draft, mmproj=mmproj)
+
+    def test_a_local_qwen4_target_without_a_tokenizer_takes_the_cached_release(self):
+        # Preparing local files asks no Hub: where the target ships no
+        # tokenizer.json, the family's release stands in from the Hub cache,
+        # and its absence is refused naming it, as a missing draft is.
+        target = mlx_target(self.root / "target", QWEN4)
+        (target / "tokenizer.json").unlink()
+        draft = draft_dir(self.root / "draft", QWEN4)
+        source = QWEN4.tokenizer_source
+        with self.assertRaises(models.ModelError) as refused:
+            self.prepare(target, draft, language_only=True)
+        message = str(refused.exception)
+        self.assertIn("is missing: tokenizer.json", message)
+        self.assertIn(f"{source.repo}'s {source.subfolder}/", message)
+        self.assertIn(
+            f"hf download {source.repo} --include '{source.subfolder}/*'", message
+        )
+        self.assertFalse((self.models / ".resolved").exists())
+        # The cache holds the release at the commit its branch records: it
+        # stands in, and the model prepares.
+        cached_snapshot(
+            self.cache, source.repo, "b" * 40, lambda p: tokenizer_release(p, QWEN4)
+        )
+        self.cache_main(source.repo, "b" * 40)
+        prepared = self.prepare(target, draft, language_only=True)
+        installed = assembly.verify(prepared)
+        self.assertEqual(installed["family"], QWEN4.name)
+        self.assertIn(
+            f"{source.subfolder}/tokenizer.json",
+            installed["files"]["tokenizer/tokenizer.json"]["path"],
+        )
 
     def test_a_split_gguf_is_named_by_any_part_or_its_directory(self):
         directory = self.root / "UD-Q4_K_M"

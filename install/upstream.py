@@ -22,7 +22,7 @@ import os
 import re
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import assembly, families, gguf, hub, models
@@ -82,6 +82,11 @@ class Target:
     # Why a text target serves no images: the refusal of its tower, for a
     # family that serves text instead (ModelFamily.text_fallback).
     vision_note: str | None = None
+    # Assembly path -> local file, for the tokenizer files taken from the
+    # family's tokenizer release (_family_tokenizer,
+    # ModelFamily.tokenizer_source) where the target repository ships no
+    # tokenizer.json; empty otherwise.
+    derived: dict[str, Path] = field(default_factory=dict)
 
 
 def root_ggufs(files):
@@ -531,25 +536,61 @@ def gguf_target(repo, names, scratch, *, projector=None):
 
 def mlx_target(repo, language_only):
     """The MLX target in repo, which serves images unless language_only or
-    its family has no vision tower (family.vision), as _gguf_target's."""
+    its family has no vision tower (family.vision), as _gguf_target's. A
+    conversion that ships no tokenizer.json takes the tokenizer its family
+    releases (_family_tokenizer, ModelFamily.tokenizer_source), where the
+    family declares one."""
     required = {"config.json", "tokenizer.json", "tokenizer_config.json"}
     missing = sorted(required - repo.files)
     processor = any(n in repo.files for n in PROCESSOR_FILES)
+    family = None
+    derived = {}
 
     def refuse(refusal, missing):
+        note = ""
+        source = family.tokenizer_source if family is not None else None
+        if source is not None and "tokenizer.json" in missing:
+            note = (
+                f" The {family.name} family's tokenizer is published in "
+                f"{source.repo}'s {source.subfolder}/, which "
+                + (
+                    "the Hub cache does not hold: download it with "
+                    f"`hf download {source.repo} "
+                    f"--include '{source.subfolder}/*'`, or add its tokenizer "
+                    "files to the target repository"
+                    if repo.revision is None
+                    else "the Hub could not provide: add its tokenizer files "
+                    "to the target repository, or retry with the Hub reachable"
+                )
+                + "."
+            )
         raise refusal(
             f"target repository {repo.name} is missing: {', '.join(missing)}. "
             "Configuration, tokenizer and processor must come from the target "
-            "repository"
+            "repository" + note
         )
 
+    if "config.json" not in missing and "tokenizer.json" in missing:
+        # Only a tokenizer's absence can be answered from a family's release,
+        # and the family is the one the engine finds the configuration to
+        # describe.
+        config = repo.file("config.json")
+        family = check_model("mlx-affine", "none", config)
+        derived = _family_tokenizer(repo, family)
+        if derived:
+            missing = [
+                name
+                for name in missing
+                if name not in ("tokenizer.json", "tokenizer_config.json")
+            ]
     if missing:
         # Before the family is known, a processor is asked for unless text only.
         if not (language_only or processor):
             missing.append(" or ".join(PROCESSOR_FILES))
         refuse(models.ModelError, missing)
-    config = repo.file("config.json")
-    family = check_model("mlx-affine", "none", config)
+    if family is None:
+        config = repo.file("config.json")
+        family = check_model("mlx-affine", "none", config)
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
     vision = not language_only and family.vision
@@ -557,7 +598,8 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
+    if not derived:
+        files |= {"tokenizer/" + n: n for n in TOKENIZER_FILES if n in repo.files}
     # The target's shards: those holding a tensor other than the tower's. A
     # tower in a shard of its own is not the target's (an OptiQ checkpoint
     # keeps it in a subdirectory).
@@ -579,7 +621,43 @@ def mlx_target(repo, language_only):
         except models.EngineRefusal as error:
             raise models.VisionError(str(error)) from None
         files |= {"vision/" + n: n for n in shards}
-    return Target("mlx-affine", vision_format, config, None, family, files)
+    return Target(
+        "mlx-affine", vision_format, config, None, family, files, derived=derived
+    )
+
+
+def _family_tokenizer(repo, family):
+    """The assembly paths and files of family's released tokenizer
+    (ModelFamily.tokenizer_source), or {} where the family declares none or
+    its release does not hold the tokenizer whole. repo's revision None
+    prepares local files, which ask no Hub, so the release is read from the
+    Hub cache alone; else the Hub is asked once for its default branch. What
+    it supplies is the pair a server loads and, where the release holds one,
+    its chat template."""
+    source = family.tokenizer_source
+    if source is None:
+        return {}
+    try:
+        release = (
+            hub.Repository.resolve(
+                source.repo, unreachable="preparing local files asks no Hub"
+            )
+            if repo.revision is None
+            else hub.Repository.resolve(source.repo)
+        )
+    except models.ModelError:
+        return {}
+    held = [
+        name
+        for name in (*source.required, *source.optional)
+        if f"{source.subfolder}/{name}" in release.files
+    ]
+    if not all(name in held for name in source.required):
+        return {}
+    return {
+        f"tokenizer/{name}": release.file(f"{source.subfolder}/{name}")
+        for name in held
+    }
 
 
 def _image_processor(repo, family):
@@ -1092,6 +1170,7 @@ def _install(
             )
             target = checked
     files |= {path: downloaded[name] for path, name in target.files.items()}
+    files |= target.derived
     publish(
         selection.models_root,
         selection.link,
