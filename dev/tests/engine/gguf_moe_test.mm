@@ -1489,7 +1489,9 @@ int moe(MetalBackend &backend) {
     for (const auto &[gate, up, down] : {std::array<const char *, 3>{"nvfp4", "nvfp4", "nvfp464"},
                                          std::array<const char *, 3>{"q5k", "q5k", "q80"},
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"},
-                                         std::array<const char *, 3>{"iq4nl", "iq4nl", "iq4nl"}})
+                                         std::array<const char *, 3>{"iq4nl", "iq4nl", "iq4nl"},
+                                         std::array<const char *, 3>{"iq4xs", "iq4xs", "q40"},
+                                         std::array<const char *, 3>{"q4k", "q6k", "q40"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)
@@ -1503,15 +1505,17 @@ int moe(MetalBackend &backend) {
     Stats stats;
     MoeRun widest;
     uint32_t compared = 0, acrossKinds = 0;
-    // The IQ4_NL column tile is reached by a one- or two-row route; the lanes' passes above check 8+
-    // rows. Run the all-IQ4_NL case at 1 and 2 rows against fp64 and require the column path to run.
-    if (kShape.selectionBias && formats.find("iq4nl") != std::string::npos) {
+    // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
+    // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
+    // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run.
+    const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
+    if (kShape.selectionBias && columnCase) {
       for (const uint32_t rows : {1u, 2u}) {
         const MoePlan plan = MoE::plan(shape, rows, moeConfig(backend, MoeExpertTile::M8));
-        const std::string label = formats + " IQ4_NL rows=" + std::to_string(rows);
+        const std::string label = formats + " column rows=" + std::to_string(rows);
         const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
         const bool column = std::find(run.column.begin(), run.column.end(), true) != run.column.end();
-        printf("%-20s IQ4_NL rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
+        printf("%-20s column rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
                column ? "ran" : "did not run", column ? "ok" : "FAIL");
         if (!column) ++failures;
       }
