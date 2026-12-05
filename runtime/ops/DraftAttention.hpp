@@ -7,10 +7,14 @@
 
 #include <cstdint>
 #include <span>
-#include <string_view>
+#include <string>
 
 namespace splash::ops {
 
+// A draft's attention: its widths, its heads (one of the pairs the kernels
+// are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
+// only the block rows up to its own (causal) or all of them; every row sees
+// the ring window it reaches either way.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -19,6 +23,7 @@ struct DraftAttentionShape final {
   uint32_t queryHeads = 0;
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
+  bool causal = false;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -44,10 +49,10 @@ class DraftAttentionPlan final {
 public:
   [[nodiscard]] DraftAttentionShape shape() const noexcept { return shape_; }
   [[nodiscard]] uint32_t lanes() const noexcept { return lanes_; }
-  // The attention core's history splits of each (lane, KV head).
+  // The attention core's history splits of each (lane, query group).
   [[nodiscard]] uint32_t splits() const noexcept { return splits_; }
   [[nodiscard]] DraftAttentionTile tile() const noexcept { return tile_; }
-  [[nodiscard]] std::string_view splitPipeline() const noexcept;
+  [[nodiscard]] std::string splitPipeline() const;
   [[nodiscard]] DraftAttentionWorkspace workspace() const noexcept;
 
 private:
@@ -100,8 +105,9 @@ public:
     return tile == DraftAttentionTile::K64 ? SPLASH_DRAFT_SLIDING_WINDOW / SPLASH_DRAFT_ATTENTION_TILE_K64
                                            : SPLASH_DRAFT_ATTENTION_MOST_SPLITS;
   }
-  // `lanes` lanes' plan whose attention core splits each (lane, KV head)'s
-  // history `splits` ways (one to the ring's tiles).
+  // `lanes` lanes' plan whose attention core splits each (lane, query
+  // group)'s history `splits` ways (1 to maximumSplits(tile): at the K64 tile,
+  // one to the ring's tiles).
   [[nodiscard]] static DraftAttentionPlan plan(DraftAttentionShape shape, uint32_t lanes, uint32_t splits,
                                                DraftAttentionTile tile = DraftAttentionTile::K128);
 
