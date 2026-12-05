@@ -36,7 +36,9 @@
 //   packed in tile order, every route's grouped row naming it back in a tile
 //   of its expert, and the rows past the tiles' unwritten, though a last
 //   tile's matmul reads them. A prefill chunk's every row on 64-row tiles
-//   bitwise its row on 32-row tiles. Concentrated and skewed router loads on
+//   bitwise its row on 32-row tiles. Every expert pass is specialized to the
+//   block's formats, which its dispatch's bound function constants must be.
+//   Concentrated and skewed router loads on
 //   the staged 32- and 64-row tiles of one format, at ragged row counts. A
 //   decode step that routes its lanes' rows alone, no row of no lane, whether
 //   its rows of no lane follow the lanes' or lie around them, every lane's row
@@ -87,6 +89,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -966,6 +969,20 @@ double int8ActivationError(const float *x, const float *w, uint32_t K) {
   return error;
 }
 
+// Whether a dispatch's bound function constants are the pipeline's specialization for `formats`: each
+// once in ascending order, the last repeated past them (ops/MoE.cpp passFormats). The column tile's
+// rule is shared by host and shaders (metal/abi/MoE.h moe_mma_column_format), so the constants the
+// encoder actually bound say which bodies the dispatched pipeline was compiled with, not what the
+// fixture believes the block's formats to be.
+bool specializedTo(const std::vector<uint32_t> &constants, std::initializer_list<gguf_reference::Fmt> formats) {
+  std::vector<uint32_t> want;
+  for (const gguf_reference::Fmt format : formats) want.push_back(format);
+  std::sort(want.begin(), want.end());
+  const auto distinct = std::unique(want.begin(), want.end());
+  std::fill(distinct, want.end(), distinct[-1]);
+  return constants == want;
+}
+
 // One plan's run checked against the fp64 model, gate and up in one pass on the staged tiles or apart on the int8
 // passes (each pass then inside the int8 rule's interval too); returns its output rows and the tile kinds of its
 // routes.
@@ -981,7 +998,14 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   splash::test::addMoeStep(graph, b.moe, m.weights, plan);
   for (const ComputeDispatch &dispatch : graph.dispatches()) {
     const std::string_view pass = withoutSlices(dispatch.pipelineName);
-    if (!pass.ends_with("_gate_up") && !pass.ends_with("_gate_up_mixed")) continue;
+    const bool gateUp = pass.ends_with("_gate_up") || pass.ends_with("_gate_up_mixed");
+    // A block without a shared expert decodes its routed formats in the shared expert's place (ops/MoE.cpp sharedOf).
+    const auto shared = [&](int p) { return m.shape.sharedSlices ? m.formats[3 + p] : m.formats[p]; };
+    if (pass.starts_with("moe_expert_gguf") && (gateUp || pass.ends_with("_down")))
+      require(gateUp ? specializedTo(dispatch.constants, {m.formats[0], shared(0), m.formats[1], shared(1)})
+                     : specializedTo(dispatch.constants, {m.formats[2], shared(2)}),
+              label + ": " + dispatch.pipelineName + " bound other formats than the block's as its constants");
+    if (!gateUp) continue;
     const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
     require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
                 dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
@@ -1188,6 +1212,27 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
           label + ": the output differs from the full grids' and two gate/up passes'");
   return result;
+}
+
+// One model's column cases: its plans of one and two rows, whose column formats' only expert tiles reach the
+// column tile (the lane passes of moe() check 8 and more rows), against the fp64 model and the column tile
+// run (columnRoutes, on the grouping's GPU-written tile descriptors). gguf-moe-biased runs it on its
+// column-format fixtures; every build whose intermediate holds two 256-input superblocks runs it on a down
+// of one (below in moe()). Each run reuses the caller's products map for the same buffers and model, whose
+// rows it keys; a different model builds its own.
+int columnRuns(MetalBackend &backend, Buffers &b, const Model &m, const std::string &formats,
+               std::map<std::pair<uint32_t, uint32_t>, GateUp> &products, Stats &stats) {
+  int failures = 0;
+  for (const uint32_t rows : {1u, 2u}) {
+    const MoePlan plan = MoE::plan(m.shape, rows, moeConfig(backend, MoeExpertTile::M8));
+    const std::string label = formats + " column rows=" + std::to_string(rows);
+    const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+    const bool column = std::find(run.column.begin(), run.column.end(), true) != run.column.end();
+    printf("%-20s column rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
+           column ? "ran" : "did not run", column ? "ok" : "FAIL");
+    if (!column) ++failures;
+  }
+  return failures;
 }
 
 // Each buffer a decode plan and a 32- and a 64-row prefill plan reach (the
@@ -1507,19 +1552,9 @@ int moe(MetalBackend &backend) {
     uint32_t compared = 0, acrossKinds = 0;
     // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
     // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
-    // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run.
+    // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run (columnRuns).
     const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
-    if (kShape.selectionBias && columnCase) {
-      for (const uint32_t rows : {1u, 2u}) {
-        const MoePlan plan = MoE::plan(shape, rows, moeConfig(backend, MoeExpertTile::M8));
-        const std::string label = formats + " column rows=" + std::to_string(rows);
-        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-        const bool column = std::find(run.column.begin(), run.column.end(), true) != run.column.end();
-        printf("%-20s column rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
-               column ? "ran" : "did not run", column ? "ok" : "FAIL");
-        if (!column) ++failures;
-      }
-    }
+    if (kShape.selectionBias && columnCase) failures += columnRuns(backend, b, m, formats, products, stats);
     // The rows of a run that differ from the widest dispatch's where their routes ran the same tile kinds.
     const auto compareTo = [&](const MoeRun &run, const MoeRun &widest, const std::string &label) {
       const RowComparison c =
@@ -1591,6 +1626,24 @@ int moe(MetalBackend &backend) {
            stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     prefill32(m, products, formats);
   }
+  // A down projection of the formats whose superblocks span 256 of its inputs, Q4_K and Q6_K: Qwen's
+  // expert formats, spanning more than one of them. Rows of 512 inputs hold two, and a GGUF stores no such
+  // block in rows of fewer (MoeFixture.hpp fitting), which is why the biased cases, whose 320 inputs hold
+  // no whole two, give their column tiles to gate/up on a Q4_0 down. With Q4_0 gate and up, whose formats
+  // Apple7/8 keep off the column tile, the down is then the fixture's only pass that reaches the column
+  // tile: on a 14-core M1 Pro these formats took a one-row expert layer 0.237 ms rather than 0.343
+  // (gguf-moe-benchmark 35b, Q4_K gate/up and Q6_K down, 31% faster).
+  if (kIntermediate % 256 != 0 || kIntermediate < 512)
+    printf("column down of two blocks: skipped (%u inputs hold fewer than two of the formats' 256-input blocks)\n",
+           kIntermediate);
+  else
+    for (const Fmt down : {fmtNamed("q4k"), fmtNamed("q6k")}) {
+      const Model m = makeModel(backend, shape,
+                                {fmtNamed("q40"), fmtNamed("q40"), down, fmtNamed("q40"), fmtNamed("q40"), down});
+      std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
+      Stats stats;
+      failures += columnRuns(backend, b, m, formatNames(m), products, stats);
+    }
   return failures;
 }
 
