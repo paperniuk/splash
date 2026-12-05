@@ -63,6 +63,22 @@ upstream's desktop app with the M1/M2 engine inside. It is not notarized:
 on first open, right-click Splash.app and choose Open. It does not update
 itself; new versions come from the releases page.
 
+### Uninstall
+
+```bash
+curl -fsSL https://github.com/paperniuk/splash/releases/latest/download/uninstall-m1.sh | sh
+```
+
+This stops a running `splash-m1` and removes the `splash-m1` command, every
+installed version under `~/Library/Application Support/Splash-M1`, and
+Splash.app if it is the M1/M2 build. An official `splash` and its app are
+left alone. Chats, calibration and caches in
+`~/Library/Application Support/Splash` stay unless you add `--data`
+(`... | sh -s -- --data`), since an official Splash uses them too; `--dry-run`
+only lists what would go. Model weights stay in the Hugging Face cache
+(`~/.cache/huggingface/hub`); delete a model's `models--<org>--<name>` folder
+there to free its space.
+
 ## Which model for your Mac
 
 | Memory | Model | `--model` | Weights |
