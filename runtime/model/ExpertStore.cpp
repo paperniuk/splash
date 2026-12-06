@@ -1215,7 +1215,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
       impl.counters.slotBytes.push_back(detail::expertSlotGroup(slotPlanes).bytes /
                                         detail::expertSlotGroup(slotPlanes).slots);
     size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
-                                                                largest, options.elasticChunkBytes, options.floorShare)
+                                                                largest, options.elasticChunkBytes, options.floorShare,
+                                                                options.floorChunkBytes)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
     const ExpertChunkLayout &chunks = size.chunkLayout;
     std::vector<metal::MetalBuffer> planes;

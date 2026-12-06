@@ -95,6 +95,43 @@ struct ExpertSlotGroup final {
                                std::to_string(MOE_EXPERT_MAX_CHUNKS) + " of the device's largest buffers");
 }
 
+// Apple7/8's layout of a floor of `kept` of a streamed size's `slots` slots
+// in chunks of about `floorChunkBytes` (ExpertStoreOptions::floorChunkBytes):
+// the elastic chunks after the floor chunk take about `elasticSlots` slots,
+// or more where they would take more than MOE_EXPERT_MAX_CHUNKS - 2 of them,
+// and the floor ends where a chunk ends, so a floor below the slots leaves
+// its elastic chunks to give back: the floor chunk holds the part of the
+// floor those chunks leave, at most about `floorChunkBytes` unless the
+// elastic chunks are larger, and a floor of every slot starts with a floor
+// chunk of about `floorChunkBytes`. No chunks (chunks == 0) where the floor
+// fits that cap, or where these chunks would not fit MOE_EXPERT_MAX_CHUNKS
+// buffers of `largestSlots` slots: the size then takes the uncapped layout.
+[[nodiscard]] inline ExpertChunkLayout cappedFloorLayout(const ExpertSlotGroup &group, uint64_t slots, uint64_t kept,
+                                                         uint64_t largestSlots, uint64_t elasticSlots,
+                                                         uint64_t floorChunkBytes) noexcept {
+  const uint64_t cap = std::min(std::max(floorChunkBytes / group.bytes * group.slots, group.slots), largestSlots);
+  if (!cap || kept <= cap) return {};
+  const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
+  // A floor below the slots ending at a chunk's end may take one chunk more
+  // than a floor chunk of `cap` slots would.
+  const bool whole = kept == slots;
+  const uint64_t elasticChunks = MOE_EXPERT_MAX_CHUNKS - (whole ? 1 : 2);
+  const uint64_t fewest = alignUp((slots - cap + elasticChunks - 1) / elasticChunks);
+  const uint64_t chunkSlots = std::min(std::max(fewest, elasticSlots), largestSlots);
+  if (chunkSlots < fewest) return {};
+  uint64_t first = cap, floorElastic = 0;
+  if (!whole) {
+    floorElastic = (kept - cap + chunkSlots - 1) / chunkSlots;
+    if (kept <= floorElastic * chunkSlots) --floorElastic;
+    first = kept - floorElastic * chunkSlots;
+  }
+  const uint64_t rest = slots - first, elastic = std::min(chunkSlots, rest);
+  const uint64_t chunks = 1 + (rest + elastic - 1) / elastic;
+  if (chunks > MOE_EXPERT_MAX_CHUNKS) return {};
+  return {static_cast<uint32_t>(slots), static_cast<uint32_t>(first), static_cast<uint32_t>(elastic),
+          static_cast<uint32_t>(chunks), static_cast<uint32_t>(whole ? chunks : 1 + floorElastic)};
+}
+
 } // namespace detail
 
 // The chunks of a streamed size of `slots` slots, each of `planes`' bytes, in
@@ -108,13 +145,15 @@ struct ExpertSlotGroup final {
 // An elastic chunk holds a multiple of those slots of about `elasticBytes`
 // (kExpertElasticChunkBytes), or more where the slots above the floor would
 // take more than MOE_EXPERT_MAX_CHUNKS - 1 of them, at most what a buffer of
-// `largest` bytes holds, and at most the slots above the floor chunk. Throws
-// std::invalid_argument when chunks of at most `largest` bytes would take
-// more than MOE_EXPERT_MAX_CHUNKS of them.
+// `largest` bytes holds, and at most the slots above the floor chunk. A
+// nonzero `floorChunkBytes` lays a floor above it out in smaller chunks
+// (detail::cappedFloorLayout; Apple7/8: ExpertStoreOptions::floorChunkBytes)
+// where they fit. Throws std::invalid_argument when chunks of at most
+// `largest` bytes would take more than MOE_EXPERT_MAX_CHUNKS of them.
 [[nodiscard]] inline ExpertChunkLayout streamedExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t slots,
                                                                  uint32_t floor, uint32_t minimum,
                                                                  uint64_t largest, uint64_t elasticBytes,
-                                                                 double floorShare) {
+                                                                 double floorShare, uint64_t floorChunkBytes = 0) {
   if (!slots || minimum > slots) throw std::invalid_argument("invalid streamed expert size");
   const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
   const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
@@ -123,6 +162,12 @@ struct ExpertSlotGroup final {
   const uint64_t least = std::min<uint64_t>(std::max(alignUp(minimum), group.slots), slots);
   const uint64_t asked = floor ? floor : static_cast<uint64_t>(floorShare * slots);
   const uint64_t kept = std::min<uint64_t>(std::max(asked >= slots ? slots : alignDown(asked), least), slots);
+  if (floorChunkBytes) {
+    const ExpertChunkLayout capped = detail::cappedFloorLayout(group, slots, kept, largestSlots,
+                                                               elasticBytes / group.bytes * group.slots,
+                                                               floorChunkBytes);
+    if (capped.chunks) return capped;
+  }
   const uint64_t floorSlots = std::min(kept, largestSlots);
   if (!floorSlots) throw detail::tooManyExpertChunks(slots);
   if (floorSlots == slots) return {slots, slots, slots, 1, 1};

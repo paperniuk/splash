@@ -152,6 +152,14 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  // About the most bytes a streamed size's floor chunk takes, the rest of
+  // its floor in elastic chunks; zero leaves it at the largest buffer
+  // (streamedExpertChunkLayout). Set on Apple7/8 only (model::loadTarget):
+  // there, once a store and its KV need more than the GPU keeps wired, macOS
+  // unwires an idle chunk between commands and the next one wires it again,
+  // which with a floor chunk of several GB slowed decode to 3-10 tok/s on
+  // 32 GB M1 Macs (fork issue #128).
+  uint64_t floorChunkBytes = 0;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
