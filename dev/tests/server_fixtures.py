@@ -970,6 +970,7 @@ def main_args(**overrides):
             "ane_ffn_share": None,
             "ane_ffn_minimum_rows": None,
             "activations": None,
+            "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
