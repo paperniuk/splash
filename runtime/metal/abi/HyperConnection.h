@@ -22,10 +22,12 @@
 // a threadgroup of HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, for
 // an injecting mix of at most HYPER_CONNECTION_NORM_QUARTER_ROWS rows, and
 // hyper_connection_norm_loaded_w, a threadgroup of
-// HYPER_CONNECTION_ROW_THREADS per row, for the rest. Apple7/8 may run two
-// further kernels at the quarters' shape, their host's tile picking one:
-// hyper_connection_norm_quarters_mma_w and hyper_connection_norm_staged_w
-// (ops::ExecutionPlans::hyperNormTile).
+// HYPER_CONNECTION_ROW_THREADS per row, for the rest; and the pair
+// hyper_connection_combine_norm_quarters_w and _loaded_w, which first add the
+// block output before the mix into the streams. Apple7/8 may run two further
+// kernels at the quarters' shape, plain and combining, their host's tile
+// picking one: hyper_connection_norm_quarters_mma_w and
+// hyper_connection_norm_staged_w (ops::ExecutionPlans::hyperNormTile).
 #define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
 #ifndef __METAL_VERSION__
 // Whether the mix norm's kernels are compiled for `hidden` values per stream.

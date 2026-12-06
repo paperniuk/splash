@@ -123,14 +123,30 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     const DenseTile &tile = tileOf(calibration_, rows, outputSize, inputSize);
     std::vector<metal::MetalBuffer> buffers{input, weights.weight, weights.bias, output};
     if (scaled) buffers.push_back(weights.scale);
-    std::string pipeline = std::string(tile.name) + epilogueSuffix(epilogue);
-    if (&tile == &kMma && inputSize == 1024 && outputSize == 4096 && epilogue == DenseEpilogue::GeluErf)
-      pipeline = "dense_linear_mma_inkling_ffn_up";
-    else if (&tile == &kMmaWide && inputSize == 4096 && outputSize == 1024 && scaled)
-      pipeline = "dense_linear_mma_inkling_ffn_down";
-    graph.add(std::move(pipeline), std::move(buffers),
+    const auto pipelineOf = [&](const DenseTile &t) {
+      if (&t == &kMma && inputSize == 1024 && outputSize == 4096 && epilogue == DenseEpilogue::GeluErf)
+        return std::string("dense_linear_mma_inkling_ffn_up");
+      if (&t == &kMmaWide && inputSize == 4096 && outputSize == 1024 && scaled)
+        return std::string("dense_linear_mma_inkling_ffn_down");
+      return std::string(t.name) + epilogueSuffix(epilogue);
+    };
+    graph.add(pipelineOf(tile), std::move(buffers),
               DenseLinearParams{rows, outputSize, inputSize, 0},
               {(rows + tile.rows - 1) / tile.rows, outputSize / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
+    if (!graph.preparesAlternates()) return;
+    // The tiles other rows take on Apple7/8: the MMA tiles, the 32 x 256 one
+    // where the projection has its inputs and columns (tileOf).
+    if (calibration_.simdgroupMma) {
+      for (const DenseTile *other : {&kMmaSmall, &kMmaMedium, &kMma, &kMmaWide})
+        if (other != &tile && (other != &kMmaWide || (inputSize >= 4096 && outputSize % kMmaWide.columns == 0)))
+          graph.alternate(pipelineOf(*other));
+      return;
+    }
+    // The tiles other rows take: either 64 x 64 one, and the 64 x 128 one
+    // where the projection has its inputs (tileOf).
+    for (const DenseTile *other : {&kEight, &kSquare, &kWide})
+      if (other != &tile && (other != &kWide || inputSize >= calibration_.denseTile.wideInputs))
+        graph.alternate(std::string(other->name) + epilogueSuffix(epilogue));
     return;
   }
   // The planes' tile: the output's bias, and its scale where the epilogue
@@ -153,6 +169,9 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
   };
   if (whole) dispatch(name, 0, whole);
   if (whole < rows) dispatch(name + "_bounded", whole, rows);
+  // The instance other rows and outputs take.
+  if (graph.preparesAlternates())
+    graph.alternate(whole ? name + "_bounded" : name);
 }
 
 } // namespace splash::ops

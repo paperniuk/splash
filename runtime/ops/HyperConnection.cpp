@@ -30,17 +30,25 @@ uint64_t streamBytes(HyperShape shape, uint32_t rows) { return uint64_t{rows} * 
 uint64_t bfloat16Bytes(uint32_t rows, uint32_t width) { return uint64_t{rows} * width * sizeof(uint16_t); }
 uint64_t weightBytes(HyperShape shape, uint32_t rows) { return uint64_t{rows} * shape.streams * sizeof(float); }
 
+// The loop adapter's kernels are the norm's shapes (hyper_connection_norm_compiled).
+void requireLoopShape(HyperShape shape) {
+  requireShape(shape);
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
+    throw std::invalid_argument("no loop adapter kernel for the shape");
+}
+
 } // namespace
 
-std::string hyperNormKernel(HyperNormTile tile, bool quarters, uint32_t hidden) {
-  if (!quarters) return std::string("hyper_connection_norm_loaded_") + std::to_string(hidden);
-  const char *kernel = "hyper_connection_norm_quarters";
-  switch (tile) {
-    case HyperNormTile::Quarters: break;
-    case HyperNormTile::QuartersMma: kernel = "hyper_connection_norm_quarters_mma"; break;
-    case HyperNormTile::Staged: kernel = "hyper_connection_norm_staged"; break;
-  }
-  return std::string(kernel) + "_" + std::to_string(hidden);
+std::string hyperNormKernel(HyperNormTile tile, bool quarters, uint32_t hidden, bool combines) {
+  std::string kernel = combines ? "hyper_connection_combine_norm" : "hyper_connection_norm";
+  if (!quarters) kernel += "_loaded";
+  else
+    switch (tile) {
+      case HyperNormTile::Quarters: kernel += "_quarters"; break;
+      case HyperNormTile::QuartersMma: kernel += "_quarters_mma"; break;
+      case HyperNormTile::Staged: kernel += "_staged"; break;
+    }
+  return kernel + "_" + std::to_string(hidden);
 }
 
 void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
@@ -54,27 +62,31 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 
 void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                              HyperShape shape, uint32_t rows, HyperNormTile tile) {
+                              HyperShape shape, uint32_t rows, HyperNormTile tile, metal::MetalBuffer branch) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
-  const bool injects = static_cast<bool>(inject);
+  const bool injects = static_cast<bool>(inject), combines = static_cast<bool>(branch);
   requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
   requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
   requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
-  if (injects) {
+  if (injects)
     requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
-    requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
-  }
-  // A mix without injection binds its norm in the unused slots.
-  std::vector<metal::MetalBuffer> bindings{std::move(streams), norm.buffer, injects ? inject : norm.buffer,
-                                           std::move(normalized), injects ? weights : norm.buffer};
+  if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
+  if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
+  // A mix binds its norm in the slots it does not use.
+  std::vector<metal::MetalBuffer> bindings{std::move(streams),
+                                           norm.buffer,
+                                           injects ? inject : norm.buffer,
+                                           std::move(normalized),
+                                           injects || combines ? weights : norm.buffer,
+                                           combines ? branch : norm.buffer};
   // An injecting mix of decode's few rows runs a threadgroup of a quarter per
   // stream each (staged on Apple7/8 at few enough rows), the rest one of
   // kThreads (kernels/shared/hyper_connection.metal).
   const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  graph.add(hyperNormKernel(tile, quarters, shape.hidden), std::move(bindings),
+  graph.add(hyperNormKernel(tile, quarters, shape.hidden, combines), std::move(bindings),
             hyperParams(shape, rows, injects), {rows, 1, 1},
             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
 }
@@ -134,6 +146,37 @@ void HyperConnection::addStreamMean(metal::CommandGraph &graph, metal::MetalBuff
   const HyperStreamMeanParams mean{rows, shape.hidden, shape.streams, to.row, to.stride, to.column};
   graph.add("hyper_connection_stream_mean", {std::move(streams), std::move(destination)}, mean,
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape,
+                                   uint32_t rows) {
+  requireLoopShape(shape);
+  const uint64_t streams = streamBytes(shape, rows), gate = streamBytes(shape, 1);
+  requireBytes(entry.streams, streams, "loop entry streams");
+  requireBytes(entry.exits, streams, "loop entry exits");
+  requireBytes(entry.anchor, streams, "loop entry anchor");
+  requireBytes(entry.delta, streams, "loop entry delta");
+  if (!entry.exitNorm.float32) throw std::invalid_argument("the loop entry's norm is not F32");
+  requireBytes(entry.exitNorm.buffer, gate, "loop entry norm");
+  requireBytes(entry.stateGate, gate, "loop entry state gate");
+  requireBytes(entry.mixGate, gate, "loop entry mix gate");
+  graph.add("loop_adapter_entry_" + std::to_string(shape.hidden),
+            {entry.streams, entry.exits, entry.anchor, entry.delta, entry.exitNorm.buffer, entry.stateGate,
+             entry.mixGate},
+            hyperParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
+                                   metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape,
+                                   uint32_t rows) {
+  requireLoopShape(shape);
+  requireBytes(streams, streamBytes(shape, rows), "loop mixer streams");
+  requireBytes(delta, streamBytes(shape, rows), "loop mixer delta");
+  requireBytes(kappa, streamBytes(shape, 1), "loop mixer kappa");
+  requireBytes(gamma, streamBytes(shape, 1), "loop mixer gamma");
+  graph.add("loop_adapter_mixer_" + std::to_string(shape.hidden),
+            {std::move(streams), std::move(delta), std::move(kappa), std::move(gamma)}, hyperParams(shape, rows),
+            {rows, 1, 1}, {kThreads, 1, 1});
 }
 
 } // namespace splash::ops
