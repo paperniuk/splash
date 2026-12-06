@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string_view>
 
@@ -29,15 +30,33 @@ namespace splash::metal {
 // one would wait for all of its memory first, which slowed decode several
 // fold near the GPU's working set limit. A command makes resident only what
 // its encoders use (MetalBackend::setTableReach).
+//
+// On Apple7/8 the heartbeat also rests while the backend is busy: while a
+// command is in flight, or for kQuiet after one was submitted. A request
+// makes the whole set resident, buffers no command of the moment uses among
+// them, and near the working set limit Metal then evicts what the next
+// command needs, which wires it again and evicts the set's. A streamed
+// expert command names its store's every chunk, so each request asks for
+// the whole store (M1 Max with 32 GB, Qwen4-35B-A3B UD-Q6_K, 24 GiB budget:
+// 5.1 tok/s with a request every 500 ms, 42.2 without, on the same request;
+// found by @brobert1984, fork issue #128). Between commands, the time the set
+// protects against macOS compressing or dropping idle memory, the heartbeat
+// requests it as before, and the keep-alive counts from the last beat that
+// found a command in flight, so a command longer than it does not end
+// residency under itself. On Apple9 and later nothing of this runs: the
+// heartbeat requests the set as upstream does.
 class Residency final {
 public:
   // A one-thread kernel that writes one word of its buffer 0
   // (kernels/shared/residency.metal).
   static constexpr std::string_view kKickPipeline = "residency_kick";
 
+  // A nonempty `commandInFlight` says whether a command of the backend is in
+  // flight, asked from the heartbeat's queue, and makes the heartbeat rest
+  // while the backend is busy (Apple7/8); an empty one never rests it.
   Residency(id<MTLDevice> device, id<MTLComputePipelineState> kick,
-            double keepAliveSeconds)
-      : kick_(kick), keepAlive_(keepAliveSeconds) {
+            double keepAliveSeconds, std::function<bool()> commandInFlight = {})
+      : kick_(kick), keepAlive_(keepAliveSeconds), commandInFlight_(std::move(commandInFlight)) {
     set_ = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                            error:nil];
     kickQueue_ = [device newCommandQueue];
@@ -86,8 +105,19 @@ public:
     });
   }
 
-  // Marks a command. A lapsed set is requested again at once, off the
-  // caller's thread, and the heartbeat resumes.
+  // Marks a command's submission: the keep-alive restarts (use()), and a
+  // heartbeat that rests while the backend is busy rests until kQuiet passes
+  // without one.
+  void command() {
+    if (commandInFlight_) {
+      std::lock_guard lock(mutex_);
+      lastCommand_ = AwakeClock::now();
+    }
+    use();
+  }
+
+  // Marks a use. A lapsed set is requested again at once, off the caller's
+  // thread, and the heartbeat resumes.
   void use() {
     {
       std::lock_guard lock(mutex_);
@@ -104,16 +134,24 @@ public:
 
 private:
   static constexpr uint64_t kBeat = 500 * NSEC_PER_MSEC;
+  // How long after a command's submission a resting heartbeat still rests:
+  // longer than the host time between the commands of one request, shorter
+  // than a client's time between requests.
+  static constexpr std::chrono::seconds kQuiet{1};
 
   void beat() {
-    bool lapsed;
+    const bool inFlight = commandInFlight_ && commandInFlight_();
+    bool lapsed, recent;
     {
       std::lock_guard lock(mutex_);
-      lapsed = AwakeClock::now() - lastUse_ >= keepAlive_;
+      const AwakeClock::time_point now = AwakeClock::now();
+      if (inFlight) lastUse_ = now;
+      lapsed = now - lastUse_ >= keepAlive_;
       held_ = !lapsed;
+      recent = now - lastCommand_ < kQuiet;
     }
     if (!lapsed) {
-      [set_ requestResidency];
+      if (!commandInFlight_ || (!recent && !inFlight)) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
@@ -139,8 +177,11 @@ private:
   __strong dispatch_queue_t queue_ = nil;
   __strong dispatch_source_t heartbeat_ = nil;
   const std::chrono::duration<double> keepAlive_;
+  const std::function<bool()> commandInFlight_;
   std::mutex mutex_;
   AwakeClock::time_point lastUse_;
+  // Epoch until the first command: the heartbeat does not rest before it.
+  AwakeClock::time_point lastCommand_;
   bool held_ = false;
 };
 
