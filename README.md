@@ -100,6 +100,8 @@ Everything here was measured on a 64 GB Mac. The memory column for the 27B
 and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
 embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro
 [UD-IQ4_XS ran at 32 to 35 tok/s](https://github.com/paperniuk/splash/pull/119).
+1.7.7-m1.1 fixes decode that slowed several times over on 32 GB Macs under
+memory pressure ([#128](https://github.com/paperniuk/splash/issues/128)).
 Flash-Next fits a 64 GB Mac because
 its 27 GB per-layer embedding table stays on the SSD and is read as needed;
 the experts stay in memory. Bonsai was run with memory capped to
@@ -218,8 +220,9 @@ follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.7.7-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.7.7 plus the M1/M2 work.
+- Stable: [1.7.7-m1.1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.7.7 plus the M1/M2 work, with fixes for slow decode on 32 GB
+  Macs ([#128](https://github.com/paperniuk/splash/issues/128)).
 - Known gaps: the 35B MoE's expert kernels are not tuned for M1/M2 yet;
   Macs below 64 GB are covered by the kernel tests, not run end to end on
   this release.
@@ -240,7 +243,9 @@ attention and Neural Engine prefill from 128 rows,
 [@wtfsayo](https://github.com/wtfsayo) the Neural Engine pair of chunks and
 faster MLX 4-bit decode, [@abssoul](https://github.com/abssoul) Flint and the small MoE tiles, and
 [@airiclenz](https://github.com/airiclenz) and
-[@UtmostMaker](https://github.com/UtmostMaker) scheduler and upstream port work.
+[@UtmostMaker](https://github.com/UtmostMaker) scheduler and upstream port work,
+and [@brobert1984](https://github.com/brobert1984) found and fixed the slow
+decode on 32 GB Macs.
 
 Apache-2.0, see [LICENSE](LICENSE); the GGUF kernels include MIT-licensed
 material from llama.cpp, see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
