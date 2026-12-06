@@ -2460,7 +2460,7 @@ void hyperExtentsTest(MetalBackend &backend) {
                                        {5, hiddenBytes, 2, "hyper-connection branch"}},
                                [&](CommandGraph &graph, const Buffers &b) {
                                  ops::HyperConnection::addNorm(graph, b[0], {b[1], true}, b[2], b[3], b[4], shape,
-                                                               rows, b[5]);
+                                                               rows, hyperNormQuarters(backend), b[5]);
                                });
   splash::test::requireExtents(backend, Extents{{0, uint64_t{rows} * rank * 2, 2, "hyper-connection low"}},
                                [&](CommandGraph &graph, const Buffers &b) {
