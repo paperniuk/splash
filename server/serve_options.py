@@ -253,6 +253,8 @@ def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
     if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
         return path
+    if value.strip() and path.is_file():
+        return path
     repo, colon, folder = value.partition(":")
     folder = folder.strip("/")
     if (
@@ -263,8 +265,9 @@ def parse_loop_adapter(value):
     ):
         return HubLoopAdapter(repo, folder)
     raise argparse.ArgumentTypeError(
-        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
-        "repository as OWNER/REPO:FOLDER"
+        "must name a folder holding loop_adapter_mlx.json, a Looped-Qwen3.8 "
+        "adapter's safetensors file, or one of a Hub repository as "
+        "OWNER/REPO:FOLDER"
     )
 
 
@@ -1234,11 +1237,31 @@ SERVE_OPTIONS = (
             "Hub repository as OWNER/REPO:FOLDER, such as "
             "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
             "the loop it names over a Qwen4-35B-A3B target: its middle layers "
-            "two or three times a token, with the KV and state of each pass "
-            "(default: none)",
-        ),
+            "two or three times a token, with the KV and state of each pass; or a "
+            "Looped-Qwen3.8-27B or -Flash-Next adapter's ckpt_final.safetensors, "
+            "which runs the passes --loop-passes names over it (default: none)",        ),
         engine=EngineArgument("--loop-adapter"),
         needs="loops",
+    ),
+    ServeOption(
+        "--loop-passes",
+        "requests",
+        dict(
+            type=int,
+            default=None,
+            help="recurrent core passes T for --loop-adapter (1..8, default: 3)",
+        ),
+        engine=EngineArgument("--loop-passes"),
+    ),
+    ServeOption(
+        "--loop-cd-omega",
+        "requests",
+        dict(
+            type=float,
+            default=None,
+            help="LoopCD-Hidden contrastive exit weight omega for --loop-adapter (default: 0.15)",
+        ),
+        engine=EngineArgument("--loop-cd-omega"),
     ),
     ServeOption(
         "--verify-rows",

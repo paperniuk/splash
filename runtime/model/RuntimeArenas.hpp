@@ -4,6 +4,8 @@
 
 #include "model/DFlashDraft.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/LoopedQwen3_8Target.hpp"
+#include "model/LoopedQwen4ExpTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WorkFormulas.hpp"
@@ -90,8 +92,20 @@ struct RuntimeGeometry final {
                                             uint32_t lanes = ExecutionLimits::defaultLanes) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
+                std::visit(
+                    [&](const auto &weights) {
+                      if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, Qwen3_8Weights>) {
+                        if (model.loopAdapter && model.loopAdapter->config.numPasses > 1) {
+                          return loopedQwen3_8Geometry(weights, model.loopAdapter->config, draft.targetLayerIds());
+                        }
+                      } else if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, Qwen4ExpWeights>) {
+                        if (model.loopAdapter4 && model.loopAdapter4->config.numPasses > 1) {
+                          return loopedQwen4ExpGeometry(weights, model.loopAdapter4->config, draft.targetLayerIds());
+                        }
+                      }
+                      return qwenTargetGeometry(weights, draft.targetLayerIds());
+                    },
+                    model.target),
                 kvFormat, stateFormat, parts, lanes);
   }
   // The same with a cached state's form as `states`, a runtime's state
@@ -152,6 +166,14 @@ struct RuntimeGeometry final {
   [[nodiscard]] QwenTargetScratchBytes targetScratch(const ops::ExecutionPlans &operators) const {
     return std::visit(
         [&](const auto &layout) {
+          // A Looped-Qwen3.8 target runs more layer applications than its
+          // weights' layout has, and keeps each application's scratch.
+          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen3_8Layout>) {
+            if (target.layers > layout.layers) return loopedQwen3_8ScratchBytes(target, prefillChunks);
+          } else if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>) {
+            if (target.layers > layout.layers)
+              return loopedQwen4ExpScratchBytes(target, tableRowBytes, prefillChunks);
+          }
           return qwenTargetScratchBytes(layout, target, prefillChunks, tableRowBytes,
                                         operators.calibration().simdgroupMma);
         },
