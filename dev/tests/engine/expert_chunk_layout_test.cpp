@@ -15,7 +15,9 @@
 // a largest buffer that holds the size only in more than
 // MOE_EXPERT_MAX_CHUNKS chunks is refused, the smallest that holds it in at
 // most that many is not. A size of one block is its floor chunk alone,
-// refused when the largest buffer does not hold it.
+// refused when the largest buffer does not hold it. A floor chunk capped as
+// Apple7/8 cap it (floorChunkBytes) holds what about that many bytes hold,
+// the elastic chunks after it the rest of the floor.
 #include "TestChecks.hpp"
 #include "model/ExpertChunkLayout.hpp"
 
@@ -294,6 +296,99 @@ void tooManyChunks() {
 
 // A size of one block keeps every expert in its floor chunk alone, taken
 // under a largest buffer of its bytes exactly and refused a byte less.
+// A capped layout (floorChunkBytes, as Apple7/8 cap the floor chunk): checked
+// as every layout is, its floor ending exactly where floor chunk
+// `floorChunks` ends, so the slots above a floor below the slots stay
+// elastic, unless it is the uncapped layout, which a size takes where capped
+// chunks would not fit.
+ExpertChunkLayout cappedLayout(const ExpertSlotPlanes &planes, uint32_t slots, uint32_t floor, uint64_t largest,
+                               uint64_t cap, const std::string &what) {
+  const ExpertChunkLayout layout = checked(
+      streamedExpertChunkLayout(planes, slots, floor, 512, largest, kExpertElasticChunkBytes, kExpertFloorShare, cap),
+      planes, slots, largest, what);
+  const ExpertChunkLayout uncapped =
+      streamedExpertChunkLayout(planes, slots, floor, 512, largest, kExpertElasticChunkBytes, kExpertFloorShare);
+  const bool asUncapped = layout.floorSlots == uncapped.floorSlots && layout.chunkSlots == uncapped.chunkSlots &&
+                          layout.chunks == uncapped.chunks && layout.floorChunks == uncapped.floorChunks;
+  const uint64_t kept = floor >= slots ? slots : alignDown(floor, alignedSlotsOf(planes));
+  require(asUncapped || layout.first(layout.floorChunks) == std::max<uint64_t>(kept, std::min<uint64_t>(512, slots)),
+          what + ": the floor's " + std::to_string(layout.floorChunks) + " chunks end at slot " +
+              std::to_string(layout.first(layout.floorChunks)) + ", not at the floor of " + std::to_string(kept));
+  return layout;
+}
+
+// A floor chunk capped at about kExpertElasticChunkBytes, as Apple7/8 cap
+// it: a floor above the cap lies in a floor chunk of at most the cap and
+// whole elastic chunks after it, ending where one of them ends, so the
+// slots above it stay elastic (1,024 slots of the 35B's experts with an 85%
+// floor keep 154 slots to give back); a floor of every slot is floor chunks
+// alone, the first of the cap (UD-IQ4_XS on a 32 GB M1 Max made one floor
+// chunk of 15 GiB, fork issue #128). A cap below one group of slots still
+// holds one, a cap of zero or above the floor is the uncapped layout, and a
+// cap never refuses a size the uncapped layout takes: where its chunks would
+// not fit, the size takes the uncapped layout.
+void floorChunkCap() {
+  for (const auto &[planes, name] : kLayouts) {
+    const uint64_t group = alignedSlotsOf(planes);
+    const uint64_t capSlots = kExpertElasticChunkBytes / chunkBytes(planes, group) * group;
+    for (const uint32_t slots : {1024u, 8193u, 32771u, static_cast<uint32_t>(3 * capSlots + 7)}) {
+      const std::string what = std::string(name) + ", " + std::to_string(slots) + " slots, floor chunk capped";
+      const ExpertChunkLayout uncapped = streamed(planes, slots, 512, UINT64_MAX, what);
+      const ExpertChunkLayout capped =
+          cappedLayout(planes, slots, floorOf(slots), UINT64_MAX, kExpertElasticChunkBytes, what);
+      const uint64_t floor = alignDown(floorOf(slots), group);
+      if (floor <= capSlots) {
+        require(capped.floorSlots == uncapped.floorSlots && capped.chunks == uncapped.chunks,
+                what + ": a floor within the cap is not the uncapped layout");
+        continue;
+      }
+      require(capped.first(capped.floorChunks) == floor && capped.chunks > capped.floorChunks,
+              what + ": the floor does not end where a chunk ends, or no elastic chunk is left");
+      require(capped.floorSlots <= std::max<uint64_t>(capSlots, capped.chunkSlots) &&
+                  (capped.floorSlots <= capSlots || capped.floorChunks == 1),
+              what + ": the floor chunk holds " + std::to_string(capped.floorSlots) + " slots, above the cap");
+      const ExpertChunkLayout everySlot =
+          cappedLayout(planes, slots, slots, UINT64_MAX, kExpertElasticChunkBytes, what + ", floor of every slot");
+      require(everySlot.chunks > 1 && everySlot.floorChunks == everySlot.chunks &&
+                  everySlot.floorSlots == std::min<uint64_t>(capSlots, slots),
+              what + ": a floor of every slot is not floor chunks alone after a chunk of the cap");
+    }
+    const uint32_t slots = 8193;
+    const std::string what = std::string(name) + ", floor chunk capped";
+    const ExpertChunkLayout tiny = cappedLayout(planes, slots, slots, UINT64_MAX, 1, what + ", cap of one byte");
+    require(tiny.floorSlots == alignUp(slots / 47, group) || tiny.floorSlots == group,
+            what + ": a cap below one group does not hold one group: " + std::to_string(tiny.floorSlots));
+    const ExpertChunkLayout uncapped = streamed(planes, slots, 512, UINT64_MAX, what);
+    const ExpertChunkLayout none = checked(
+        streamedExpertChunkLayout(planes, slots, floorOf(slots), 512, UINT64_MAX, kExpertElasticChunkBytes,
+                                  kExpertFloorShare, 0),
+        planes, slots, UINT64_MAX, what + ", cap of zero");
+    require(none.floorSlots == uncapped.floorSlots && none.chunks == uncapped.chunks &&
+                none.chunkSlots == uncapped.chunkSlots && none.floorChunks == uncapped.floorChunks,
+            what + ": a cap of zero is not the uncapped layout");
+    // Near MOE_EXPERT_MAX_CHUNKS buffers of a largest buffer of two caps: a
+    // size the uncapped layout takes, the capped one takes too.
+    const uint64_t largest = chunkBytes(planes, 2 * capSlots);
+    const uint64_t largestSlots = largest / chunkBytes(planes, group) * group;
+    for (uint64_t count = MOE_EXPERT_MAX_CHUNKS * largestSlots - 4 * group;
+         count <= MOE_EXPERT_MAX_CHUNKS * largestSlots + group; count += group / 2 + 1)
+      for (const bool every : {false, true}) {
+        const uint32_t sized = static_cast<uint32_t>(count);
+        const uint32_t floor = every ? sized : floorOf(sized);
+        bool fits = true;
+        try {
+          static_cast<void>(streamedExpertChunkLayout(planes, sized, floor, 512, largest, kExpertElasticChunkBytes,
+                                                      kExpertFloorShare));
+        } catch (const std::invalid_argument &) {
+          fits = false;
+        }
+        if (!fits) continue;
+        static_cast<void>(cappedLayout(planes, sized, floor, largest, kExpertElasticChunkBytes,
+                                       what + ", " + std::to_string(sized) + " slots near the chunk limit"));
+      }
+  }
+}
+
 void oneBlockSizes() {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t slots : {3u, 259u, 512u}) {
@@ -319,6 +414,7 @@ int main() {
     largerElasticChunks();
     floorShareOfThePlan();
     tooManyChunks();
+    floorChunkCap();
     oneBlockSizes();
   } catch (const std::exception &error) {
     std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';

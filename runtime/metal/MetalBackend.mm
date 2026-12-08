@@ -512,6 +512,13 @@ struct BackendAsyncState {
     mutable std::mutex gateMutex;
     uint64_t nextSequence = 0;
     uint64_t activeSequence = 0;
+    // A command submitted and not yet completed (activeSequence != 0 until
+    // completeSubmission), kept on Apple7/8 only (tracksSubmission) and read
+    // without the gate by the residency heartbeat (Residency), which must not
+    // wait on it: a command's buffers may be let go under the gate, and
+    // letting one go waits on the heartbeat's queue.
+    bool tracksSubmission = false;
+    std::atomic<bool> submissionActive{false};
     size_t activeDispatchCount = 0;
     __weak id<MTLCommandBuffer> activeCommand = nil;
     std::function<void(id<MTLCommandBuffer>)> activeCompletion;
@@ -554,6 +561,7 @@ struct BackendAsyncState {
                 "Metal backend already has an in-flight command");
         }
         activeSequence = ++nextSequence;
+        if (tracksSubmission) submissionActive.store(true, std::memory_order_release);
         return activeSequence;
     }
 
@@ -577,6 +585,7 @@ struct BackendAsyncState {
         commandWatchdog.complete(sequence);
         if (activeSequence == sequence) {
             activeSequence = 0;
+            if (tracksSubmission) submissionActive.store(false, std::memory_order_release);
             activeCommand = nil;
             activeCompletion = {};
         }
@@ -585,6 +594,9 @@ struct BackendAsyncState {
     void completeSubmission(uint64_t sequence) noexcept {
         std::lock_guard lock(gateMutex);
         commandWatchdog.complete(sequence);
+        // The GPU is done with it, though its ticket may be taken later.
+        if (tracksSubmission && activeSequence == sequence)
+            submissionActive.store(false, std::memory_order_release);
     }
 
     // A host step of the command was taken up or returned at nowSeconds
@@ -2034,7 +2046,7 @@ struct MetalBackend::Impl {
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        residency->use();
+        residency->command();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
@@ -2524,9 +2536,18 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
+        // On Apple7/8 its heartbeat rests while a command runs (Residency).
+        std::function<bool()> commandInFlight;
+        if (impl_->capabilities.appleGpuFamily < 9) {
+            impl_->asyncState->tracksSubmission = true;
+            commandInFlight = [state = impl_->asyncState] {
+                return state->submissionActive.load(std::memory_order_acquire);
+            };
+        }
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
+            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
+            std::move(commandInFlight));
     }
     impl_->sampleDeviceMemory();
 }
