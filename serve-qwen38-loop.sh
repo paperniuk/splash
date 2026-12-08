@@ -41,7 +41,8 @@
 # measured +3% prefill (noise) and drops the 2 s command-buffer bound.
 #
 # SPLASH_LOOP=0 serves without the adapter; SPLASH_HOST / SPLASH_PORT /
-# SPLASH_API_KEY override bind, port and key; extra arguments pass through to
+# SPLASH_API_KEY override bind, port and key (default port 8082: :8080 is
+# omp's implicit llama.cpp discovery port, and the tuned sushi server's). extra arguments pass through to
 # `splash serve`.
 #
 # Usage: ./serve-qwen38-loop.sh [extra splash flags...]
@@ -58,11 +59,11 @@ fi
 
 cd "$ROOT"
 exec "$PY" -u install/launcher.py serve \
-  --model unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q3_K_XL --model-dir "$MODEL" \
+  --model unsloth/Qwen3.8-Flash-Next-GGUF --model-dir "$MODEL" \
   --draft-model "$DRAFT" \
   "${LOOP_FLAGS[@]}" \
   --language-only --no-webui \
-  --host "${SPLASH_HOST:-127.0.0.1}" --port "${SPLASH_PORT:-8080}" \
+  --host "${SPLASH_HOST:-127.0.0.1}" --port "${SPLASH_PORT:-8082}" \
   ${SPLASH_API_KEY:+--api-key "$SPLASH_API_KEY"} \
   --max-memory 48G --max-context 262144 \
   --kv-format int8 --state-format fp32 --activations bf16 \
