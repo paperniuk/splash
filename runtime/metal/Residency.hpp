@@ -32,7 +32,7 @@ namespace splash::metal {
 // its encoders use (MetalBackend::setTableReach).
 //
 // On Apple7/8 the heartbeat also rests while the backend is busy: while a
-// command is in flight, or for kQuiet after one was submitted. A request
+// command is in flight, or for kQuiet after one completed. A request
 // makes the whole set resident, buffers no command of the moment uses among
 // them, and near the working set limit Metal then evicts what the next
 // command needs, which wires it again and evicts the set's. A streamed
@@ -51,12 +51,19 @@ public:
   // (kernels/shared/residency.metal).
   static constexpr std::string_view kKickPipeline = "residency_kick";
 
-  // A nonempty `commandInFlight` says whether a command of the backend is in
-  // flight, asked from the heartbeat's queue, and makes the heartbeat rest
-  // while the backend is busy (Apple7/8); an empty one never rests it.
+  // What a backend that rests the heartbeat says of its commands, asked from
+  // the heartbeat's queue: whether one is in flight, and when the last one
+  // completed (the epoch before the first).
+  struct Busy {
+    bool inFlight = false;
+    AwakeClock::time_point completed;
+  };
+
+  // A nonempty `busy` makes the heartbeat rest while the backend is busy
+  // (Apple7/8); an empty one never rests it.
   Residency(id<MTLDevice> device, id<MTLComputePipelineState> kick,
-            double keepAliveSeconds, std::function<bool()> commandInFlight = {})
-      : kick_(kick), keepAlive_(keepAliveSeconds), commandInFlight_(std::move(commandInFlight)) {
+            double keepAliveSeconds, std::function<Busy()> busy = {})
+      : kick_(kick), keepAlive_(keepAliveSeconds), busy_(std::move(busy)) {
     set_ = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                            error:nil];
     kickQueue_ = [device newCommandQueue];
@@ -105,16 +112,8 @@ public:
     });
   }
 
-  // Marks a command's submission: the keep-alive restarts (use()), and a
-  // heartbeat that rests while the backend is busy rests until kQuiet passes
-  // without one.
-  void command() {
-    if (commandInFlight_) {
-      std::lock_guard lock(mutex_);
-      lastCommand_ = AwakeClock::now();
-    }
-    use();
-  }
+  // Marks a command's submission: the keep-alive restarts (use()).
+  void command() { use(); }
 
   // Marks a use. A lapsed set is requested again at once, off the caller's
   // thread, and the heartbeat resumes.
@@ -134,24 +133,26 @@ public:
 
 private:
   static constexpr uint64_t kBeat = 500 * NSEC_PER_MSEC;
-  // How long after a command's submission a resting heartbeat still rests:
-  // longer than the host time between the commands of one request, shorter
-  // than a client's time between requests.
+  // How long after a command completes a resting heartbeat still rests:
+  // longer than the host time between the commands of one request, as an
+  // image's encode before its prefill, shorter than a client's time between
+  // requests. It counts from the completion, so a command longer than it
+  // leaves no request in the gap before the next one.
   static constexpr std::chrono::seconds kQuiet{1};
 
   void beat() {
-    const bool inFlight = commandInFlight_ && commandInFlight_();
+    const Busy busy = busy_ ? busy_() : Busy{};
     bool lapsed, recent;
     {
       std::lock_guard lock(mutex_);
       const AwakeClock::time_point now = AwakeClock::now();
-      if (inFlight) lastUse_ = now;
+      if (busy.inFlight) lastUse_ = now;
       lapsed = now - lastUse_ >= keepAlive_;
       held_ = !lapsed;
-      recent = now - lastCommand_ < kQuiet;
+      recent = now - busy.completed < kQuiet;
     }
     if (!lapsed) {
-      if (!commandInFlight_ || (!recent && !inFlight)) [set_ requestResidency];
+      if (!busy_ || (!recent && !busy.inFlight)) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
@@ -177,11 +178,9 @@ private:
   __strong dispatch_queue_t queue_ = nil;
   __strong dispatch_source_t heartbeat_ = nil;
   const std::chrono::duration<double> keepAlive_;
-  const std::function<bool()> commandInFlight_;
+  const std::function<Busy()> busy_;
   std::mutex mutex_;
   AwakeClock::time_point lastUse_;
-  // Epoch until the first command: the heartbeat does not rest before it.
-  AwakeClock::time_point lastCommand_;
   bool held_ = false;
 };
 

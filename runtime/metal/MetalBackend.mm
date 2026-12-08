@@ -519,6 +519,17 @@ struct BackendAsyncState {
     // letting one go waits on the heartbeat's queue.
     bool tracksSubmission = false;
     std::atomic<bool> submissionActive{false};
+    // When the last tracked command completed, in AwakeClock nanoseconds,
+    // stored before submissionActive clears: the heartbeat's quiet period
+    // counts from it (Residency::kQuiet).
+    std::atomic<AwakeClock::rep> lastCompletion{0};
+
+    // Clears submissionActive and stamps the completion, under gateMutex.
+    void endTrackedSubmission() noexcept {
+        if (!tracksSubmission || !submissionActive.load(std::memory_order_relaxed)) return;
+        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        submissionActive.store(false, std::memory_order_release);
+    }
     size_t activeDispatchCount = 0;
     __weak id<MTLCommandBuffer> activeCommand = nil;
     std::function<void(id<MTLCommandBuffer>)> activeCompletion;
@@ -585,7 +596,7 @@ struct BackendAsyncState {
         commandWatchdog.complete(sequence);
         if (activeSequence == sequence) {
             activeSequence = 0;
-            if (tracksSubmission) submissionActive.store(false, std::memory_order_release);
+            endTrackedSubmission();
             activeCommand = nil;
             activeCompletion = {};
         }
@@ -595,8 +606,7 @@ struct BackendAsyncState {
         std::lock_guard lock(gateMutex);
         commandWatchdog.complete(sequence);
         // The GPU is done with it, though its ticket may be taken later.
-        if (tracksSubmission && activeSequence == sequence)
-            submissionActive.store(false, std::memory_order_release);
+        if (activeSequence == sequence) endTrackedSubmission();
     }
 
     // A host step of the command was taken up or returned at nowSeconds
@@ -2537,17 +2547,22 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
         // On Apple7/8 its heartbeat rests while a command runs (Residency).
-        std::function<bool()> commandInFlight;
+        std::function<Residency::Busy()> busy;
         if (impl_->capabilities.appleGpuFamily < 9) {
             impl_->asyncState->tracksSubmission = true;
-            commandInFlight = [state = impl_->asyncState] {
-                return state->submissionActive.load(std::memory_order_acquire);
+            busy = [state = impl_->asyncState] {
+                // In flight first: a command seen done has its completion stored.
+                Residency::Busy now;
+                now.inFlight = state->submissionActive.load(std::memory_order_acquire);
+                now.completed = AwakeClock::time_point(
+                    AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
+                return now;
             };
         }
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
             impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
-            std::move(commandInFlight));
+            std::move(busy));
     }
     impl_->sampleDeviceMemory();
 }
