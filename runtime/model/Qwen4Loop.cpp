@@ -130,8 +130,9 @@ ops::Projection readProjection(WeightFile &file, uint32_t outputs, uint32_t inpu
 } // namespace
 
 Qwen4LoopFiles::Qwen4LoopFiles(metal::MetalBackend &backend, WeightImages &images,
-                               const std::filesystem::path &directory, const Qwen4ExpLayout &layout)
-    : backend_(backend), images_(images), planned_(std::make_shared<Planned>(directory)) {
+                               const std::filesystem::path &directory, const Qwen4ExpLayout &layout,
+                               ops::LoopRecurrence recurrence)
+    : backend_(backend), images_(images), recurrence_(recurrence), planned_(std::make_shared<Planned>(directory)) {
   planned_->image = planImage(planned_->checkpoint, layout);
 }
 
@@ -140,10 +141,11 @@ WeightFile Qwen4LoopFiles::open() {
                    [planned = planned_] { planned->checkpoint.checkUnchanged(); });
 }
 
-Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout) {
+Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout, ops::LoopRecurrence recurrence) {
   const uint32_t width = layout.streamWidth();
   const uint64_t gateBytes = uint64_t{width} * sizeof(float);
   Qwen4LoopWeights loop;
+  loop.recurrence = recurrence;
   loop.exitNorm = readNorm(file, width, true, "loop-exit-norm");
   loop.anchorNorm = readNorm(file, width, true, "loop-anchor-norm");
   ops::QuantizedSegment down = readFloatSegment(file, "loop-entry-down");

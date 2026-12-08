@@ -580,6 +580,14 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
     return true;
   };
   bool okEntry = true, okExit = true, okMixer = true, okIdentity = true;
+  // The recurrence each manifest names (LoopRecurrence): the release's own
+  // (rms_match, scaled deltas) and the modes the reference also names.
+  const std::array<ops::LoopRecurrence, 4> recurrences{{
+      {.mulRefState = false, .scaledDelta = true},
+      {.mulRefState = false, .scaledDelta = false},
+      {.mulRefState = true, .scaledDelta = true},
+      {.mulRefState = true, .scaledDelta = false},
+  }};
   for (const uint32_t rows : {1u, 7u, 33u}) {
     std::vector<float> exit = randoms(rng, rows * width, 1.5f), anchor = randoms(rng, rows * width, 2.0f);
     std::vector<float> delta = randoms(rng, rows * width, 0.05f), norm = randoms(rng, width, 0.2f);
@@ -590,44 +598,66 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
     for (float &v : kappa) v += 1.0f;
     const std::vector<float> gamma = randoms(rng, width, 0.01f);
     const std::vector<double> e = doubles(exit), a = doubles(anchor), d = doubles(delta);
-    std::vector<double> entry(e.size()), mixed(e.size()), normed(e.size());
-    for (uint32_t row = 0; row < rows; ++row)
-      for (uint32_t s = 0; s < streams; ++s) {
-        const double inverse = 1.0 / rms(e, row, s);
-        for (uint32_t c = 0; c < hidden; ++c) {
-          const uint64_t i = uint64_t{row} * width + s * hidden + c;
-          normed[i] = e[i] * inverse * norm[s * hidden + c];
-        }
-        const double stateScale = rms(a, row, s) / rms(normed, row, s), deltaScale = rms(a, row, s) / rms(d, row, s);
-        const double mixScale = rms(e, row, s) / rms(d, row, s);
-        for (uint32_t c = 0; c < hidden; ++c) {
-          const uint64_t i = uint64_t{row} * width + s * hidden + c, g = s * hidden + c;
-          entry[i] = a[i] + state[g] * (normed[i] * stateScale - a[i]) + mix[g] * d[i] * deltaScale;
-          mixed[i] = kappa[g] * e[i] + gamma[g] * d[i] * mixScale;
-        }
-      }
-    const MetalBuffer entryStreams = upload(backend, exit), exits = scratch(backend, uint64_t{rows} * width * 4);
-    const MetalBuffer mixerStreams = upload(backend, exit), identityEntry = upload(backend, exit);
-    const MetalBuffer identityMixer = upload(backend, exit), identityExits = scratch(backend, uint64_t{rows} * width * 4);
-    const MetalBuffer anchors = upload(backend, anchor), deltas = upload(backend, delta);
-    const MetalBuffer zeros = upload(backend, std::vector<float>(width, 0.0f)), ones = upload(backend, std::vector<float>(width, 1.0f));
-    const NormWeights normWeights{upload(backend, norm), true};
-    CommandGraph graph;
-    ops::HyperConnection::addLoopEntry(graph, {entryStreams, exits, anchors, deltas, normWeights, upload(backend, state), upload(backend, mix)}, shape, rows);
-    ops::HyperConnection::addLoopMixer(graph, mixerStreams, deltas, upload(backend, kappa), upload(backend, gamma), shape, rows);
-    ops::HyperConnection::addLoopEntry(graph, {identityEntry, identityExits, anchors, deltas, normWeights, zeros, zeros}, shape, rows);
-    ops::HyperConnection::addLoopMixer(graph, identityMixer, deltas, ones, zeros, shape, rows);
-    run(backend, graph);
     const size_t count = size_t{rows} * width;
-    okEntry &= close(download<float>(entryStreams, count), entry);
-    okExit &= download<float>(exits, count) == exit;
-    okMixer &= close(download<float>(mixerStreams, count), mixed);
+    const MetalBuffer anchors = upload(backend, anchor), deltas = upload(backend, delta);
+    const NormWeights normWeights{upload(backend, norm), true};
+    for (const ops::LoopRecurrence recurrence : recurrences) {
+      std::vector<double> entry(e.size()), mixed(e.size()), normed(e.size());
+      for (uint32_t row = 0; row < rows; ++row)
+        for (uint32_t s = 0; s < streams; ++s) {
+          const double inverse = 1.0 / rms(e, row, s);
+          for (uint32_t c = 0; c < hidden; ++c) {
+            const uint64_t i = uint64_t{row} * width + s * hidden + c;
+            normed[i] = e[i] * inverse * norm[s * hidden + c];
+          }
+          const double anchorRms = rms(a, row, s), deltaRms = rms(d, row, s);
+          // mul_ref_rms scales the norm by the anchor's RMS alone; rms_match
+          // divides by the norm's own too. Without delta_rms_match the deltas
+          // are added as projected.
+          const double stateScale = recurrence.mulRefState ? anchorRms : anchorRms / rms(normed, row, s);
+          const double deltaScale = recurrence.scaledDelta ? anchorRms / deltaRms : 1.0;
+          const double mixScale = recurrence.scaledDelta ? rms(e, row, s) / deltaRms : 1.0;
+          for (uint32_t c = 0; c < hidden; ++c) {
+            const uint64_t i = uint64_t{row} * width + s * hidden + c, g = s * hidden + c;
+            entry[i] = a[i] + state[g] * (normed[i] * stateScale - a[i]) + mix[g] * d[i] * deltaScale;
+            mixed[i] = kappa[g] * e[i] + gamma[g] * d[i] * mixScale;
+          }
+        }
+      const MetalBuffer entryStreams = upload(backend, exit), exits = scratch(backend, uint64_t{rows} * width * 4);
+      const MetalBuffer mixerStreams = upload(backend, exit);
+      CommandGraph graph;
+      ops::HyperConnection::addLoopEntry(graph,
+                                         {entryStreams, exits, anchors, deltas, normWeights, upload(backend, state),
+                                          upload(backend, mix)},
+                                         shape, rows, recurrence);
+      ops::HyperConnection::addLoopMixer(graph, mixerStreams, deltas, upload(backend, kappa),
+                                         upload(backend, gamma), shape, rows, recurrence);
+      run(backend, graph);
+      const std::string mode = std::string(recurrence.mulRefState ? "mul_ref_rms" : "rms_match") +
+                               (recurrence.scaledDelta ? ", scaled deltas" : ", unscaled deltas");
+      const std::vector<float> gotEntry = download<float>(entryStreams, count);
+      const std::vector<float> gotMixed = download<float>(mixerStreams, count);
+      const bool entryOk = close(gotEntry, entry), mixerOk = close(gotMixed, mixed);
+      if (!entryOk) std::cout << "  entry " << mode << "\n";
+      if (!mixerOk) std::cout << "  mixer " << mode << "\n";
+      okEntry &= entryOk;
+      okMixer &= mixerOk;
+      okExit &= download<float>(exits, count) == exit;
+    }
+    const MetalBuffer identityEntry = upload(backend, exit), identityExits = scratch(backend, uint64_t{rows} * width * 4);
+    const MetalBuffer identityMixer = upload(backend, exit);
+    const MetalBuffer zeros = upload(backend, std::vector<float>(width, 0.0f)), ones = upload(backend, std::vector<float>(width, 1.0f));
+    CommandGraph identity;
+    ops::HyperConnection::addLoopEntry(identity, {identityEntry, identityExits, anchors, deltas, normWeights, zeros, zeros},
+                                       shape, rows, {});
+    ops::HyperConnection::addLoopMixer(identity, identityMixer, deltas, ones, zeros, shape, rows, {});
+    run(backend, identity);
     okIdentity &= download<float>(identityEntry, count) == anchor && download<float>(identityMixer, count) == exit;
   }
   const std::string at = " at hidden " + std::to_string(hidden);
-  check(okEntry, "loop entry: the anchor moved toward the exit's norm plus the RMS-matched delta" + at);
+  check(okEntry, "loop entry: the anchor moved toward the norm by each recurrence, plus the delta" + at);
   check(okExit, "loop entry: keeps the pass before's exit bit for bit" + at);
-  check(okMixer, "loop mixer: kappa streams plus the RMS-matched delta" + at);
+  check(okMixer, "loop mixer: kappa streams plus the gamma delta, scaled as each recurrence says" + at);
   check(okIdentity, "loop adapter: identity gates give the anchor and the streams bit for bit" + at);
 }
 
