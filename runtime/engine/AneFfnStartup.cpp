@@ -388,9 +388,10 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
       return ane_ffn::choose(fitted, alone, model.units, maxAneUnits);
     };
     const std::string layer = " ms per " + std::to_string(ops::AneFfn::kMaximumRows) + "-row FFN layer";
+    unsigned gaveWay = 0; // two steps the Neural Engine refused: a start of no gain keeps them (Calibration)
     const auto noGain = [&](std::string reason) {
-      return finished(Kind::NoGain, std::move(reason) + " (calibrated in " + secondsSince(started) +
-                                        "; the next start calibrates again)");
+      return finished(Kind::NoGain, std::move(reason) + " (calibrated in " + secondsSince(started) + "; " +
+          (gaveWay ? keep(ane_ffn::refused(calibration)) : "the next start calibrates again") + ")");
     };
     const ane_ffn::Model fitted = ane_ffn::fit(timings.low, timings.high);
     const std::optional<uint32_t> first = choice(fitted, timings.gpuAlone);
@@ -435,7 +436,6 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     AneFfnPrepared prepared;
     const auto fittedTwo = two;
     const auto givingWay = mma && first && two ? AwakeClock::now() : AwakeClock::time_point{};
-    unsigned gaveWay = 0;
     std::string refusedFor;
     for (;;) {
       try {

@@ -987,6 +987,42 @@ void testApple7Calibration() {
   }
 }
 
+// Two steps the Neural Engine refuses give way to one step, whose chunks then gain too little: the start ends with no
+// gain and counts the refusal, so the next start calibrates again and a second such start leaves the GPU alone at
+// Calibration::kRefusals, as a split refused outright does (testARefusedSplitIsNotCalibratedInALoop).
+void testTwoStepsThatGaveWayCountTheirRefusal() {
+  Fake fake;
+  fake.simdgroupMma = true;
+  fake.time = pipelined;
+  fake.mixer = 10.0;
+  fake.prepare = [](AneFfn::Shares shares, bool timed) {
+    if (shares.twoSteps) throw ane::Refused("ANE load failed");
+    AneFfnPrepared prepared;
+    if (timed) {
+      prepared.chunks.gpu = {{{128, 2.0}, {2048, 20.0}}};
+      for (uint32_t rows = 2048; rows >= 128; rows -= 128)
+        prepared.chunks.functions.push_back({std::max(128U, rows - 127), rows, 100.0});
+    }
+    return prepared;
+  };
+  Ran ran = run(fake);
+  require(ran.outcome().kind == Kind::NoGain && !ran.split() && has(ran.log, "two steps gave way") &&
+              has(ran.log, "no chunk of the Neural Engine split beats it by enough") && fake.remembered &&
+              fake.remembered->refusals == 1 && !fake.remembered->aneUnits &&
+              has(ran.log, "; the next start calibrates again)"),
+          "two steps that gave way to no gain kept no refusal: " + ran.log);
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::NoGain && fake.timings == 2 && fake.remembered &&
+              fake.remembered->refusals == Calibration::kRefusals && !fake.remembered->aneUnits &&
+              has(ran.log, kLeft),
+          "the second start that gave way to no gain did not leave the GPU alone: " + ran.log);
+  const uint32_t timings = fake.timings;
+  ran = run(fake);
+  require(ran.outcome().kind == Kind::Unavailable && !ran.finished && fake.timings == timings &&
+              has(ran.log, "refused its split twice in a row"),
+          "a start after two refusals in a row calibrated again: " + ran.log);
+}
+
 // Two steps run only where a command of them queues no more evaluations than the Neural Engine holds in flight
 // (AneFfn::fits): a model of 64 FFN layers takes them beside a mixer of 10 ms, one of 65 does not, and its split,
 // one share in the program of one share, timed to 2048 rows, records none. Without two steps one step may take
@@ -1702,6 +1738,7 @@ int main() {
     testTwoStepsFromFixedRows();
     testApple9Refusal();
     testApple7Calibration();
+    testTwoStepsThatGaveWayCountTheirRefusal();
     testTwoStepsOnlyWhereTheyFit();
     testTwoStepsStandAlone();
     testRefitMovesTheChoice();
