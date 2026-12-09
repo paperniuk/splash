@@ -407,6 +407,9 @@ inline void indexer_tile_products_sgf(threadgroup IndexerScoreTile &tile, uint s
     sgmatrix::mma_acc<float>(c0, a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
     sgmatrix::mma_acc<float>(c1, a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
   }
+  // products aliases k (IndexerScoreTile): every simdgroup finishes reading
+  // k before any writes its products.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float *row = tile.products + (m0 + l.fm) * N + n0 + l.fn;
   row[0] = c0.x;
   row[1] = c0.y;
