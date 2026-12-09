@@ -1104,8 +1104,15 @@ bool ModelDescriptor::valid() const noexcept {
                // A family whose drafts choose the mask token holds its draft's.
                (!layout.draftChoosesMaskToken() ||
                 (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
-               layout.kvLayout() == targetKvLayout &&
-               layout.gdnStateLayout() == stateLayout.target;
+               ((layout.kvLayout() == targetKvLayout &&
+                 layout.gdnStateLayout() == stateLayout.target) ||
+                ((std::is_same_v<std::decay_t<decltype(layout)>, Qwen3_8Layout> ||
+                  std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>) &&
+                 targetKvLayout.kvHeads == layout.attentionKvHeads &&
+                 targetKvLayout.headDimension == layout.attentionHeadDimension &&
+                 targetKvLayout.attentionLayers >= layout.attentionLayerCount() &&
+                 stateLayout.target.layers ==
+                     targetKvLayout.attentionLayers * (layout.fullAttentionPeriod - 1)));
       },
       target);
 }
@@ -1139,8 +1146,10 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
     const std::string weightsDigest = fileDigest(adapter / kLoopAdapterWeights, "loop adapter weights");
     // The open-channel recurrence the target's loop steps run
     // (model/Qwen4Loop.hpp): each pass's entry from the pass before's exit
-    // and the loop's anchor, matched in RMS, and its mixers from that exit;
-    // no contrast after the loop, no LoRA and no draft bridges.
+    // and the loop's anchor, its mixers from that exit, the norm scaled to
+    // the anchor's RMS and the deltas to their reference's, as the sidecar's
+    // s_hat_mode and delta_rms_match name them; no contrast after the loop,
+    // no LoRA and no draft bridges.
     const std::string_view where = "loop adapter";
     requireEqual(requireString(manifest, @"format", "loop adapter format"), "mlx_serve_looped_qwen4_exp_v1",
                  "adapter", "loop adapter format");
@@ -1149,9 +1158,15 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
                     {"loop_cd_omega", 0}, {"coda_lora_layers", 0}});
     requireEqual(requireString(manifest, @"mixer_source", "loop adapter mixer_source"), "core_exit", "adapter",
                  "loop adapter mixer_source");
-    requireEqual(requireString(manifest, @"s_hat_mode", "loop adapter s_hat_mode"), "rms_match", "adapter",
-                 "loop adapter s_hat_mode");
-    requireBooleans(manifest, where, {{"delta_rms_match", true}});
+    // The entry's state term: the pass's norm scaled to the anchor's RMS over
+    // the norm's own (rms_match, the looped Qwen4-35B-A3B release's) or to the
+    // anchor's alone (mul_ref_rms, the reference's other mode).
+    const std::string stateScale = requireString(manifest, @"s_hat_mode", "loop adapter s_hat_mode");
+    if (stateScale != "rms_match" && stateScale != "mul_ref_rms")
+      throw std::invalid_argument("loop adapter s_hat_mode must be rms_match or mul_ref_rms, not " + stateScale);
+    model.loopRecurrence = {.mulRefState = stateScale == "mul_ref_rms",
+                            .scaledDelta =
+                                requireBoolean(manifest, @"delta_rms_match", "loop adapter delta_rms_match")};
     requireStatedBooleans(manifest, where, {{"sushi_compat", false}, {"has_dflash_bridges", false}});
     const uint32_t first = requireWhole(manifest[@"core_start"], "loop adapter core_start");
     const uint32_t end = requireWhole(manifest[@"core_end"], "loop adapter core_end");

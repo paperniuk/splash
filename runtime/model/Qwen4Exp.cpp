@@ -287,7 +287,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend, Qwen4ExpLayout
         }
         if (adapter) {
           WeightFile file = adapter->open();
-          result.loop = readQwen4Loop(file, layout);
+          result.loop = readQwen4Loop(file, layout, adapter->recurrence());
           result.files.push_back(file.record());
         }
         return result;

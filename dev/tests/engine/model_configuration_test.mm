@@ -1342,6 +1342,47 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen4-35B-A3B made another descriptor");
   require(!base.loopAdapter && std::get<model::Qwen4ExpLayout>(base.target) == model::kQwen4_35BLayout,
           "a Qwen4-35B-A3B without an adapter is not its family's");
+  // The recurrence the manifest names: the release's (rms_match, scaled
+  // deltas) by default, and the reference's other mode when it says so.
+  const model::ModelDescriptor mulRef =
+      withManifest(R"("s_hat_mode": "rms_match", "delta_rms_match": true)",
+                   R"("s_hat_mode": "mul_ref_rms", "delta_rms_match": false)");
+  require(mulRef.valid() && !looped.loopRecurrence.mulRefState && looped.loopRecurrence.scaledDelta &&
+              mulRef.loopRecurrence.mulRefState && !mulRef.loopRecurrence.scaledDelta,
+          "a loop adapter's recurrence was not the one its manifest names");
+  // Qwen3.8-Flash-Next's sidecar (sliderforthewin/Looped-Qwen3.8-Flash-Next's
+  // mlx/default_t2): layers 16 to 31 run twice, a mixer before each, in the
+  // reference's mul_ref_rms recurrence with the deltas added as projected.
+  constexpr std::string_view kFlashLoopManifest =
+      R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 2, "core_start": 16, "core_end": 32,)"
+      R"( "hc_count": 4, "hidden_size": 2560,)"
+      R"( "mixer_layers": [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31],)"
+      R"( "mixer_source": "core_exit", "s_hat_mode": "mul_ref_rms", "delta_rms_match": false,)"
+      R"( "sushi_compat": false, "coda_lora_layers": 0, "gate_lora_rank": 16, "loop_cd_omega": 0.0,)"
+      R"( "has_dflash_bridges": false, "dtype": "bfloat16", "tensor_count": 54})";
+  const SourceModel flashSource{
+      R"({"version":1,"model":"community/fine-tune","target_format":"mlx-affine","vision_format":"none"})",
+      text(fixtures / "qwen3.8-flash-next" / "mlx-config.json"),
+      text(fixtures / "qwen3.8-flash-next" / "draft" / "config.json")};
+  const test::TemporaryDirectory flashAdapter("splash-flash-loop-adapter");
+  const auto withFlashManifest = [&](std::string_view from, std::string_view to) {
+    std::string manifest(kFlashLoopManifest);
+    if (!from.empty()) manifest.replace(manifest.find(from), from.size(), to);
+    test::writeFile(flashAdapter.path() / "loop_adapter_mlx.json", manifest);
+    test::writeFile(flashAdapter.path() / "loop_adapter_mlx.safetensors", "weights");
+    return model::withLoopAdapter(inspect(flashSource), flashAdapter.path());
+  };
+  const model::ModelDescriptor flash = withFlashManifest("", "");
+  const auto &flashLoop = std::get<model::Qwen4ExpLayout>(flash.target);
+  constexpr std::array<uint32_t, 4> flashLastPass{3, 33, 47, 63};
+  require(flash.valid() && flashLoop.layers == 64 && flashLoop.weightLayout() == model::Qwen4ExpLayout{} &&
+              flash.loopRecurrence.mulRefState && !flash.loopRecurrence.scaledDelta &&
+              std::ranges::equal(flash.draft.targetLayerIds(), flashLastPass),
+          "a Qwen3.8-Flash-Next loop adapter did not run layers 16 to 31 twice");
+  // The release's sidecar as shipped carries a coda's LoRAs and DFlash
+  // bridges, which the loop steps do not run.
+  rejects([&] { static_cast<void>(withFlashManifest(R"("coda_lora_layers": 0)", R"("coda_lora_layers": 8)")); },
+          "loop adapter coda_lora_layers mismatch", "a Qwen3.8-Flash-Next adapter with coda LoRAs was accepted");
   model::ModelDescriptor unlooped = looped;
   unlooped.loopAdapter.reset();
   require(!unlooped.valid(), "a looped target without its adapter was valid");
@@ -1350,8 +1391,11 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
            {R"("hidden_size": 2048)", R"("hidden_size": 2560)", "loop adapter hidden_size mismatch"},
            {R"("loop_cd_omega": 0.0)", R"("loop_cd_omega": 0.15)", "loop adapter loop_cd_omega mismatch"},
            {R"("core_exit")", R"("layer_tap")", "loop adapter mixer_source mismatch"},
-           {R"("delta_rms_match": true)", R"("delta_rms_match": false)", "delta_rms_match must be true"},
+           {R"("s_hat_mode": "rms_match")", R"("s_hat_mode": "mul_ref")",
+            "s_hat_mode must be rms_match or mul_ref_rms"},
+           {R"("delta_rms_match": true)", R"("delta_rms_match": 1)", "delta_rms_match must be true or false"},
            {R"("sushi_compat": false)", R"("sushi_compat": true)", "sushi_compat must be false"},
+           {R"("coda_lora_layers": 0)", R"("coda_lora_layers": 8)", "coda_lora_layers mismatch"},
            {R"("num_passes": 3)", R"("num_passes": 1)", "does not fit"},
            {R"("core_end": 28)", R"("core_end": 27)", "does not fit"},
            {R"("core_start": 12)", R"("core_start": 0)", "does not fit"},
