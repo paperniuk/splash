@@ -1916,8 +1916,9 @@ void apple7PrefillSplits() {
     for (const uint32_t cores : {10U, 12U, 16U, 32U, 40U}) {
       const Linear linear = gpu(family, cores);
       for (const uint32_t rows : {65U, 128U, 384U, 1024U, 2048U}) {
-        // Apple9 runs chunks of 65-128 rows on the decode tiles (upstream).
-        if (family == 9 && rows <= 128) continue;
+        // Chunks within the device's decode-tile rows run the decode tiles,
+        // which split (#1095: Apple9's of 65 to 128 rows).
+        if (rows <= linear.calibration().projection.prefillDecodeTileRows) continue;
         const LinearPlan plan = linear.plan(hcDown, rows, LinearEpilogue::None);
         require(plan.configuration().splits == 1 && plan.scratchSize().partials == 0 &&
                     plan.scratchSize().counters == 0,
