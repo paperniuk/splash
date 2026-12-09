@@ -5,6 +5,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
@@ -125,8 +126,9 @@ std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows)
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
-  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+                                                           QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                                           ops::AneMixer *aneMixer) {
+  std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn, aneMixer);
   const std::vector<uint32_t> offsets = indexOffsets(kv, geometry_.kvLayout.attentionLayers);
   // The inputs of the chunks' rows are written once, for their first layer.
   const bool begins = !layers.first;
@@ -271,6 +273,8 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+        if (step.aneMixer && step.readRows.empty())
+          step.aneMixer->start(step.graph, weights_.layout.loop().weightLayer(index), b.normalized, step.rows);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else

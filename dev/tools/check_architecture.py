@@ -459,7 +459,9 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # The Apple7/8 port added 248 lines over 1.7.8 (35,321 to 35,569).
 # The merge adds 13 more to compose the ANE retry and gate the scheduler
 # bound, status field and KV runway guard. 35,611 + 261 = 35,872.
-ENGINE_LINE_BUDGET = 35_884
+# 35,944 adds 60 for wiring the 16-bit FP16 Neural Engine mixer offload into
+# engine resource startup, idle release/restore and reporting (RuntimeResources).
+ENGINE_LINE_BUDGET = 35_944
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

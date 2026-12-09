@@ -23,6 +23,8 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMixer;
+struct MixerOffloadLayer;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -154,6 +156,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // Prefill-only 16-bit FP16 Neural Engine mixer offload, if active.
+  ops::AneMixer *aneMixer = nullptr;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -212,6 +216,8 @@ loadModel(metal::MetalBackend &backend,
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
 // for another target.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// The GDN / gated full-attention mixer layers eligible for ops::AneMixer; empty otherwise.
+[[nodiscard]] std::vector<ops::MixerOffloadLayer> aneMixerLayers(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: on the dense FFN's
 // buffers of a full chunk and the hidden rows layers alternate between.
 void withPrefillArena(

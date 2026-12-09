@@ -75,7 +75,48 @@ struct AneFfnJoinParams {
   uint32_t rows;
 };
 
+// Floor of the per-token fp16 input scale of the 16-bit ANE mixer offload
+// (ops/AneMixer.cpp): 2^-10, well above fp16's least normal (2^-14) so tiny
+// activations stay out of subnormals.
+#define ANE_MIXER_SCALE_FLOOR 0x1p-10f
+
+struct AneMixerRowScaleParams {
+  uint32_t hidden;
+  uint32_t rows;
+};
+
+struct AneMixerPackParams {
+  uint32_t hidden;
+  uint32_t rows;
+  uint32_t stride;
+};
+
+struct AneMixerDequantParams {
+  uint32_t groups;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t format;
+  uint32_t rows;
+  uint32_t src_offset;
+  uint32_t block_rows;
+  uint32_t block_stride;
+};
+
+struct AneMixerUnpackParams {
+  uint32_t channels;
+  uint32_t rows;
+  uint32_t src_stride;
+  uint32_t dst_stride;
+  uint32_t dst_offset;
+  uint32_t block_cols;
+  uint32_t block_stride;
+};
+
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 32, "ANE FFN weight parameters are 32 bytes");
 static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneMixerRowScaleParams) == 8, "ANE mixer row scale parameters are 8 bytes");
+static_assert(sizeof(AneMixerPackParams) == 12, "ANE mixer pack parameters are 12 bytes");
+static_assert(sizeof(AneMixerDequantParams) == 32, "ANE mixer dequant parameters are 32 bytes");
+static_assert(sizeof(AneMixerUnpackParams) == 28, "ANE mixer unpack parameters are 28 bytes");
