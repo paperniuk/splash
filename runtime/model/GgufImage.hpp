@@ -114,6 +114,7 @@ struct TensorRows {
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  bool requantizeAf8ToAf4 = false;
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };
@@ -230,6 +231,7 @@ enum class Float16Weights : uint8_t { Q8_0, Published };
 struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
+  bool requantizeAf8ToAf4 = false;
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};

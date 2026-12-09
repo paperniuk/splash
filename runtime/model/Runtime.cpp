@@ -848,6 +848,8 @@ struct Runtime::Impl {
         } else {
           stepCosts.emplace(stepClasses, mostStepRows, rising);
         }
+        if (geometry.target.draftReadsNextMix && geometry.target.experts >= 64)
+          stepCosts->setRisingRowAddon(0.0, 8, 5.0, 6, 8192, 0.0);
         // Each lane count's measurement fits the startup runway from its
         // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
         stepCosts->requireRunway(5,
@@ -3454,12 +3456,22 @@ struct Runtime::Impl {
     } else if (stepCosts && planned && commits && laid == step.rows) {
       std::array<uint32_t, kLaneCount> laneRows{};
       std::array<uint64_t, kLaneCount> contexts{};
+      double totalPasses = 0.0;
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         laneRows[lane] = lanes[lane].rows.rows;
         contexts[lane] = items[lane].logicalPosition;
+        totalPasses += ((std::max(laneRows[lane], 1U) + StepCosts::kNarrowCap - 1) / StepCosts::kNarrowCap) *
+                       double(contexts[lane]) / 1000.0;
       }
-      stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
-                                std::span(contexts).first(items.size()), sampled());
+      const double sampleMs = sampled();
+      const double gpuMs = timing.gpuSeconds * 1000.0;
+      const double tableAtStep = stepCosts->measured(step.lanes) ? stepCosts->stepPrice(step) : 0.0;
+      if (!geometry.target.draftReadsNextMix ||
+          (totalPasses >= 1.0 && sampleMs <= 1.25 * (gpuMs + 2.0) &&
+           (tableAtStep <= 0.0 || sampleMs <= tableAtStep + 0.75 * totalPasses + 3.0))) {
+        stepCosts->observeContext(step, std::span(laneRows).first(items.size()),
+                                  std::span(contexts).first(items.size()), sampleMs);
+      }
     }
     return results;
   }

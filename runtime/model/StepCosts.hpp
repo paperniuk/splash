@@ -200,6 +200,17 @@ public:
   // k: milliseconds a pass over a thousand tokens of history (none before a
   // cycle observed one).
   [[nodiscard]] double contextCost() const noexcept { return perPass_; }
+  [[nodiscard]] double stepPrice(const ops::StepRows &step) const { return price(step); }
+  void setRisingRowAddon(double msPerRow, uint32_t fromPerLane = 6, double longContextMsPerRow = 0.0,
+                         uint32_t longFromPerLane = 7, uint64_t longContextThreshold = 8192,
+                         double longBeforeThresholdAddon = 0.4) noexcept {
+    risingRowAddon_ = std::max(msPerRow, 0.0);
+    risingAddonFromPerLane_ = fromPerLane;
+    longContextMsPerRow_ = std::max(longContextMsPerRow, 0.0);
+    longFromPerLane_ = longFromPerLane;
+    longContextThreshold_ = longContextThreshold;
+    longBeforeThresholdAddon_ = std::max(longBeforeThresholdAddon, 0.0);
+  }
   // A cycle's step under --verify-rows all: a draft's block a lane, no more
   // than each lane holds (`holds`, its anchor and the rows past it it may
   // verify), at the narrow cap, so that its outputs repeat.
@@ -218,12 +229,18 @@ private:
   bool separateCaps_ = false;
   // A step's class point or rising class's line, at its cap where the table
   // measures each cap separately.
-  [[nodiscard]] double price(const ops::StepRows &step) const;
+  [[nodiscard]] double price(const ops::StepRows &step, bool longContext = false) const;
   // The decayed sums of passes over history times wall less price, and of
   // its square, and their slope k.
   double passesTimesExcess_ = 0.0;
   double passesSquared_ = 0.0;
   double perPass_ = 0.0;
+  double risingRowAddon_ = 0.0;
+  uint32_t risingAddonFromPerLane_ = 0;
+  double longContextMsPerRow_ = 0.0;
+  uint32_t longFromPerLane_ = 7;
+  uint64_t longContextThreshold_ = 8192;
+  double longBeforeThresholdAddon_ = 0.4;
 };
 
 // The cycles of a target whose experts stream from a store (ExpertStore),

@@ -7,14 +7,21 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <pthread/qos.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace splash::model {
@@ -39,16 +46,71 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
-// is a change.
+// is a change. Maps large files read-only through the Unified Memory page
+// cache (without F_NOCACHE) so repeated random row lookups bypass uncached
+// NVMe pread latency while keeping Metal wired memory untouched.
 class SourceRowReader final : public RowReader {
 public:
-  explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
-  void read(uint64_t offset, std::span<uint8_t> bytes) override { source_->readFile(offset, bytes); }
+  explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {
+    const int fd = ::open(source_->path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      struct stat st{};
+      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        const std::array<int64_t, 5> current{int64_t(st.st_dev), int64_t(st.st_ino), int64_t(st.st_size),
+                                             st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec};
+        if (current == source_->identity()) {
+          void *ptr = ::mmap(nullptr, size_t(st.st_size), PROT_READ, MAP_SHARED, fd, 0);
+          if (ptr != MAP_FAILED) {
+            mapped_ = static_cast<const uint8_t *>(ptr);
+            mappedSize_ = uint64_t(st.st_size);
+            (void)::posix_madvise(const_cast<uint8_t *>(mapped_), size_t(mappedSize_), POSIX_MADV_RANDOM);
+          }
+        }
+      }
+      ::close(fd);
+    }
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (mapped_ != nullptr && mappedSize_ >= (256ULL << 20) &&
+        ::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 &&
+        memsize >= (48ULL << 30) && mappedSize_ <= memsize / 3 &&
+        std::getenv("SPLASH_NO_PLE_WARM") == nullptr) {
+      warmer_ = std::thread([ptr = mapped_, total = mappedSize_, this] {
+        (void)::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        constexpr uint64_t kChunk = 32ULL << 20;
+        const size_t page = static_cast<size_t>(std::max<long>(4096, ::sysconf(_SC_PAGESIZE)));
+        for (uint64_t pos = 0; pos < total && !stop_.load(std::memory_order_relaxed); pos += kChunk) {
+          const size_t n = size_t(std::min<uint64_t>(kChunk, total - pos));
+          (void)::posix_madvise(const_cast<uint8_t *>(ptr + pos), n, POSIX_MADV_WILLNEED);
+          uint64_t sum = 0;
+          for (size_t p = 0; p < n && !stop_.load(std::memory_order_relaxed); p += page) sum += ptr[pos + p];
+          warmSink_.fetch_add(sum, std::memory_order_relaxed);
+        }
+      });
+    }
+  }
+  ~SourceRowReader() override {
+    stop_.store(true, std::memory_order_relaxed);
+    if (warmer_.joinable()) warmer_.join();
+    if (mapped_ != nullptr) ::munmap(const_cast<uint8_t *>(mapped_), size_t(mappedSize_));
+  }
+  void read(uint64_t offset, std::span<uint8_t> bytes) override {
+    if (mapped_ != nullptr && bytes.size() <= mappedSize_ && offset <= mappedSize_ - bytes.size()) {
+      if (!bytes.empty()) std::memcpy(bytes.data(), mapped_ + offset, bytes.size());
+      return;
+    }
+    source_->readFile(offset, bytes);
+  }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }
 
 private:
   std::shared_ptr<const WeightSource> source_;
+  const uint8_t *mapped_ = nullptr;
+  uint64_t mappedSize_ = 0;
+  std::atomic<bool> stop_{false};
+  std::atomic<uint64_t> warmSink_{0};
+  std::thread warmer_;
 };
 
 uint64_t nanosecondsSince(Clock::time_point start) {

@@ -1006,7 +1006,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                      : specializedTo(dispatch.constants, {m.formats[2], shared(2)}),
               label + ": " + dispatch.pipelineName + " bound other formats than the block's as its constants");
     if (!gateUp) continue;
-    const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
+    const uint32_t params = 13;
     require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
                 dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
             label + ": " + dispatch.pipelineName + " binds parameters or expert addresses at the wrong index");
@@ -1602,6 +1602,20 @@ int moe(MetalBackend &backend) {
         widestSplit = run;
       else
         compareTo(run, widestSplit, label);
+    }
+    if (mmaTiles(backend)) {
+      MoeRun widestMmaSplit;
+      for (uint32_t lanes = 4; lanes >= 1; --lanes) {
+        MoeConfig split = moeConfig(backend, MoeExpertTile::M8);
+        split.gateUpPartitions = split.downPartitions = 2;
+        const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, split);
+        const std::string label = formats + " MMA decode B" + std::to_string(lanes) + " in two K partitions";
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        if (widestMmaSplit.output.empty())
+          widestMmaSplit = run;
+        else
+          compareTo(run, widestMmaSplit, label);
+      }
     }
     // Steps of 16 and 12 rows on 16-row tiles (selectMoe's decode tile past 8 rows): each pass inside its fp64
     // interval and bitwise the passes apart (runPlan, gguf_moe_test_m16_*), a row bitwise where its routes ran the

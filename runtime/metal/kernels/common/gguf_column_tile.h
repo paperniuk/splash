@@ -121,10 +121,11 @@ inline void column_dot_rows_independent(RowInput row_input, uint rows, uint inpu
 // column_dot of two weight sets over the same activations, as a gate/up pass needs them (moe_gguf_mma.metal): each
 // set's chain runs in column_dot's order, so `first` and `second` are bitwise column_dot's sums, but the two chains
 // run interleaved, so their FMAs overlap, and each activation load serves both.
-template <class F, ushort Rows>
-inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, device uchar *a0, device uchar *a1,
-                            device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta, uint column,
-                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows]) {
+template <class F, ushort Rows, bool Fp4Raw = false, class RowAt>
+inline void column_dot_pair_rows(RowAt row_at, uint rows, uint input_size, device uchar *a0, device uchar *a1,
+                                 device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta,
+                                 uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
+                                 thread float (&first)[Rows], thread float (&second)[Rows]) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
@@ -133,21 +134,40 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
   device uchar *tb0 = b0 + at * F::P0, *tb1 = b1 + at * F::P1, *tbmeta = bmeta + meta_at * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) first[r] = second[r] = 0.0f;
-  typename F::Payload wa = F::load(ta0, ta1), wb = F::load(tb0, tb1);
-  typename F::Meta ma = F::loadMeta(tameta), mb = F::loadMeta(tbmeta);
-  for (uint g = 0; g < groups; ++g) {
+  typename F::Payload wa =
+      F::load(ta0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, ta1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
+  typename F::Payload wb =
+      F::load(tb0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tb1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
+  typename F::Meta ma = F::loadMeta(tameta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  typename F::Meta mb = F::loadMeta(tbmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  for (uint g = g_begin; g < g_end; ++g) {
     half4 va[8], vb[8];
-    dequant32_chunks<F>(wa, ma, ushort(g % F::MetaGroups), tl,
-                        [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                          va[c] = lo;
-                          va[4 + c] = hi;
-                        });
-    dequant32_chunks<F>(wb, mb, ushort(g % F::MetaGroups), tl,
-                        [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                          vb[c] = lo;
-                          vb[4 + c] = hi;
-                        });
-    if (g + 1 < groups) {
+    float2 scale_a = float2(0.0f), scale_b = float2(0.0f);
+    if constexpr (kFp4Raw<F, Fp4Raw>) {
+      scale_a = F::coef(ma, ushort(g % F::MetaGroups)).s;
+      scale_b = F::coef(mb, ushort(g % F::MetaGroups)).s;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uchar4 ba = as_type<uchar4>(F::indices(F::chunk(wa, c)));
+        va[c] = half4(tl[ba.x], tl[ba.y]);
+        va[4 + c] = half4(tl[ba.z], tl[ba.w]);
+        const uchar4 bb = as_type<uchar4>(F::indices(F::chunk(wb, c)));
+        vb[c] = half4(tl[bb.x], tl[bb.y]);
+        vb[4 + c] = half4(tl[bb.z], tl[bb.w]);
+      }
+    } else {
+      dequant32_chunks<F>(wa, ma, ushort(g % F::MetaGroups), tl,
+                          [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                            va[c] = lo;
+                            va[4 + c] = hi;
+                          });
+      dequant32_chunks<F>(wb, mb, ushort(g % F::MetaGroups), tl,
+                          [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                            vb[c] = lo;
+                            vb[4 + c] = hi;
+                          });
+    }
+    if (g + 1 < g_end) {
       wa = F::load(ta0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, ta1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       wb = F::load(tb0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tb1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       if ((g + 1) / F::MetaGroups != g / F::MetaGroups) {
@@ -158,8 +178,8 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(x + ulong(r) * input_size + g * 32);
-      float sa = 0.0f, sb = 0.0f;
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      float sa = 0.0f, sb = 0.0f, half_a[2], half_b[2];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
         const uint4 q = xr[i / 2];
@@ -172,10 +192,41 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
         sb = sb + bv.z * xv.z;
         sa = sa + av.w * xv.w;
         sb = sb + bv.w * xv.w;
+        if (kFp4Raw<F, Fp4Raw> && (i == 3 || i == 7)) {
+          half_a[i / 4] = sa;
+          half_b[i / 4] = sb;
+          sa = sb = 0.0f;
+        }
+      }
+      if constexpr (kFp4Raw<F, Fp4Raw>) {
+        sa = half_a[0] * scale_a.x + half_a[1] * scale_a.y;
+        sb = half_b[0] * scale_b.x + half_b[1] * scale_b.y;
       }
       first[r] += sa;
       second[r] += sb;
     }
+  }
+}
+template <class F, ushort Rows>
+inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, device uchar *a0, device uchar *a1,
+                            device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta, uint column,
+                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows]) {
+  column_dot_pair_rows<F, Rows, false>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, a0, a1,
+                                       ameta, b0, b1, bmeta, column, 0, input_size / 32, tl, first, second);
+}
+template <class F, ushort Rows, bool Fp4Raw = false, class RowInput>
+inline void column_dot_pair_rows_independent(RowInput row_input, uint rows, uint input_size, device uchar *a0,
+                                             device uchar *a1, device uchar *ameta, device uchar *b0, device uchar *b1,
+                                             device uchar *bmeta, uint column, uint g_begin, uint g_end,
+                                             threadgroup half2 *tl, thread float (&first)[Rows],
+                                             thread float (&second)[Rows]) {
+  for (ushort r = 0; r < Rows; ++r) {
+    float fa[1] = {0.0f}, fb[1] = {0.0f};
+    if (r < rows)
+      column_dot_pair_rows<F, 1, Fp4Raw>([&](uint) { return row_input(r); }, 1, input_size, a0, a1, ameta, b0, b1,
+                                         bmeta, column, g_begin, g_end, tl, fa, fb);
+    first[r] = fa[0];
+    second[r] = fb[0];
   }
 }
 // column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after

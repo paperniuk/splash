@@ -176,10 +176,10 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
   return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
-bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
+bool Qwen4ExpTarget::defersCombine(const PrefillStep &, uint32_t index) const {
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
-  return step.decode && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+  return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -199,8 +199,13 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const ops::NgramShape ps = ngramShape(geometry_);
     const ops::Linear &linear = this->linear(step);
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
-    linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
-    linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
+    const ops::LinearPlan keyPlan = linear.plan(ple.key, rows), valuePlan = linear.plan(ple.value, rows);
+    ops::PreparedInput plePrepared =
+        linear.add(step.graph, {.input = h.pleRows, .output = h.gate, .scratch = b.linearScratch}, ple.key, keyPlan);
+    linear.add(
+        step.graph,
+        {.input = h.pleRows, .output = h.pleValue, .scratch = b.linearScratch, .prepared = std::move(plePrepared)},
+        ple.value, valuePlan);
     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
                                  ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
     // Every sequence's rows after its history in one dispatch, by the step's
