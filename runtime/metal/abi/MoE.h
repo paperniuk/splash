@@ -108,16 +108,18 @@ constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
 // more from four rows.
 constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
   return format == GGUF_FMT_Q20 ||
-         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || format == GGUF_FMT_AF4G64 ||
+         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || quant_affine_format(format) ||
                              moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
                              moe_mma_eight_bit_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_IQ4XS ||
-                             format == GGUF_FMT_Q6K));
+                             format == GGUF_FMT_Q6K || format == GGUF_FMT_FP8 || format == GGUF_FMT_MXFP4 ||
+                             format == GGUF_FMT_Q40 || format == GGUF_FMT_Q41 || format == GGUF_FMT_Q50 ||
+                             format == GGUF_FMT_Q51));
 }
 
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
 // MOE_MMA_SPLIT times its column tiles (MoeGroupParams): the first of a tile's threadgroups runs its MMAs as before and
 // the others return, while a column tile's threadgroups take a part of its columns each, a lane's column over a part
-// of K beside the lanes that sum the other parts: MLX affine 4-bit, NVFP4 and IQ4_NL in the 8-row passes.
+// of K beside the lanes that sum the other parts: MLX affine >=4-bit, NVFP4, FP8, MXFP4, IQ4_NL and 8-bit in the 8-row passes.
 // Inkling-2-Mini's gate/up tiles took 11.16 ms a 3-row decode cycle at 2 parts, 11.39 at 4 and 12.04 at 8 on an M1 Max; its down
 // pass took no gain from parts.
 #define MOE_MMA_SPLIT 2u

@@ -114,8 +114,13 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(gate, bfloat16Bytes(rows, shape.width()), "hyper-connection gate");
   requireBytes(mixed, bfloat16Bytes(rows, shape.hidden), "hyper-connection mix");
   if (layout == LinearInput::Plain) {
-    graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
-              hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    if (shape.hidden % 4 == 0) {
+      graph.add("hyper_connection_mix_vec4", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden / 4), 1}, {kThreads, 1, 1});
+    } else {
+      graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    }
     return {};
   }
   // Each threadgroup writes whole spans of its 256 values.

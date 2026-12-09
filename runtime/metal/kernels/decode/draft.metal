@@ -486,9 +486,10 @@ inline void draft_attention_reduce_phase(device const float *partials,
   for (uint split = 0; split < splits; ++split)
     maximum = max(maximum, partials[split * Stride + M * D + row]);
   float total = 0.0f;
-  float accumulated[Chunk];
-  for (uint i = 0; i < Chunk; ++i)
-    accumulated[i] = 0.0f;
+  static_assert(Chunk % 4 == 0, "Chunk must be a multiple of 4 for float4/bfloat4 vectorization");
+  float4 accumulated[Chunk / 4];
+  for (uint c = 0; c < Chunk / 4; ++c)
+    accumulated[c] = float4(0.0f);
   for (uint split = 0; split < splits; ++split) {
     device const float *partial = partials + split * Stride;
     float split_max = partial[M * D + row];
@@ -498,15 +499,17 @@ inline void draft_attention_reduce_phase(device const float *partials,
       continue;
     float scale = fast::exp(split_max - maximum);
     total += scale * partial[M * D + M + row];
-    for (uint i = 0; i < Chunk; ++i)
-      accumulated[i] += scale * partial[row * D + dim + i];
+    device const float4 *src =
+        reinterpret_cast<device const float4 *>(partial + row * D + dim);
+    for (uint c = 0; c < Chunk / 4; ++c)
+      accumulated[c] += scale * src[c];
   }
   uint proposal_row = row % Rows;
   uint query_head = query_group * (M / Rows) + row / Rows;
-  device bfloat *destination =
-      output + (proposal_row * QHeads + query_head) * D + dim;
-  for (uint i = 0; i < Chunk; ++i)
-    destination[i] = bfloat(accumulated[i] / total);
+  device bfloat4 *destination = reinterpret_cast<device bfloat4 *>(
+      output + (proposal_row * QHeads + query_head) * D + dim);
+  for (uint c = 0; c < Chunk / 4; ++c)
+    destination[c] = bfloat4(accumulated[c] / total);
 }
 
 kernel void draft_conv(device const bfloat *input [[buffer(0)]],

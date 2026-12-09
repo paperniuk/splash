@@ -530,6 +530,8 @@ inline constexpr SplitTier kMmaTiers[] = {{24, 512}};
 // history by 13.7%/3.7% in decode-profile while leaving wide projections
 // (e.g. 2560x6144 at >= 1024 rows, 5120x17408 from 384 rows) unsplit.
 inline constexpr SplitTier kMmaPrefillTiers[] = {{8, 512, 8}};
+inline constexpr SplitTier kMmaShortKPrefillTiers[] = {{8, 512, 4}};
+inline constexpr SplitTier kMmaNarrowNPrefillTiers[] = {{3, 512, 8}};
 // Decode steps on Apple7/8's 64x64 MMA prefill tile (`#84`): #73's 8 TG/core
 // ceiling halves K splits on large-K projections (K >= 8192) where grids are
 // still short per core. Measured on M2 Max (38c) across Q4_0/af4g64/Q4_K/Q6_K
@@ -570,8 +572,15 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
     .wideBits16 = kNever,
     .wideSaturating = 10,
     .sixteenRowResident = 0,
-    .partitionInputs = 1024,
+    .partitionInputs = 512,
     .maximumSplits = 16};
+
+// Apple7/8's column tile (1-2 rows, 32 columns/TG): splits K while grid *
+// bits16 < 128 * cores into >= 512-input partitions, up to 8 splits. Across
+// 32 cores (M1 Max, threshold 4096), af8g64 (bits16 = 136) splits narrow
+// 256x2048 projections (S1->S4, -23% to -26%) while leaving 2048x4096,
+// 9216x2048 and 12544x2048 unsplit (S1).
+inline constexpr ColumnLaw kApple7ColumnLaw{.bits16PerCore = 128, .partitionInputs = 512, .maximumSplits = 8};
 
 // Apple7/8 decode on the register tile's F32 instances wherever every format
 // takes it: the MMA tile's per-element dequantization through threadgroup
@@ -579,6 +588,7 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
 // the staged MMA tile of their rows (kMaximumMmaStagedRows), longer ones the
 // 64-row MMA prefill tile.
 inline constexpr ProjectionCalibration kApple7Projection{
+    .columnSplits = kApple7ColumnLaw,
     .registerSplits = TierLaw{kRegisterTiers},
     .stagedSplits = TierLaw{kMmaTiers},
     .decodeRegister = {{{
@@ -746,7 +756,12 @@ inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
-inline constexpr MoeCalibration kApple7Moe{.wideTileRoutes = kNever, .softcapPrefillSmallTileRoutes = 4};
+// Apple7 8-row decode MoE: split low-grid latency-bound gate/up passes (1-2 rows, < 9 TG/core)
+// into 2 K-partitions (-6.3% to -9.4% per layer measured on 32c M1 Max gguf-moe-benchmark), while
+// keeping 8-16 row pooled passes and down passes unsplit (2/1 at 1-2 rows, 1/1 at 4-16 rows).
+inline constexpr MoePartitionLaw kApple7MoePartitions{{1000, 9, 0}, 1, 1};
+inline constexpr MoeCalibration kApple7Moe{
+    .partitions = kApple7MoePartitions, .wideTileRoutes = kNever, .softcapPrefillSmallTileRoutes = 4};
 // The expert passes' K partitions follow the staged tile's wave law (they are
 // staged tiles of the same 64 threads a column pair): a pass splits K where its
 // grid holds fewer than `saturating` (6) threadgroups a core, which stream

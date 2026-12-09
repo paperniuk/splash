@@ -228,9 +228,15 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
     const ProjectionCalibration::DecodePrefillSplits &decode = p.decodePrefillSplits;
     const bool decodeDeep = step == StepKind::Decode && !decode.tiers.empty() && k >= decode.minInputs &&
                             grid <= uint64_t{decode.maxGridPerCore} * cores;
-    return {.tile = LinearTile::GgufPrefill,
-            .splits = gridTierSplits(grid, k, cores, decodeDeep ? decode.tiers : p.prefillSplits),
-            .mmaPrefill = true};
+    // On narrow-N prefill projections (N <= 256, e.g. 256x8192 hyper.down), 3 TG/core avoids partial overhead.
+    // On short-K prefill chunks (K <= 4096), partial write/readback costs more than extra waves once >= 4 TG/core.
+    const uint32_t splits =
+        (step == StepKind::Prefill && n <= 256)
+            ? gridTierSplits(grid, k, cores, kMmaNarrowNPrefillTiers)
+        : (step == StepKind::Prefill && k <= 4096)
+            ? gridTierSplits(grid, k, cores, kMmaShortKPrefillTiers)
+            : gridTierSplits(grid, k, cores, decodeDeep ? decode.tiers : p.prefillSplits);
+    return {.tile = LinearTile::GgufPrefill, .splits = splits, .mmaPrefill = true};
   }
   if (w.rows > decodeTileRows(step) && !calibration.simdgroupMma) return {.tile = LinearTile::GgufPrefill};
   const uint32_t tiles = tableTiles(w.rows);
@@ -629,16 +635,18 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     const double tiles =
         shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
         shape.sharedSlices * double((rows + 7) / 8);
-    const auto partitions = [&](uint32_t columns) -> uint8_t {
+    const auto partitions = [&](uint32_t columns, bool gateUp) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;
-      return perCore < law.occupancy.saturating ||
+      const double saturating =
+          calibration.simdgroupMma && gateUp ? std::max<double>(law.occupancy.saturating, 65.0) : law.occupancy.saturating;
+      return perCore < saturating ||
                      (perCore > double(law.fromWaves) * law.occupancy.resident &&
                       perCore <= double(law.waves) * law.occupancy.resident)
                  ? 2
                  : 1;
     };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
-    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
+    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS, true);
+    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS, false);
   }
   return config;
 }

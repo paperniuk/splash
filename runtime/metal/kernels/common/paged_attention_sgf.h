@@ -89,6 +89,9 @@ template <> struct KeyRun<int8_t> {
   void load(device const int8_t *keys) {
     words = *reinterpret_cast<device const uint4 *>(keys);
   }
+  void load(threadgroup const int8_t *keys) {
+    words = *reinterpret_cast<threadgroup const uint4 *>(keys);
+  }
   half2 step(uint t) const { return int8_pair(words[t >> 1] >> (8 * (t & 1))); }
 };
 template <> struct KeyRun<bfloat> {
@@ -114,6 +117,10 @@ template <> struct ValueRun<int8_t> {
   }
   void load(threadgroup const int8_t *values) {
     words = *reinterpret_cast<threadgroup const uint2 *>(values);
+  }
+  void load_u1(threadgroup const int8_t *values) {
+    threadgroup const uint *p = reinterpret_cast<threadgroup const uint *>(values);
+    words = uint2(p[0], p[1]);
   }
   half2 step(uint s) const {
     return int8_pair((s < 2 ? words.x : words.y) >> (8 * (s & 1)));
