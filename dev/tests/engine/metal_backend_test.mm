@@ -1260,6 +1260,40 @@ void longCommandKeepsResidency(const std::string &metallibPath) {
     std::cout << "PASS a long command keeps residency step_ms=" << kStep.count() << '\n';
 }
 
+// On Apple7/8 the quiet period counts from a command's completion, not its
+// submission: after a command longer than it, a gap shorter than it before
+// the next command, as an image's encode before its prefill, requests
+// nothing. The set is requested again once the quiet period passes.
+void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
+    constexpr auto kStep = std::chrono::milliseconds(1500);
+    constexpr auto kGap = std::chrono::milliseconds(600);
+    ResidencyCalls calls;
+    MetalBackend backend(metallibPath);
+    if (backend.capabilities().appleGpuFamily >= 9) {
+        std::cout << "SKIP heartbeat rests after a long command: Apple9 or later\n";
+        return;
+    }
+    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
+    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
+    *value = 0;
+    const uint32_t count = 1, one = 1;
+    const std::vector<ComputeDispatch> dispatches(2, addition(buffer, count, one));
+    const auto slowStep = [&] { std::this_thread::sleep_for(kStep); };
+    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, slowStep}};
+    (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
+    const unsigned before = calls.requests;
+    std::this_thread::sleep_for(kGap);
+    const unsigned inGap = calls.requests - before;
+    (void)backend.submitCommandAsync(Command{dispatches, {}}).wait();
+    require(*value == 4, "the commands around the gap produced the wrong result");
+    require(inGap == 0, "the heartbeat requested residency " + std::to_string(inGap) +
+                            " times in a gap after a long command");
+    require(waitFor([&] { return calls.requests > before; }, std::chrono::seconds(3)),
+            "the heartbeat did not request the set again after the quiet period");
+    std::cout << "PASS heartbeat rests after a long command step_ms=" << kStep.count()
+              << " gap_ms=" << kGap.count() << '\n';
+}
+
 // Allocating, lapsing and holding again race the heartbeat while another
 // thread drops buffers, as command completion can, and the backend is then
 // destroyed with its heartbeat live and a buffer outliving it. Nothing may
@@ -3887,6 +3921,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
         {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
+        {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
         {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
         {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},
