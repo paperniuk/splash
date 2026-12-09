@@ -287,3 +287,110 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
     output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
   }
 }
+
+// Per-token fp32 input scale for the 16-bit ANE mixer offload
+// (ops/AneMixer.cpp): one threadgroup of 256 threads per row up to func_rows,
+// normalizing each token by max(abs(x), ANE_MIXER_SCALE_FLOOR) so fp16 inputs
+// stay in [-1, 1] without underflow or overflow.
+kernel void ane_mixer_row_scale(device const bfloat *input [[buffer(0)]],
+                                device float *sx_f32 [[buffer(1)]],
+                                constant AneMixerRowScaleParams &params [[buffer(2)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_groups [[simdgroups_per_threadgroup]]) {
+  if (row >= params.rows) {
+    if (tid == 0) sx_f32[row] = 1.0f;
+    return;
+  }
+  threadgroup float peaks[32];
+  float peak = 0.0f;
+  const ulong base = ulong(row) * params.hidden;
+  for (uint c = tid; c < params.hidden; c += 256u)
+    peak = max(peak, fabs(float(input[base + c])));
+  peak = simd_max(peak);
+  if (lane == 0) peaks[simd_group] = peak;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float row_peak = 0.0f;
+    for (uint g = 0; g < simd_groups; ++g) row_peak = max(row_peak, peaks[g]);
+    sx_f32[row] = max(row_peak, ANE_MIXER_SCALE_FLOOR);
+  }
+}
+
+// Tiled 32x32 transpose of bf16 [rows, hidden] divided by sx_f32[row] into
+// channel-major fp16 [hidden, stride]; padded rows >= params.rows write 0.
+kernel void ane_mixer_pack(device const bfloat *input [[buffer(0)]],
+                           device const float *sx_f32 [[buffer(1)]],
+                           device half *packed [[buffer(2)]],
+                           constant AneMixerPackParams &params [[buffer(3)]],
+                           uint2 tile [[threadgroup_position_in_grid]],
+                           uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row + j;
+    staged[j][position.x] =
+        r < params.rows ? half(float(input[ulong(r) * params.hidden + channel + position.x]) / sx_f32[r])
+                        : half(0.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
+    packed[ulong(channel + j) * params.stride + row + position.x] = staged[position.x][j];
+}
+
+// One-time startup dequantization of a contiguous or head-interleaved slice of
+// a GGUF_FMT_* projection into fp16 [rows, stride] for ops/AneMixer.cpp.
+kernel void ane_mixer_dequant(device uchar *a [[buffer(0)]],
+                              device uchar *b [[buffer(1)]],
+                              device uchar *c [[buffer(2)]],
+                              device half *output [[buffer(3)]],
+                              constant AneMixerDequantParams &params [[buffer(4)]],
+                              uint2 tile [[threadgroup_position_in_grid]],
+                              uint simd_group [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group;
+  const uint col = tile.y * 128u + lane * 4u;
+  if (row >= params.rows || col >= params.width) return;
+  const uint src_row = params.src_offset + (row / params.block_rows) * params.block_stride + (row % params.block_rows);
+  float v[4];
+  quant_format_switch(params.format, [&](auto format) {
+    ane_ffn_gguf_values<decltype(format)>(v, a, b, c, params.groups, src_row, col);
+  });
+  *(device half4 *)(output + ulong(row) * params.stride + col) = half4(v[0], v[1], v[2], v[3]);
+}
+
+// Tiled 32x32 transpose of channel-major fp16 ANE output [channels, src_stride]
+// scaled by per-token fp32 sx_f32[row] into row-major bf16 packed mixer buffer
+// [rows, dst_stride], supporting contiguous or head-interleaved destinations.
+kernel void ane_mixer_unpack(device const half *src [[buffer(0)]],
+                             device const float *sx_f32 [[buffer(1)]],
+                             device bfloat *dst [[buffer(2)]],
+                             device atomic_uint *status [[buffer(3)]],
+                             constant AneMixerUnpackParams &params [[buffer(4)]],
+                             uint2 tile [[threadgroup_position_in_grid]],
+                             uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const uint row_base = tile.x * ANE_FFN_TILE;
+  const uint chan_base = tile.y * ANE_FFN_TILE;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + position.x;
+    staged[j][position.x] =
+        r < params.rows ? src[ulong(chan_base + j) * params.src_stride + r] : half(0.0h);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint dst_col_base =
+      params.dst_offset + (chan_base / params.block_cols) * params.block_stride + (chan_base % params.block_cols);
+  uint nonfinite = 0u;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + j;
+    if (r < params.rows) {
+      const float v = float(staged[position.x][j]) * sx_f32[r];
+      nonfinite |= uint(!isfinite(v));
+      dst[ulong(r) * params.dst_stride + dst_col_base + position.x] = bfloat(v);
+    }
+  }
+  if (simd_any(nonfinite != 0u) && simd_is_first())
+    atomic_store_explicit(status, 1u, memory_order_relaxed);
+}

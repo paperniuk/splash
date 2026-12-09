@@ -349,7 +349,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     BlockWeights weights{segments};
     std::erase_if(weights.segments, [](const QuantizedSegment &s) { return s.isFloat(); });
     if (!weights.segments.empty()) {
-      Projection quantized(p.outputSize, p.inputSize, std::move(weights));
+      Projection quantized = Projection::sparse(p.outputSize, p.inputSize, std::move(weights));
       quantized.rotation = p.rotation;
       addGguf(graph, b, quantized, plan, gate);
     }
