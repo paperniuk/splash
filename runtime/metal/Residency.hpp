@@ -141,18 +141,25 @@ private:
   static constexpr std::chrono::seconds kQuiet{1};
 
   void beat() {
+    // A use (a command's submission) between the sample of busy_ and the
+    // lock is one the sample may have missed: the heartbeat rests for it.
+    const AwakeClock::time_point useBefore = [&] {
+      std::lock_guard lock(mutex_);
+      return lastUse_;
+    }();
     const Busy busy = busy_ ? busy_() : Busy{};
-    bool lapsed, recent;
+    bool lapsed, recent, usedSince;
     {
       std::lock_guard lock(mutex_);
       const AwakeClock::time_point now = AwakeClock::now();
+      usedSince = lastUse_ != useBefore;
       if (busy.inFlight) lastUse_ = now;
       lapsed = now - lastUse_ >= keepAlive_;
       held_ = !lapsed;
       recent = now - busy.completed < kQuiet;
     }
     if (!lapsed) {
-      if (!busy_ || (!recent && !busy.inFlight)) [set_ requestResidency];
+      if (!busy_ || (!recent && !busy.inFlight && !usedSince)) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);
