@@ -8,7 +8,7 @@ Macs with an M1 or M2 chip. Splash is a local inference engine that serves
 Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Flint,
 Inkling-2-Mini and Ternary Bonsai 2.5 to
 coding agents and to any OpenAI or Anthropic compatible client. Official Splash needs an M3 or
-newer; this fork runs the same engine, version 1.7.8, on M1 and M2.
+newer; this fork runs the same engine, version 1.8.0, on M1 and M2.
 
 **On an M3 or newer, use official Splash:** `brew install incoai/tap/splash`.
 Nothing here is faster there.
@@ -123,8 +123,8 @@ on a short prompt. Decode in tok/s, one request / two at once:
 
 | Model | 1 request | 2 requests |
 |---|---:|---:|
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 120 | 157 |
-| `mlx-community/Qwen4-35B-A3B-4bit` | 120 | 171 |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 125 | 163 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 126 | 179 |
 | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 80 | 101 |
 | `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
 | `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
@@ -133,8 +133,10 @@ on a short prompt. Decode in tok/s, one request / two at once:
 
 Prose is slower than code because the draft model guesses fewer tokens.
 Flint was measured on 1.5.0-m1 with its fork pull request, Inkling-2-Mini and
-Flash-Next on 1.7.4-m1, Qwen4-35B-A3B on 1.7.7-m1; 1.7.7-m1 decodes the
-other models at 1.7.4-m1's speed. Since 1.7.7, Qwen4-35B-A3B and Flash-Next
+Flash-Next on 1.7.4-m1, Qwen4-35B-A3B on 1.8.0-m1 with its default Inco
+DFlash2 draft; 1.8.0-m1 decodes the other models at 1.7.4-m1's speed.
+`--kv-format nvfp4` (4-bit KV, new in 1.8.0) holds about 71% more Qwen4
+tokens in the same memory and decodes at the same speed on M1. Since 1.7.7, Qwen4-35B-A3B and Flash-Next
 keep their state at the end of a reply, so an agent's next turn does not
 read the reply again.
 Flash-Next ran with `--weights auto`, which stores its 16-bit projections as
@@ -198,7 +200,7 @@ twice the memory, and in a 128K agent session on an M1 Max it read prompts
 The API is upstream's: OpenAI Chat Completions, OpenAI Responses and
 Anthropic Messages on `127.0.0.1:8000`, with streaming, tool calls, images
 and PDFs. `splash-m1 serve --help` lists the options. For the rest, read
-[the README of the 1.7.8 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.7.8/README.md)
+[the README of the 1.8.0 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.8.0/README.md)
 with `splash-m1` in place of `splash`. Since 1.4, `--max-context` can go past
 a model's native window with YaRN (`--yarn-factor`).
 
@@ -209,21 +211,22 @@ Reasoning is turned off per request with `"reasoning_effort": "none"`.
 Needs Xcode with the Metal Toolchain.
 
 ```bash
-git clone -b apple7-m1-1.7.8 https://github.com/paperniuk/splash.git
+git clone -b apple7-m1-1.8.0 https://github.com/paperniuk/splash.git
 cd splash
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
-Branch `apple7-m1-1.7.8` is upstream 1.7.8 plus the M1/M2 commits. `main`
+Branch `apple7-m1-1.8.0` is upstream 1.8.0 plus the M1/M2 commits. `main`
 follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.7.8-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.7.8 plus the M1/M2 work, including 1.7.7-m1.1's fixes for slow
-  decode on 32 GB Macs ([#128](https://github.com/paperniuk/splash/issues/128)).
-  Thanks to @CarloArpini for the 1.7.8 merge.
+- Stable: [1.8.0-m1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.8.0 plus the M1/M2 work, with 4-bit KV on M1/M2 and a fix for
+  Qwen4 outputs that changed from run to run
+  ([#145](https://github.com/paperniuk/splash/pull/145)).
+  Thanks to @CarloArpini for #136, #137, #145 and #146.
 - Known gaps: the 35B MoE's expert kernels are not tuned for M1/M2 yet;
   Macs below 64 GB are covered by the kernel tests, not run end to end on
   this release.
