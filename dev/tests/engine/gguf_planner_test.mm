@@ -1451,7 +1451,7 @@ void checkInkling2(const std::filesystem::path &directory) {
     splash::test::writeFile(path, test_gguf::file(keys, written));
     try {
       model::WeightSource source(path);
-      const model::GgufFile gguf(source);
+      const model::GgufFile gguf(source, true);
       return {model::ggufTargetPlan(g).images(gguf, options), std::nullopt};
     } catch (const model::GgufError &error) {
       return {{}, error.what()};
@@ -1517,7 +1517,7 @@ void checkInkling2(const std::filesystem::path &directory) {
     wide.expertIntermediateSize = 320;
     splash::test::writeFile(path, test_gguf::file(inkling2Metadata(wide), inkling2Tensors(wide, 1300)));
     model::WeightSource source(path);
-    const model::GgufFile gguf(source);
+    const model::GgufFile gguf(source, true);
     const std::vector<model::gguf::Image> images = model::ggufTargetPlan(wide).images(gguf, {});
     const auto *down = repackOf(images[0], "blk.0.ffn_down_exps.weight");
     const auto *gate = repackOf(images[0], "blk.0.ffn_gate_up_exps.weight");
@@ -1533,7 +1533,7 @@ void checkInkling2(const std::filesystem::path &directory) {
     model::requireInkling2Layout(engine);
     writeInkling2Gguf(path, engine, 1400);
     model::WeightSource source(path);
-    const model::GgufFile gguf(source);
+    const model::GgufFile gguf(source, true);
     check(model::ggufTargetPlan(engine).images(gguf, {}).size() == engine.weightLayers + 2,
           "planner plans the engine test's Inkling-2-Mini target");
   }
@@ -1654,7 +1654,7 @@ void checkInkling2(const std::filesystem::path &directory) {
     splash::test::writeFile(path, test_gguf::file(inkling2Metadata(g), tensors));
     splash::test::writeFile(genericless, test_gguf::file(merged, tensors));
     model::WeightSource withSource(path), withoutSource(genericless);
-    const model::GgufFile with(withSource), withoutGeneric(withoutSource);
+    const model::GgufFile with(withSource, true), withoutGeneric(withoutSource, true);
     for (const bool stream : {false, true})
       check(samePlannedImages(model::ggufTargetPlan(g).images(with, {.streamExperts = stream}),
                               model::ggufTargetPlan(g).images(withoutGeneric, {.streamExperts = stream})),

@@ -152,6 +152,22 @@ std::optional<std::string> failed(const AneFfnModel &model, const std::function<
   }
 }
 
+// `step`, which compiles a split that gives the ANE `aneUnits` within
+// `most`, run again with `most` the units within ops::AneFfn::kMostAneChannels
+// where the Neural Engine refuses it and those were more, before the refusal
+// counts: functions of more compile on some Macs only.
+template <class Step> auto withinLimit(const AneFfnModel &model, uint32_t &most, uint32_t aneUnits, const Step &step) {
+  try {
+    return step();
+  } catch (const ane::Refused &) {
+    if (model.simdgroupMma || std::min(aneUnits, most) <= ops::AneFfn::limitedUnits(model.units)) throw;
+  }
+  most = ops::AneFfn::limitedUnits(model.units);
+  logLine("The Neural Engine refused the FFN split's functions of more than ", grouped(ops::AneFfn::kMostAneChannels),
+          " channels; the split takes ", most, " of its ", model.units, " units at most.");
+  return step();
+}
+
 // The rows of the commands of each kind a split of a record's takes: one
 // step from its least rows where it has them, two from kTwoStepRows where it
 // has a share of two.
@@ -240,27 +256,29 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
   };
 
   // A given share takes commands of one step from the given rows and of two,
-  // at the same share, from kTwoStepRows, as a calibrated split does.
+  // at the same share, from kTwoStepRows, as a calibrated split does: its
+  // units, or those within the limit where the Neural Engine refuses them.
   if (given) {
     logLine("Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).");
     const auto started = AwakeClock::now();
-    const uint32_t pipelineRows = !twoSteps ? 0 : mma ? std::max(givenRows, 2 * ops::AneFfn::kMmaMinimumRows)
-                                                      : ops::AneFfn::kTwoStepRows;
+    const uint32_t pipelineRows =
+        !twoSteps ? 0 : mma ? std::max(givenRows, 2 * ops::AneFfn::kMmaMinimumRows) : ops::AneFfn::kTwoStepRows;
     ops::AneFfn::Rows rows{givenRows == pipelineRows ? 0 : givenRows, pipelineRows};
-    ops::AneFfn::Shares shares{rows.oneStep ? *given : 0, rows.twoSteps ? *given : 0};
+    uint32_t units = *given;
+    const auto shares = [&] { return ops::AneFfn::Shares{rows.oneStep ? units : 0, rows.twoSteps ? units : 0}; };
     AneFfnPrepared prepared;
     bool refused = false;
-    const auto prepare = [&] { prepared = model.prepare(shares, rows, false); };
-    std::optional<std::string> reason = failed(model, cancelled, prepare, refused);
+    const auto prepare = [&] { return model.prepare(shares(), rows, false); };
+    std::optional<std::string> reason =
+        failed(model, cancelled, [&] { prepared = withinLimit(model, units, units, prepare); }, refused);
     if (reason && mma && rows.twoSteps) {
       logWarning("Neural Engine FFN split cannot run two steps (", *reason, "); its chunks run one at a time.");
       rows = {givenRows, 0};
-      shares = {*given, 0};
-      reason = failed(model, cancelled, prepare, refused);
+      reason = failed(model, cancelled, [&] { prepared = prepare(); }, refused);
     }
     if (reason) return gpuAlone(Kind::Unavailable, *reason, contextWith(*given), model.plannedBytes(*given));
     AneFfnStart start = planned(*given, Kind::Split,
-                                splitReason(prepared, shares, rows, model.units, true, "",
+                                splitReason(prepared, shares(), rows, model.units, true, "",
                                             "set up in " + secondsSince(started)));
     start.split = std::move(prepared.split);
     return start;
@@ -384,8 +402,12 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
 
     ane_ffn::Timings timings = model.time();
     timings.mixer = mixerBeside(timings.gpuAlone);
+    // The units a split takes at most: those the plan holds, until the Neural
+    // Engine refuses more than a function takes on every Mac (withinLimit).
+    uint32_t most = maxAneUnits;
+    const auto within = [&](uint32_t aneUnits) { return std::min(aneUnits, most); };
     const auto choice = [&](const ane_ffn::Model &fitted, double alone) {
-      return ane_ffn::choose(fitted, alone, model.units, maxAneUnits);
+      return ane_ffn::choose(fitted, alone, model.units, most);
     };
     const std::string layer = " ms per " + std::to_string(ops::AneFfn::kMaximumRows) + "-row FFN layer";
     const auto noGain = [&](std::string reason) {
@@ -403,15 +425,20 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
                                       ? choice(pipelined, pipelinedAlone) : std::nullopt;
     if (!first && !two)
       return noGain("no Neural Engine split beats its " + fixed(timings.gpuAlone) + layer + " by enough");
-    // The program uses one step's fitted units, or two steps' if only they gain.
+    // One step's units name the program, two steps' where one step's fit
+    // chooses none: its one-step functions then serve where their chunks gain.
     const uint32_t units = first ? *first : *two;
-    // Both kinds use one program, which times its one-step functions before splitting.
-    const auto sharesAt = [&](uint32_t aneUnits) { return ops::AneFfn::Shares{aneUnits, two.value_or(0)}; };
+    // One program serves both kinds of command (ops::AneFfn::programRows),
+    // its one-step functions timed on it before its split is made.
+    const auto sharesAt = [&](uint32_t aneUnits) {
+      return ops::AneFfn::Shares{within(aneUnits), within(two.value_or(0))};
+    };
     const auto anyRows = [&] {
       return ops::AneFfn::Rows{ops::AneFfn::minimumFunctionRows(mma), two ? ops::AneFfn::twoStepRows(mma) : 0};
     };
     const auto timedSplit = [&](uint32_t aneUnits) {
-      AneFfnPrepared split = model.prepare(sharesAt(aneUnits), anyRows(), true);
+      AneFfnPrepared split = withinLimit(model, most, std::max(aneUnits, two.value_or(0)),
+                                         [&] { return model.prepare(sharesAt(aneUnits), anyRows(), true); });
       if (split.chunks.functions.empty()) throw std::logic_error("the split's chunks were not timed");
       return split;
     };
@@ -424,7 +451,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     std::optional<uint32_t> refitted;
     if (first)
       refitting("found", [&] {
-        const ane_ffn::Timing at = model.timeAt(units);
+        const ane_ffn::Timing at = withinLimit(model, most, units, [&] { return model.timeAt(within(units)); });
         refitted = choice(ane_ffn::refit(fitted, at.share, at.split), at.alone);
       });
     const auto shareOf = [&](uint32_t aneUnits) {
@@ -462,7 +489,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
               refusedFor, ".");
     uint32_t chosen = units;
     std::optional<std::string> unprepared;
-    if (refitted && *refitted != units) {
+    if (refitted && within(*refitted) != within(units)) {
       const ane_ffn::ChunkTimings firstChunks = std::move(prepared.chunks);
       prepared.split.reset();
       std::optional<AneFfnPrepared> candidate;
@@ -491,14 +518,14 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     // The record keeps the mixer beside its own GPU alone's full chunk, as a
     // later start reads its own beside it, and the refusals recalled until
     // its split serves.
-    Calibration made{chosen, least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
-                     two.value_or(0), mixerBeside(chunks.gpu[1].milliseconds)};
+    Calibration made{within(chosen), least.value_or(0), chunks.gpu, calibration ? calibration->refusals : 0,
+                     within(two.value_or(0)), mixerBeside(chunks.gpu[1].milliseconds)};
     if (unprepared)
       return finished(Kind::Unavailable, "its calibrated share's split was not prepared again: " + *unprepared + "; " +
                                              keep(refusal ? ane_ffn::refused(calibration, made) : made));
     take(prepared, made);
     const std::string pipelinedTimed =
-        two ? "; two steps " + fixed(twoStepTime(*two)) + " ms per " +
+        two ? "; two steps " + fixed(twoStepTime(within(*two))) + " ms per " +
                   std::to_string(ops::AneFfn::kMaximumRows) + "-row layer by the fit against " +
                   fixed(pipelinedAlone)
             : std::string();

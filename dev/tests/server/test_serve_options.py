@@ -146,7 +146,11 @@ OPTIONS = {
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
-    "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--kv-format": values(
+        "--kv-format",
+        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        ("fp16", "fp4"),
+    ),
     "--state-format": values(
         "--state-format", {"fp32": "fp32", "bf16": "bf16"}, ("fp16", "int8")
     ),
@@ -203,6 +207,9 @@ OPTIONS = {
             "0.75G": 768 * 1024**2,
         },
         ("0", "bad", "-2G", ".5G"),
+    ),
+    "--ple-file-cache": values(
+        "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
     ),
     "--expert-memory": values(
         "--expert-memory",
@@ -371,6 +378,7 @@ def native_command_lines():
 
 class ServeOptionsTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(serve_options, "apple7_or_8", return_value=True))
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
@@ -390,6 +398,18 @@ class ServeOptionsTests(unittest.TestCase):
             parse(arguments)
         self.assertEqual(raised.exception.code, 2)
         return stderr.getvalue()
+
+    def test_apple9_uses_upstream_options(self):
+        with (
+            mock.patch.object(serve_options, "apple7_or_8", return_value=False),
+            mock.patch.dict(os.environ, {"SPLASH_PREFILL_BOUND_MS": "1500"}),
+        ):
+            for parse, required in PARSERS:
+                args = parse(required)
+                self.assertIsNone(args.prefill_bound_ms)
+                self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
+                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
+                    self.assertIn("unrecognized arguments", self.refuse(parse, [*required, flag]))
 
     def test_history_spacing_is_the_engines(self):
         # The server leaves --cache-history-spacing out at its default, so that

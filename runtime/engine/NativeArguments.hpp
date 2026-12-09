@@ -96,6 +96,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --ple-file-cache on|off (RuntimeResourcesConfig::pleFileCache).
+  bool pleFileCache = false;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;
@@ -123,7 +125,6 @@ struct NativeArguments final {
 // and inspects the model the directory, its model root, holds. Throws
 // UsageError for a command line it refuses and ModelRootError for the model
 // root it names.
-[[nodiscard]] NativeArguments parseNativeArguments(int argc,
-                                                   const char *const *argv);
+[[nodiscard]] NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8);
 
 } // namespace splash::engine

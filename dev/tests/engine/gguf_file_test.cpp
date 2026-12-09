@@ -150,7 +150,7 @@ void checkSplitMetadata(const std::filesystem::path &directory) {
     splash::test::writeFile(path, gguf::file(keys, tensors));
     splash::model::WeightSource source(path);
     const std::array<splash::model::WeightSource *, 1> sources{&source};
-    const splash::model::GgufFile file(sources, contents);
+    const splash::model::GgufFile file(sources, contents, true);
     return file.tensors().size();
   };
   const auto accepts = [&](const std::vector<gguf::Key> &keys, const std::string &what) {
@@ -172,7 +172,7 @@ void checkSplitMetadata(const std::filesystem::path &directory) {
   accepts(keysWith(gguf::splitKeys(0, 0, 2)), "a merged GGUF of split.count 0");
   {
     splash::test::writeFile(path, gguf::file(keysWith(gguf::splitKeys(0, 0, 2)), tensors));
-    const splash::model::OpenGguf merged({path});
+    const splash::model::OpenGguf merged({path}, splash::model::GgufContents::Files, true);
     const splash::model::GgufFile &file = merged.file();
     for (const gguf::Tensor &expected : tensors) {
       const splash::model::GgufTensor &tensor = file.require(expected.name);
@@ -232,7 +232,7 @@ void checkSplitMetadata(const std::filesystem::path &directory) {
   // split.count 0 of two files: each is a part, neither a merged GGUF.
   splash::test::writeFile(path, part({architecture}, 0, 0, 4, tensors));
   splash::test::writeFile(second, part({}, 1, 0, 4, {filled("c", 8, 0xc3), filled("d", 8, 0xd4)}));
-  splash::test::rejects([&] { splash::model::OpenGguf split({path, second}); }, merged,
+  splash::test::rejects([&] { splash::model::OpenGguf split({path, second}, splash::model::GgufContents::Files, true); }, merged,
                         "accepted split.count 0 of two files");
 }
 } // namespace

@@ -18,11 +18,13 @@ UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--loop-adapter",
     },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--ane-ffn-share",
@@ -32,6 +34,7 @@ UNUSABLE = {
     },
     "Qwen3.5-122B-A10B": {
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--ane-ffn-share",
@@ -57,6 +60,7 @@ UNUSABLE = {
         "--state-format",
         "--cached-states",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--ane-ffn-share",
@@ -65,25 +69,22 @@ UNUSABLE = {
         "--max-image-pixels",
         "--reasoning-effort",
         "--default-reasoning-effort",
-        "--thinking-token-budget",
-        "--thinking-end-text",
         "--strict-thinking",
         "--loop-adapter",
     },
     # Its effort reaches its template, which tells the model, but the model
-    # opens its reasoning itself, which no thinking budget caps; it has no
-    # recurrent state.
+    # opens its reasoning itself, which a thinking budget caps from its
+    # opening tokens; it has no recurrent state.
     "Inkling-2-Mini": {
         "--state-format",
         "--cached-states",
         "--ple-memory",
+        "--ple-file-cache",
         "--sparse-kv-memory",
         "--disable-ane",
         "--ane-ffn-share",
         "--ane-ffn-minimum-rows",
         "--recalibrate-ane",
-        "--thinking-token-budget",
-        "--thinking-end-text",
         "--strict-thinking",
         "--loop-adapter",
     },
@@ -99,6 +100,11 @@ CONTEXT = {
 }
 
 
+def expected_unusable():
+    unavailable = {option.flag for option in serve_options.SERVE_OPTIONS if not option.available()}
+    return {family: flags - unavailable for family, flags in UNUSABLE.items()}
+
+
 class OptionReportTests(unittest.TestCase):
     def test_each_family_is_offered_the_options_its_models_can_use(self):
         # The engine's own facts (its families command), as the app reads
@@ -107,7 +113,7 @@ class OptionReportTests(unittest.TestCase):
         report = families.option_report(engine_facts)
         self.assertEqual(
             {name: set(family["unusable"]) for name, family in report.items()},
-            UNUSABLE,
+            expected_unusable(),
         )
         self.assertEqual(
             {
@@ -116,11 +122,33 @@ class OptionReportTests(unittest.TestCase):
             },
             {name: CONTEXT.get(name, (262144, 1010000)) for name in UNUSABLE},
         )
+        # The drafts each family named before its own, which the app offers
+        # an installation of the update from.
+        self.assertEqual(
+            {name: family["former_drafts"] for name, family in report.items()},
+            {
+                name: ["RadixArk/Qwen4-35B-A3B-Dflash2"]
+                if name == "Qwen4-35B-A3B"
+                else []
+                for name in UNUSABLE
+            },
+        )
         # Each family's default --activations, which the app's menu names.
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {
                 name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                for name in UNUSABLE
+            },
+        )
+        # The --kv-format values each family's models take, which the app's
+        # menu offers: NVFP4 only for the family trained with it.
+        self.assertEqual(
+            {name: family["kv_formats"] for name, family in report.items()},
+            {
+                name: ["int8", "bf16", "nvfp4"]
+                if name == "Qwen4-35B-A3B"
+                else ["int8", "bf16"]
                 for name in UNUSABLE
             },
         )
@@ -134,6 +162,10 @@ class OptionReportTests(unittest.TestCase):
             report["Qwen3.6-35B-A3B"]["sampling"],
             {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
         )
+        self.assertEqual(
+            report["Qwen3.5-122B-A10B"]["sampling"],
+            {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
             serve_options.MAX_CONTEXT_TOKENS,
@@ -144,7 +176,7 @@ class OptionReportTests(unittest.TestCase):
         needs = {
             option.flag: option.needs
             for option in serve_options.SERVE_OPTIONS
-            if option.needs is not None
+            if option.available() and option.needs is not None
         } | families.LAUNCHER_NEEDS
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
@@ -165,7 +197,7 @@ class OptionReportTests(unittest.TestCase):
         report = json.loads(output.splitlines()[-1])
         self.assertEqual(
             {name: set(family["unusable"]) for name, family in report.items()},
-            UNUSABLE,
+            expected_unusable(),
         )
 
 

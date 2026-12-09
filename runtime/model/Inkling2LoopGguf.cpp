@@ -135,7 +135,8 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
   check.expect("expert_count", layout.experts);
   check.expect("expert_used_count", layout.expertsPerToken);
   check.expect("expert_feed_forward_length", layout.expertIntermediateSize);
-  if (gguf.perApplication) check.expect("feed_forward_length", layout.expertIntermediateSize);
+  if (gguf.perApplication || !file.allowsMergedMetadata())
+    check.expect("feed_forward_length", layout.expertIntermediateSize);
   else check.expectIfPresent("feed_forward_length", layout.expertIntermediateSize);
   check.expectFloat("expert_weights_scale", layout.expertRoutedScale);
   check.finish();

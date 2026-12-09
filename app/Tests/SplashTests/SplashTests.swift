@@ -151,18 +151,18 @@ struct ServeSettingsTests {
 
     @Test func sendsNeuralEngineOverridesWhenATargetCanUseThem() {
         var options = ServeSettings(values: ["--ane-ffn-minimum-rows": "520"])
-        #expect(!options.serveArguments(model: "a/b").contains("--ane-ffn-minimum-rows"))
+        #expect(!options.serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).contains("--ane-ffn-minimum-rows"))
         options["--ane-ffn-share"] = "0.35"
-        #expect(Array(options.serveArguments(model: "a/b").suffix(4))
+        #expect(Array(options.serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).suffix(4))
             == ["--ane-ffn-share", "0.35", "--ane-ffn-minimum-rows", "520"])
-        #expect(!options.usable(by: Self.moe).serveArguments(model: "a/b").contains("--ane-ffn-share"))
+        #expect(!options.usable(by: Self.moe).serveArguments(model: "a/b", options: LaunchOption.options(apple7Or8: true)).contains("--ane-ffn-share"))
     }
 
     /// An option the others leave no effect says what it lacks.
     @Test func aDimmedOptionSaysWhatItNeeds() {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
         let ssd = "Needs the SSD cache (SSD Cache Size not Off)."
-        #expect(LaunchOption.all.filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
+        #expect(LaunchOption.options(apple7Or8: true).filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
             ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
             ["--persistent-cache", ssd],
             ["--cache-dir", "Needs Keep after stopping on. \(ssd)"],
@@ -173,21 +173,38 @@ struct ServeSettingsTests {
             ["--ane-ffn-minimum-rows", "Needs Neural Engine for long prompts on. Needs a Neural Engine share."],
         ])
         // Only what it lacks.
-        let cacheDir = LaunchOption.all.first { $0.flag == "--cache-dir" }
+        let cacheDir = LaunchOption.options(apple7Or8: true).first { $0.flag == "--cache-dir" }
         #expect(cacheDir?.lacks(ServeSettings(values: ["--persistent-cache": "true", "--max-cache-disk": "0"])) == ssd)
         let all = ServeSettings(values: ["--persistent-cache": "true", "--served-model-name": "a", "--ane-ffn-share": "0.35"])
-        #expect(LaunchOption.all.allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
+        #expect(LaunchOption.options(apple7Or8: true).allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
     }
 
     /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--ane-ffn-share", "--ane-ffn-minimum-rows", "--max-image-pixels", "--default-reasoning-effort",
-                                              "--thinking-token-budget", "--thinking-end-text", "--strict-thinking"],
+                                              "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
     static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane",
                                              "--ane-ffn-share", "--ane-ffn-minimum-rows"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
+    /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
+    /// sparse KV, Neural Engine or thinking switch.
+    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+                                                "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
+                                     contextTokens: 1_010_000, maxContextTokens: 1_010_000)
+
+    /// One thinking end text serves every model: its `</think>` stands for the close of a model
+    /// that closes its thinking otherwise, Inkling 2's, whose server takes it as that close.
+    @Test func aThinkingEndTextStartsEveryModelThatTakesABudget() {
+        let settings = ServeSettings(values: ["--thinking-token-budget": "4096",
+                                              "--thinking-end-text": "Now the answer. </think>"])
+        let passed = ["serve", "--model", "a/b", "--port", "8000", "--offline", "--thinking-token-budget", "4096",
+                      "--thinking-end-text", "Now the answer. </think>"]
+        for family in [Self.flint, Self.inkling, Self.moe] {
+            #expect(settings.usable(by: family).serveArguments(model: "a/b") == passed)
+        }
+    }
 
     @Test func aModelStartsWithoutTheOptionsItsFamilyCannotUse() {
         let settings = ServeSettings(values: ["--state-format": "bf16", "--default-reasoning-effort": "high",
@@ -238,6 +255,25 @@ struct ServeSettingsTests {
         #expect(ContextLength.parse("1010000") == 1_010_000)
         #expect(ContextLength.parse("1048576") == 1_048_576 && ContextLength.parse("1024K") == 1_048_576)
         #expect(ContextLength.parse("5M") == nil && ContextLength.parse("1048577") == nil)
+    }
+
+    /// The 4-bit KV cache goes only to a model of a family trained with it, as its report's
+    /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
+    /// and its menu leaves the choice out.
+    @Test func fourBitKvGoesOnlyToAFamilyTrainedWithIt() {
+        var qwen4 = Self.moe, flashNext = Self.moe
+        qwen4.kvFormats = ["int8", "bf16", "nvfp4"]
+        flashNext.kvFormats = ["int8", "bf16"]
+        let fourBit = ServeSettings(values: ["--kv-format": "nvfp4"])
+        let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(fourBit.usable(by: qwen4).serveArguments(model: "a/b") == plain + ["--kv-format", "nvfp4"])
+        #expect(fourBit.usable(by: flashNext).serveArguments(model: "a/b") == plain)
+        #expect(fourBit.usable(by: .unknown).serveArguments(model: "a/b") == plain)
+        #expect(flashNext.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 8-bit.")
+        #expect(qwen4.refusal("--kv-format", "nvfp4") == nil && flashNext.refusal("--kv-format", "bf16") == nil)
+        let option = LaunchOption.all.first { $0.flag == "--kv-format" }
+        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
+        #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
     }
 
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's
@@ -657,6 +693,21 @@ struct AppStateTests {
         }
         state.installer.dismissFinished()
         #expect(state.installer.finished == nil)
+        // A check that fetches a draft alone counts it, as the model's own download has not begun.
+        let fetched = fake.root.appending(path: "fetched")
+        try """
+        import os, time
+        print('{"event": "download", "repo": "a/b-draft", "done": 1, "total": 2}', flush=True)
+        while not os.path.exists("\(fetched.path)"):
+            time.sleep(0.05)
+        """.write(to: installer, atomically: true, encoding: .utf8)
+        state.checkForUpdates("a/b")
+        try await waitFor(state.installer.draftProgress != nil, "the draft's download")
+        #expect(state.installer.draftProgress?.repo == "a/b-draft" && state.installer.progress == nil)
+        await Snapshot.save("server-draft-download", MainView().environment(state))
+        try "".write(to: fetched, atomically: true, encoding: .utf8)
+        try await waitFor(!state.installer.running, "the check")
+        #expect(state.installer.draftProgress == nil)
         // A download is no check.
         state.download("a/b")
         #expect(state.installer.work == .download)
@@ -1494,6 +1545,48 @@ struct ModelFamilyTests {
         await Snapshot.save("server-awaiting-vision", MainView().environment(state))
         state.options["--language-only"] = "true"
         #expect(state.awaitingVision.isEmpty)
+    }
+
+    /// An installation of a draft its family named before its own, as Splash before 1.8.0 installed
+    /// Qwen4-35B-A3B's, awaits the family's, which an update installs: the record's draft of the
+    /// installation a start serves, by Text only as set, is one of the family's `former_drafts`.
+    /// One of the family's own draft and one of a family that named none before do not.
+    @Test func anInstallationOfItsFamilysFormerDraftAwaitsItsDraft() async throws {
+        let fake = try FakeRuntime("splash-families", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let former = "RadixArk/Qwen4-35B-A3B-Dflash2", own = "incoai/Qwen4-35B-A3B-DFlash2"
+        try #"print('{"Qwen4-35B-A3B": {"unusable": [], "former_drafts": ["\#(former)"]}, "Flint": {"unusable": ["--language-only"], "former_drafts": []}}')"#
+            .write(to: runtime.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
+        func record(_ model: String, family: String, draft: String, textOnly: Bool = false) throws {
+            let folder = textOnly
+                ? runtime.models.appending(path: ".selections/\(Runtime.textOnlySelection(model))")
+                : runtime.models.appending(path: model)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let sources = #""target": {"repo": "\#(model)", "revision": null}, "draft": {"repo": "\#(draft)", "revision": null}"#
+            try #"{"model": "\#(model)", "family": "\#(family)", "files": {}, "sources": {\#(sources)}}"#
+                .write(to: folder.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        }
+        try record("a/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former)
+        try record("b/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: own)
+        // Text only's installation beside b's, made offline from a cache that held RadixArk's draft.
+        try record("b/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former, textOnly: true)
+        try record("c/Flint-GGUF:Q4", family: "Flint", draft: former)
+        // Installed with Text only alone.
+        try record("d/Qwen4-GGUF:Q4", family: "Qwen4-35B-A3B", draft: former, textOnly: true)
+        let listed = runtime.installedModels()
+        #expect(listed.map(\.draft) == [former, own, former, former])
+        #expect(listed.map(\.textOnlyDraft) == [nil, former, nil, nil])
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        #expect(state.installed.count == 4)
+        #expect(state.awaitingDraft.map(\.id) == ["a/Qwen4-GGUF:Q4"])
+        await Snapshot.save("server-awaiting-draft", MainView().environment(state))
+        // A start with Text only on serves b's and d's installations of RadixArk's draft; a has
+        // none with that option until its next start makes one.
+        state.options["--language-only"] = "true"
+        #expect(state.awaitingDraft.map(\.id) == ["b/Qwen4-GGUF:Q4", "d/Qwen4-GGUF:Q4"])
     }
 
     @Test func theRuntimeReportsWhatEachFamilyMakesOfTheOptions() async throws {

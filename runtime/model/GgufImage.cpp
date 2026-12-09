@@ -1269,7 +1269,7 @@ void MetadataCheck::expect(std::string_view key, uint64_t value) {
   if (found != value)
     mismatch(std::string(key) + " " +
              (found                               ? std::to_string(*found)
-              : file_.metadata().contains(name) ? std::string("of another type")
+              : file_.allowsMergedMetadata() && file_.metadata().contains(name) ? std::string("of another type")
                                                 : std::string("missing")) +
              " (expected " + std::to_string(value) + ")");
 }

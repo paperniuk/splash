@@ -1539,7 +1539,8 @@ void testDeviceValidationMessageNamesWhatTheMacHas() {
   DeviceCapabilities older = device();
   older.macosMinor = 3;
   require(older.validationMessage().value_or("") ==
-              needs + "test (Apple GPU family 9) on macOS 26.3.0 "
+              "Splash needs Apple GPU family 9 or newer (M3 or later) on macOS 26.4 "
+              "or newer; this Mac has test (Apple GPU family 9) on macOS 26.3.0 "
                       "(macos_26_4_required)",
           "an older macOS was not named against the macOS required");
 }

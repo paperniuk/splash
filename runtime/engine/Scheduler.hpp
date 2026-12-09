@@ -51,6 +51,7 @@ struct SchedulerConfig final {
   // kDefaultPrefillCommandMilliseconds), keeps whole chunks.
   double isolatedBoundMilliseconds = kUnboundedPrefillCommand;
   uint32_t isolatedBuffers = 1;
+  bool reportPrefillBound = false;
   // A leader's rows that finish its prompt more than two multiples of this
   // long and at most kPrefillTailRows past one end on that multiple, the
   // rest in a later command, and the isolated bound keeps whole multiples of
@@ -176,6 +177,7 @@ struct SchedulerSnapshot final {
   // (SchedulerConfig::isolatedBoundMilliseconds); a restart after a
   // display-stall abort lowers it. kUnboundedPrefillCommand reports as null.
   double prefillBoundMilliseconds = kDefaultPrefillCommandMilliseconds;
+  bool reportPrefillBound = false;
 };
 
 // One single-owner scheduling policy.

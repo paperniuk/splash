@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Security
 import SystemConfiguration
 
@@ -69,13 +70,14 @@ struct ServeSettings: Equatable {
 
     /// What `splash serve` takes to serve `model`, a Hugging Face ID or the path of model files on
     /// this Mac, with these options.
-    func serveArguments(model: String, localName: String? = Self.localName) -> [String] {
+    func serveArguments(model: String, localName: String? = Self.localName,
+                        options: [LaunchOption] = LaunchOption.all) -> [String] {
         let source = model.hasPrefix("/")
             ? ["--model", Self.localID(model), "--model-dir", model] + (passedProjector.map { ["--mmproj", $0] } ?? [])
                 + (draft.map { ["--draft-model", $0] } ?? [])
             : ["--model", model]
         var arguments = ["serve"] + source + ["--port", String(port), "--offline"]
-        for option in LaunchOption.all where option.flag != "--port" && option.applies(self) {
+        for option in options where option.flag != "--port" && option.applies(self) {
             arguments += option.arguments(values[option.flag])
         }
         // The name the API address gives other devices (`address`), which the server then accepts.
@@ -162,8 +164,8 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
-/// and `--reasoning-effort`, which it leaves to the command line. `--loop-adapter` takes the
-/// adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
+/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -325,16 +327,24 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     var unusable: Set<String> = []
     var contextTokens: Int?
     var maxContextTokens: Int?
+    /// The repositories of the drafts the family named before its own, as `former_drafts`: an
+    /// installation of one awaits the family's (`AppState.awaitingDraft`); nil for a family not known.
+    var formerDrafts: [String]?
     /// Its models' default `--activations`; nil for a family not known, whose is the engine's, Auto.
     var activations: String?
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
+    /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
+    /// with; nil for a family not known, whose models take int8 and bf16.
+    var kvFormats: [String]?
 
     static let unknown = ModelFamily()
 
     enum CodingKeys: String, CodingKey {
+        case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormats = "kv_formats"
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.
@@ -403,8 +413,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// Why its models don't take `value` for the option `flag`: a context length past the most
-    /// they serve; nil for any other.
+    /// they serve, or a KV format their family was not trained with; nil for any other.
     func refusal(_ flag: String, _ value: String) -> String? {
+        if flag == "--kv-format" {
+            guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
+            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+        }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
     }
@@ -419,7 +433,18 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 }
 
 extension LaunchOption {
-    static let all: [LaunchOption] = main + memory + cache + network + api + requests
+    static let all: [LaunchOption] = {
+        let gpu = MTLCreateSystemDefaultDevice()
+        return options(apple7Or8: gpu?.supportsFamily(.apple7) == true && gpu?.supportsFamily(.apple9) == false)
+    }()
+
+    static func options(apple7Or8: Bool) -> [LaunchOption] {
+        let portOptions: Set<String> = ["--ane-ffn-share", "--ane-ffn-minimum-rows", "--prefill-mode",
+                                        "--prefill-bound-ms", "--prefill-bound-scope", "--contended-prefill-rows"]
+        return launchOptions.filter { apple7Or8 || !portOptions.contains($0.flag) }
+    }
+
+    private static let launchOptions = main + memory + cache + network + api + requests
 
     private static let main: [LaunchOption] = [
         LaunchOption(
@@ -475,8 +500,9 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory.",
-            section: .memory, kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit")], custom: nil)),
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            section: .memory,
+            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Recurrent state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of the requests it is running. 16-bit takes half the memory. Cached conversations keep the form Cached state sets.",
@@ -681,7 +707,7 @@ extension LaunchOption {
             flag: "--ane-ffn-minimum-rows", title: "Neural Engine least rows",
             help: "The least rows of a prefill chunk that splits at the Neural Engine share.",
             section: .requests,
-            kind: .choice(standard: "256 on M1/M2, 512 Otherwise", choices: [], custom: Value(prompt: "512", message: "Rows, a whole number.", parse: whole)),
+            kind: .choice(standard: "256", choices: [], custom: Value(prompt: "512", message: "Rows, a whole number.", parse: whole)),
             requires: [neuralEngine, Requirement("Needs a Neural Engine share.") { $0["--ane-ffn-share"] != nil }]),
         LaunchOption(
             flag: "--prefill-mode", title: "Prefill commands",
@@ -704,7 +730,7 @@ extension LaunchOption {
             flag: "--contended-prefill-rows", title: "Prefill rows while answering",
             help: "The smallest prefill command, in rows, while other requests are answered.",
             section: .requests,
-            kind: .choice(standard: "256 on M1/M2, 512 Otherwise",
+            kind: .choice(standard: "256",
                           choices: [("64", "64"), ("128", "128"), ("256", "256"), ("512", "512"), ("1024", "1024"), ("2048", "2048")],
                           custom: nil)),
         LaunchOption(

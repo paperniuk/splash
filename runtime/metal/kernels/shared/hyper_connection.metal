@@ -299,7 +299,6 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
     hyper_norm_loaded_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row, tid,      \
                                             lane, sg, scratch);                                                   \
   }                                                                                                               \
-  [[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]]                                     \
   kernel void name##_quarters_##hidden(                                                                           \
       HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
       uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                  \

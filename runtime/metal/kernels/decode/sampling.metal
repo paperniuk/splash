@@ -905,10 +905,6 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
 
 // Where the distribution of each selected row of the sampled lanes ends, one
 // group per row.
-// Dispatched with kVocabularyThreads: the attribute keeps that many
-// available on GPUs whose register budget would otherwise lower the limit
-// (576 for the search kernel on an M1 Max).
-[[max_total_threads_per_threadgroup(kVocabularyThreads)]]
 kernel void decode_sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
@@ -938,10 +934,6 @@ kernel void decode_sample_vocabulary_search(
 // position's probabilities the selector wrote, and that position's
 // candidates) with the lane's uniforms SPLASH_TARGET_VERIFY_ROWS +
 // i * SPLASH_TREE_CHILDREN on.
-// Dispatched with kVocabularyThreads: the attribute keeps that many
-// available on GPUs whose register budget would otherwise lower the limit
-// (576 for the search kernel on an M1 Max).
-[[max_total_threads_per_threadgroup(kVocabularyThreads)]]
 kernel void decode_sample_vocabulary_draw(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
@@ -1053,6 +1045,22 @@ kernel void decode_sample_penalize(
                            params.repetition_inverse[entry],
                            params.presence[entry], params.frequency[entry]);
   }
+}
+
+// Each lane's excluded token (ExcludedTokenParams), one thread a lane: its
+// logit in every row of the lane becomes -inf, a logit no selection takes,
+// after the penalties rewrote the rows.
+kernel void decode_sample_exclude(
+    device float *logits [[buffer(0)]],
+    device const SplashLaneRows *lane_rows [[buffer(1)]],
+    constant ExcludedTokenParams &params [[buffer(2)]],
+    uint lane [[threadgroup_position_in_grid]]) {
+  const uint token = params.token[lane];
+  if (token >= params.vocabulary)
+    return;
+  const SplashLaneRows rows = lane_rows[lane];
+  for (uint row = 0; row < rows.rows; ++row)
+    logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
 }
 
 inline bool top_beats(float value, uint token, float other, uint other_token) {

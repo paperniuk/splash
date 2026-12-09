@@ -181,7 +181,6 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
 // mix's queries then the second's). Without a second mix its slots bind the
 // first's, and without normalized outputs those slots the outputs.
 template <class Current, bool PreciseScores>
-[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device const Current *current0 [[buffer(1)]],
                                device const float *queries0 [[buffer(2)]], device float *output0 [[buffer(3)]],
                                device bfloat *normalized0 [[buffer(4)]], device const bfloat *stack1 [[buffer(5)]],
@@ -211,7 +210,6 @@ kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device
 // hyper-connection mix (shared/hyper_connection.metal). Unused norm and
 // output slots bind the first. Grid: (rows, queries).
 template <class Current, bool PreciseScores>
-[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
                                     device const Current *current [[buffer(1)]],
                                     device const float *queries [[buffer(2)]], device const float *norm0 [[buffer(3)]],
@@ -341,7 +339,6 @@ kernel void block_residual_mix_chunks(device const bfloat *stack [[buffer(0)]],
 // message gate reads), Norm true as block_residual_mix_norm (`norm` its
 // norm, `normalized` its bf16 rows). Grid: (rows, 1).
 template <bool Norm, bool PreciseScores>
-[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device float *out [[buffer(3)]], device const float *norm [[buffer(4)]],

@@ -71,6 +71,7 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                   .limits = model.commandLimits(),
                   .isolatedBoundMilliseconds = config_.prefillCommandMilliseconds,
                   .isolatedBuffers = config_.prefillBoundPerBuffer ? model.prefillCommandBuffers() : 1,
+                  .reportPrefillBound = config_.reportPrefillBound,
                   .tailAlignment = model.prefillTailAlignment(),
                   .contendedFloorRows = config_.contendedPrefillRows},
                  model) {
@@ -124,8 +125,10 @@ void Engine::submit(EngineRequest value) {
       throw std::invalid_argument(reason);
     if (std::any_of(value.thinkingBudget->end.begin(),
                     value.thinkingBudget->end.end(), outOfVocabulary) ||
-        outOfVocabulary(value.thinkingBudget->alsoEnds))
-      throw std::invalid_argument("thinking end token is out of vocabulary");
+        outOfVocabulary(value.thinkingBudget->alsoEnds) ||
+        std::any_of(value.thinkingBudget->start.begin(),
+                    value.thinkingBudget->start.end(), outOfVocabulary))
+      throw std::invalid_argument("thinking token is out of vocabulary");
   }
   if (!value.images.empty() && !config_.maxImagePatches) {
     throw std::invalid_argument("this model is serving without vision");

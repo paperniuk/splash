@@ -125,7 +125,7 @@ model::ModelDescriptor inspectModel(const std::filesystem::path &root,
 
 } // namespace
 
-NativeArguments parseNativeArguments(int argc, const char *const *argv) {
+NativeArguments parseNativeArguments(int argc, const char *const *argv, bool apple7Or8) {
   if (argc < 5)
     throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   NativeArguments result;
@@ -146,9 +146,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
     if (option == "--kv-format") {
-      if (value != "int8" && value != "bf16")
-        throw UsageError("--kv-format requires int8 or bf16");
-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      const std::optional<kv::Format> format = kv::parseFormat(value);
+      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
+      result.kvFormat = *format;
     } else if (option == "--state-format") {
       if (value != "fp32" && value != "bf16")
         throw UsageError("--state-format requires fp32 or bf16");
@@ -186,6 +186,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.preventIdleSleep = value == "prevent";
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
+    } else if (option == "--ple-file-cache") {
+      if (value != "on" && value != "off")
+        throw UsageError("--ple-file-cache requires on or off");
+      result.pleFileCache = value == "on";
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -201,25 +205,25 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "on" && value != "off")
         throw UsageError("--ane requires on or off");
       result.neuralEngine = value == "on";
-    } else if (option == "--ane-ffn-share") {
+    } else if (apple7Or8 && option == "--ane-ffn-share") {
       result.aneFfnShare = parseAneFfnShare(value);
-    } else if (option == "--ane-ffn-minimum-rows") {
+    } else if (apple7Or8 && option == "--ane-ffn-minimum-rows") {
       uint32_t rows = 0;
       if (!parsePositive(value, rows))
         throw UsageError("--ane-ffn-minimum-rows requires a positive row count");
       result.aneFfnMinimumRows = rows;
-    } else if (option == "--prefill-mode") {
+    } else if (apple7Or8 && option == "--prefill-mode") {
       if (value != "bounded" && value != "full")
         throw UsageError("--prefill-mode requires bounded or full");
       boundPrefill = value == "bounded";
-    } else if (option == "--prefill-bound-ms") {
+    } else if (apple7Or8 && option == "--prefill-bound-ms") {
       if (!parsePositive(value, prefillBound) || prefillBound > kMaximumPrefillBoundMilliseconds)
         throw UsageError("--prefill-bound-ms requires 1 to 600000");
-    } else if (option == "--prefill-bound-scope") {
+    } else if (apple7Or8 && option == "--prefill-bound-scope") {
       if (value != "buffer" && value != "command")
         throw UsageError("--prefill-bound-scope requires buffer or command");
       result.prefillBoundPerBuffer = value == "buffer";
-    } else if (option == "--contended-prefill-rows") {
+    } else if (apple7Or8 && option == "--contended-prefill-rows") {
       if (!parsePositive(value, result.contendedPrefillRows) ||
           !isValidContendedFloorRows(result.contendedPrefillRows))
         throw UsageError("--contended-prefill-rows requires a power of two in [" +

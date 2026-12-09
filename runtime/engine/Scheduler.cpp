@@ -92,6 +92,7 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
                                 std::to_string(kMinimumContendedPrefillRows) + ", " + std::to_string(kChunk) + "]");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
   counters_.prefillBoundMilliseconds = config_.isolatedBoundMilliseconds;
+  counters_.reportPrefillBound = config_.reportPrefillBound;
 }
 
 void Scheduler::submit(RequestSpec request) {

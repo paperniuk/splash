@@ -58,7 +58,7 @@ NativeArguments parseCommand(const std::vector<std::string> &arguments) {
   for (const std::string &argument : arguments)
     argv.push_back(argument.c_str());
   return engine::parseNativeArguments(static_cast<int>(argv.size()),
-                                      argv.data());
+                                      argv.data(), true);
 }
 
 // serve-native with the model directory and the arguments after it.
@@ -128,6 +128,7 @@ void testServerCommandLines(const char *path) {
          read.cacheRoot = "/srv/cache";
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
+      {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -210,6 +211,8 @@ void testServerCommandLines(const char *path) {
        }},
       {"ple_memory", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
       {"ple_memory_off", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
+      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = true; }},
+      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = false; }},
       {"expert_memory",
        [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
@@ -240,6 +243,7 @@ void testServerCommandLines(const char *path) {
            read.prefillCommandMilliseconds == meant.prefillCommandMilliseconds &&
            read.prefillBoundPerBuffer == meant.prefillBoundPerBuffer && read.recalibrateAne == meant.recalibrateAne &&
            read.contendedPrefillRows == meant.contendedPrefillRows && read.pleMemory == meant.pleMemory &&
+           read.pleFileCache == meant.pleFileCache &&
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
@@ -328,9 +332,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8 or bf16");
+          "--kv-format requires int8, bf16 or nvfp4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8 or bf16");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or nvfp4");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
@@ -373,6 +377,8 @@ void testRefusals() {
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
+  for (const char *value : {"auto", "ON", "1", ""})
+    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

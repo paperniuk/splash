@@ -74,6 +74,7 @@ struct EngineConfig final {
   // abort a long command for starving the display however it is split, and
   // need the whole command short.
   bool prefillBoundPerBuffer = true;
+  bool reportPrefillBound = false;
   // The fewest rows a contended cut leaves a unit, a power of two in
   // [64, model::ExecutionLimits::prefillTokenBudget]; zero for the GPU
   // family's default (defaultContendedFloorRows), which the bootstrap sets.
