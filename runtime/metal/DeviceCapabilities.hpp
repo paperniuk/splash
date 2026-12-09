@@ -54,11 +54,13 @@ struct DeviceCapabilities {
     // attention's page model no share of DRAM (ops::decodePassNanoseconds).
     uint64_t memoryBytesPerSecond = 0;
 
+    [[nodiscard]] constexpr bool isApple7Or8() const noexcept { return appleGpuFamily == 7 || appleGpuFamily == 8; }
+
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
+        if (isApple7Or8()) return GpuClass::Apple7;
         return appleGpuFamily >= 11   ? GpuClass::Apple11
                : appleGpuFamily == 10 ? GpuClass::Apple10
-               : appleGpuFamily == 9  ? GpuClass::Apple9
-                                      : GpuClass::Apple7;
+                                      : GpuClass::Apple9;
     }
     // A class's memory rate: what five starts of its Mac read on a GPU held alone, at the nearest 1.05^n (the
     // higher of the M5 Max's two): a 10-core M4 109.6 GB/s, a 12-core M6 161.9, a 16- and a 20-core M5 Pro 290.7,

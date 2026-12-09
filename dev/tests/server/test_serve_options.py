@@ -378,7 +378,9 @@ def native_command_lines():
 
 class ServeOptionsTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.object(serve_options, "apple7_or_8", return_value=True))
+        self.enterContext(
+            mock.patch.object(serve_options, "apple7_or_8", return_value=True)
+        )
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))
         for name in (
@@ -409,7 +411,9 @@ class ServeOptionsTests(unittest.TestCase):
                 self.assertIsNone(args.prefill_bound_ms)
                 self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
                 for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
-                    self.assertIn("unrecognized arguments", self.refuse(parse, [*required, flag]))
+                    self.assertIn(
+                        "unrecognized arguments", self.refuse(parse, [*required, flag])
+                    )
 
     def test_history_spacing_is_the_engines(self):
         # The server leaves --cache-history-spacing out at its default, so that

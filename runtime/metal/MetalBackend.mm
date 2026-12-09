@@ -1554,11 +1554,15 @@ struct MetalBackend::Impl {
                     item.pipeline =
                         pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
         }
-        for (const PreparedDispatch &item : dispatches)
-            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
+        for (const PreparedDispatch &item : dispatches) {
+            if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup) {
+                if (!capabilities.isApple7Or8())
+                    throw MetalBackendError("threadsPerThreadgroup exceeds pipeline capability");
                 throw MetalBackendError("threadsPerThreadgroup " + std::to_string(item.threadCount) +
                                         " exceeds pipeline '" + item.source->pipelineName + "' capability " +
                                         std::to_string(item.pipeline.maxTotalThreadsPerThreadgroup));
+            }
+        }
     }
 
     // Creates the pipelines of `keys`, none of them cached, together
@@ -1587,7 +1591,7 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged, capabilities.appleGpuFamily < 9);
+                                                                 requested[index].constants, staged, capabilities.isApple7Or8());
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -1635,7 +1639,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities.appleGpuFamily < 9);
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities.isApple7Or8());
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
@@ -2005,7 +2009,7 @@ struct MetalBackend::Impl {
     // experts, 4.6 against 44.6 tok/s). A spin held until the work ahead ended
     // gained nothing over plain steps there.
     void checkHostStepSpin() {
-        if (capabilities.appleGpuFamily < 9) {
+        if (capabilities.isApple7Or8()) {
             nextSpinCheck = AwakeClock::time_point::max();
             return;
         }
@@ -2593,7 +2597,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
         // driver program is compiled when a keep-alive lapses.
         // On Apple7/8 its heartbeat rests while a command runs (Residency).
         std::function<Residency::Busy()> busy;
-        if (impl_->capabilities.appleGpuFamily < 9) {
+        if (impl_->capabilities.isApple7Or8()) {
             impl_->asyncState->tracksSubmission = true;
             busy = [state = impl_->asyncState] {
                 // In flight first: a command seen done has its completion stored.

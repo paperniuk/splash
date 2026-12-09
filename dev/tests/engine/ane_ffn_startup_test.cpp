@@ -1747,6 +1747,40 @@ void testLimitedUnits() {
           "the units within the limit");
 }
 
+void testApple7CalibrationTriesTheCapAfterGivingWay() {
+  for (const bool refuseCapped : {false, true}) {
+    Fake fake;
+    fake.simdgroupMma = true;
+    fake.unitBytes = 16 * kMiB;
+    // Both fits choose 33 units. The two-step fit cannot give way below the one-step share.
+    fake.time = [] { return Timings{{14.0 / 34, 30.0, 31.0}, {27.0 / 34, 20.0, 8.0}, 40.0, 4.0}; };
+    if (refuseCapped)
+      fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw ane::Refused("ANE load failed at the cap"); };
+    limitCompiler(fake);
+    const Ran ran = run(fake);
+    require(fake.preparations ==
+                std::vector<Preparation>{{33, 33, 128, 769, true}, {33, 0, 128, 0, true}, {32, 0, 128, 0, true}} &&
+                ran.log.find("one step tries alone") < ran.log.find(kLimited) && has(ran.log, kLimited) &&
+                ran.log.find(kLimited) == ran.log.rfind(kLimited),
+            "Apple7/8 did not try the channel cap once after giving way: " + text(fake.preparations) + ran.log);
+    require(refuseCapped ? ran.outcome().kind == Kind::Unavailable && fake.remembered &&
+                              !fake.remembered->aneUnits && fake.remembered->refusals == 1
+                        : ran.outcome().kind == Kind::Split && fake.remembered && fake.remembered->aneUnits == 32 &&
+                              !fake.remembered->twoStepUnits && !fake.remembered->refusals,
+            "Apple7/8 did not record the outcome of the capped split: " + ran.log);
+  }
+
+  Fake fixed;
+  fixed.simdgroupMma = true;
+  fixed.unitBytes = 16 * kMiB;
+  limitCompiler(fixed);
+  const Started started = start(fixed, {.given = AneFfnSetting::Given{0.99}});
+  require(started.start.outcome.kind == Kind::Unavailable &&
+              fixed.preparations == std::vector<Preparation>{{0, 33, 0, 256, false}, {33, 0, 256, 0, false}} &&
+              !fixed.remembered && !has(started.log, kLimited),
+          "Apple7/8 reduced the given share: " + text(fixed.preparations) + started.log);
+}
+
 // The M6's timings choose 33 units for two steps, which its Neural Engine compiles and serves; a Neural Engine that
 // compiles no function of more than 16,384 channels refuses them (#1062). There the calibration prepares the split of
 // 32 units instead, the most within them, logs why, serves and remembers it and counts no refusal, and the start that
@@ -1936,6 +1970,7 @@ int main() {
     testRecalibrate();
     testGivenShare();
     testLimitedUnits();
+    testApple7CalibrationTriesTheCapAfterGivingWay();
     testASplitPastTheLimitTakesTheUnitsWithin();
     testARefitPastTheLimitTakesTheUnitsWithin();
     testAGivenSharePastTheLimitTakesTheUnitsWithin();

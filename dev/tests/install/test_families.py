@@ -101,7 +101,9 @@ CONTEXT = {
 
 
 def expected_unusable():
-    unavailable = {option.flag for option in serve_options.SERVE_OPTIONS if not option.available()}
+    unavailable = {
+        option.flag for option in serve_options.SERVE_OPTIONS if not option.available()
+    }
     return {family: flags - unavailable for family, flags in UNUSABLE.items()}
 
 

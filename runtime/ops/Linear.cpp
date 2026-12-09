@@ -242,10 +242,6 @@ LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFo
   // kernel (requireLeadingInputs): it runs the prefill tile unsplit.
   if (p && p->planeInputs() && result.config_.tile == LinearTile::GgufPrefill) result.config_.splits = 1;
   result.rotated_ = rotated;
-  if (const LinearConfig &config = result.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
-    Int8PathsTaken::mark(taken_->prefillTile);
-  else if (taken_ && config.decodeInt8)
-    Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
   return result;
 }
 
@@ -286,9 +282,21 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
-  return planUnit(w, p.planOutputs(), unitFormats(projections),
-                  pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{}, p.destination,
-                  static_cast<bool>(p.rotation), &p, gate);
+  LinearPlan plan = planUnit(w, p.planOutputs(), unitFormats(projections),
+                            pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{},
+                            p.destination, static_cast<bool>(p.rotation), &p, gate);
+  if (taken_) {
+    std::span<const LinearPlan> passes = plan.passes();
+    if (passes.empty()) passes = {&plan, 1};
+    for (const LinearPlan &pass : passes) {
+      const LinearConfig &config = pass.configuration();
+      if (config.tile == LinearTile::GgufPrefillInt8)
+        Int8PathsTaken::mark(taken_->prefillTile);
+      else if (config.decodeInt8)
+        Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
+    }
+  }
+  return plan;
 }
 
 LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilogue, const Projection *gate,
