@@ -26,8 +26,9 @@ template <typename CacheElement> struct SparseScratch {
   SplashKvPage pages[kSparseSgfBlocks];
   uint places[kSparseSgfBlocks];
   // NVFP4 also stages keys here, token-major with kSparseKeyStride BF16s a
-  // token: 8 past the 256 dimensions, so a simdgroup's lanes, eight tokens
-  // at once, fall on 4 bank groups rather than one.
+  // token: 8 past the 256 dimensions, so the expansion's stores (16 threads a
+  // token) spread over 8 bank groups rather than 4; QK's loads take 4 either
+  // way. On an M1 Pro, a 32K prefill takes 93.6 s, against 96.5 s unpadded.
   alignas(16) Staged values[SPLASH_KV_HEAD_DIMENSION * 32 +
                             (is_same<CacheElement, SplashKvNvfp4>::value ? 8 * 32 : 0)];
 };
