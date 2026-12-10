@@ -133,33 +133,50 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
     b[0] = Eight<W>::load(w0, run * 8, run < runs);
     b[1] = Eight<W>::load(w1, run * 8, run < runs);
   };
-  float2 acc[kFragments][2];
-#pragma unroll
-  for (uint f = 0; f < kFragments; ++f) acc[f][0] = acc[f][1] = float2(0);
   Eight<W> next[2];
   load(first, next);
-  for (uint step = first; step < last; ++step) {
-    const auto b0 = next[0].values(), b1 = next[1].values();
-    if (step + 1 < last) load(step + 1, next);
-    const uint run = step * 8 + l.fn;
-    // Fragments past the live rows are skipped with continue, not ended with break: after a break the later fragments'
-    // MMAs sit under a loop exit the compiler cannot prove uniform (live is the same across the threadgroup, which it
-    // cannot know), and there one of a simdgroup's sums for the last fragment came out zero or another fragment's under
-    // shader validation (gguf-moe float-stress).
-#pragma unroll
-    for (uint f = 0; f < kFragments; ++f) {
-      if (f * 8 >= live) continue;
-      const uint row = f * 8 + l.fm;
-      device const uchar *x = reinterpret_cast<device const uchar *>(input + ulong(row0 + row) * K);
-      const Eight<bfloat> a0 = Eight<bfloat>::load(x, run * 8, row < live && run < runs);
-      const Eight<bfloat> a1 = Eight<bfloat>::load(x, run * 8 + 8, row < live && run + 1 < runs);
+  if (live <= 8) {
+    float2 acc0 = float2(0), acc1 = float2(0);
+    device const uchar *x = reinterpret_cast<device const uchar *>(input + ulong(row0 + l.fm) * K);
+    const bool row_live = l.fm < live;
+    for (uint step = first; step < last; ++step) {
+      const auto b0 = next[0].values(), b1 = next[1].values();
+      if (step + 1 < last) load(step + 1, next);
+      const uint run = step * 8 + l.fn;
+      const Eight<bfloat> a0 = Eight<bfloat>::load(x, run * 8, row_live && run < runs);
+      const Eight<bfloat> a1 = Eight<bfloat>::load(x, run * 8 + 8, row_live && run + 1 < runs);
 #pragma unroll
       for (uint j = 0; j < 8; ++j)
-        sgmatrix::mma_acc<float>(acc[f][j % 2], float2(a0[j], a1[j]), float2(b0[j], b1[j]));
+        sgmatrix::mma_acc<float>(j % 2 ? acc1 : acc0, float2(a0[j], a1[j]), float2(b0[j], b1[j]));
     }
-  }
+    parts[(sg * kFragments) * 32 + lane] = acc0 + acc1;
+  } else {
+    float2 acc[kFragments][2];
 #pragma unroll
-  for (uint f = 0; f < kFragments; ++f) parts[(sg * kFragments + f) * 32 + lane] = acc[f][0] + acc[f][1];
+    for (uint f = 0; f < kFragments; ++f) acc[f][0] = acc[f][1] = float2(0);
+    for (uint step = first; step < last; ++step) {
+      const auto b0 = next[0].values(), b1 = next[1].values();
+      if (step + 1 < last) load(step + 1, next);
+      const uint run = step * 8 + l.fn;
+      // Fragments past the live rows are skipped with continue, not ended with break: after a break the later fragments'
+      // MMAs sit under a loop exit the compiler cannot prove uniform (live is the same across the threadgroup, which it
+      // cannot know), and there one of a simdgroup's sums for the last fragment came out zero or another fragment's under
+      // shader validation (gguf-moe float-stress).
+#pragma unroll
+      for (uint f = 0; f < kFragments; ++f) {
+        if (f * 8 >= live) continue;
+        const uint row = f * 8 + l.fm;
+        device const uchar *x = reinterpret_cast<device const uchar *>(input + ulong(row0 + row) * K);
+        const Eight<bfloat> a0 = Eight<bfloat>::load(x, run * 8, row < live && run < runs);
+        const Eight<bfloat> a1 = Eight<bfloat>::load(x, run * 8 + 8, row < live && run + 1 < runs);
+#pragma unroll
+        for (uint j = 0; j < 8; ++j)
+          sgmatrix::mma_acc<float>(acc[f][j % 2], float2(a0[j], a1[j]), float2(b0[j], b1[j]));
+      }
+    }
+#pragma unroll
+    for (uint f = 0; f < kFragments; ++f) parts[(sg * kFragments + f) * 32 + lane] = acc[f][0] + acc[f][1];
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint f = sg, row = f * 8 + l.fm;
   if (f >= kFragments || row >= live) return;

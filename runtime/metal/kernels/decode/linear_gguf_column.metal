@@ -36,6 +36,19 @@ template <bool GateUp> struct Shared {
   float parts[GGUF_COLUMN_SPLITS][GateUp ? 2 : 1][GGUF_COLUMN_ROWS][32];
 };
 
+template <class F, ushort Rows>
+inline void column_dot_live(device const bfloat *input, uint rows, uint K, Planes planes, uint column, uint first,
+                            uint last, threadgroup half2 *table, thread float (&sums)[Rows]) {
+  if (rows == 1) {
+    float one[1];
+    column_dot<F, 1>(input, 1, K, planes.w0, planes.w1, planes.meta, column, first, last, table, one);
+    sums[0] = one[0];
+    for (ushort r = 1; r < Rows; ++r) sums[r] = 0.0f;
+    return;
+  }
+  column_dot<F, Rows>(input, Rows, K, planes.w0, planes.w1, planes.meta, column, first, last, table, sums);
+}
+
 template <GgufEpilogue Ep, bool GateUp, class Out>
 inline void project(device const bfloat *input, Planes planes, Planes up, device const bfloat *aux,
                     device Out *output, device coherent(device) float *partials, device atomic_uint *counters,
@@ -52,10 +65,9 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
     quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                        sums[0]);
+    column_dot_live<F, Rows>(input, p.rows, K, planes, column, first, last, shared.table, sums[0]);
     if constexpr (GateUp)
-      column_dot<F, Rows>(input, p.rows, K, up.w0, up.w1, up.meta, column, first, last, shared.table, sums[1]);
+      column_dot_live<F, Rows>(input, p.rows, K, up, column, first, last, shared.table, sums[1]);
   });
 #pragma unroll
   for (ushort t = 0; t < Tensors; ++t)
@@ -107,51 +119,75 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
   }
 }
 
+struct SharedHyperMix {
+  half2 table[kQuantPairTableEntries];
+  float2 terms[HYPER_CONNECTION_MAXIMUM_STREAMS - 1][GGUF_COLUMN_ROWS][GGUF_COLUMN_COLUMNS];
+};
+
+inline float hyper_mix_term(float sum, float normalized_value, float gate_sigmoid) {
+#pragma clang fp reassociate(on)
+  return sum + normalized_value * gate_sigmoid;
+}
+
 // Fused hyper-connection up projection + stream average (LinearEpilogue::HyperMix):
-// all GGUF_COLUMN_SPLITS simdgroups walk K in parallel (matching gguf_column_a
-// bit for bit) for each stream s = 0..3 over the tile's 32 output columns,
-// accumulating normalized * sigmoid(bf16(gate)) into registers and writing the
-// stream mean directly to `output` with zero gate DRAM traffic.
+// one simdgroup per stream over the tile's 32 output columns, each prefetching its
+// normalized inputs and summing K in gguf_column_a's partition order so the output
+// matches separate projection and mix bit for bit with one barrier.
 inline void project_hyper_mix(device const bfloat *input, Planes planes, device const bfloat *normalized,
                               device bfloat *output, const GgufColumnParams p, uint tile, uint sg, uint lane,
-                              threadgroup Shared<false> &shared) {
+                              threadgroup SharedHyperMix &shared) {
   constexpr ushort Rows = GGUF_COLUMN_ROWS;
+  constexpr uint Streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
-  const uint first = sg * groups / GGUF_COLUMN_SPLITS, last = (sg + 1) * groups / GGUF_COLUMN_SPLITS;
-  const uint hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  const uint hidden = p.out_stride / Streams;
   const uint out_col = tile * GGUF_COLUMN_COLUMNS + lane;
-  float mix_sum[Rows];
+  const uint column = sg * hidden + out_col;
+  float norm_values[Rows] = {};
 #pragma unroll
-  for (ushort r = 0; r < Rows; ++r) mix_sum[r] = 0.0f;
+  for (ushort r = 0; r < Rows; ++r) {
+    if (r >= p.rows) break;
+    norm_values[r] = float(normalized[ulong(r) * p.out_stride + column]);
+  }
+  float total[Rows];
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) total[r] = 0.0f;
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
-    quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    for (uint stream = 0; stream < HYPER_CONNECTION_MAXIMUM_STREAMS; ++stream) {
-      const uint column = stream * hidden + out_col;
-      float sums[Rows];
-      column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,
-                          sums);
-      if (stream > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    quant_pair_table<F>(shared.table, tid, Streams * 32);
+    if (groups <= GGUF_COLUMN_SPLITS) {
+      column_dot_live<F, Rows>(input, p.rows, K, planes, column, 0, groups, shared.table, total);
+    } else {
+      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) {
+        float part[Rows];
+        column_dot_live<F, Rows>(input, p.rows, K, planes, column, s * groups / GGUF_COLUMN_SPLITS,
+                                 (s + 1) * groups / GGUF_COLUMN_SPLITS, shared.table, part);
 #pragma unroll
-      for (ushort r = 0; r < Rows; ++r) shared.parts[sg][0][r][lane] = sums[r];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (!sg) {
-#pragma unroll
-        for (ushort r = 0; r < Rows; ++r) {
-          if (r >= p.rows) break;
-          float total = 0.0f;
-          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][0][r][lane];
-          const ulong norm_at = ulong(r) * p.out_stride + column;
-          mix_sum[r] = hyper_mix_accum(mix_sum[r], float(normalized[norm_at]), float(bfloat(total)));
-        }
+        for (ushort r = 0; r < Rows; ++r) total[r] += part[r];
       }
     }
   });
+  float gate_sigmoids[Rows] = {};
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) {
+    if (r >= p.rows) break;
+    gate_sigmoids[r] = splash_sigmoid(float(bfloat(total[r])));
+  }
+  if (sg) {
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) shared.terms[sg - 1][r][lane] = float2(norm_values[r], gate_sigmoids[r]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg) return;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) {
     if (r >= p.rows) break;
-    output[ulong(r) * hidden + out_col] = hyper_mix_finish(mix_sum[r]);
+    float mix_sum = hyper_mix_term(0.0f, norm_values[r], gate_sigmoids[r]);
+#pragma unroll
+    for (uint stream = 1; stream < Streams; ++stream) {
+      const float2 term = shared.terms[stream - 1][r][lane];
+      mix_sum = hyper_mix_term(mix_sum, term.x, term.y);
+    }
+    output[ulong(r) * hidden + out_col] = hyper_mix_finish(mix_sum);
   }
 }
 
@@ -198,7 +234,7 @@ kernel void gguf_column_u(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
                           constant GgufColumnParams &p [[buffer(8)]], GGUF_COLUMN_THREAD_ARGS) {
   (void)partials;
   (void)counters;
-  threadgroup gguf_column::Shared<false> shared;
+  threadgroup gguf_column::SharedHyperMix shared;
   gguf_column::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, sg, lane, shared);
 }
 // A fused projection's segments in one dispatch (kernels/common/gguf_segments.h), as gguf_decode_fused_m<rows> runs

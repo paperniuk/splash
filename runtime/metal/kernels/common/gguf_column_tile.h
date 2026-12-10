@@ -127,10 +127,11 @@ inline void column_dot_rows_independent(RowInput row_input, uint rows, uint inpu
 // column_dot of two weight sets over the same activations, as a gate/up pass needs them (moe_gguf_mma.metal): each
 // set's chain runs in column_dot's order, so `first` and `second` are bitwise column_dot's sums, but the two chains
 // run interleaved, so their FMAs overlap, and each activation load serves both.
-template <class F, ushort Rows>
-inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, device uchar *a0, device uchar *a1,
-                            device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta, uint column,
-                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows]) {
+template <class F, ushort Rows, class RowAt>
+inline void column_dot_pair_rows(RowAt row_at, uint rows, uint input_size, device uchar *a0, device uchar *a1,
+                                 device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta,
+                                 uint column, threadgroup half2 *tl, thread float (&first)[Rows],
+                                 thread float (&second)[Rows]) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
@@ -164,7 +165,7 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(x + ulong(r) * input_size + g * 32);
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
       float sa = 0.0f, sb = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
@@ -183,6 +184,14 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
       second[r] += sb;
     }
   }
+}
+
+template <class F, ushort Rows>
+inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, device uchar *a0, device uchar *a1,
+                            device uchar *ameta, device uchar *b0, device uchar *b1, device uchar *bmeta, uint column,
+                            threadgroup half2 *tl, thread float (&first)[Rows], thread float (&second)[Rows]) {
+  column_dot_pair_rows<F, Rows>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, a0, a1, ameta, b0,
+                                b1, bmeta, column, tl, first, second);
 }
 // column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
 // its pair table, which every thread of the threadgroup fills.

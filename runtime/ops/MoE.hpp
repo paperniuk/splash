@@ -450,12 +450,14 @@ public:
   // (a row's sums are the same bits on every tile's matmul), so the step runs
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
-  [[nodiscard]] bool narrow() const noexcept { return config_.ggufTile != MoeGgufTile::Mma && rows_ <= config_.narrowRows; }
+  [[nodiscard]] bool narrow() const noexcept {
+    return (config_.ggufTile != MoeGgufTile::Mma || tileRows() == 8) && rows_ <= config_.narrowRows;
+  }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
   [[nodiscard]] uint32_t inputRows() const noexcept {
-    return narrow() ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
+    return narrow() && config_.ggufTile != MoeGgufTile::Mma ? moe_matmul_rows(rows_, MOE_NARROW_ROWS) : rows_;
   }
   [[nodiscard]] const MoeWorkspace &workspace() const noexcept {
     return workspace_;

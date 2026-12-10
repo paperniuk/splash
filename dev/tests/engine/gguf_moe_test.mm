@@ -232,7 +232,11 @@ bool inside(float got, double exact, double bound) {
 bool mmaTiles(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily < 9; }
 MoeGgufTile moeTile(const MetalBackend &backend) { return mmaTiles(backend) ? MoeGgufTile::Mma : MoeGgufTile::Staged; }
 MoeConfig moeConfig(const MetalBackend &backend, MoeExpertTile tile) {
-  return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend), .pairColumnLanes = backend.capabilities().isM2Max()};
+  const auto calibration = splash::ops::KernelCalibration::of(backend.capabilities()).moe;
+  return MoeConfig{.expertTile = tile,
+                   .ggufTile = moeTile(backend),
+                   .narrowRows = calibration.narrowRows,
+                   .pairColumnLanes = calibration.pairColumnLanes};
 }
 std::vector<FloatTile> floatTiles(const MetalBackend &backend) {
   return mmaTiles(backend) ? std::vector<FloatTile>{FloatTile::Simdgroup}
@@ -1006,7 +1010,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                      : specializedTo(dispatch.constants, {m.formats[2], shared(2)}),
               label + ": " + dispatch.pipelineName + " bound other formats than the block's as its constants");
     if (!gateUp) continue;
-    const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
+    constexpr uint32_t params = 13;
     require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
                 dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
             label + ": " + dispatch.pipelineName + " binds parameters or expert addresses at the wrong index");
@@ -1638,12 +1642,12 @@ int moe(MetalBackend &backend) {
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     Stats stats;
     failures += columnRuns(backend, b, m, formatNames(m), products, stats);
-    // A batch can put a few rows on one expert and a full tile on another.
-    // Pairing lanes on the small tiles must preserve every row of the batch.
+    // A batch can put one row on routed experts and two on the shared expert.
+    // Pairing lanes on the one-row tiles must preserve every row of the batch.
     MoeConfig config = moeConfig(backend, MoeExpertTile::M8);
     if (config.pairColumnLanes) {
       const auto run = [&] {
-        return runPlan(backend, m, b, MoE::plan(shape, 8, config), products, stats, formatNames(m));
+        return runPlan(backend, m, b, MoE::plan(shape, 2, config), products, stats, formatNames(m));
       };
       const MoeRun paired = run();
       config.pairColumnLanes = false;

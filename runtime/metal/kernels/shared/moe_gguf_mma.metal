@@ -26,14 +26,25 @@ inline void load_inputs(RoutedInputPair pair, uint, uint k0, sgmatrix::Lane lane
 }
 }
 
-template <uint Routes>
-inline auto moe_mma_inputs(device bfloat *input, device const uchar *routes, MoeTileDescriptor tile,
-                           uint width, sgmatrix::Lane lane) {
+template <ushort Rows, uint Routes>
+inline auto moe_mma_inputs(device bfloat *input, device const uchar *direct_routes, device const uint *grouped_routes,
+                           MoeTileDescriptor tile, uint width, uint input_rows, uint routes_per_row,
+                           sgmatrix::Lane lane) {
   if constexpr (Routes) {
-    device const uint *grouped = reinterpret_cast<device const uint *>(routes) + tile.first_row;
+    device const uint *grouped = reinterpret_cast<device const uint *>(direct_routes) + tile.first_row;
     const uint last = tile.rows - 1;
     return RoutedInputPair{input + ulong(grouped[min(uint(lane.fn), last)] / Routes) * width,
                            input + ulong(grouped[min(uint(lane.fn) + 1, last)] / Routes) * width};
+  } else if constexpr (Rows == 8) {
+    const uint last = tile.rows - 1;
+    if (input_rows) {
+      device const uint *grouped = grouped_routes + tile.first_row;
+      return RoutedInputPair{input + ulong(grouped[min(uint(lane.fn), last)] / routes_per_row) * width,
+                             input + ulong(grouped[min(uint(lane.fn) + 1, last)] / routes_per_row) * width};
+    }
+    device const bfloat *x = input + ulong(tile.first_row) * width;
+    return RoutedInputPair{x + ulong(min(uint(lane.fn), last)) * width,
+                           x + ulong(min(uint(lane.fn) + 1, last)) * width};
   } else {
     return input + ulong(tile.first_row) * width;
   }
@@ -47,7 +58,6 @@ constant uint kMmaMoeFormat0 [[function_constant(0)]];
 constant uint kMmaMoeFormat1 [[function_constant(1)]];
 constant uint kMmaMoeFormat2 [[function_constant(2)]];
 constant uint kMmaMoeFormat3 [[function_constant(3)]];
-constant bool kMoePairRows [[function_constant(4)]];
 template <uint Count> struct moe_mma_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if constexpr (Count > 3)
@@ -105,16 +115,9 @@ template <ushort Rows, uint Count> inline bool moe_mma_split_pass() {
     all = all && moe_mma_split_format(kMmaMoeFormat2, Rows) && moe_mma_split_format(kMmaMoeFormat3, Rows);
   return all;
 }
-// Two rows routed to the same expert can share each weight load and dequantization.
-// Keep the one-row loop for partial tiles. Each row still accumulates in column_dot's order.
 template <class F, class RowInput>
 inline void moe_mma_column_dot(RowInput row_input, uint rows, uint K, MoeGgufSegment s, uint column,
                                threadgroup half2 *table, thread float (&sums)[GGUF_COLUMN_ROWS]) {
-  if (is_function_constant_defined(kMoePairRows) && kMoePairRows && rows == GGUF_COLUMN_ROWS) {
-    column_dot_rows<F, GGUF_COLUMN_ROWS, true>(row_input, GGUF_COLUMN_ROWS, K, s.w0, s.w1, s.meta,
-                                              column, 0, K / 32, table, sums);
-    return;
-  }
   column_dot_rows_independent<F, GGUF_COLUMN_ROWS, true>(row_input, rows, K, s.w0, s.w1, s.meta,
                                                         column, 0, K / 32, table, sums);
 }
@@ -254,8 +257,9 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                         device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]],
                                         device const uint *slots [[buffer(10)]],
                                         device const float *expert_scales [[buffer(11)]],
-                                        constant MoeGgufGateUpParams &p [[buffer(12)]],
-                                        constant ulong *chunks [[buffer(13)]],
+                                        device const uint *grouped_routes [[buffer(12)]],
+                                        constant MoeGgufGateUpParams &p [[buffer(13)]],
+                                        constant ulong *chunks [[buffer(14)]],
                                         uint2 group [[threadgroup_position_in_grid]],
                                         uint simd_lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -289,6 +293,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
   const auto row_input = [&](uint r) -> device const bfloat * {
     if constexpr (Routes)
       return input + ulong(reinterpret_cast<device const uint *>(gsw0)[tile.first_row + r] / Routes) * K;
+    else if (p.input_rows)
+      return input + ulong(grouped_routes[tile.first_row + r] / p.routes_per_row) * K;
     else
       return x + ulong(r) * K;
   };
@@ -314,8 +320,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     // Q2_0 has no pair table, so tl is left unfilled here on purpose.
     const uint pair_column = origin + simd_group * kColumns + simd_lane;
     float g[GGUF_COLUMN_ROWS], u[GGUF_COLUMN_ROWS];
-    column_dot_pair<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, K, gs.w0, gs.w1, gs.meta, us.w0, us.w1, us.meta,
-                                                  pair_column, tl, g, u);
+    column_dot_pair_rows<FmtQ20, GGUF_COLUMN_ROWS>(row_input, tile.rows, K, gs.w0, gs.w1, gs.meta, us.w0, us.w1,
+                                                   us.meta, pair_column, tl, g, u);
     const float gate_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
     const float up_scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
     for (uint row = 0; row < tile.rows; ++row)
@@ -372,16 +378,18 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     float2 acc[FN][1];
     const bool on_grid = up ? up_grid : gate_grid, on_dot = on_column || on_grid;
     if (on_column) {
-      column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, K, s.w0, s.w1, s.meta, origin + simd_lane, 0, K / 32,
-                                               table, sums);
+      column_dot_rows<FmtQ20, GGUF_COLUMN_ROWS>(row_input, tile.rows, K, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+                                                K / 32, table, sums);
     } else if (on_grid) {
       moe_mma_grid_column<Rows, 4>(s.format, [&](auto f) {
         moe_mma_column_dot<decltype(f)>(row_input, tile.rows, K, s, origin + simd_lane, table, sums);
       });
     } else {
+      const auto inputs = moe_mma_inputs<Rows, Routes>(input, gsw0, grouped_routes, tile, K, p.input_rows,
+                                                       p.routes_per_row, l);
       zero(acc);
       moe_mma_formats<4>()(s.format, [&](auto f) {
-        accumulate<decltype(f), 1>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+        accumulate<decltype(f), 1>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
       });
     }
     if (!up) {
@@ -402,7 +410,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     return;
   }
   // Both simdgroups run the MMAs of the tile's live rows, which the tile gives them alike.
-  const auto inputs = moe_mma_inputs<Routes>(input, gsw0, tile, K, l);
+  const auto inputs = moe_mma_inputs<Rows, Routes>(input, gsw0, grouped_routes, tile, K, p.input_rows,
+                                                   p.routes_per_row, l);
   moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
     constexpr uint FM = decltype(fragments)::value;
     float2 acc[FN][FM];
@@ -426,7 +435,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
 using MoeExpertGgufMmaGateUpKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                           device uchar *, device uchar *, device uchar *, device uchar *,
                                           device uchar *, device uchar *, device bfloat *, device const uint *,
-                                          device const float *, constant MoeGgufGateUpParams &, constant ulong *, uint2, uint, uint);
+                                          device const float *, device const uint *, constant MoeGgufGateUpParams &,
+                                          constant ulong *, uint2, uint, uint);
 #define MOE_MMA_GATE_UP(R)                                                                                      \
   template [[host_name("moe_expert_gguf_mma_m" #R "_gate_up")]] kernel MoeExpertGgufMmaGateUpKernel            \
       moe_expert_gguf_mma_gate_up<R, 1, 1>;                                                                     \

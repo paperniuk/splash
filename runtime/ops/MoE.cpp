@@ -185,9 +185,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
       direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-      up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
-  // Only staged kernels bind grouped routes in a separate slot.
-  if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
+      up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots,
+      weights.expertScales, scratch.groupedRoutes};
   graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
@@ -247,7 +246,8 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
   };
   const bool split = plan.configuration().ggufTile == MoeGgufTile::Mma &&
                      (supports(moe_mma_split_format) ||
-                      (plan.configuration().pairColumnLanes && supports(moe_mma_grid_column_format)));
+                      (plan.configuration().pairColumnLanes && plan.rows() <= GGUF_COLUMN_ROWS &&
+                       shape.hiddenSize % 64 == 0 && supports(moe_mma_grid_column_format)));
   return {plan.rows(),
           shape.expertsPerToken,
           plan.tileRows(),

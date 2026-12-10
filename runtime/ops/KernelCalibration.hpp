@@ -619,12 +619,19 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
     .partitionInputs = 1024,
     .maximumSplits = 16};
 
+// Apple7/8's column tile splits K up to 7.5 bits per core so narrow BF16 and
+// Q8_0 grids fill wide GPUs while 64-tile Q4_K projections stay unsplit:
+// Qwen4-35B-A3B's BF16 256 x 8192 hyper-connection down projection takes
+// 0.0175 ms at four splits against 0.0350 unsplit at one row on a 38-core M2 Max.
+inline constexpr ColumnLaw kApple7ColumnLaw{.bits16PerCore = 120, .partitionInputs = 512, .maximumSplits = 8};
+
 // Apple7/8 decode on the register tile's F32 instances wherever every format
 // takes it: the MMA tile's per-element dequantization through threadgroup
 // memory bounds MLX 4-bit decode there. Other plans of up to 32 rows run
 // the staged MMA tile of their rows (kMaximumMmaStagedRows), longer ones the
 // 64-row MMA prefill tile.
 inline constexpr ProjectionCalibration kApple7Projection{
+    .columnSplits = kApple7ColumnLaw,
     .registerSplits = TierLaw{kRegisterTiers},
     .stagedSplits = TierLaw{kMmaTiers},
     .decodeRegister = {{{
@@ -847,6 +854,11 @@ inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile
 // Ultra).
 inline constexpr uint32_t kApple10MoeNarrowRows = MOE_NARROW_ROWS;
 inline constexpr uint32_t kApple9MoeNarrowRows = 8;
+// Wide Apple7/8 GPUs split one-row MoE gate/up column tiles across lane pairs
+// to double column threadgroups while keeping multi-row verify steps unsplit:
+// Qwen4-35B-A3B's one-row expert passes take 0.0778 ms against 0.0897 unsplit
+// on a 38-core M2 Max.
+inline constexpr uint32_t kApple7PairColumnFromCores = 24;
 
 // ---- The DFlash2 draft --------------------------------------------------------
 
@@ -879,13 +891,14 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   if (gpu == GpuClass::Apple7) {
-    moe.pairColumnLanes = device.isM2Max();
+    if (device.appleGpuFamily == 7) moe = kApple7Moe;
+    moe.narrowRows = kApple9MoeNarrowRows;
+    moe.pairColumnLanes = cores >= kApple7PairColumnFromCores;
     attention = kApple9Attention;
     attention.cores = cores;
     attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
     attention.registerRelative = true;
-    return {cores, kApple7Projection, kApple9FloatTile, kApple9DenseTile, attention,
-            device.appleGpuFamily == 7 ? kApple7Moe : moe, kApple10Draft,
+    return {cores, kApple7Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft,
             device.memoryBytesPerSecond, true};
   }
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
