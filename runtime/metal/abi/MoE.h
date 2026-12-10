@@ -296,9 +296,7 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
 // projection 0 and up projection 1 of the same chunk. A narrow step's pass
 // (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
 // the row of route grouped_routes[g], route / routes_per_row; input_rows is
-// 0 for a pass that reads the grouped rows the gather wrote. On the MMA path,
-// input_rows == 1 means every expert reads the same row directly and the
-// gate/up grid has MOE_MMA_SPLIT threadgroups per column tile.
+// 0 for a pass that reads the grouped rows the gather wrote.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert

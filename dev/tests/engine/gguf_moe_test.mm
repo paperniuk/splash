@@ -232,7 +232,7 @@ bool inside(float got, double exact, double bound) {
 bool mmaTiles(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily < 9; }
 MoeGgufTile moeTile(const MetalBackend &backend) { return mmaTiles(backend) ? MoeGgufTile::Mma : MoeGgufTile::Staged; }
 MoeConfig moeConfig(const MetalBackend &backend, MoeExpertTile tile) {
-  return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend), .splitSingleRow = backend.capabilities().isM2Max()};
+  return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend), .pairColumnLanes = backend.capabilities().isM2Max()};
 }
 std::vector<FloatTile> floatTiles(const MetalBackend &backend) {
   return mmaTiles(backend) ? std::vector<FloatTile>{FloatTile::Simdgroup}
@@ -1638,6 +1638,17 @@ int moe(MetalBackend &backend) {
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     Stats stats;
     failures += columnRuns(backend, b, m, formatNames(m), products, stats);
+    // A batch can put a few rows on one expert and a full tile on another.
+    // Pairing lanes on the small tiles must preserve every row of the batch.
+    MoeConfig config = moeConfig(backend, MoeExpertTile::M8);
+    if (config.pairColumnLanes) {
+      const auto run = [&] {
+        return runPlan(backend, m, b, MoE::plan(shape, 8, config), products, stats, formatNames(m));
+      };
+      const MoeRun paired = run();
+      config.pairColumnLanes = false;
+      failures += compareRepeat(paired, run(), formatNames(m) + " paired and unpaired columns");
+    }
   };
   // With Q4_0 gate/up on Apple7/8 only the down pass reaches the column tile.
   // Its 256-input superblocks need a whole number of blocks in each row.
