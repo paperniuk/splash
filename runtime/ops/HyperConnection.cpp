@@ -24,6 +24,12 @@ HyperConnectionParams hyperParams(HyperShape shape, uint32_t rows, bool inject =
   return {rows, shape.hidden, shape.streams, shape.rank, inject ? 1u : 0u};
 }
 
+// The loop adapter kernels' parameters: the mix they run over and the
+// adapter's recurrence.
+LoopAdapterParams loopParams(HyperShape shape, uint32_t rows, LoopRecurrence recurrence) {
+  return {hyperParams(shape, rows), recurrence.mulRefState ? 1u : 0u, recurrence.scaledDelta ? 1u : 0u};
+}
+
 // The bytes of `rows` rows of the fp32 streams, of `rows` bf16 rows of
 // `width` values, and of `rows` rows' injection weights, an fp32 per stream.
 uint64_t streamBytes(HyperShape shape, uint32_t rows) { return uint64_t{rows} * shape.width() * sizeof(float); }
@@ -149,7 +155,7 @@ void HyperConnection::addStreamMean(metal::CommandGraph &graph, metal::MetalBuff
 }
 
 void HyperConnection::addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape,
-                                   uint32_t rows) {
+                                   uint32_t rows, LoopRecurrence recurrence) {
   requireLoopShape(shape);
   const uint64_t streams = streamBytes(shape, rows), gate = streamBytes(shape, 1);
   requireBytes(entry.streams, streams, "loop entry streams");
@@ -163,20 +169,20 @@ void HyperConnection::addLoopEntry(metal::CommandGraph &graph, const HyperLoopEn
   graph.add("loop_adapter_entry_" + std::to_string(shape.hidden),
             {entry.streams, entry.exits, entry.anchor, entry.delta, entry.exitNorm.buffer, entry.stateGate,
              entry.mixGate},
-            hyperParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+            loopParams(shape, rows, recurrence), {rows, 1, 1}, {kThreads, 1, 1});
 }
 
 void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
                                    metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape,
-                                   uint32_t rows) {
+                                   uint32_t rows, LoopRecurrence recurrence) {
   requireLoopShape(shape);
   requireBytes(streams, streamBytes(shape, rows), "loop mixer streams");
   requireBytes(delta, streamBytes(shape, rows), "loop mixer delta");
   requireBytes(kappa, streamBytes(shape, 1), "loop mixer kappa");
   requireBytes(gamma, streamBytes(shape, 1), "loop mixer gamma");
   graph.add("loop_adapter_mixer_" + std::to_string(shape.hidden),
-            {std::move(streams), std::move(delta), std::move(kappa), std::move(gamma)}, hyperParams(shape, rows),
-            {rows, 1, 1}, {kThreads, 1, 1});
+            {std::move(streams), std::move(delta), std::move(kappa), std::move(gamma)},
+            loopParams(shape, rows, recurrence), {rows, 1, 1}, {kThreads, 1, 1});
 }
 
 } // namespace splash::ops

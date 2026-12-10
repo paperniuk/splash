@@ -48,6 +48,17 @@ struct HyperLoopEntry final {
   metal::MetalBuffer stateGate, mixGate;
 };
 
+// A loop adapter's recurrence (model/Qwen4Loop.hpp), as its manifest names it
+// (withLoopAdapter): the entry's state term scaled to the anchor's RMS alone
+// (mulRefState, the reference's "mul_ref_rms") rather than to the norm's own
+// RMS too ("rms_match", the default), and the deltas scaled to their
+// reference's RMS (scaledDelta, the manifest's delta_rms_match). The looped
+// Qwen4-35B-A3B release names the defaults.
+struct LoopRecurrence final {
+  bool mulRefState = false;
+  bool scaledDelta = true;
+};
+
 struct HyperConnection final {
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
@@ -83,11 +94,16 @@ struct HyperConnection final {
   static void addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
                             RowRegion to, HyperShape shape, uint32_t rows);
   // A looped Qwen4's entry (HyperLoopEntry), and a mixer of the streams:
-  // kappa streams + gamma delta, delta scaled to each stream's RMS, kappa and
-  // gamma fp32 [streams][hidden]; of a shape the norm's kernels are compiled for.
-  static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
+  // kappa streams + gamma delta, kappa and gamma fp32 [streams][hidden]; of a
+  // shape the norm's kernels are compiled for, and of the adapter's
+  // `recurrence` (LoopRecurrence): the entry moves the anchor toward the
+  // pass's norm scaled to the anchor's RMS, and both deltas are scaled to
+  // their reference's RMS where the recurrence says so.
+  static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows,
+                           LoopRecurrence recurrence);
   static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
-                           metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
+                           metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows,
+                           LoopRecurrence recurrence);
 };
 
 } // namespace splash::ops
