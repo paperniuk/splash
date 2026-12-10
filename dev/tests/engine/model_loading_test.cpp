@@ -1655,9 +1655,9 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
         const std::filesystem::path directory = root / name;
         splash::test::writeSyntheticShard(directory / splash::model::kLoopAdapterWeights, adapter);
         splash::model::WeightImages images(backend, "sources");
-        splash::model::Qwen4LoopFiles files(backend, images, directory, layout);
+        splash::model::Qwen4LoopFiles files(backend, images, directory, layout, splash::ops::LoopRecurrence{});
         WeightFile file = files.open();
-        return splash::model::readQwen4Loop(file, layout);
+        return splash::model::readQwen4Loop(file, layout, files.recurrence());
     };
 
     const splash::model::Qwen4LoopWeights loop = load("released", tensors(8, width));
