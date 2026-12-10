@@ -55,6 +55,9 @@ struct DeviceCapabilities {
     uint64_t memoryBytesPerSecond = 0;
 
     [[nodiscard]] constexpr bool isApple7Or8() const noexcept { return appleGpuFamily == 7 || appleGpuFamily == 8; }
+    [[nodiscard]] constexpr bool isM2Max() const noexcept {
+        return appleGpuFamily == 8 && (gpuCoreCount == 30 || gpuCoreCount == 38);
+    }
 
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
         if (isApple7Or8()) return GpuClass::Apple7;

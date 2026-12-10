@@ -427,6 +427,8 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // A single input can be read in place and its adjacent groups summed by paired lanes.
+  bool splitSingleRow = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

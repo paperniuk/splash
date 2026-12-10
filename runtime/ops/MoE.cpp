@@ -117,6 +117,22 @@ std::string routingKernel(std::string name, MoeShape shape, std::string_view Com
   return name;
 }
 
+// The formats the gate/up pipeline holds, including the shared slices where present.
+std::array<uint32_t, 4> gateUpFormats(const MoePlan &plan, const BlockMoeWeights &weights) {
+  const bool shared = plan.shape().sharedSlices != 0;
+  return {weights.gate.routed.formatId, shared ? weights.gate.shared.formatId : weights.gate.routed.formatId,
+          weights.up.routed.formatId, shared ? weights.up.shared.formatId : weights.up.routed.formatId};
+}
+
+// Every route of a one-row step reads the same input. Only the column kernels
+// read exactly one row, so every format in the pass must support that path.
+bool singleColumnInput(const MoePlan &plan, const BlockMoeWeights &weights) {
+  return plan.configuration().splitSingleRow && plan.configuration().ggufTile == MoeGgufTile::Mma &&
+         plan.rows() == 1 && !weights.stream && std::ranges::all_of(gateUpFormats(plan, weights), [&](uint32_t f) {
+           return moe_mma_grid_column_format(f, plan.tileRows());
+         });
+}
+
 // The formats an expert pass decodes, its pipeline's function constants:
 // each once in ascending order, the last repeated past them, so passes of one
 // format set share a pipeline (moe_gguf.metal, moe_formats).
@@ -175,8 +191,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
+  const bool inPlace = plan.narrow() || singleColumnInput(plan, weights);
   metal::BufferList gateUpBuffers{
-      (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+      (direct || inPlace) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
       direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
       up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
   // Only staged kernels bind grouped routes in a separate slot.
@@ -185,9 +202,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
-                                plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
+                                inPlace ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+  graph.specialize(passFormats(gateUpFormats(plan, weights)));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
@@ -235,12 +252,10 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
   // Apple7/8's gate/up pass of split formats runs twice the column tiles (moe_mma_split_format), by the formats its
   // kernel is specialized for (addExperts).
   const bool mma = plan.configuration().ggufTile == MoeGgufTile::Mma;
-  const uint32_t gf = shape.sharedSlices ? weights.gate.shared.formatId : weights.gate.routed.formatId;
-  const uint32_t uf = shape.sharedSlices ? weights.up.shared.formatId : weights.up.routed.formatId;
-  const std::array formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
-  const bool split = mma && std::ranges::all_of(formats, [&](uint32_t f) {
-    return moe_mma_split_format(f, plan.tileRows());
-  });
+  const bool split = singleColumnInput(plan, weights) ||
+                     (mma && std::ranges::all_of(gateUpFormats(plan, weights), [&](uint32_t f) {
+                       return moe_mma_split_format(f, plan.tileRows());
+                     }));
   return {plan.rows(),
           shape.expertsPerToken,
           plan.tileRows(),
@@ -401,7 +416,7 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     const bool direct = plan.configuration().ggufTile == MoeGgufTile::Mma && plan.tileRows() == 8 &&
                         shape.gateSoftcap && !shape.sharedSlices && shape.routesPerToken() == 8 &&
                         weights.gate.routed.formatId == GGUF_FMT_NVFP4 && weights.up.routed.formatId == GGUF_FMT_NVFP4;
-    if (!direct) addGather(graph, buffers, plan);
+    if (!direct && !singleColumnInput(plan, weights)) addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL, direct);
   }
   addCombine(graph, buffers, plan, convolution);

@@ -32,7 +32,10 @@ constant constexpr bool kFp4Raw = Fp4Raw && (F::Id == GGUF_FMT_NVFP4 || F::Id ==
 // rows of K, a multiple of 64, start 16-byte aligned in page-aligned buffers).
 // Row r of the rows lies at row_at(r), each row's K inputs in order: a matrix's rows (column_dot), or rows a
 // table names (the MoE gate/up pass's rows read in place, kernels/shared/moe_gguf.metal).
-template <class F, ushort Rows, bool Fp4Raw = false, class RowAt>
+// PairedLanes assigns even groups to lanes 0-15 and odd groups to their partners.
+// Only the lower lanes store the result. Adding each odd sum immediately after
+// its even neighbour preserves the original order. K is a multiple of 64.
+template <class F, ushort Rows, bool Fp4Raw = false, bool PairedLanes = false, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                             thread float (&sums)[Rows]) {
@@ -46,7 +49,8 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   typename F::Payload w =
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
-  for (uint g = g_begin; g < g_end; ++g) {
+  constexpr uint stride = PairedLanes ? 2 : 1;
+  for (uint g = g_begin; g < g_end; g += stride) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     float2 scale = float2(0.0f);
     if constexpr (kFp4Raw<F, Fp4Raw>) {
@@ -64,10 +68,11 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
                             v[4 + c] = hi;
                           });
     }
-    if (g + 1 < g_end) {
-      w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
-      if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
-        m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+    const uint next = g + stride;
+    if (next < g_end) {
+      w = F::load(tw0 + ulong(next) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(next) * QUANT_TILE_ROWS * F::P1);
+      if (next / F::MetaGroups != g / F::MetaGroups)
+        m = F::loadMeta(tmeta + ulong(next / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
@@ -89,6 +94,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
       }
       if constexpr (kFp4Raw<F, Fp4Raw>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
       sums[r] += sum;
+      if constexpr (PairedLanes) sums[r] += simd_shuffle_down(sum, 16);
     }
   }
 }

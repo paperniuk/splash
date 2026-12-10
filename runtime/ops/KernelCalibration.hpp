@@ -273,6 +273,7 @@ struct MoeCalibration final {
   // never.
   uint32_t wideTileRoutes;
   uint32_t softcapPrefillSmallTileRoutes = 1;
+  bool splitSingleRow = false;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -878,6 +879,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   if (gpu == GpuClass::Apple7) {
+    moe.splitSingleRow = device.isM2Max();
     attention = kApple9Attention;
     attention.cores = cores;
     attention.memoryBytesPerSecond = device.memoryBytesPerSecond;

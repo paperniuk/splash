@@ -114,6 +114,11 @@ constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows)
                              format == GGUF_FMT_Q6K));
 }
 
+// The MMA grid's column path. Q2_0 uses a separate paired gate/up kernel.
+constexpr inline bool moe_mma_grid_column_format(uint32_t format, uint32_t tile_rows) {
+  return format != GGUF_FMT_Q20 && moe_mma_column_format(format, tile_rows);
+}
+
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
 // MOE_MMA_SPLIT times its column tiles (MoeGroupParams): the first of a tile's threadgroups runs its MMAs as before and
 // the others return, while a column tile's threadgroups take a part of its columns each, a lane's column over a part
@@ -291,7 +296,9 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
 // projection 0 and up projection 1 of the same chunk. A narrow step's pass
 // (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
 // the row of route grouped_routes[g], route / routes_per_row; input_rows is
-// 0 for a pass that reads the grouped rows the gather wrote.
+// 0 for a pass that reads the grouped rows the gather wrote. On the MMA path,
+// input_rows == 1 means every expert reads the same row directly and the
+// gate/up grid has MOE_MMA_SPLIT threadgroups per column tile.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert

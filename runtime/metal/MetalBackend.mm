@@ -380,7 +380,8 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
 // dispatch.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
-                                           [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
+                                           [[maybe_unused]] bool stagedExpertTiles, const DeviceCapabilities &capabilities) {
+    const bool apple7Or8 = capabilities.isApple7Or8();
     NSString *key = checkedNSString(name, "pipeline name");
     id<MTLFunction> function = nil;
     if (apple7Or8) {
@@ -415,6 +416,11 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         [values setConstantValues:constants.data() type:MTLDataTypeUInt
                         withRange:NSMakeRange(0, constants.size())];
+        // M2 Max. Specialize once per pipeline so other GPUs keep the single-row register budget.
+        if (capabilities.isM2Max() && function.functionConstantsDictionary[@"kMoePairRows"]) {
+            const bool pairRows = true;
+            [values setConstantValue:&pairRows type:MTLDataTypeBool withName:@"kMoePairRows"];
+        }
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
         if (stagedExpertTiles && [source newFunctionWithName:key].functionConstantsDictionary[@"kMoeStagedOnly"]) {
             const bool staged = true;
@@ -1591,7 +1597,7 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged, capabilities.isApple7Or8());
+                                                                 requested[index].constants, staged, capabilities);
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -1639,7 +1645,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities.isApple7Or8());
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, capabilities);
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
