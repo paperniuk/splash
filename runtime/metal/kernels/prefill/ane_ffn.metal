@@ -321,13 +321,9 @@ kernel void ane_mixer_row_scale(device const bfloat *input [[buffer(0)]],
 
 // Tiled 32x32 transpose of bf16 [rows, hidden] divided by sx_f32[row] into
 // channel-major fp16 [hidden, stride]; padded rows >= params.rows write 0.
-kernel void ane_mixer_pack(device const bfloat *input [[buffer(0)]],
-                           device const float *sx_f32 [[buffer(1)]],
-                           device half *packed [[buffer(2)]],
-                           constant AneMixerPackParams &params [[buffer(3)]],
-                           uint2 tile [[threadgroup_position_in_grid]],
-                           uint2 position [[thread_position_in_threadgroup]]) {
-  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+inline void pack_mixer_rows(device const bfloat *input, device const float *sx_f32, device half *packed,
+                            constant AneMixerPackParams &params, uint2 tile, uint2 position,
+                            threadgroup half (&staged)[ANE_FFN_TILE][ANE_FFN_TILE + 1]) {
   const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE;
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
     const uint r = row + j;
@@ -338,6 +334,18 @@ kernel void ane_mixer_pack(device const bfloat *input [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
     packed[ulong(channel + j) * params.stride + row + position.x] = staged[position.x][j];
+}
+
+kernel void ane_mixer_pack_checked(device const bfloat *input [[buffer(0)]],
+                           device const float *sx_f32 [[buffer(1)]],
+                           device half *packed [[buffer(2)]],
+                           device const uint *permit [[buffer(3)]],
+                           constant AneMixerPackParams &params [[buffer(4)]],
+                           uint2 tile [[threadgroup_position_in_grid]],
+                           uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  if (!*permit) return;
+  pack_mixer_rows(input, sx_f32, packed, params, tile, position, staged);
 }
 
 // One-time startup dequantization of a contiguous or head-interleaved slice of
@@ -368,16 +376,18 @@ kernel void ane_mixer_unpack(device const half *src [[buffer(0)]],
                              device const float *sx_f32 [[buffer(1)]],
                              device bfloat *dst [[buffer(2)]],
                              device atomic_uint *status [[buffer(3)]],
-                             constant AneMixerUnpackParams &params [[buffer(4)]],
+                             device const uint *permit [[buffer(4)]],
+                             constant AneMixerUnpackParams &params [[buffer(5)]],
                              uint2 tile [[threadgroup_position_in_grid]],
                              uint2 position [[thread_position_in_threadgroup]]) {
   threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const bool valid = *permit != 0;
   const uint row_base = tile.x * ANE_FFN_TILE;
   const uint chan_base = tile.y * ANE_FFN_TILE;
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
     const uint r = row_base + position.x;
     staged[j][position.x] =
-        r < params.rows ? src[ulong(chan_base + j) * params.src_stride + r] : half(0.0h);
+        valid && r < params.rows ? src[ulong(chan_base + j) * params.src_stride + r] : half(0.0h);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint dst_col_base =
@@ -387,8 +397,10 @@ kernel void ane_mixer_unpack(device const half *src [[buffer(0)]],
     const uint r = row_base + j;
     if (r < params.rows) {
       const float v = float(staged[position.x][j]) * sx_f32[r];
-      nonfinite |= uint(!isfinite(v));
-      dst[ulong(r) * params.dst_stride + dst_col_base + position.x] = bfloat(v);
+      const bfloat output = bfloat(v);
+      const bool invalid = (as_type<ushort>(output) & 0x7f80u) == 0x7f80u;
+      nonfinite |= uint(invalid);
+      dst[ulong(r) * params.dst_stride + dst_col_base + position.x] = invalid ? bfloat(0) : output;
     }
   }
   if (simd_any(nonfinite != 0u) && simd_is_first())

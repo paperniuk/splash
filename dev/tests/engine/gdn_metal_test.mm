@@ -768,6 +768,20 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                           const GdnPrefillCapture &capture) {
     GDN::addPrefill(graph, backend, changed, shape, tokens, format, GdnHeadOrder::Grouped, {&capture, 1});
   };
+  {
+    CommandGraph plain, joined;
+    encode(plain, buffers, capture);
+    uint32_t joins = 0;
+    GDN::addPrefillWithGateJoin(joined, backend, buffers, shape, tokens, format, GdnHeadOrder::Grouped, {&capture, 1},
+                                 true, [&] {
+                                   ++joins;
+                                   require(joined.dispatches().size() + 1 == plain.dispatches().size(),
+                                           "the GDN mixer joined before all captured runs were scanned");
+                                 });
+    require(joins == 1 && joined.dispatches().size() == plain.dispatches().size() &&
+                joined.dispatches().back().pipelineName == plain.dispatches().back().pipelineName,
+            "the GDN mixer must join exactly once before the gate");
+  }
   for (const auto &[member, bytes, element, what] :
        std::initializer_list<std::tuple<MetalBuffer GdnPrefillBuffers::*, uint64_t, uint64_t, const char *>>{
            {&GdnPrefillBuffers::packed,

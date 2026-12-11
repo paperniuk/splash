@@ -629,6 +629,9 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  // The projection set and threshold both change which values are computed in FP16.
+  if (identity.mixer)
+    canonical << "mixer fp16 " << identity.mixer->mode() << ' ' << identity.mixer->minimumRows << '\n';
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -678,8 +681,7 @@ RuntimeResources::RuntimeResources(
       cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
       aneMixer_(std::move(aneMixer)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
-      // The split serves from the start or once set up (finishAneFfn), until
-      // the engine ends.
+      // A pending FFN split may attach after startup (finishAneFfn).
       releasableMemory_({model_.images.get(), model_.expertStore()},
                         ReleasableMemory::Split{[this] {
                                                   bool released = false;
@@ -689,7 +691,7 @@ RuntimeResources::RuntimeResources(
                                                 },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
-                                                  if (aneMixer_) aneMixer_->restore();
+                                                  if (aneMixer_) aneMixer_->restore(memoryGovernor_->allocationAdmission());
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
@@ -748,6 +750,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                 *error);
   }
 
+  const auto mixer = model::AneMixerSetting::configured(device, config.aneFfn.enabled);
   const uint64_t hostReserveBytes =
       EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
   // Startup work stops on cancellation and keeps its reserve of host memory.
@@ -865,15 +868,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
       model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  // The plan with the parts set as `experts` and `table`, `stagingBytes` set
-  // aside for the disk tier's state staging and `aneFfnBytes` for the
-  // prefill FFN's Neural Engine split.
+  // Reserve disk staging and Neural Engine surfaces before sizing the streamed stores.
   const auto streamedPlan = [&](const StreamedSetting &experts, const StreamedSetting &table,
-                                uint64_t stagingBytes, uint64_t aneFfnBytes) {
+                                uint64_t stagingBytes, uint64_t aneBytes) {
     return planStreamedMemory(
         {.hardBudgetBytes = hardBudgetBytes,
          .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes +
-                       stagingBytes + aneFfnBytes,
+                       stagingBytes + aneBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
          .laneStateBytes = stateLayout.laneBytes(),
@@ -1082,25 +1083,19 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   load(false);
 
-  // The engine's memory plan, with `stagingBytes` set aside for the disk
-  // tier's state staging and `aneFfnBytes` for the prefill FFN's Neural Engine
-  // split, each part as it loaded, whole or through its store, and the spill
-  // plan beside them, with the arenas of a runtime whose K/V spills where it
-  // spills. Floors that the spill plan refuses refuse it with the engine
-  // plan's breakdown.
+  // Plan the model as loaded, including the arenas its KV spill plan needs.
+  // Account for the FFN and mixer separately in the final footprint.
   const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
-  const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
-    // The routed experts' store counts at its cap, as it loaded, and the PLE
-    // row cache at the share the limit gives it: the context and the KV the
-    // plan holds beside them never rest on what the store gives back, which
-    // only adds room.
+  const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes,
+                            uint64_t mixerBytes = 0) -> EngineMemoryPlanResult {
+    // Keep context and KV independent of any memory the stores might give back.
     const auto asLoaded = [](uint64_t storeBytes) {
       return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
                         : StreamedSetting{StreamedSetting::Mode::Off, 0};
     };
     const StreamedMemoryResult streamed = streamedPlan(
         asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes);
+        stagingBytes, aneFfnBytes + mixerBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1112,6 +1107,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         hostHeldBackBytes,
         cachedStatesBytes,
         stateBytes,
+        mixerBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks).
@@ -1222,6 +1218,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.mixer = mixer;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
@@ -1269,12 +1266,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     reportStreamedStores(loaded, streamable, config.expertMemory, config.pleMemory, loadOptions.expertFloorShare);
 
-    // The governor holds the complete Metal footprint to the hard budget. The
-    // plan budgets pipelines and driver allocations inside the pipeline and
-    // allocator reserves, so memory outside the backend's buffers is charged
-    // only beyond them, and elastic state and KV never grow into them. The
-    // split only moves bytes from KV to fixed runtime memory, so the governor
-    // is the same with it or without.
+    // The governor caps Metal including pipeline and driver reserves. A split
+    // or mixer moves bytes from KV to fixed runtime memory under the same cap.
     auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), config.hostMemory);
     if (config.memoryPressure)
       memoryGovernor->setPressure(config.memoryPressure());
@@ -1299,59 +1292,38 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     std::unique_ptr<ops::AneMixer> aneMixer;
-    if (!aneFfn.split && aneFfn.outcome.kind != AneFfnOutcome::Kind::Pending &&
-        config.aneFfn.enabled && ops::AneMixer::configuredEnabled() && !ane::unavailable()) {
-      const std::vector<ops::MixerOffloadLayer> mixerLayers = model::aneMixerLayers(loaded);
-      const bool mixerSplit = ops::AneMixer::configuredSplit();
-      if (!mixerLayers.empty() && !ops::AneMixer::unsupported(mixerLayers, mixerSplit)) {
-        const uint32_t minRows = ops::AneMixer::configuredMinimumRows();
-        const uint64_t mixerBytes = ops::AneMixer::plannedBytes(mixerLayers, mixerSplit);
-        const EngineMemoryPlanResult mixerPlan = planMemory(mixerBytes);
-        const uint32_t minContext = std::max<uint32_t>(1, splitContext.tokens);
-        if (mixerPlan.plan && mixerPlan.plan->maximumContextTokens() >= minContext) {
-          try {
-            const auto started = AwakeClock::now();
-            aneMixer = std::make_unique<ops::AneMixer>(*backend, mixerLayers, mixerSplit, minRows, config.cancelled);
-            memoryPlan = std::move(*mixerPlan.plan);
-            aneFfn.outcome.kind = AneFfnOutcome::Kind::Split;
-            aneFfn.outcome.reason = mixerSplit ? "16-bit FP16 mixer (V/Q + gates) on Neural Engine"
-                                               : "16-bit FP16 mixer (gates) on Neural Engine";
-            aneFfn.outcome.context = memoryPlan.maximumContextTokens();
-            aneFfn.outcome.contextSplitBytes = mixerBytes;
-            logLine("Neural Engine mixer offload active: ", mixerSplit ? "V/Q + gates" : "gates",
-                    ", fp16, ", mixerLayers.size(), " layers, min rows ", minRows, ", ",
-                    mebibytes(aneMixer->allocatedBytes()), " MiB Metal (", std::fixed, std::setprecision(2),
-                    millisecondsSince(started) / 1000.0, " s).");
-          } catch (const ane::Interrupted &) {
-            throw;
-          } catch (const std::exception &error) {
-            if ((config.cancelled && config.cancelled()) || !backend->healthy()) throw;
-            logWarning("Neural Engine mixer offload disabled: ", error.what());
-          }
-        } else {
-          logLine("Neural Engine mixer offload skipped: memory plan cannot hold ",
-                  mebibytes(mixerBytes), " MiB beside required context.");
+    std::string mixerReason;
+    if (mixer) {
+      if (aneFfn.split || aneFfn.outcome.kind == AneFfnOutcome::Kind::Pending) {
+        mixerReason = "the Neural Engine is reserved for the FFN split";
+      } else {
+        std::optional<EngineMemoryPlan> plan;
+        const auto fits = [&](uint64_t bytes) {
+          plan = planWith(stateStagingBytes, 0, bytes).plan;
+          return plan && plan->maximumContextTokens() >= std::max(1u, splitContext.tokens);
+        };
+        aneMixer = mixer->start(*backend, loaded, fits, config.cancelled, mixerReason);
+        if (aneMixer) {
+          memoryPlan = std::move(*plan);
+          aneFfn.outcome.context = memoryPlan.maximumContextTokens();
         }
       }
     }
     // What this start serves (Bootstrap): a relaunch's or the asked
     // context where the plan holds it, else the automatic context.
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
-    // What lanes past the default's cost against a start of the default's
-    // lanes with the same staging and split: the stores the parts stream
-    // through where those differ, else the context this start serves and the
-    // one a first start of four would, capped by --max-context.
+    // Compare extra lanes against the default at the same staging and ANE
+    // budget, by store costs where they differ and served context otherwise.
     if (lanes > model::ExecutionLimits::defaultLanes) {
       const uint64_t staging = memoryPlan.breakdown().stateStagingBytes;
-      // The split the context served rests on: the one that runs where a
-      // context is asked for, else the automatic context's.
+      // The running split for a fixed context, else the automatic context's.
       const uint64_t split =
           requestedContextTokens ? memoryPlan.breakdown().aneFfnBytes : aneFfn.outcome.contextSplitBytes;
       const auto planLanes = [&](uint32_t count) {
         lanes = count;
         planArenas(plannedTarget);
         planRuntime();
-        return std::pair(sizingPlan(staging).plan, planWith(staging, split).plan);
+        return std::pair(sizingPlan(staging).plan, planWith(staging, split, memoryPlan.breakdown().aneMixerBytes).plan);
       };
       const auto [fewerStores, fewer] = planLanes(model::ExecutionLimits::defaultLanes);
       const std::optional<StreamedMemoryPlan> stores = planLanes(config.lanes).first;
@@ -1414,6 +1386,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
+    if (mixer) cache->setPrefillFallback([active = aneMixer.get()] { return !active || active->retired(); });
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
     if (!disk.budget && cacheDiskBytes)
@@ -1472,6 +1445,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), std::move(aneMixer), config.kvFormat, config.buildId, config.cancelled,
         std::move(blockCache), std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->aneMixerReason_ = std::move(mixerReason);
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1672,29 +1646,21 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
 }
 
 AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
-  if (aneFfn_) {
-    const bool stopped = aneFfn_->retired();
-    const ops::AneFfn::Served &served = aneFfn_->served();
-    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
-            stopped ? aneFfn_->reason() : aneFfnOutcome_.reason,
-            aneFfnShare(),
-            aneFfn_->minimumRows(),
-            served.commands,
-            served.evaluations,
-            served.milliseconds};
-  }
-  if (aneMixer_) {
-    const bool stopped = aneMixer_->retired();
-    const ops::AneMixer::Served &served = aneMixer_->served();
-    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
-            stopped ? aneMixer_->reason() : aneFfnOutcome_.reason,
-            1.0,
-            aneMixer_->minimumRows(),
-            served.commands,
-            served.evaluations,
-            served.milliseconds};
-  }
-  return {.reason = aneFfnOutcome_.reason};
+  if (!aneFfn_) return {.reason = aneFfnOutcome_.reason};
+  const bool stopped = aneFfn_->retired();
+  const auto &served = aneFfn_->served();
+  return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
+          stopped ? aneFfn_->reason() : aneFfnOutcome_.reason,
+          aneFfnShare(), aneFfn_->minimumRows(), served.commands, served.evaluations, served.milliseconds};
+}
+
+model::AneMixerSnapshot RuntimeResources::aneMixerSnapshot() const {
+  if (!aneMixer_) return {.reason = aneMixerReason_};
+  const auto &served = aneMixer_->served();
+  const bool stopped = aneMixer_->retired();
+  const char *state = stopped ? "stopped" : aneMixer_->allocatedBytes() ? "active" : "released";
+  return {state, stopped ? aneMixer_->reason() : "", served.commands,
+          served.evaluations, aneMixer_->allocatedBytes(), served.milliseconds};
 }
 
 ActualMemoryReport RuntimeResources::actualMemoryReport(
@@ -1721,8 +1687,8 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
     report.spilledKvTableBytes += staging.tableBytes;
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
-  report.aneFfnBytes = (aneFfn_ ? aneFfn_->allocatedBytes() : 0) +
-                       (aneMixer_ ? aneMixer_->allocatedBytes() : 0);
+  report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  report.aneMixerBytes = aneMixer_ ? aneMixer_->allocatedBytes() : 0;
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // Optional warmup may end with a rolled-back allocation and no subsequent
   // command. Refresh the current counts after that rollback; peaks stay intact.

@@ -14,18 +14,17 @@ namespace splash::ane {
 // The handoff of a Metal command's work to another agent, the Neural Engine,
 // over one shared event, which only the GPU, the agent and this handoff
 // raise. Each job of a command waits for the GPU to raise the event to its
-// `ready`, and raises it to its `done`, which the GPU waits for in turn.
+// `ready`, and raises it to its `done`. Metal waits on that value, or a host step
+// waits for the corresponding report before committing the next buffer.
 //
 // A job has `bound` from the moment the event reaches its `ready` to report
 // success. Any failure, the agent reporting one, failing to start the job or
-// running past the bound, retires the handoff for its life: it raises the
-// event at once to the highest value it has allocated, so that every wait of
-// the GPU passes, and starts no job again. The event never decreases (Metal
-// ignores a signal below its value, from the CPU, the GPU or the agent), so
-// the release holds whatever the GPU or the agent signals after it; a job
-// whose wait it meets runs on what its inputs hold, which nothing reads once
-// its command's results are discarded.
+// running past the bound, retires the handoff for its life. No further
+// jobs start. Metal waits are released immediately by raising the event
+// to its highest reserved value. Host joins wake on retirement and defer
+// that signal until the GPU has finished with the shared surfaces.
 //
+// Each job takes its own `done` from next(), including for chained jobs.
 // The engine thread calls every member; the event's notifications, the
 // agent's reports and the bound's deadlines run on threads of their own and
 // share the state this handoff owns, so that one arriving after it is gone
@@ -41,7 +40,11 @@ public:
   using Start = std::function<void(const metal::SharedEvent &event, uint64_t wait, uint64_t signal,
                                    Report report)>;
 
-  Handoff(metal::MetalBackend &backend, AwakeClock::duration bound);
+  // With host joins, no GPU wait needs to be unblocked on failure. Defer
+  // releasing queued work until the command has drained so that a failed
+  // evaluation cannot start a later layer on an input still being packed.
+  enum class Join { Metal, Host };
+  Handoff(metal::MetalBackend &backend, AwakeClock::duration bound, Join join = Join::Metal);
   // Retires the handoff and waits at most one bound for the agent to report
   // the jobs it started. A job it never reports keeps what it references
   // itself: the Neural Engine's requests hold the surfaces they read and
@@ -53,14 +56,17 @@ public:
   [[nodiscard]] const metal::SharedEvent &event() const noexcept;
 
   // A value of the event no step has taken, for a step of the command being
-  // encoded; once retired, one the event has reached.
+  // encoded. A retired Metal handoff has already signalled it.
   [[nodiscard]] uint64_t next();
 
-  // Starts a job of the command being encoded, before the command is
-  // committed, through `start`, which this call does not keep. A job that
+  // Starts a job through `start`, which this call does not keep. A job that
   // cannot start, or one queued once retired, has failed: this never throws
   // for the agent's faults.
   void queue(uint64_t ready, uint64_t done, const Start &start);
+  // A bounded join for a Metal host step. The step may run before queue()
+  // starts the job. It owns the handoff state, including after cancellation,
+  // and returns true only after the agent reported this particular job complete.
+  [[nodiscard]] std::function<bool()> hostJoin(uint64_t done) const;
   // The agent's time over a command's jobs, each job's from the notice that
   // the event reached its `ready` to its report (none for a report that came
   // first), in all and the longest job's.
@@ -88,6 +94,7 @@ public:
 
 private:
   struct State;
+  metal::MetalBackend &backend_;
   std::shared_ptr<State> state_;
 };
 

@@ -189,6 +189,10 @@ void testNeuralEngineSplitHasItsOwnBound() {
   require(audit(surfaces + 1, 0).error == MemoryAuditError::CategoryExceedsPlan,
           "a split beyond its plan was accepted");
   require(audit(0, 0).valid, "a start without the split failed its audit");
+  auto mixer = report(memoryPlan, surfaces);
+  mixer.aneMixerBytes = surfaces;
+  require(auditActualMemory(memoryPlan, mixer).error == MemoryAuditError::CategoryExceedsPlan,
+          "mixer surfaces were charged to the split");
 }
 
 // The streamed table's row cache is host memory the plan sets aside: the

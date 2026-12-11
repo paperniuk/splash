@@ -1782,6 +1782,22 @@ void bufferExtents(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout
                            statistics = allocate(backend, plan.workspace().statisticsBytes),
                            firstTable = allocate(backend, pageTable(sequences[0])),
                            secondTable = allocate(backend, pageTable(sequences[1]));
+  {
+    // Force two split/reduce pairs by giving the sequences distinct layer
+    // placements. The one join supplies the packed gates for both.
+    auto separate = histories(firstTable, secondTable);
+    separate[1].kv.offset = 4096;
+    metal::CommandGraph graph;
+    uint32_t joins = 0;
+    (void)ops::PagedAttention::addAttentionWithGateJoin(
+        graph, plan, staging, partials, statistics, sequences, separate, command,
+        {packed, allocate(backend, uint64_t{rows} * width * 2)}, {}, [&] {
+          ++joins;
+          require(graph.dispatches().size() == 1 && graph.dispatches().front().pipelineName == plan.splitPipeline(),
+                  "attention mixer did not join between the first split and reduce");
+        });
+    require(joins == 1 && graph.dispatches().size() == 4, "attention mixer must join once for both sequences");
+  }
   test::requireExtents(backend,
                        Extents{{0, gateRows(rows), 2, "attention gate"}, {1, uint64_t{2} * width * 2, 2, "attention hidden"}},
                        [&](metal::CommandGraph &graph, const Buffers &b) {

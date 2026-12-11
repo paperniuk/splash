@@ -1031,6 +1031,30 @@ void testAneFfnStatus() {
           "a split that failed lost its rerun");
 }
 
+void testAneMixerStatus() {
+  RuntimeCacheIdentity identity;
+  StatusSample sample;
+  const auto status = [&] { return statusOf(plan(), sample, {}, {}, identity); };
+  require(status().find("\"ane_mixer\"") == std::string::npos, "the stock path reported a mixer");
+  identity.mixer = model::AneMixerSetting{true, 256};
+  sample.aneMixer = {"active", "", 2, 160, 98765, 123.5};
+  const auto active = status();
+  require(active.find("\"ane_ffn\":{\"state\":\"off\",\"share\":0,") != std::string::npos &&
+              active.find("\"ane_mixer\":{\"state\":\"active\",\"mode\":\"vq_gates\",\"minimum_rows\":256,"
+                          "\"reason\":\"\",\"commands\":2,\"reruns\":0,\"ane_ms\":123.5,\"evaluations\":160,"
+                          "\"allocated_bytes\":98765}") != std::string::npos,
+          "the active mixer was missing or described as a split");
+  identity.mixer->split = false;
+  sample.aneMixer.state = "stopped";
+  sample.aneMixer.reason = "failed";
+  sample.telemetry.aneMixerReruns = 1;
+  const auto stopped = status();
+  require(stopped.find("\"ane_mixer\":{\"state\":\"stopped\",\"mode\":\"gates\",\"minimum_rows\":256,"
+                       "\"reason\":\"failed\",\"commands\":2,\"reruns\":1,") != std::string::npos &&
+              stopped.find("\"split_commands\":0,\"reruns\":0,") != std::string::npos,
+          "a mixer rerun was lost or counted for the split");
+}
+
 // The thermal state beside the memory pressure, in each of its spellings; a
 // hot Mac serves slower but stays ready.
 void testThermalStateStatus() {
@@ -1146,6 +1170,7 @@ int main(int argc, char **argv) {
     testResourceWaitDiagnostics();
     testWeightsStatus();
     testAneFfnStatus();
+    testAneMixerStatus();
     testStreamedTableStatus();
     testStreamedExpertsStatus();
     testKvSpillStatus();

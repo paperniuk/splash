@@ -2,7 +2,9 @@
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
 #include "engine/RuntimeResources.hpp"
+#include "model/Bfloat16.hpp"
 #include "model/Runtime.hpp"
+#include "ops/AneMixer.hpp"
 #include "Supervision.hpp"
 #include "PrefillWork.hpp"
 #include "TranscriptPrompts.hpp"
@@ -14,6 +16,8 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <thread>
 #include <condition_variable>
 #include <cstdint>
@@ -26,6 +30,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -945,10 +950,11 @@ struct BenchmarkScenarios final {
   bool exact = false;
   bool logits = false;
   bool resume = false;
+  bool mixer = false;
 };
 
 BenchmarkScenarios parseScenarios(std::string_view value) {
-  BenchmarkScenarios selected{false, false, false, false, false, false, false, false};
+  BenchmarkScenarios selected{.decode = false, .partial = false, .context = false};
   for (;;) {
     const size_t comma = value.find(',');
     const std::string_view name = value.substr(0, comma);
@@ -960,6 +966,7 @@ BenchmarkScenarios parseScenarios(std::string_view value) {
                      : name == "exact"       ? &selected.exact
                      : name == "logits"      ? &selected.logits
                      : name == "resume"      ? &selected.resume
+                     : name == "mixer"       ? &selected.mixer
                                              : nullptr;
     if (!scenario)
       throw std::invalid_argument("unknown benchmark scenario");
@@ -973,6 +980,115 @@ BenchmarkScenarios parseScenarios(std::string_view value) {
   if (selected.context && selected.exact)
     throw std::invalid_argument("exact and context scenarios exclude each other");
   return selected;
+}
+
+struct ProjectionError final {
+  uint64_t values = 0;
+  double squaredError = 0, squaredReference = 0, maximum = 0;
+
+  void add(const uint16_t *gpu, const uint16_t *mixed, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const double reference = model::widenBfloat16(gpu[i]);
+      const double error = model::widenBfloat16(mixed[i]) - reference;
+      if (!std::isfinite(error)) throw std::runtime_error("non-finite mixer projection");
+      squaredReference += reference * reference;
+      squaredError += error * error;
+      maximum = std::max(maximum, std::abs(error));
+    }
+    values += count;
+  }
+
+  void write(json::Writer &writer, json::Key name) const {
+    if (!values) return;
+    if (!squaredReference) throw std::runtime_error("empty GPU reference for mixer projection");
+    writer.object(name, [&] {
+      writer.field("values", values)
+          .field("rmse", std::sqrt(squaredError / values))
+          .field("relative_l2", std::sqrt(squaredError / squaredReference))
+          .field("max_abs", maximum);
+    });
+  }
+};
+
+// Feed every layer the same synthetic bf16 rows so that upstream rounding
+// never enters a projection's error. The logits scenario measures the error
+// that reaches the end of the model on text instead.
+std::string compareMixer(const model::RuntimeContext &context, const ops::LinearScratch &scratch) {
+  if (!context.aneMixer)
+    throw std::runtime_error("the mixer scenario requires active Neural Engine mixer offload");
+  ops::AneMixer &mixer = *context.aneMixer;
+  const auto layers = model::aneMixerLayers(context.model);
+  constexpr uint32_t rows = ops::AneMixer::kMaximumRows;
+  if (!mixer.offloads(rows) || layers.empty() || layers.size() != mixer.layers())
+    throw std::runtime_error("no active mixer for the loaded projections");
+  const auto buffer = [&](uint32_t columns) {
+    return context.backend.allocateBuffer(uint64_t{rows} * columns * sizeof(uint16_t),
+                                           metal::BufferStorage::Shared, "mixer comparison");
+  };
+  const uint32_t width = std::ranges::max(layers, {}, &ops::MixerOffloadLayer::packedWidth).packedWidth;
+  const auto input = buffer(mixer.hiddenSize()), gpu = buffer(width), mixed = buffer(width);
+  std::mt19937 random(42);
+  auto *x = static_cast<uint16_t *>(input.contents());
+  for (uint64_t i = 0; i < uint64_t{rows} * mixer.hiddenSize(); ++i)
+    x[i] = model::roundBfloat16((float(random() >> 8) * 0x1p-23f - 1.f) * std::sqrt(3.f));
+
+  const ops::Linear &linear = context.operators.linear();
+  ProjectionError v, z, q, gate;
+  for (uint32_t index = 0; index < layers.size(); ++index) {
+    const auto &layer = layers[index];
+    const ops::BlockWeights weights = layer.fullAttention
+        ? ops::BlockWeights{{*layer.attnQ, *layer.attnK, *layer.attnV}}
+        : ops::BlockWeights{{*layer.gdnQkv, *layer.gdnZ, *layer.gdnAb}};
+    const ops::Projection full(layer.packedWidth, mixer.hiddenSize(), weights);
+    const auto plan = linear.plan(full, rows);
+    metal::CommandGraph graph;
+    // Poison both destinations so a missing store cannot reuse an earlier layer's output.
+    std::memset(gpu.contents(), 0xff, gpu.sizeBytes());
+    std::memset(mixed.contents(), 0xff, mixed.sizeBytes());
+    linear.add(graph, {.input = input, .output = gpu, .scratch = scratch}, full, plan);
+    if (!mixer.begin()) throw std::runtime_error(mixer.reason());
+    mixer.start(graph, index, input, rows);
+    for (const ops::Projection &partial : mixer.activeGpuProjections())
+      linear.add(graph, {.input = input, .output = mixed, .scratch = scratch}, partial, plan);
+    mixer.joinFirst(graph, mixed);
+    mixer.joinSecond(graph, mixed);
+    metal::CommandTiming timing;
+    try {
+      auto ticket = context.backend.submitCommandAsync(graph.command());
+      mixer.enqueuePending();
+      timing = ticket.wait();
+    } catch (...) {
+      mixer.cancelPending("mixer comparison failed");
+      throw;
+    }
+    if (!mixer.finish(timing)) throw std::runtime_error(mixer.reason());
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      const auto *a = static_cast<const uint16_t *>(gpu.contents()) + uint64_t{r} * layer.packedWidth;
+      const auto *b = static_cast<const uint16_t *>(mixed.contents()) + uint64_t{r} * layer.packedWidth;
+      if (layer.fullAttention) {
+        const uint32_t head = layer.headDimension;
+        for (uint32_t i = 0; i < layer.attnQ->outputSize; i += 2 * head) {
+          q.add(a + i, b + i, head);
+          gate.add(a + i + head, b + i + head, head);
+        }
+      } else {
+        const uint32_t first = layer.gdnZ->columnOffset, size = layer.gdnZ->outputSize;
+        v.add(a + first - size, b + first - size, size);
+        z.add(a + first, b + first, size);
+      }
+    }
+  }
+  json::Writer writer;
+  writer.object([&] {
+    writer.field("rows", rows).field("layers", layers.size()).field("split", mixer.split())
+        .field("minimum_rows", mixer.minimumRows());
+    v.write(writer, "v");
+    z.write(writer, "z");
+    q.write(writer, "q");
+    gate.write(writer, "gate");
+  });
+  return writer.str();
 }
 
 // The logits scenario's dump (dev/benchmarks/logit_compare.py compares two):
@@ -1048,8 +1164,9 @@ int main(int argc, char **argv) {
                    "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
-                   "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
+                   "  NAME: decode, partial, short, transcripts, context, exact, logits, mixer or resume "
                    "(default: decode,partial,context)\n"
+                   "  mixer: compare Neural Engine and GPU mixer projections on the same bf16 inputs\n"
                    "  SHARE: the prefill FFN's Neural Engine share in [0, 1) "
                    "to run instead of calibrating one (0: GPU alone)\n"
                    "  --ane-calibration again: calibrate the split again instead of taking "
@@ -1278,6 +1395,15 @@ int main(int argc, char **argv) {
           executor->warmupDecodeBatch(width).wallSeconds * 1000.0;
       decodeWarmupGpu[width - 1] =
           executor->telemetry().lastDecodeGpuSeconds * 1000.0;
+    }
+    std::string mixerComparison;
+    ops::AneMixer *mixer = nullptr;
+    if (selected.mixer) {
+      auto context = resources->modelContext();
+      mixer = context.aneMixer;
+      executor->withPrefillFfn([&](const ops::PrefillFfnBuffers &buffers, const auto &) {
+        mixerComparison = compareMixer(context, buffers.scratch);
+      });
     }
     runway.reset();
     warmupScope.reset();
@@ -1677,6 +1803,7 @@ int main(int argc, char **argv) {
       std::ofstream logits(*logitsDirectory / "logits.f32", std::ios::binary | std::ios::trunc);
       for (size_t first = 0; first < dump.records.size(); first += logitsWidth) {
         const size_t count = std::min<size_t>(logitsWidth, dump.records.size() - first);
+        const uint64_t before = mixer ? mixer->served().evaluations : 0;
         if (!first || !logitsKeepCache)
           evictAllCache(resources->cache());
         for (size_t offset = 0; offset < count; ++offset) {
@@ -1690,6 +1817,8 @@ int main(int argc, char **argv) {
           engine.submit(std::move(request));
         }
         driver.untilIdle();
+        if (mixer && (mixer->retired() || mixer->served().evaluations == before))
+          throw std::runtime_error("the logits batch did not complete with mixer offload");
         for (size_t offset = 0; offset < count; ++offset) {
           if (logitsKeepCache)
             std::cerr << "backend-benchmark: logits record " << first + offset << " resumed from "
@@ -1782,8 +1911,9 @@ int main(int argc, char **argv) {
     std::array<char, 32> share{};
     const auto written = std::to_chars(share.data(), share.data() + share.size(), ranAneFfnShare);
     std::cout << "{\"schema_version\":2,\"build_id\":\"" << SPLASH_BUILD_ID
-              << "\",\"identity\":" << identity
-              << ",\"ane_ffn_share\":" << std::string_view(share.data(), written.ptr - share.data())
+              << "\",\"identity\":" << identity;
+    if (selected.mixer) std::cout << ",\"mixer\":" << mixerComparison;
+    std::cout << ",\"ane_ffn_share\":" << std::string_view(share.data(), written.ptr - share.data())
               << ",\"ane_ffn_minimum_rows\":" << ranAneFfnMinimumRows
               << ",\"geometry\":{\"prefill_rows\":"
               << model::ExecutionLimits::prefillTokenBudget
@@ -1856,6 +1986,7 @@ int main(int argc, char **argv) {
               << ",\"no_ane_context_tokens\":" << resources->aneFfnOutcome().contextWithout
               << ",\"dynamic_budget_bytes\":" << plan.dynamicBudgetBytes
               << ",\"ane_ffn_bytes\":" << plan.aneFfnBytes
+              << ",\"ane_mixer_bytes\":" << plan.aneMixerBytes
               << ",\"skipped_context_lengths\":[";
     for (size_t index = 0; index < skippedLengths.size(); ++index)
       std::cout << (index ? "," : "") << skippedLengths[index];

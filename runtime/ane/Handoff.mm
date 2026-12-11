@@ -38,16 +38,17 @@ std::string seconds(AwakeClock::duration duration) {
 } // namespace
 
 struct Handoff::State final {
-  State(metal::SharedEvent event, AwakeClock::duration bound) : event(std::move(event)), bound(bound) {}
+  State(metal::SharedEvent event, AwakeClock::duration bound, Join join)
+      : event(std::move(event)), bound(bound), join(join) {}
 
   // Retires with `why` unless already retired, and raises the event to the
-  // highest value allocated. Under `mutex`.
+  // highest value allocated for a Metal wait. Under `mutex`.
   void retire(std::string why) {
     if (!retired) {
       retired = true;
       reason = std::move(why);
     }
-    event.signal(value);
+    if (join == Join::Metal) event.signal(value);
     changed.notify_all();
   }
   // Fails the job of `phase` with `why`. Under `mutex`.
@@ -107,19 +108,19 @@ struct Handoff::State final {
   std::condition_variable changed;
   const metal::SharedEvent event;
   const AwakeClock::duration bound;
+  const Join join;
   // The highest value of the event allocated.
   uint64_t value = 0;
   // The jobs of the command queued last, by id, until finish() or cancel().
   std::unordered_map<uint64_t, Job> jobs;
   // The jobs of any command the agent started and has not reported.
   std::unordered_set<uint64_t> outstanding;
-  uint64_t lastJob = 0;
   bool retired = false;
   std::string reason;
 };
 
-Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(backend.newSharedEvent(), bound)) {}
+Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound, Join join)
+    : backend_(backend), state_(std::make_shared<State>(backend.newSharedEvent(), bound, join)) {}
 
 Handoff::~Handoff() {
   try {
@@ -133,15 +134,14 @@ const metal::SharedEvent &Handoff::event() const noexcept { return state_->event
 uint64_t Handoff::next() {
   std::lock_guard lock(state_->mutex);
   ++state_->value;
-  if (state_->retired) state_->event.signal(state_->value);
+  if (state_->retired && state_->join == Join::Metal) state_->event.signal(state_->value);
   return state_->value;
 }
 
 void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
-  uint64_t id = 0;
+  const uint64_t id = done; // Unique across commands, including a late report after cancel().
   {
     std::lock_guard lock(state_->mutex);
-    id = ++state_->lastJob;
     if (state_->retired) {
       state_->jobs.emplace(id, Job{Phase::Failed});
       return;
@@ -163,6 +163,19 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
   std::lock_guard lock(state_->mutex);
   state_->outstanding.erase(id);
   state_->fail(state_->jobs.at(id).phase, std::move(failure));
+}
+
+std::function<bool()> Handoff::hostJoin(uint64_t done) const {
+  return [state = state_, done] {
+    std::unique_lock lock(state->mutex);
+    const auto settled = [&] {
+      const auto job = state->jobs.find(done);
+      return state->retired || (job != state->jobs.end() && job->second.phase == Phase::Succeeded);
+    };
+    if (!state->changed.wait_until(lock, AwakeClock::now() + state->bound, settled))
+      state->fail(state->jobs[done].phase, "an evaluation did not report before its host join timed out");
+    return !state->retired;
+  };
 }
 
 std::optional<Handoff::Ran> Handoff::finish() {
@@ -189,6 +202,7 @@ std::optional<Handoff::Ran> Handoff::finish() {
     ran->total += job.ran;
     ran->longest = std::max(ran->longest, job.ran);
   }
+  if (state.retired && state.join == Join::Host) state.event.signal(state.value);
   state.jobs.clear();
   return ran;
 }
@@ -197,6 +211,9 @@ void Handoff::cancel(std::string reason) {
   State &state = *state_;
   std::unique_lock lock(state.mutex);
   state.retire(std::move(reason));
+  // A partially encoded command can still have a producer running. Its
+  // backend keeps those buffers and its submission alive after the throw.
+  if (state.join == Join::Host && !backend_.commandInFlight()) state.event.signal(state.value);
   state.jobs.clear();
   state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
 }

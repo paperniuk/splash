@@ -6,10 +6,8 @@
 #include "metal/abi/QuantFormat.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <iomanip>
 #include <stdexcept>
 #include <string_view>
@@ -24,7 +22,7 @@ constexpr auto kHandoffBound = std::chrono::seconds(2);
 static_assert(kHandoffBound < supervision::kGpuWaitLimit);
 constexpr auto kProgramLimit = std::chrono::seconds(210);
 constexpr auto kReloadLimit = std::chrono::seconds(10);
-constexpr uint64_t kWaitBufBytes = 2048;
+constexpr auto kPermitCount = AneMixer::kMostInFlight + 1u;
 
 uint64_t alignUp(uint64_t bytes) noexcept { return (bytes + 16383ULL) & ~16383ULL; }
 
@@ -38,8 +36,13 @@ std::string tensor4(std::string_view type, uint64_t n, uint64_t c, uint64_t h, u
 
 std::string fnName(uint32_t rows) { return "mixer_" + std::to_string(rows); }
 
-std::vector<uint32_t> functionSizes() {
-  return {256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048};
+std::vector<uint32_t> functionSizes(uint32_t minimum) {
+  // Each procedure needs a binding per projection. Omit unreachable sizes
+  // so the default can cap padding at 127 rows with fewer bindings overall.
+  std::vector<uint32_t> sizes;
+  for (uint32_t rows = AneMixer::kMinimumFunctionRows; rows <= AneMixer::kMaximumRows; rows += 128)
+    if (rows >= minimum) sizes.push_back(rows);
+  return sizes;
 }
 
 // Single shared FP16 matmul MIL program: Y[gateWidth, rows] = W[gateWidth, hidden] @ X[hidden, rows].
@@ -185,7 +188,7 @@ uint64_t AneMixer::plannedBytes(std::span<const MixerOffloadLayer> layers, bool 
   uint64_t bytes = 0;
   bytes += alignUp(uint64_t{kMaximumRows} * sizeof(float));
   bytes += alignUp(sizeof(uint32_t));
-  bytes += alignUp(kWaitBufBytes);
+  bytes += alignUp(kPermitCount * sizeof(uint32_t));
   bytes += ane::Surface::bytes(hidden, kMaximumRows, Element::Float16);
   if (split) bytes += ane::Surface::bytes(gateWidth, kMaximumRows, Element::Float16);
   bytes += ane::Surface::bytes(gateWidth, kMaximumRows, Element::Float16);
@@ -196,14 +199,36 @@ uint64_t AneMixer::plannedBytes(std::span<const MixerOffloadLayer> layers, bool 
 
 AneMixer::AneMixer(metal::MetalBackend &backend, std::span<const MixerOffloadLayer> layers, bool split,
                    uint32_t minimumRows, std::function<bool()> interrupted)
-    : backend_(backend), split_(split), handoff_(backend, kHandoffBound) {
+    : backend_(backend), split_(split), handoff_(backend, kHandoffBound, ane::Handoff::Join::Host) {
   if (const char *why = unsupported(layers, split)) throw std::invalid_argument(why);
   const MixerOffloadLayer &first = layers.front();
   hidden_ = first.fullAttention ? first.attnQ->inputSize : first.gdnZ->inputSize;
   gateWidth_ = first.fullAttention ? first.attnQ->outputSize / 2u : first.gdnZ->outputSize;
   minimumRows_ = std::clamp(minimumRows, kMinimumFunctionRows, kMaximumRows);
-  functionRows_ = functionSizes();
+  functionRows_ = functionSizes(minimumRows_);
 
+  for (const MixerOffloadLayer &src : layers) {
+    BlockWeights gpu;
+    if (src.fullAttention) {
+      const uint32_t hd = src.headDimension;
+      layerSpecs_.push_back({true, src.packedWidth, hd, *src.attnQ, *src.attnQ});
+      if (!split_)
+        for (uint32_t col = 0; col < 2u * gateWidth_; col += 2u * hd)
+          gpu.segments.push_back(sliceSegment(backend_, *src.attnQ, col, hd, col));
+      gpu.segments.push_back(*src.attnK);
+      gpu.segments.push_back(*src.attnV);
+    } else {
+      layerSpecs_.push_back({false, src.packedWidth, 0, *src.gdnQkv, *src.gdnZ});
+      gpu.segments.push_back(split_ ? sliceSegment(backend_, *src.gdnQkv, 0, gateWidth_, 0) : *src.gdnQkv);
+      gpu.segments.push_back(*src.gdnAb);
+    }
+    gpuProjections_.push_back(Projection::sparsePasses(src.packedWidth, hidden_, std::move(gpu)));
+  }
+  allocate(std::move(interrupted));
+  restoreBytes_ = allocatedBytes_;
+}
+
+void AneMixer::allocate(std::function<bool()> interrupted) {
   const auto makeBuffer = [&](uint64_t size, const char *label) {
     metal::MetalBuffer buf = backend_.allocateBuffer(size, metal::BufferStorage::Shared, label);
     allocatedBytes_ += buf.allocatedBytes();
@@ -218,64 +243,37 @@ AneMixer::AneMixer(metal::MetalBackend &backend, std::span<const MixerOffloadLay
   memory_.sxF32 = makeBuffer(uint64_t{kMaximumRows} * sizeof(float), "ane mixer sx_f32");
   memory_.status = makeBuffer(sizeof(uint32_t), "ane mixer status");
   *static_cast<uint32_t *>(memory_.status.contents()) = 0;
-  memory_.waitBuf = makeBuffer(kWaitBufBytes, "ane mixer wait");
-  std::memset(memory_.waitBuf.contents(), 0, memory_.waitBuf.sizeBytes());
+  memory_.permits = makeBuffer(kPermitCount * sizeof(uint32_t), "ane mixer permits");
   memory_.input = makeSurface(hidden_, kMaximumRows);
   if (split_) memory_.outputA = makeSurface(gateWidth_, kMaximumRows);
   memory_.outputB = makeSurface(gateWidth_, kMaximumRows);
 
-  const uint32_t layerCount = static_cast<uint32_t>(layers.size());
-  layerSpecs_.reserve(layerCount);
-  gpuProjections_.reserve(layerCount);
-  layerWeights_.reserve(layerCount);
-
+  const uint32_t layerCount = layers();
   metal::CommandGraph dequant;
+  layerWeights_.resize(layerCount);
   for (uint32_t l = 0; l < layerCount; ++l) {
-    const MixerOffloadLayer &src = layers[l];
-    layerSpecs_.push_back({src.fullAttention, src.packedWidth, src.headDimension});
-    LayerWeights w;
-    if (src.fullAttention) {
-      const uint32_t hd = src.headDimension;
-      const uint32_t heads = gateWidth_ / hd;
-      if (split_) {
-        w.wA = makeSurface(gateWidth_, hidden_);
-        addDequantDispatch(dequant, *src.attnQ, w.wA.buffer, gateWidth_,
-                           w.wA.strideBytes / uint32_t{sizeof(_Float16)}, 0u, hd, 2u * hd);
-        gpuProjections_.push_back(Projection::sparse(src.packedWidth, hidden_, {{*src.attnK, *src.attnV}}));
-      } else {
-        BlockWeights bw;
-        bw.segments.reserve(heads + 2);
-        for (uint32_t h = 0; h < heads; ++h)
-          bw.segments.push_back(sliceSegment(backend_, *src.attnQ, h * 2u * hd, hd, h * 2u * hd));
-        bw.segments.push_back(*src.attnK);
-        bw.segments.push_back(*src.attnV);
-        gpuProjections_.push_back(Projection::sparse(src.packedWidth, hidden_, std::move(bw)));
-      }
-      w.wB = makeSurface(gateWidth_, hidden_);
-      addDequantDispatch(dequant, *src.attnQ, w.wB.buffer, gateWidth_,
-                         w.wB.strideBytes / uint32_t{sizeof(_Float16)}, hd, hd, 2u * hd);
-    } else {
-      if (split_) {
-        w.wA = makeSurface(gateWidth_, hidden_);
-        addDequantDispatch(dequant, *src.gdnQkv, w.wA.buffer, gateWidth_,
-                           w.wA.strideBytes / uint32_t{sizeof(_Float16)}, gateWidth_, gateWidth_, gateWidth_);
-        QuantizedSegment qk = sliceSegment(backend_, *src.gdnQkv, 0u, gateWidth_, 0u);
-        gpuProjections_.push_back(Projection::sparse(src.packedWidth, hidden_, {{std::move(qk), *src.gdnAb}}));
-      } else {
-        gpuProjections_.push_back(Projection::sparse(src.packedWidth, hidden_, {{*src.gdnQkv, *src.gdnAb}}));
-      }
-      w.wB = makeSurface(gateWidth_, hidden_);
-      addDequantDispatch(dequant, *src.gdnZ, w.wB.buffer, gateWidth_,
-                         w.wB.strideBytes / uint32_t{sizeof(_Float16)}, 0u, gateWidth_, gateWidth_);
-    }
-    layerWeights_.push_back(std::move(w));
+    const LayerSpec &src = layerSpecs_[l];
+    const uint32_t block = src.fullAttention ? src.headDimension : gateWidth_;
+    const uint32_t stride = src.fullAttention ? 2u * block : block;
+    const auto weights = [&](const QuantizedSegment &segment, uint32_t offset) {
+      auto result = makeSurface(gateWidth_, hidden_);
+      addDequantDispatch(dequant, segment, result.buffer, gateWidth_, result.strideBytes / sizeof(_Float16),
+                         offset, block, stride);
+      return result;
+    };
+    if (split_) layerWeights_[l].wA = weights(src.first, src.fullAttention ? 0 : gateWidth_);
+    layerWeights_[l].wB = weights(src.gate, src.fullAttention ? block : 0);
   }
   static_cast<void>(backend_.submitCommandAsync(dequant.dispatches()).wait());
 
-  const std::string mil =
-      buildMixerProgram(hidden_, gateWidth_, memory_.input, layerWeights_[0].wB, memory_.outputB, functionRows_);
-  program_ = std::make_unique<ane::Program>(mil, std::span<const uint8_t>{},
-                                            ane::Program::Limits{kProgramLimit, std::move(interrupted)});
+  if (program_) {
+    program_->load({kReloadLimit, {}});
+  } else {
+    const auto mil = buildMixerProgram(hidden_, gateWidth_, memory_.input, layerWeights_[0].wB, memory_.outputB,
+                                       functionRows_);
+    program_ = std::make_unique<ane::Program>(mil, std::span<const uint8_t>{},
+                                              ane::Program::Limits{kProgramLimit, std::move(interrupted)});
+  }
 
   if (split_) bindingsA_.resize(functionRows_.size());
   bindingsB_.resize(functionRows_.size());
@@ -317,13 +315,17 @@ bool AneMixer::begin() {
     warnStopped();
   }
   jobs_.clear();
-  spinTargets_.clear();
-  if (memory_.waitBuf) std::memset(static_cast<uint8_t *>(memory_.waitBuf.contents()) + 128, 0, kWaitBufBytes - 128);
   pending_.reset();
   committedEvaluations_ = 0;
   committedRows_ = 0;
   committedFuncRows_ = 0;
-  return !handoff_.retired();
+  joined_ = 0;
+  if (released_ || handoff_.retired()) return false;
+  auto *permits = static_cast<uint32_t *>(memory_.permits.contents());
+  std::fill_n(permits, kPermitCount, 0u);
+  permits[0] = 1; // The first pack has no preceding evaluation.
+  memory_.permit = backend_.view(memory_.permits, 0, sizeof(uint32_t));
+  return true;
 }
 
 void AneMixer::start(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized, uint32_t rows) {
@@ -338,39 +340,39 @@ void AneMixer::start(metal::CommandGraph &graph, uint32_t layer, const metal::Me
   const uint32_t inputStrideHalves = memory_.input.strideBytes / uint32_t{sizeof(_Float16)};
   graph.add("ane_mixer_row_scale", {normalized, memory_.sxF32}, AneMixerRowScaleParams{hidden_, rows}, {funcRows, 1, 1},
             {256, 1, 1});
-  graph.add("ane_mixer_pack", {normalized, memory_.sxF32, memory_.input.buffer},
+  graph.add("ane_mixer_pack_checked", {normalized, memory_.sxF32, memory_.input.buffer, memory_.permit},
             AneMixerPackParams{hidden_, rows, inputStrideHalves},
             {funcRows / ANE_FFN_TILE, hidden_ / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
 
   const uint64_t ready = handoff_.next();
-  graph.signal(handoff_.event(), ready);
   if (split_) {
     const uint64_t doneA = handoff_.next();
     const uint64_t doneB = handoff_.next();
     jobs_.push_back({evalIndex, layer, false, rows, ready, doneA});
     jobs_.push_back({evalIndex, layer, true, rows, doneA, doneB});
-    pending_ = Pending{layer, rows, doneA, doneB, false};
+    pending_ = Pending{layer, rows, doneB, false};
+    overlap(graph, ready, doneA);
   } else {
     const uint64_t doneB = handoff_.next();
     jobs_.push_back({evalIndex, layer, true, rows, ready, doneB});
-    pending_ = Pending{layer, rows, 0, doneB, true};
+    pending_ = Pending{layer, rows, doneB, true};
+    overlap(graph, ready, doneB);
   }
 }
 
-void AneMixer::addSpinWait(metal::CommandGraph &graph, uint64_t done) {
-  if (!done) return;
-  const char *spinEnv = std::getenv("SPLASH_ANE_SPIN_WAIT");
-  const bool useSpin = !spinEnv || *spinEnv != '0';
-  if (useSpin) {
-    const uint64_t slotOffset = 128 + uint64_t{spinTargets_.size()} * 8;
-    if (slotOffset + 8 <= memory_.waitBuf.sizeBytes()) {
-      const auto target = static_cast<uint32_t>(done);
-      graph.addSpinWait(memory_.waitBuf, backend_.view(memory_.waitBuf, slotOffset, 8), target, 4000000u);
-      spinTargets_.push_back(target);
-      return;
-    }
-  }
-  graph.wait(handoff_.event(), done);
+// The host runner commits the next Metal buffer only after this job's
+// completion callback. The preceding GPU work overlaps the ANE. On failure
+// no later pack or unpack touches a surface the ANE might still be using.
+void AneMixer::overlap(metal::CommandGraph &graph, uint64_t ready, uint64_t done) {
+  // A failed Metal buffer skips subsequent host steps. A fresh word per
+  // join keeps the consumer disabled even when the step never runs.
+  memory_.permit = backend_.view(memory_.permits, ++joined_ * sizeof(uint32_t), sizeof(uint32_t));
+  graph.hostBeside(
+      [event = handoff_.event(), ready, wait = handoff_.hostJoin(done), permit = memory_.permit] {
+        if (ready) event.signal(ready);
+        if (wait()) *static_cast<uint32_t *>(permit.contents()) = 1;
+      },
+      metal::HostStepGpu::Idle, {memory_.permit});
 }
 
 void AneMixer::addUnpack(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst,
@@ -386,14 +388,14 @@ void AneMixer::addUnpack(metal::CommandGraph &graph, const ane::Surface &src, co
       blockStride,
   };
   const uint32_t rowTiles = (rows + ANE_FFN_TILE - 1u) / ANE_FFN_TILE;
-  graph.add("ane_mixer_unpack", {src.buffer, memory_.sxF32, dst, memory_.status}, params,
+  graph.add("ane_mixer_unpack", {src.buffer, memory_.sxF32, dst, memory_.status, memory_.permit}, params,
             {rowTiles, gateWidth_ / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
 }
 
 void AneMixer::joinFirst(metal::CommandGraph &graph, const metal::MetalBuffer &packed) {
   if (!pending_ || pending_->firstJoined) return;
   const LayerSpec &spec = layerSpecs_[pending_->layer];
-  addSpinWait(graph, pending_->doneA);
+  graph.joinHost();
   if (spec.fullAttention) {
     addUnpack(graph, memory_.outputA, packed, pending_->rows, spec.packedWidth, 0u, spec.headDimension,
               2u * spec.headDimension);
@@ -401,13 +403,15 @@ void AneMixer::joinFirst(metal::CommandGraph &graph, const metal::MetalBuffer &p
     addUnpack(graph, memory_.outputA, packed, pending_->rows, spec.packedWidth, gateWidth_, gateWidth_, gateWidth_);
   }
   pending_->firstJoined = true;
+  // Eval A signals B on the ANE. Its independent GPU work runs up to the gate.
+  overlap(graph, 0, pending_->doneB);
 }
 
 void AneMixer::joinSecond(metal::CommandGraph &graph, const metal::MetalBuffer &packed) {
   const std::optional<Pending> step = std::exchange(pending_, std::nullopt);
   if (!step) throw std::logic_error("ANE mixer joinSecond() called without matching start()");
   const LayerSpec &spec = layerSpecs_[step->layer];
-  addSpinWait(graph, step->doneB);
+  graph.joinHost();
   if (spec.fullAttention) {
     addUnpack(graph, memory_.outputB, packed, step->rows, spec.packedWidth, spec.headDimension, spec.headDimension,
               2u * spec.headDimension);
@@ -417,16 +421,8 @@ void AneMixer::joinSecond(metal::CommandGraph &graph, const metal::MetalBuffer &
 }
 
 void AneMixer::cancelPending(const std::string &reason) {
-  const std::vector<Job> jobs = std::exchange(jobs_, {});
+  jobs_.clear();
   pending_.reset();
-  if (!jobs.empty()) {
-    auto *released = static_cast<std::atomic<uint32_t> *>(memory_.waitBuf.contents());
-    const auto target = static_cast<uint32_t>(jobs.back().done);
-    uint32_t cur = released->load(std::memory_order_relaxed);
-    while (static_cast<int32_t>(cur - target) < 0 &&
-           !released->compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {
-    }
-  }
   unfinished_ = false;
   handoff_.cancel(reason);
   warnStopped();
@@ -442,14 +438,6 @@ void AneMixer::enqueuePending() {
   committedRows_ = jobs.empty() ? 0 : jobs.front().rows;
   committedFuncRows_ = jobs.empty() ? 0 : functionRows_[jobs.front().evalIndex];
   for (const Job &job : jobs) queue(job);
-  if (!jobs.empty() && handoff_.retired()) {
-    auto *released = static_cast<std::atomic<uint32_t> *>(memory_.waitBuf.contents());
-    const auto target = static_cast<uint32_t>(jobs.back().done);
-    uint32_t cur = released->load(std::memory_order_relaxed);
-    while (static_cast<int32_t>(cur - target) < 0 &&
-           !released->compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {
-    }
-  }
 }
 
 bool AneMixer::finish(const metal::CommandTiming &timing) {
@@ -460,19 +448,6 @@ bool AneMixer::finish(const metal::CommandTiming &timing) {
     handoff_.retire("the Neural Engine mixer output was not finite");
     ran.reset();
   }
-  uint32_t maxSpin = 0;
-  if (!spinTargets_.empty() && ran) {
-    const auto *seen = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(memory_.waitBuf.contents()) + 128);
-    for (size_t i = 0; i < spinTargets_.size(); ++i) {
-      if (seen[i * 2] != spinTargets_[i]) {
-        handoff_.retire("the Neural Engine mixer wait timed out before completion");
-        ran.reset();
-        break;
-      }
-      maxSpin = std::max(maxSpin, seen[i * 2 + 1]);
-    }
-  }
-  spinTargets_.clear();
   if (!ran) {
     warnStopped();
     return false;
@@ -487,34 +462,44 @@ bool AneMixer::finish(const metal::CommandTiming &timing) {
             " evals=", committedEvaluations_, " wall=", std::fixed, std::setprecision(1),
             timing.wallSeconds * 1000.0, "ms gpu=", timing.gpuSeconds * 1000.0,
             "ms aneTotal=", aneMs, "ms (", aneMs / std::max<uint32_t>(committedEvaluations_, 1),
-            "ms/eval) aneMax=", aneMaxMs, "ms maxSpin=", maxSpin);
+            "ms/eval) aneMax=", aneMaxMs, "ms");
   }
   return true;
+}
+
+void AneMixer::clearMemory() noexcept {
+  bindingsA_.clear();
+  bindingsB_.clear();
+  layerWeights_.clear();
+  memory_ = {};
+  allocatedBytes_ = 0;
 }
 
 bool AneMixer::release() {
   if (unfinished_ || !jobs_.empty())
     throw std::logic_error("ANE mixer released while a command it encoded is unfinished");
-  if (released_ || (handoff_.retired() && !handoff_.idle())) return false;
+  if (released_ || !program_ || !handoff_.idle()) return false;
   try {
     program_->unload({kReloadLimit, {}});
   } catch (const std::exception &error) {
     handoff_.retire(std::string("its program did not unload: ") + error.what());
     warnStopped();
-    return false;
+    program_.reset();
   }
+  clearMemory();
   released_ = true;
-  logLine("Neural Engine mixer program unloaded while idle");
+  logLine("Neural Engine mixer program and surfaces released while idle");
   return true;
 }
 
-void AneMixer::restore() noexcept {
+void AneMixer::restore(const metal::AllocationAdmission &admit) noexcept {
   if (!released_ || handoff_.retired()) return;
   released_ = false;
   const auto start = AwakeClock::now();
   std::string failure = "an unknown exception";
   try {
-    program_->load({kReloadLimit, {}});
+    const auto result = admit(restoreBytes_, [this] { allocate(); });
+    if (!result) throw std::runtime_error(metal::allocationFailureName(result.failure));
     logLine("Neural Engine mixer program reloaded in ", std::fixed, std::setprecision(2),
             millisecondsSince(start) / 1000.0, " s");
     return;
@@ -522,28 +507,18 @@ void AneMixer::restore() noexcept {
     failure = error.what();
   } catch (...) {
   }
+  clearMemory();
+  program_.reset();
   handoff_.retire("its program did not load again: " + failure);
   warnStopped();
 }
 
 void AneMixer::queue(const Job &job) {
-  auto *released = static_cast<std::atomic<uint32_t> *>(memory_.waitBuf.contents());
-  const auto raiseRelease = [released](uint64_t value) noexcept {
-    const auto target = static_cast<uint32_t>(value);
-    uint32_t cur = released->load(std::memory_order_relaxed);
-    while (static_cast<int32_t>(cur - target) < 0 &&
-           !released->compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {
-    }
-  };
   const ane::Program::Binding &binding =
       job.second ? bindingsB_.at(job.evalIndex).at(job.layer) : bindingsA_.at(job.evalIndex).at(job.layer);
   handoff_.queue(job.ready, job.done,
                  [&](const metal::SharedEvent &event, uint64_t wait, uint64_t signal, ane::Handoff::Report report) {
-                   program_->enqueue(binding, event, wait, signal,
-                                     [raiseRelease, signal, report = std::move(report)](bool ok) mutable {
-                                       raiseRelease(signal);
-                                       report(ok);
-                                     });
+                   program_->enqueue(binding, event, wait, signal, std::move(report));
                  });
 }
 

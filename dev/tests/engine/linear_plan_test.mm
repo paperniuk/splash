@@ -1288,6 +1288,39 @@ QuantizedSegment segmentPlanes(metal::MetalBackend &backend, uint32_t format, ui
   return s;
 }
 
+// Dense projections must still reject a gap after removing float segments.
+// A mixer can assign those columns to the ANE and encode the two GPU passes
+// independently, preserving their packed offsets.
+void mixerProjectionPasses(metal::MetalBackend &backend) {
+  constexpr uint32_t n = 768, k = 256, rows = 256;
+  const Linear linear = gpu(7, 32);
+  const LinearPlan plan = Linear::plan({{n, k}, rows}, {.tile = LinearTile::GgufPrefill, .mmaPrefill = true},
+                                        FloatOutput::BFloat16);
+  const LinearBuffers buffers{.input = allocate(backend, rows * k * 2), .output = allocate(backend, rows * n * 2)};
+  QuantizedSegment f = QuantizedSegment::floats(256, k, allocate(backend, 256 * k * 4));
+  QuantizedSegment q = segmentPlanes(backend, GGUF_FMT_Q80, 256, k, 256);
+  const Projection mixed(n, k, {{f, q}});
+  metal::CommandGraph dense;
+  rejects([&] { (void)linear.add(dense, buffers, mixed, plan); }, "block segments do not tile the projection",
+          "the mixed dense path accepted a gap before the quantized weights");
+  f.columnOffset = 128;
+  rejects([&] { (void)Projection::sparsePasses(n, k, {{f, q}}); }, "sparse block segments",
+          "overlapping mixer rows and planes were accepted");
+  q.columnOffset = 512;
+  const auto passes = Projection::sparsePasses(n, k, {{f, q}});
+  metal::CommandGraph graph;
+  for (const Projection &pass : passes) (void)linear.add(graph, buffers, pass, plan);
+  const auto dispatches = graph.dispatches();
+  require(passes.size() == 2 && dispatches.size() == 2 &&
+              dispatches[0].bytes.front().sizeBytes == sizeof(GgufFloatParams) &&
+              dispatches[1].bytes.front().sizeBytes == sizeof(GgufPrefillParams),
+          "the mixer did not separate the float and quantized passes");
+  const auto &fp = *static_cast<const GgufFloatParams *>(dispatches[0].bytes.front().data);
+  const auto &qp = *static_cast<const GgufPrefillParams *>(dispatches[1].bytes.front().data);
+  require(fp.out_stride[0] == n && qp.out_stride == n && fp.out_offset[0] == 128 && qp.out_offset == 512,
+          "the mixer changed the sparse passes' output layout");
+}
+
 // A block projection dispatches only as the plan's matrix, and each segment
 // fills whole 64-column tiles, with every buffer the plan needs: the matching
 // projection encodes its dispatch, so only the projection can reject.
@@ -2364,6 +2397,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
+    mixerProjectionPasses(backend);
     ggufProjectionMatrix(backend);
     producerTableContract(backend);
     rotatedRegisterInput(backend);

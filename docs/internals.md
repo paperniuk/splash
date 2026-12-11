@@ -2220,6 +2220,48 @@ runtime has prefilled a full chunk on the GPU alone, which must not be
 unavailable, and whose automatic context must be what the plan holds with the
 split it runs.
 
+### FP16 mixer offload on Apple7 and Apple8
+
+On M1 and M2, `SPLASH_ANE_MIXER=1` opts in to a prefill split for compatible
+GGUF hybrid targets such as Qwen4-35B-A3B. The engine checks the GPU family
+before reading the setting. A dense FFN split takes priority, and
+`--disable-ane` disables both. Startup skips the mixer if its surfaces would
+leave too little room for the required context.
+
+In split mode, the Neural Engine projects V and z in GDN layers, Q and the
+output gate in attention layers. Metal projects the remaining columns.
+`SPLASH_ANE_MIXER_SPLIT=0` leaves V and Q on the GPU. The 35B uses about
+1,320 MiB of extra Metal memory in split mode and half that for gates alone.
+The engine keeps chunks below 896 rows on the GPU. At those sizes, packing,
+padding and launching up to 80 evaluations can outweigh the work saved.
+`SPLASH_ANE_MIXER_MIN_ROWS` overrides the cutoff within 256–2,048 rows.
+This cutoff applies to each scheduled chunk, including a prompt's tail.
+The program only includes sizes reachable at the selected cutoff. Sizes
+are spaced 128 rows apart to limit padding even on large chunks. Partial
+layer passes stay on the GPU so a retry always starts from the embeddings.
+
+After the GPU packs the input, a host step signals the first evaluation
+and waits for its completion report alongside independent Metal work.
+The first evaluation signals the second. Each consumer starts in a new
+command buffer after the corresponding host join. A missing report times
+out after two seconds. A failed or skipped join leaves its output unread.
+After a failed evaluation or a nonfinite result the runtime discards the
+chunk, replays it on the GPU and retires the mixer. The persistent prefix
+cache separates modes and cutoffs, and a GPU fallback changes the block
+keys so the engine cannot restore an accelerated prefix after retirement.
+
+The `ane_mixer` object in `/status` reports the selected mode, cutoff, state,
+allocated bytes, commands, evaluations, elapsed ANE time and GPU reruns.
+Idle release drops the bindings and FP16 surfaces. Restore requests memory
+from the governor and rebuilds the weights from the restored model images.
+
+To compare the projections and next-token distributions with a GPU run,
+build `build/engine-tests/backend-benchmark` and run
+`python -m dev.benchmarks.mixer_compare MODEL_ROOT NEW_OUTPUT_DIRECTORY`.
+The test feeds identical synthetic bf16 rows to every layer and compares
+the full vocabulary after six cold prefixes of three repository documents.
+It needs the Python packages `numpy` and `tokenizers`.
+
 ## Host steps
 
 A command can run CPU work between its GPU work. A host step

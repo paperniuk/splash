@@ -47,8 +47,9 @@ struct ActualMemoryReport {
     // The buffer state writes to the disk tier stage through; zero without
     // the tier.
     uint64_t stateStagingBytes = 0;
-    // The prefill FFN's Neural Engine split; zero without one.
+    // Neural Engine surfaces for the prefill FFN split and mixer.
     uint64_t aneFfnBytes = 0;
+    uint64_t aneMixerBytes = 0;
     // The streamed table's row cache (--ple-memory), host memory outside
     // Metal's; zero without one.
     uint64_t streamedTableBytes = 0;

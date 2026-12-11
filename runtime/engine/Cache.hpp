@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace splash::engine {
@@ -34,6 +36,13 @@ namespace splash::engine {
 struct PromptIdentity final {
   std::span<const ImageSpan> images;
   CacheSalt salt;
+  // A request crossing retirement can already contain accelerated rows
+  // before its first page fills. Neither mode can reuse its new blocks.
+  [[nodiscard]] BlockIdentity block(uint64_t begin, bool fallback, bool mixed = false) const noexcept {
+    const auto key = blockIdentity(begin, KvCache::pageTokens, images, salt);
+    if (mixed) return {~key.lo, key.hi};
+    return fallback ? BlockIdentity{~key.lo, ~key.hi} : key;
+  }
 };
 
 struct CacheLookup final {
@@ -62,7 +71,7 @@ class Cache;
 // identity it was made from.
 class CacheProbe final {
 public:
-  [[nodiscard]] uint32_t cachedTokens() const noexcept { return cachedTokens_; }
+  [[nodiscard]] uint32_t cachedTokens() const noexcept;
   // The chain a start from it restores, as far as its cache still has it
   // (matchableChain): its blocks up to the one whose state it resumes from,
   // none without a state. Every reader reads a probe's chain here, so none
@@ -80,6 +89,7 @@ private:
   std::vector<uint64_t> blocks_;
   const Cache *owner_ = nullptr;
   uint64_t kvGeneration_ = 0;
+  bool fallback_ = false;
   uint32_t cachedTokens_ = 0;
 };
 
@@ -423,6 +433,8 @@ public:
   Cache &operator=(const Cache &) = delete;
 
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
+  // The prefill accelerator was declined at startup or retired while serving.
+  void setPrefillFallback(std::function<bool()> probe) { prefillFallback_ = std::move(probe); }
   // A file that stopped taking writes closes the KV tier; existing copies
   // stay readable.
   [[nodiscard]] bool kvTierWritable() const noexcept { return tier_ && tier_->writable(); }
@@ -1086,10 +1098,12 @@ public:
 private:
   // A probe reads the KV graph to cut its chain (CacheProbe::matchableChain).
   friend class CacheProbe;
+  std::function<bool()> prefillFallback_;
+  [[nodiscard]] bool prefillFallback() const { return prefillFallback_ && prefillFallback_(); }
   // Matches the prompt's pages on from blocks.back() (from the root when
   // empty) and appends each block found; returns the pages it hashed.
   size_t extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
-                     PromptIdentity identity) const;
+                     PromptIdentity identity, bool fallback) const;
   // The tokens up to the deepest of these blocks that holds a state.
   [[nodiscard]] uint32_t stateTokens(std::span<const uint64_t> blocks) const;
 
@@ -1103,6 +1117,7 @@ private:
     uint32_t windowFrom = 0;
     std::vector<uint64_t> cachedBlocks;
     KvMode mode = KvMode::Resident;
+    bool beganOnFallback = false;
     // The last cut (cutPageTable) and the first page changed since, if any.
     uint64_t revision = 0;
     uint32_t firstChanged = 0;

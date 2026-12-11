@@ -220,7 +220,7 @@ struct Layers {
     scratch = backend.view(markers, 4 * (1 + kLayers), 4);
   }
   // Runs one command; the milliseconds it took to complete once committed.
-  double run(MetalBackend &backend, ane::Handoff &handoff, const ane::Handoff::Start &start) {
+  double run(MetalBackend &backend, ane::Handoff &handoff, const ane::Handoff::Start &start, bool host = false) {
     std::vector<ComputeDispatch> dispatches;
     std::vector<EventStep> events;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
@@ -228,7 +228,12 @@ struct Layers {
       dispatches.push_back(addition(counter, kOne, kOne));
       events.push_back({dispatches.size(), handoff.event(), ready, EventStep::Kind::Signal});
       dispatches.push_back(addition(scratch, kOne, kOne));
-      events.push_back({dispatches.size(), handoff.event(), done, EventStep::Kind::Wait});
+      if (host) {
+        events.push_back({dispatches.size(), {}, 0, EventStep::Kind::Host,
+                          [join = handoff.hostJoin(done)] { static_cast<void>(join()); }});
+      } else {
+        events.push_back({dispatches.size(), handoff.event(), done, EventStep::Kind::Wait});
+      }
       dispatches.push_back(addition(words[layer], kOne, kOne));
       handoff.queue(ready, done, start);
     }
@@ -249,14 +254,14 @@ MetalBuffer zeroed(MetalBackend &backend) {
 }
 
 // Two commands on one handoff, the agent's `behaviour` at job `faulty` of the first.
-void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty) {
+void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty, bool host) {
   const std::string label = std::string(name(behaviour)) + " at job " + std::to_string(faulty);
   const bool fails = behaviour != Behaviour::Succeed && behaviour != Behaviour::Twice;
-  ane::Handoff handoff(backend, kBound);
+  ane::Handoff handoff(backend, kBound, host ? ane::Handoff::Join::Host : ane::Handoff::Join::Metal);
   const MetalBuffer markers = zeroed(backend);
   Agent agent(behaviour, faulty, markers);
   Layers layers(backend, markers);
-  const double first = layers.run(backend, handoff, agent.start());
+  const double first = layers.run(backend, handoff, agent.start(), host);
   require(first < milliseconds(kBound + kSlack),
           label + ": the command took " + std::to_string(first) + " ms, past the bound");
   require(backend.healthy(), label + ": the backend is unhealthy: " + backend.unhealthyReason());
@@ -273,7 +278,7 @@ void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty) {
   const std::string reason = handoff.reason();
   std::memset(markers.contents(), 0, markers.sizeBytes());
   const uint32_t started = agent.started();
-  const double second = layers.run(backend, handoff, agent.start());
+  const double second = layers.run(backend, handoff, agent.start(), host);
   require(second < milliseconds(kBound + kSlack), label + ": the next command took " + std::to_string(second) + " ms");
   require(handoff.finish().has_value() == !fails, label + ": the next command's finish() changed");
   require(handoff.retired() == fails && handoff.reason() == reason, label + ": the handoff's state changed");
@@ -281,6 +286,48 @@ void behaves(MetalBackend &backend, Behaviour behaviour, uint32_t faulty) {
           label + ": the agent started " + std::to_string(agent.started() - started) + " jobs of the next command");
   require(fails || agent.ordered(2 * kLayers), label + ": the next command passed a wait before its ready");
   require(backend.healthy(), label + ": the next command left the backend unhealthy");
+}
+
+// The event can signal before the agent reports. A host join must wait for
+// the report, and after a cancellation both it and the report own their state.
+void hostJoins(MetalBackend &backend) {
+  std::function<bool()> cancelled;
+  ane::Handoff::Report late;
+  {
+    ane::Handoff handoff(backend, kBound, ane::Handoff::Join::Host);
+    const auto ready = handoff.next(), done = handoff.next();
+    auto early = std::async(std::launch::async, handoff.hostJoin(done));
+    require(early.wait_for(std::chrono::milliseconds(5)) == std::future_status::timeout,
+            "a host join ran past a job still being submitted");
+    handoff.queue(ready, done, [](const SharedEvent &, uint64_t, uint64_t, ane::Handoff::Report report) {
+      report(true);
+    });
+    require(early.get() && handoff.finish().has_value(), "an early host join missed its report");
+    auto partial = std::async(std::launch::async, handoff.hostJoin(handoff.next()));
+    handoff.cancel("a later producer was never submitted");
+    require(!partial.get() && handoff.idle(), "a partial submission left an ANE job outstanding");
+  }
+  {
+    ane::Handoff handoff(backend, kBound, ane::Handoff::Join::Host);
+    const auto job = [&] {
+      const uint64_t ready = handoff.next(), done = handoff.next();
+      handoff.queue(ready, done, [&](const SharedEvent &event, uint64_t, uint64_t value, ane::Handoff::Report report) {
+        event.signal(value);
+        late = std::move(report);
+      });
+      return handoff.hostJoin(done);
+    };
+    auto success = std::async(std::launch::async, job());
+    require(success.wait_for(std::chrono::milliseconds(5)) == std::future_status::timeout,
+            "a signal without a report released a host join");
+    late(true);
+    require(success.get() && handoff.finish().has_value(), "a successful report did not release a host join");
+    cancelled = job();
+    require(!cancelled() && handoff.retired() && !handoff.finish(), "a missing report passed a host join");
+  }
+  late(true);
+  require(!cancelled(), "a late report revived a retired join");
+  std::cout << "PASS host joins wait for the report and survive cancellation\n";
 }
 
 // finish() reports the agent's time over a command's jobs, each from the notice of its ready to its report: at least
@@ -399,9 +446,10 @@ int main(int argc, const char *argv[]) {
            {Behaviour::Succeed, Behaviour::FailBeforeReady, Behaviour::FailAfterReady, Behaviour::ThrowAtStart,
             Behaviour::Never, Behaviour::Late, Behaviour::Twice}) {
         for (const uint32_t faulty : {0u, 3u, kLayers - 1})
-          behaves(backend, behaviour, faulty);
+          for (bool host : {false, true}) behaves(backend, behaviour, faulty, host);
         std::cout << "PASS " << name(behaviour) << " at jobs 0, 3 and 7 of 8\n";
       }
+      hostJoins(backend);
       times(backend);
       cancels(backend);
     } catch (const std::exception &error) {

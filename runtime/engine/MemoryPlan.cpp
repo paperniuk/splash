@@ -109,6 +109,7 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
           .field("streamed_table_bytes", footprint.streamedTableBytes)
           .field("ane_ffn_bytes", footprint.aneFfnBytes)
           .field("state_staging_bytes", footprint.stateStagingBytes);
+      if (footprint.aneMixerBytes) w.field("ane_mixer_bytes", footprint.aneMixerBytes);
     });
   });
 }
@@ -149,6 +150,7 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("concurrent_requests", budget.concurrentRequests)
         .field("more_requests_context_tokens", budget.moreRequestsContextTokens)
         .field("more_requests_bytes", budget.moreRequestsBytes);
+    if (budget.aneMixerBytes) w.field("ane_mixer_bytes", budget.aneMixerBytes);
     // A windowed layout's lane floor, in window pages; nothing for another.
     if (budget.kvWindowFloorPages)
       w.object("kv_window", [&] { w.field("floor_pages", budget.kvWindowFloorPages); });
@@ -270,7 +272,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.runtime.sharedPrefillPlannedAllocatedBytes,
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
            model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
-           footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
+           footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.aneMixerBytes, footprint.stateStagingBytes,
            footprint.hostHeldBackBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");
@@ -302,8 +304,9 @@ std::string EngineMemoryBreakdown::describe() const {
       << "allocator/runtime reserve: "
       << bytesAndMiB(runtimeOverheadReserveBytes) << '\n'
       << "streamed table cache: " << bytesAndMiB(streamedTableBytes) << '\n'
-      << "Neural Engine split: " << bytesAndMiB(aneFfnBytes) << '\n'
-      << "SSD cache state staging: " << bytesAndMiB(stateStagingBytes) << '\n'
+      << "Neural Engine split: " << bytesAndMiB(aneFfnBytes) << '\n';
+  if (aneMixerBytes) out << "Neural Engine mixer: " << bytesAndMiB(aneMixerBytes) << '\n';
+  out << "SSD cache state staging: " << bytesAndMiB(stateStagingBytes) << '\n'
       << "expert store above its floor at the start: " << bytesAndMiB(hostHeldBackBytes) << '\n'
       << "fixed runtime: " << bytesAndMiB(fixedRuntimeBytes) << '\n'
       << "elastic state/KV budget: " << bytesAndMiB(dynamicBudgetBytes) << '\n'
@@ -479,6 +482,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
   breakdown.stateStagingBytes = model.footprint.stateStagingBytes;
   breakdown.aneFfnBytes = model.footprint.aneFfnBytes;
+  breakdown.aneMixerBytes = model.footprint.aneMixerBytes;
   breakdown.streamedTableBytes = model.footprint.streamedTableBytes;
   breakdown.hostHeldBackBytes = model.footprint.hostHeldBackBytes;
   breakdown.cachedStatesBytes = model.footprint.cachedStatesBytes;

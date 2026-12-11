@@ -32,19 +32,18 @@ struct MixerOffloadLayer final {
   const QuantizedSegment *attnV = nullptr;
 };
 
-// Prefill-only 16-bit FP16 Apple Neural Engine offload of GDN and gated
-// full-attention mixer projections. All 40 layers share one [M, H] x [H, W]
+// Prefill-only Neural Engine offload of GDN and gated full-attention
+// mixer projections. All layers share one [M, H] x [H, W]
 // FP16 matmul MIL program over resident FP16 IOSurface weight matrices.
 //
-// When split=true (#1 + #2), each layer chains two ANE evaluations off a single
-// Metal->ANE signal on the same packed input surface:
+// On Qwen4-35B, split mode chains two evaluations on the same packed input:
 //   - GDN:  Eval A = V [4096, 2048], Eval B = z [4096, 2048]
 //   - Attn: Eval A = Q [4096, 2048], Eval B = gate [4096, 2048]
-// When split=false (#1 only), only Eval B (z / gate) runs on ANE.
+// Without the split, only Eval B (z / gate) runs on the ANE.
 class AneMixer final {
 public:
   static constexpr uint32_t kMinimumFunctionRows = 256;
-  static constexpr uint32_t kDefaultMinimumRows = 256;
+  static constexpr uint32_t kDefaultMinimumRows = 896;
   static constexpr uint32_t kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
   static constexpr uint32_t kMostInFlight = 127;
 
@@ -75,11 +74,10 @@ public:
   [[nodiscard]] bool retired() const { return handoff_.retired(); }
   [[nodiscard]] std::string reason() const { return handoff_.reason(); }
 
-  // Zero-copy GPU partial input projection for `layer` (only the columns not
-  // computed by ANE).
-  [[nodiscard]] const Projection &gpuInputProjection(uint32_t layer) const { return gpuProjections_.at(layer); }
   [[nodiscard]] bool active() const noexcept { return pending_.has_value(); }
-  [[nodiscard]] const Projection &activeGpuProjection() const { return gpuProjections_.at(pending_->layer); }
+  // GPU passes for the active layer's remaining columns, in the packed
+  // layout of the original input projection.
+  [[nodiscard]] std::span<const Projection> activeGpuProjections() const { return gpuProjections_.at(pending_->layer); }
 
   [[nodiscard]] bool offloads(uint32_t rows) const;
 
@@ -99,13 +97,16 @@ public:
   [[nodiscard]] bool finish(const metal::CommandTiming &timing = {});
 
   [[nodiscard]] bool release();
-  void restore() noexcept;
+  void restore(const metal::AllocationAdmission &admit) noexcept;
 
 private:
   struct LayerSpec final {
     bool fullAttention = false;
     uint32_t packedWidth = 0;
     uint32_t headDimension = 0;
+    // Views into the original model images survive an idle release. Rebuild
+    // the FP16 weights only after those images have been restored.
+    QuantizedSegment first, gate;
   };
 
   struct LayerWeights final {
@@ -125,7 +126,6 @@ private:
   struct Pending final {
     uint32_t layer = 0;
     uint32_t rows = 0;
-    uint64_t doneA = 0;
     uint64_t doneB = 0;
     bool firstJoined = false;
   };
@@ -133,13 +133,16 @@ private:
   struct Memory final {
     metal::MetalBuffer sxF32;
     metal::MetalBuffer status;
-    metal::MetalBuffer waitBuf;
+    metal::MetalBuffer permits;
+    metal::MetalBuffer permit;
     ane::Surface input;
     ane::Surface outputA;
     ane::Surface outputB;
   };
 
-  void addSpinWait(metal::CommandGraph &graph, uint64_t done);
+  void allocate(std::function<bool()> interrupted = {});
+  void clearMemory() noexcept;
+  void overlap(metal::CommandGraph &graph, uint64_t ready, uint64_t done);
   void addUnpack(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst, uint32_t rows,
                  uint32_t dstStride, uint32_t dstOffset, uint32_t blockCols, uint32_t blockStride);
   void queue(const Job &job);
@@ -152,7 +155,7 @@ private:
   uint32_t minimumRows_ = kDefaultMinimumRows;
   std::vector<uint32_t> functionRows_;
   std::vector<LayerSpec> layerSpecs_;
-  std::vector<Projection> gpuProjections_;
+  std::vector<std::vector<Projection>> gpuProjections_;
   Memory memory_;
   std::vector<LayerWeights> layerWeights_;
   std::unique_ptr<ane::Program> program_;
@@ -161,8 +164,8 @@ private:
   std::vector<std::vector<ane::Program::Binding>> bindingsB_;
 
   std::vector<Job> jobs_;
-  std::vector<uint32_t> spinTargets_;
   std::optional<Pending> pending_;
+  uint32_t joined_ = 0;
   uint32_t committedEvaluations_ = 0;
   uint32_t committedRows_ = 0;
   uint32_t committedFuncRows_ = 0;
@@ -171,6 +174,7 @@ private:
   bool released_ = false;
   bool warned_ = false;
   uint64_t allocatedBytes_ = 0;
+  uint64_t restoreBytes_ = 0;
   // Destroyed first: waits for any in-flight ANE evaluations before freeing surfaces/programs.
   ane::Handoff handoff_;
 };

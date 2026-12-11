@@ -222,6 +222,19 @@ loadModel(metal::MetalBackend &backend,
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
 // The GDN / gated full-attention mixer layers eligible for ops::AneMixer; empty otherwise.
 [[nodiscard]] std::vector<ops::MixerOffloadLayer> aneMixerLayers(const LoadedModel &model);
+
+// Read once at startup. The same setting keys the disk cache before the
+// model's final memory plan decides whether its mixer fits.
+struct AneMixerSetting final {
+  bool split;
+  uint32_t minimumRows;
+  [[nodiscard]] std::string_view mode() const noexcept { return split ? "vq_gates" : "gates"; }
+  [[nodiscard]] static std::optional<AneMixerSetting> configured(const DeviceCapabilities &device, bool enabled);
+  [[nodiscard]] std::unique_ptr<ops::AneMixer>
+  start(metal::MetalBackend &backend, const LoadedModel &model, const std::function<bool(uint64_t)> &fits,
+        const std::function<bool()> &cancelled, std::string &reason) const;
+};
+
 // Runs `use` on a prefill arena allocated for the call: on the dense FFN's
 // buffers of a full chunk and the hidden rows layers alternate between.
 void withPrefillArena(

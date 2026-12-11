@@ -4208,10 +4208,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the first run could not read. The first ticket was released before
     // this completion runs (DeferredMetalTicket::wait), so the backend takes
     // the rerun's command, whose time counts in the chunk's.
-    bool aneFailed = false;
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) aneFailed = true;
-    if (impl->aneMixer && !impl->aneMixer->finish(timing)) aneFailed = true;
-    if (aneFailed) {
+    const bool ffnFailed = impl->aneFfn && !impl->aneFfn->finish(timing);
+    const bool mixerFailed = impl->aneMixer && !impl->aneMixer->finish(timing);
+    if (ffnFailed || mixerFailed) {
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
       reads->end();
@@ -4222,7 +4221,8 @@ Runtime::prefillAsync(const BatchPlan &plan,
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
-      ++impl->counters.aneFfnReruns;
+      if (ffnFailed) ++impl->counters.aneFfnReruns;
+      if (mixerFailed) ++impl->counters.aneMixerReruns;
     }
     reads->end();
     std::array<std::vector<uint64_t>, kLaneCount> unreadable = Impl::unreadableBlocks(*reads);
@@ -4402,9 +4402,13 @@ Runtime::prefillAsync(const BatchPlan &plan,
     if (impl->aneFfn) return impl->aneFfn->commit(*graph, completion);
     const bool hasMixer = impl->aneMixer && impl->aneMixer->hasJobs();
     if (!hasMixer) return impl->backend.submitCommandAsync(graph->command(), completion);
-    metal::CommandTicket ticket;
     try {
-      ticket = impl->backend.submitCommandAsync(graph->command(), completion);
+      // A partial submission can leave a later producer unencoded forever.
+      // Queue ANE work only after Metal accepted every producer. A host
+      // join that ran ahead waits for the job's report or cancellation.
+      auto ticket = impl->backend.submitCommandAsync(graph->command(), completion);
+      impl->aneMixer->enqueuePending();
+      return ticket;
     } catch (const std::exception &error) {
       impl->aneMixer->cancelPending(std::string("its Metal command was not submitted: ") + error.what());
       throw;
@@ -4412,8 +4416,6 @@ Runtime::prefillAsync(const BatchPlan &plan,
       impl->aneMixer->cancelPending("its Metal command was not submitted");
       throw;
     }
-    impl->aneMixer->enqueuePending();
-    return ticket;
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -5442,6 +5444,42 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
         return layers;
       },
       model.target);
+}
+
+std::optional<AneMixerSetting> AneMixerSetting::configured(const DeviceCapabilities &device, bool enabled) {
+  if (!device.isApple7Or8() || !enabled || !ops::AneMixer::configuredEnabled()) return std::nullopt;
+  return AneMixerSetting{ops::AneMixer::configuredSplit(), ops::AneMixer::configuredMinimumRows()};
+}
+
+std::unique_ptr<ops::AneMixer> AneMixerSetting::start(
+    metal::MetalBackend &backend, const LoadedModel &model, const std::function<bool(uint64_t)> &fits,
+    const std::function<bool()> &cancelled, std::string &reason) const {
+  const auto skip = [&](std::string why) -> std::unique_ptr<ops::AneMixer> {
+    reason = std::move(why);
+    logLine("Neural Engine mixer offload skipped: ", reason);
+    return {};
+  };
+  const auto layers = aneMixerLayers(model);
+  if (const char *why = ops::AneMixer::unsupported(layers, split)) return skip(why);
+  if (auto unavailable = ane::unavailable()) return skip(*unavailable);
+  const uint64_t bytes = ops::AneMixer::plannedBytes(layers, split);
+  if (!fits(bytes)) return skip("memory plan cannot hold " + std::to_string(bytes >> 20) +
+                                " MiB beside required context");
+  try {
+    const auto started = AwakeClock::now();
+    auto mixer = std::make_unique<ops::AneMixer>(backend, layers, split, minimumRows, cancelled);
+    logLine("Neural Engine mixer offload active: ", split ? "V/Q + gates" : "gates", ", fp16, ",
+            layers.size(), " layers, min rows ", minimumRows, ", ", mixer->allocatedBytes() >> 20,
+            " MiB Metal (", std::fixed, std::setprecision(2), millisecondsSince(started) / 1000.0, " s).");
+    return mixer;
+  } catch (const ane::Interrupted &) {
+    throw;
+  } catch (const std::exception &error) {
+    if ((cancelled && cancelled()) || !backend.healthy()) throw;
+    reason = error.what();
+    logWarning("Neural Engine mixer offload disabled: ", reason);
+    return {};
+  }
 }
 
 std::vector<ops::MixerOffloadLayer> aneMixerLayers(const LoadedModel &model) {
