@@ -807,7 +807,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
         single.currentStates = singleCurrent;
         single.nextStates = singleNext;
         (void)GDN::addDecode(individualGraph, single, shape, layer, individual.cell.strides(), order,
-                             LinearInput::Plain);
+                             LinearInput::Plain, layout == LinearInput::Table16F);
       }
     }
     if (tables)
@@ -868,8 +868,9 @@ void fusedPreparation(MetalBackend &backend, const GdnShape &shape, uint32_t lan
                        GdnHeadOrder::Grouped, layout);
       },
       "linear table buffer holds", what + " wrote a table without scratch");
+  const bool apple7 = layout == LinearInput::Table16F;
   require(GDN::addDecode(reference, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain)
+                         GdnHeadOrder::Grouped, LinearInput::Plain, apple7)
                   .layout == LinearInput::Plain,
           what + " plain kernel claimed a table");
   tables.addReference(reference, fixture.hidden);
@@ -906,9 +907,10 @@ void tiledHeadOrder(MetalBackend &backend, const GdnShape &shape, uint32_t lanes
   const uint32_t headsPerKey = shape.valueHeads / shape.keyHeads;
   const uint64_t headBytes = uint64_t{shape.headDimension} * 2;
   const std::string what = caseName("tiled GDN", shape, lanes, layout);
+  const bool apple7 = layout == LinearInput::Table16F;
   CommandGraph grouped;
   require(GDN::addDecode(grouped, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain)
+                         GdnHeadOrder::Grouped, LinearInput::Plain, apple7)
                   .layout == LinearInput::Plain,
           what + " grouped reference claimed a table");
   (void)backend.submitCommandAsync(grouped.dispatches()).wait();
