@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -77,8 +78,8 @@ struct WeightSource::Impl {
   struct stat state{};
   uint64_t dataOffset = 0;
   WeightReads reads;
-  Impl(const std::filesystem::path &path, WeightReads reads) : path(path), reads(reads) {
-    file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  Impl(const std::filesystem::path &path, WeightReads reads, int flags = 0) : path(path), reads(reads) {
+    file = open(path.c_str(), O_RDONLY | O_CLOEXEC | flags);
     if (file < 0) fail("unable to open", path);
     if (fstat(file, &state) || (reads == WeightReads::Uncached && fcntl(file, F_NOCACHE, 1))) {
       const int error = errno;
@@ -96,6 +97,27 @@ struct WeightSource::Impl {
 
 WeightSource::WeightSource(const std::filesystem::path &path, WeightReads reads)
     : impl_(std::make_unique<Impl>(path, reads)) {}
+WeightSource::WeightSource(const std::filesystem::path &path, uint64_t maximumSnapshotBytes)
+    : impl_(std::make_unique<Impl>(path, WeightReads::Uncached, O_NONBLOCK)) {
+  if (bytes() > maximumSnapshotBytes) throw std::runtime_error("weight snapshot exceeds size limit: " + path.string());
+  // An unnamed temporary file costs no permanent heap copy and disappears
+  // with the last image that owns it. Copy only the size already admitted.
+  std::unique_ptr<std::FILE, decltype(&std::fclose)> copy(std::tmpfile(), &std::fclose);
+  if (!copy || fcntl(fileno(copy.get()), F_SETFD, FD_CLOEXEC)) fail("unable to create snapshot of", path);
+  std::array<uint8_t, 65536> buffer;
+  for (uint64_t at = 0; at < bytes();) {
+    const size_t size = std::min<uint64_t>(buffer.size(), bytes() - at);
+    readFile(at, std::span(buffer).first(size));
+    if (std::fwrite(buffer.data(), 1, size, copy.get()) != size) fail("unable to copy", path);
+    at += size;
+  }
+  checkUnchanged();
+  if (std::fflush(copy.get()) || fstat(fileno(copy.get()), &impl_->state)) fail("unable to finish snapshot of", path);
+  const int snapshot = fcntl(fileno(copy.get()), F_DUPFD_CLOEXEC, 0);
+  if (snapshot < 0) fail("unable to retain snapshot of", path);
+  close(impl_->file);
+  impl_->file = snapshot;
+}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }

@@ -52,8 +52,10 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -63,6 +65,7 @@ namespace splash::model {
 struct GgufTargetPlan;
 struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
+class WeightImages;
 
 // Where an application reads its input rows and writes its output rows, bf16
 // rows of hiddenSize values: buffers.hidden[index] of the step, plane `index`
@@ -570,6 +573,12 @@ struct Inkling2LoopAttentionWeights final {
   metal::MetalBuffer outputConvolution;
 };
 
+struct Inkling2LoopLora final {
+  metal::MetalBuffer a, b;
+  uint32_t rank;
+  float scale;
+};
+
 // A weight layer, which each of its applications runs: the block mix queries
 // of its mixer's input ([mixerQueries(layer)][hiddenSize] F32, none in layer
 // 0), its input norms by kind, its attention, the block mix query of its
@@ -587,6 +596,7 @@ struct Inkling2LoopLayerWeights final {
   ops::BlockMoeWeights ffn;
   metal::MetalBuffer ffnConvolution;
   std::optional<Inkling2LoopMessageWeights> messages;
+  std::optional<Inkling2LoopLora> loraQ, loraK, loraV, loraO;
 };
 
 // The target's weights: its weightLayers layers, the norm of the token
@@ -596,9 +606,24 @@ struct Inkling2LoopLayerWeights final {
 struct Inkling2LoopWeights final : QwenTargetWeightsBase {
   Inkling2LoopLayout layout;
   std::vector<Inkling2LoopLayerWeights> layers;
+  uint32_t loraRank = 0; // Largest rank of any loaded projection.
   ops::NormWeights embeddingNorm;
   metal::MetalBuffer outputQuery;
   ops::NormWeights finalNorm;
+};
+
+// The validated optional lora.gguf in an Inkling assembly. Its private,
+// file-backed snapshot is shared by sizing, geometry and the image writer.
+class Inkling2LoopAdapter final {
+public:
+  Inkling2LoopAdapter() = default;
+  Inkling2LoopAdapter(const std::filesystem::path &root, const Inkling2LoopLayout &layout);
+  [[nodiscard]] uint64_t bytes() const noexcept;
+  void load(WeightImages &images, Inkling2LoopWeights &weights) const;
+
+private:
+  struct Plan;
+  std::shared_ptr<const Plan> plan_;
 };
 
 // Throws unless the layout's values agree with each other, with the shared
@@ -611,7 +636,9 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout);
 // (model/Inkling2LoopSections.hpp): a layer image a weight layer, then the
 // head's and the embedding's.
 [[nodiscard]] Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
-                                                          const QwenTargetFiles &files);
+                                                          const QwenTargetFiles &files,
+                                                          WeightImages *images = nullptr,
+                                                          const Inkling2LoopAdapter *adapter = nullptr);
 
 // How its GGUFs plan: its weightLayers layer images, then the head's and the
 // embedding's, its metadata checked key by key (model/Inkling2LoopGguf.cpp).

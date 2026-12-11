@@ -14,6 +14,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace splash::model {
@@ -115,16 +116,26 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.cacheBytes = options.streamedTableBytes;
         table.readers = options.readers;
         table.fileCache = options.tableFileCache;
+        const auto read = [&](auto &loader) -> TargetWeights {
+          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Inkling2LoopLayout>) {
+            if (apple7or8) {
+              const Inkling2LoopAdapter adapter =
+                  options.adapter ? *options.adapter : Inkling2LoopAdapter(root, layout);
+              return loadInkling2LoopWeights(backend, layout, std::ref(loader), &images, &adapter);
+            }
+          }
+          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+        };
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          return read(loader);
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
                                   experts, options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          return read(loader);
         }
         }
         throw std::invalid_argument("unknown target source");
@@ -136,14 +147,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         std::optional<Inkling2LoopAdapter> adapter) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights,
+                  .adapter = std::move(adapter)});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }
