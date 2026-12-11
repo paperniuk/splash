@@ -4942,6 +4942,9 @@ uint32_t Runtime::prefillCommandBuffers() const noexcept {
 }
 
 uint32_t Runtime::prefillTailAlignment() const noexcept {
+  // For the sparse mixer the extra command costs more than padding the
+  // last tile. Its short run can also shrink the next isolated prefill.
+  if (impl_->aneMixer && impl_->geometry.target.ffnKind == QwenFfnKind::SparseMoe) return 0;
   return impl_->operators.calibration().simdgroupMma ? 128 : 0;
 }
 

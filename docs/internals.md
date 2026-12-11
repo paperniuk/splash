@@ -2232,12 +2232,15 @@ In split mode, the Neural Engine projects V and z in GDN layers, Q and the
 output gate in attention layers. Metal projects the remaining columns.
 `SPLASH_ANE_MIXER_SPLIT=0` leaves V and Q on the GPU. The 35B uses about
 1,320 MiB of extra Metal memory in split mode and half that for gates alone.
-The engine keeps chunks below 896 rows on the GPU. At those sizes, packing,
+The engine keeps chunks below 640 rows on the GPU. At those sizes, packing,
 padding and launching up to 80 evaluations can outweigh the work saved.
 `SPLASH_ANE_MIXER_MIN_ROWS` overrides the cutoff within 256–2,048 rows.
 This cutoff applies to each scheduled chunk, including a prompt's tail.
 The program only includes sizes reachable at the selected cutoff. Sizes
-are spaced 128 rows apart to limit padding even on large chunks. Partial
+are spaced 128 rows apart to limit padding even on large chunks. With the
+mixer on a sparse MoE, the scheduler keeps the last few rows in the same
+command. This saves a pass over the layers and keeps a small tail from
+lowering the scheduler's estimate of the next command's throughput. Partial
 layer passes stay on the GPU so a retry always starts from the embeddings.
 
 After the GPU packs the input, a host step signals the first evaluation

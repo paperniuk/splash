@@ -43,7 +43,7 @@ struct MixerOffloadLayer final {
 class AneMixer final {
 public:
   static constexpr uint32_t kMinimumFunctionRows = 256;
-  static constexpr uint32_t kDefaultMinimumRows = 896;
+  static constexpr uint32_t kDefaultMinimumRows = 640;
   static constexpr uint32_t kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
   static constexpr uint32_t kMostInFlight = 127;
 

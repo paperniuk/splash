@@ -38,7 +38,7 @@ std::string fnName(uint32_t rows) { return "mixer_" + std::to_string(rows); }
 
 std::vector<uint32_t> functionSizes(uint32_t minimum) {
   // Each procedure needs a binding per projection. Omit unreachable sizes
-  // so the default can cap padding at 127 rows with fewer bindings overall.
+  // and cap padding at 127 rows even above 1,024 rows.
   std::vector<uint32_t> sizes;
   for (uint32_t rows = AneMixer::kMinimumFunctionRows; rows <= AneMixer::kMaximumRows; rows += 128)
     if (rows >= minimum) sizes.push_back(rows);
