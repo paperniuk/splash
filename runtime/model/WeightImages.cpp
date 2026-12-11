@@ -134,13 +134,13 @@ void parallelFor(size_t count, const std::function<void(size_t index, unsigned t
   if (work.failure) std::rethrow_exception(work.failure);
 }
 
-void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
+void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to, bool float16) {
   for (uint64_t i = 0; i < count; ++i) {
     float logarithm;
-    if (bfloat16) {
+    if (bfloat16 || float16) {
       uint16_t bits;
       std::memcpy(&bits, values + 2 * i, 2);
-      logarithm = widenBfloat16(bits);
+      logarithm = widenFloat16(bits, float16);
     } else {
       std::memcpy(&logarithm, values + 4 * i, 4);
     }

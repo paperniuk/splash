@@ -78,6 +78,7 @@ struct TensorScale {
   uint64_t rowsPerValue = 0;
   bool bfloat16 = false, reciprocal = false;
   float divisor = 1.0F;
+  bool float16 = false;
 };
 
 // Rows [first, first + rows) of one source tensor in image order, read from
@@ -124,24 +125,26 @@ struct Fill {
   std::vector<uint8_t> bytes;
 };
 // How a copy writes each value: as stored, narrowed from F32 to the bf16
-// value it equals exactly (rows the kernels read as bf16), widened from BF16
-// or F16 to the F32 value it equals (rows the kernels read as F32), as the F32
-// decay -exp(A_log) of a safetensors GDN's A_log, BF16 or F32, which
-// float(-exp(double)) rounds once, as the F32 values of a quantized tensor's
-// rows as stored (decodedColumns), which the GPU decodes as the format's
-// gather does (kernels/common/gguf_embedding_formats.h) and the kernels read
-// unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
-// types or of F16, a GGUF's quantized hyper-connection injection weights and
-// shared-expert scalar gate and its quantized tensors of a float projection),
-// as the F32 1 + w of a BF16 or F32 RMSNorm weight w, which a checkpoint
-// stores 1 below the weight the norm multiplies by (exact but where
-// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
-// rows transposed, the source's rows the columns written (a checkpoint's
-// matrix stored transposed of the one its image holds, as Inkling 2's
-// relative bias is), every row in one step.
+// value it equals exactly (rows the kernels read as bf16), rounded from F16 to
+// the nearest bf16 (ties to even; non-quantized F16 tensors of an MLX
+// checkpoint), widened from BF16 or F16 to the F32 value it equals (rows the
+// kernels read as F32), as the F32 decay -exp(A_log) of a safetensors GDN's
+// A_log, BF16, F16 or F32, which float(-exp(double)) rounds once, as the F32
+// values of a quantized tensor's rows as stored (decodedColumns), which the
+// GPU decodes as the format's gather does (kernels/common/gguf_embedding_formats.h)
+// and the kernels read unquantized (a safetensors shared-expert gate, GDN
+// alpha and beta of two types or of F16, a GGUF's quantized hyper-connection
+// injection weights and shared-expert scalar gate and its quantized tensors of
+// a float projection), as the F32 1 + w of a BF16, F16 or F32 RMSNorm weight
+// w, which a checkpoint stores 1 below the weight the norm multiplies by
+// (exact but where |w| < 2^-16 or |w| >= 2^24, which it may round once), or as
+// the F32 values of BF16, F16 or F32 rows transposed, the source's rows the
+// columns written (a checkpoint's matrix stored transposed of the one its
+// image holds, as Inkling 2's relative bias is), every row in one step.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
+  Float16ToBfloat16,
   WidenToFloat32,
   Decay,
   DequantizeToFloat32,

@@ -3,6 +3,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
+#include "model/Bfloat16.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
@@ -1898,6 +1899,132 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+// An MLX MoE checkpoint stored with F16 scales, biases, norms, GDN parameters,
+// router, shared-expert gate and token table loads cleanly: BF16-target
+// tensors (affine scales and biases, direct norms, conv1d, dt_bias) match its
+// BF16-rounded copy byte for byte, F32-target tensors (centered norms, A_log
+// decay, shared-expert gate, and an unquantized F16 router) widen from F16
+// without losing precision, and an unquantized F16 token table loads as its
+// F16 rows.
+void testSyntheticFloat16Checkpoint(MetalBackend &backend, const std::filesystem::path &root) {
+    const auto target = syntheticTarget<Qwen3_6MoeLayout>();
+    const auto bitsAndGroup = [](const std::string &) -> std::pair<uint32_t, uint32_t> { return {4, 64}; };
+    auto base = splash::test::mlxTargetTensors(target, bitsAndGroup);
+    std::erase_if(base, [](const SyntheticTensor &t) {
+        return t.name.ends_with("shared_expert_gate.scales") || t.name.ends_with("shared_expert_gate.biases");
+    });
+    const auto elementCount = [](const std::vector<uint64_t> &shape) {
+        uint64_t n = 1;
+        for (uint64_t d : shape) n *= d;
+        return n;
+    };
+    for (SyntheticTensor &t : base) {
+        if (t.name.ends_with("shared_expert_gate.weight")) t = {t.name, "BF16", {1, target.hiddenSize}};
+    }
+    const auto imageBytes = [](const splash::model::LoadedModel &loaded) {
+        std::vector<std::vector<uint8_t>> result;
+        for (const auto &image : loaded.images->contents())
+            result.emplace_back(image.bytes.begin(), image.bytes.end());
+        return result;
+    };
+    for (const bool below : {false, true}) {
+        const std::string tag = below ? "below" : "multipliers";
+        std::vector<SyntheticTensor> f16, bf16;
+        uint32_t seed = below ? 71u : 13u;
+        for (const SyntheticTensor &t : base) {
+            if (t.dtype != "BF16") {
+                std::vector<uint8_t> codes(elementCount(t.shape) * 4);
+                for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>((i * 29u + seed) & 0xFFu);
+                f16.push_back({t.name, t.dtype, t.shape, codes});
+                bf16.push_back({t.name, t.dtype, t.shape, std::move(codes)});
+                ++seed;
+                continue;
+            }
+            const uint64_t count = elementCount(t.shape);
+            std::vector<uint8_t> f16Bytes(count * 2), bf16Bytes(count * 2);
+            const bool qkNorm = t.name.ends_with("q_norm.weight") || t.name.ends_with("k_norm.weight");
+            // F32-widened tensors keep exact F16 precision directly, so pick
+            // BF16-exact F16 values there to compare whole images byte for
+            // byte, and non-BF16-exact F16 values on every BF16-rounded tensor
+            // to exercise RNE rounding.
+            const bool widened = t.name.ends_with("A_log") || t.name.ends_with("shared_expert_gate.weight") ||
+                                 (below && t.name.ends_with("norm.weight"));
+            for (uint64_t i = 0; i < count; ++i) {
+                const float value =
+                    qkNorm    ? (below ? 0.5f : 1.501953125f)
+                    : widened ? static_cast<float>(int((i * 11u + seed) % 15u) - 7) * 0.25f
+                              : (static_cast<float>(int((i * 19u + seed) % 23u) - 11) * 0.1f + 0.03125f);
+                const uint16_t h = gguf_reference::f2h(value);
+                const uint16_t b = splash::model::roundBfloat16(splash::model::widenFloat16(h));
+                std::memcpy(f16Bytes.data() + 2 * i, &h, 2);
+                std::memcpy(bf16Bytes.data() + 2 * i, &b, 2);
+            }
+            f16.push_back({t.name, "F16", t.shape, std::move(f16Bytes)});
+            bf16.push_back({t.name, "BF16", t.shape, std::move(bf16Bytes)});
+            ++seed;
+        }
+        const std::filesystem::path f16Root = root / ("f16-" + tag), bf16Root = root / ("bf16-" + tag);
+        const ModelDescriptor f16Descriptor = writeBlockModel(f16Root, target, f16);
+        const ModelDescriptor bf16Descriptor = writeBlockModel(bf16Root, target, bf16);
+        const uint64_t planned = splash::model::streamableWeights(f16Root, f16Descriptor, {}).loadedBytes;
+        const auto f16Model = loadModel(backend, f16Root, f16Descriptor);
+        const auto bf16Model = loadModel(backend, bf16Root, bf16Descriptor);
+        const auto &f16Weights = std::get<Qwen3_6MoeWeights>(f16Model.target);
+        require(imageBytes(f16Model) == imageBytes(bf16Model),
+                "F16 MLX checkpoint (" + tag + ") did not prepare byte-identical images to its BF16 copy");
+        require(f16Model.manifestFingerprintSha256 == bf16Model.manifestFingerprintSha256,
+                "F16 MLX checkpoint (" + tag + ") manifest fingerprint differed from its BF16 copy");
+        require(declaredBytes(f16Weights.files) + declaredBytes(f16Model.draft.files) == planned,
+                "streamableWeights does not match what an F16 MLX checkpoint loads");
+    }
+    // Unquantized F16 token table loads natively as GGUF_FMT_F16 with exact
+    // F16 bytes, and an unquantized F16 router widens losslessly to F32.
+    std::vector<SyntheticTensor> unquantized = base;
+    std::erase_if(unquantized, [](const SyntheticTensor &t) {
+        return t.name.ends_with("embed_tokens.scales") || t.name.ends_with("embed_tokens.biases") ||
+               t.name.ends_with("mlp.gate.scales") || t.name.ends_with("mlp.gate.biases");
+    });
+    std::vector<uint8_t> embedBytes(uint64_t{target.vocabularySize} * target.hiddenSize * 2);
+    for (uint64_t i = 0; i < embedBytes.size() / 2; ++i) {
+        const uint16_t h = gguf_reference::f2h(static_cast<float>(int(i % 19u) - 9) * 0.1f);
+        std::memcpy(embedBytes.data() + 2 * i, &h, 2);
+    }
+    const uint64_t routerValues = uint64_t{target.experts} * target.hiddenSize;
+    std::vector<uint8_t> routerF16(routerValues * 2);
+    std::vector<float> routerExpectedF32(routerValues);
+    for (uint64_t i = 0; i < routerValues; ++i) {
+        const uint16_t h = gguf_reference::f2h(static_cast<float>(int(i % 23u) - 11) * 0.1f + 0.03125f);
+        std::memcpy(routerF16.data() + 2 * i, &h, 2);
+        routerExpectedF32[i] = splash::model::widenFloat16(h);
+    }
+    for (SyntheticTensor &t : unquantized) {
+        if (t.name.ends_with("embed_tokens.weight")) {
+            t = {t.name, "F16", {target.vocabularySize, target.hiddenSize}, embedBytes};
+        } else if (t.name.ends_with("mlp.gate.weight")) {
+            t = {t.name, "F16", {target.experts, target.hiddenSize}, routerF16};
+        } else if (t.dtype == "BF16") {
+            const uint64_t count = elementCount(t.shape);
+            std::vector<uint8_t> bytes(count * 2);
+            const uint16_t h = gguf_reference::f2h(
+                t.name.ends_with("q_norm.weight") || t.name.ends_with("k_norm.weight") ? 1.5f : 0.125f);
+            for (uint64_t i = 0; i < count; ++i) std::memcpy(bytes.data() + 2 * i, &h, 2);
+            t = {t.name, "F16", t.shape, std::move(bytes)};
+        }
+    }
+    const std::filesystem::path embedRoot = root / "f16-unquantized";
+    const ModelDescriptor embedDescriptor = writeBlockModel(embedRoot, target, unquantized);
+    const auto embedModel = loadModel(backend, embedRoot, embedDescriptor);
+    const auto &unqWeights = std::get<Qwen3_6MoeWeights>(embedModel.target);
+    const auto &embedRows = unqWeights.tokenEmbedding.rows();
+    require(embedRows.formatId == GGUF_FMT_F16 &&
+                std::memcmp(embedRows.rows.contents(), embedBytes.data(), embedBytes.size()) == 0,
+            "an unquantized F16 token table did not load as its F16 rows");
+    const auto &router = unqWeights.layers[0].ffn.router;
+    require(router.formatId == splash::ops::QuantizedSegment::kFloat32 &&
+                std::memcmp(router.plane0.contents(), routerExpectedF32.data(), routerValues * sizeof(float)) == 0,
+            "an unquantized F16 router did not widen losslessly to F32");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -1917,6 +2044,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticModel(production, temporary.path() / "model");
         testSyntheticBlockModel(production, temporary.path() / "block-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
+        testSyntheticFloat16Checkpoint(production, temporary.path() / "f16-checkpoint");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");

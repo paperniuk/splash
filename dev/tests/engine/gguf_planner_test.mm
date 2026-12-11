@@ -13,6 +13,7 @@
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/Bfloat16.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
@@ -2487,6 +2488,189 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+// An MLX MoE checkpoint whose scales, biases, norms, GDN parameters, router,
+// shared-expert gate and token table are stored in F16 plans and reads like its
+// BF16 copy: normStorage reads F16 q/k norms, readRepackRows rounds F16 affine
+// scales and biases to BF16 (and refuses non-finite F16 scales), storedPlanes
+// yields none for F16 affine experts so streamed experts convert through
+// readRepackRows, and non-quantized F16 tensors plan to BF16 (or F32 where the
+// kernels read F32, or F16 for an unquantized token table).
+void checkSafetensorsFloat16(const std::filesystem::path &directory) {
+  model::Qwen3_6MoeLayout g{};
+  const float normMean = g.attentionNormMean;
+  static_cast<model::QwenTargetDimensions &>(g) = smallTarget(true).geometry;
+  g.attentionNormMean = normMean;
+  g.layers = 2; // layer 0 GDN + MoE, layer 1 full attention + MoE
+  const auto bitsAndGroup = [](const std::string &) -> std::pair<uint32_t, uint32_t> { return {4, 64}; };
+  auto base = splash::test::mlxTargetTensors(g, bitsAndGroup);
+  // Leave the router, shared-expert gate and token table unquantized so their
+  // F16 paths run beside the quantized affine modules.
+  std::erase_if(base, [](const splash::test::SyntheticTensor &t) {
+    return t.name.ends_with("mlp.gate.scales") || t.name.ends_with("mlp.gate.biases") ||
+           t.name.ends_with("shared_expert_gate.scales") || t.name.ends_with("shared_expert_gate.biases") ||
+           t.name.ends_with("embed_tokens.scales") || t.name.ends_with("embed_tokens.biases");
+  });
+  const auto elementCount = [](const std::vector<uint64_t> &shape) {
+    uint64_t n = 1;
+    for (uint64_t d : shape) n *= d;
+    return n;
+  };
+  for (splash::test::SyntheticTensor &t : base) {
+    if (t.name.ends_with("mlp.gate.weight")) t = {t.name, "BF16", {g.experts, g.hiddenSize}};
+    if (t.name.ends_with("shared_expert_gate.weight")) t = {t.name, "BF16", {1, g.hiddenSize}};
+    if (t.name.ends_with("embed_tokens.weight")) t = {t.name, "BF16", {g.vocabularySize, g.hiddenSize}};
+  }
+  const auto buildPair = [&](bool below) {
+    std::vector<splash::test::SyntheticTensor> f16, bf16;
+    uint32_t seed = below ? 101u : 7u;
+    for (const splash::test::SyntheticTensor &t : base) {
+      if (t.dtype != "BF16") {
+        // Fill packed U32 codes with non-zero bytes so the native blocks are
+        // checked end to end.
+        std::vector<uint8_t> codes(elementCount(t.shape) * 4);
+        for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>((i * 37u + seed) & 0xFFu);
+        f16.push_back({t.name, t.dtype, t.shape, codes});
+        bf16.push_back({t.name, t.dtype, t.shape, std::move(codes)});
+        ++seed;
+        continue;
+      }
+      const uint64_t count = elementCount(t.shape);
+      std::vector<uint8_t> f16Bytes(count * 2), bf16Bytes(count * 2);
+      const bool qkNorm = t.name.ends_with("q_norm.weight") || t.name.ends_with("k_norm.weight");
+      for (uint64_t i = 0; i < count; ++i) {
+        // Values whose F16 representation has non-zero low mantissa bits not
+        // exact in BF16 (0.1, 0.3, 1.234...), exercising RNE rounding.
+        const float value = qkNorm ? (below ? 0.50390625f : 1.501953125f)
+                                   : (static_cast<float>(int((i * 19u + seed) % 23u) - 11) * 0.1f + 0.03125f);
+        const uint16_t h = gguf_reference::f2h(value);
+        const uint16_t b = model::roundBfloat16(model::widenFloat16(h));
+        std::memcpy(f16Bytes.data() + 2 * i, &h, 2);
+        std::memcpy(bf16Bytes.data() + 2 * i, &b, 2);
+      }
+      f16.push_back({t.name, "F16", t.shape, std::move(f16Bytes)});
+      bf16.push_back({t.name, "BF16", t.shape, std::move(bf16Bytes)});
+      ++seed;
+    }
+    return std::pair{std::move(f16), std::move(bf16)};
+  };
+  for (const bool below : {false, true}) {
+    const std::string tag = below ? " (below multipliers)" : " (multipliers)";
+    const auto [f16Tensors, bf16Tensors] = buildPair(below);
+    const std::filesystem::path f16Root = directory / (below ? "mlx-f16-below" : "mlx-f16-mult");
+    const std::filesystem::path bf16Root = directory / (below ? "mlx-bf16-below" : "mlx-bf16-mult");
+    splash::test::writeSyntheticShard(f16Root / "model.safetensors", f16Tensors);
+    splash::test::writeSyntheticShard(bf16Root / "model.safetensors", bf16Tensors);
+    const model::SafetensorsCheckpoint f16Checkpoint(f16Root), bf16Checkpoint(bf16Root);
+    const auto expectedStorage =
+        below ? model::safetensors::NormStorage::BelowMultipliers : model::safetensors::NormStorage::Multipliers;
+    const auto f16Storage = model::safetensors::normStorage(f16Checkpoint, g);
+    const auto bf16Storage = model::safetensors::normStorage(bf16Checkpoint, g);
+    check(f16Storage == expectedStorage && bf16Storage == expectedStorage,
+          "planner detects normStorage on an F16 MLX checkpoint" + tag);
+    for (const bool streamExperts : {false, true}) {
+      const std::string mode = tag + (streamExperts ? " (streamed)" : "");
+      const auto f16Images = model::safetensors::planImages(f16Checkpoint, g, f16Storage, {.streamExperts = streamExperts});
+      const auto bf16Images =
+          model::safetensors::planImages(bf16Checkpoint, g, bf16Storage, {.streamExperts = streamExperts});
+      check(f16Images.size() == bf16Images.size(), "F16 and BF16 checkpoints plan the same image count" + mode);
+      bool sizesMatch = true, formatsMatch = true, rowsMatch = true, planesRuleHolds = true;
+      for (size_t i = 0; i < f16Images.size(); ++i) {
+        // An unquantized F16 router widens losslessly to F32 (4 bytes per
+        // value vs BF16's 2); every other image matches its BF16 copy's size.
+        if (i < g.layers) {
+          sizesMatch &= f16Images[i].bytes >= bf16Images[i].bytes &&
+                        f16Images[i].residentBytes >= bf16Images[i].residentBytes;
+        } else {
+          sizesMatch &= f16Images[i].bytes == bf16Images[i].bytes &&
+                        f16Images[i].residentBytes == bf16Images[i].residentBytes;
+        }
+        const std::string f16Fmt = model::gguf::imageFormats(f16Images[i]);
+        const std::string bf16Fmt = model::gguf::imageFormats(bf16Images[i]);
+        if (f16Images[i].name == "embedding.bin") {
+          formatsMatch &= f16Fmt.find(" f16\n") != std::string::npos;
+        } else if (i < g.layers) {
+          // Layer images match BF16 formats except the unquantized F16 router,
+          // which widens to f32 rather than rounding to bf16.
+          std::string expected = bf16Fmt;
+          const std::string routerBf16 =
+              "language_model.model.layers." + std::to_string(i) + ".mlp.gate 0+" + std::to_string(g.experts) + " bf16\n";
+          const std::string routerF32 =
+              "language_model.model.layers." + std::to_string(i) + ".mlp.gate 0+" + std::to_string(g.experts) + " f32\n";
+          const size_t at = expected.find(routerBf16);
+          if (at != std::string::npos) expected.replace(at, routerBf16.size(), routerF32);
+          formatsMatch &= f16Fmt == expected;
+        } else {
+          formatsMatch &= f16Fmt == bf16Fmt;
+        }
+        const auto checkRepack = [&](const model::gguf::Repack &a, const model::gguf::Repack &b) {
+          if (a.format != b.format || a.rows != b.rows || a.columns != b.columns) {
+            rowsMatch = false;
+            return;
+          }
+          uint64_t sourceRows = 0;
+          for (const auto &s : a.sources) sourceRows += s.rows;
+          const uint64_t rowBytes = model::ggufRowBytes(kQuantFormats[a.format], a.columns);
+          std::vector<uint8_t> ra(sourceRows * rowBytes), rb(sourceRows * rowBytes);
+          model::readRepackRows(a, 0, sourceRows, ra.data());
+          model::readRepackRows(b, 0, sourceRows, rb.data());
+          rowsMatch &= ra == rb;
+        };
+        for (size_t r = 0; r < f16Images[i].repacks.size(); ++r)
+          checkRepack(f16Images[i].repacks[r], bf16Images[i].repacks[r]);
+        if (f16Images[i].experts) {
+          for (size_t p = 0; p < 3; ++p) {
+            checkRepack(f16Images[i].experts->projections[p], bf16Images[i].experts->projections[p]);
+            // F16 affine experts cannot take the raw BF16 GPU plane fast-path.
+            planesRuleHolds &= !model::storedPlanes(f16Images[i].experts->projections[p]).has_value() &&
+                               model::storedPlanes(bf16Images[i].experts->projections[p]).has_value();
+          }
+        }
+      }
+      check(sizesMatch, "F16 checkpoint plans expected image byte sizes" + mode);
+      check(formatsMatch, "F16 checkpoint plans BF16 norms/GDN, F32 router and F16 token table" + mode);
+      check(rowsMatch, "F16 affine scales and biases round to the BF16 copy's exact native rows" + mode);
+      check(planesRuleHolds, "storedPlanes skips raw GPU planes for F16 affine experts" + mode);
+    }
+    const auto f16Images = model::safetensors::planImages(f16Checkpoint, g, f16Storage);
+    const auto *conv = copyOf(f16Images[0], "language_model.model.layers.0.linear_attn.conv1d.weight");
+    const auto *dt = copyOf(f16Images[0], "language_model.model.layers.0.linear_attn.dt_bias");
+    const auto *alog = copyOf(f16Images[0], "language_model.model.layers.0.linear_attn.A_log");
+    const auto *router = copyOf(f16Images[0], "language_model.model.layers.0.mlp.gate");
+    const auto *qnorm = copyOf(f16Images[1], "language_model.model.layers.1.self_attn.q_norm.weight");
+    const auto expectedNormConv =
+        below ? model::gguf::Conversion::CenteredNorm : model::gguf::Conversion::Float16ToBfloat16;
+    check(conv && conv->conversion == model::gguf::Conversion::Float16ToBfloat16 && dt &&
+              dt->conversion == model::gguf::Conversion::Float16ToBfloat16 && alog &&
+              alog->conversion == model::gguf::Conversion::Decay && alog->source.type == model::ggml::kF16 && router &&
+              router->conversion == model::gguf::Conversion::WidenToFloat32 && router->source.type == model::ggml::kF16 &&
+              qnorm && qnorm->conversion == expectedNormConv && qnorm->source.type == model::ggml::kF16,
+          "F16 checkpoint assigns the right copy conversions" + tag);
+  }
+  // A non-finite F16 scale is refused when native rows are built.
+  auto nonFinite = buildPair(false).first;
+  for (splash::test::SyntheticTensor &t : nonFinite) {
+    if (t.name == "language_model.model.layers.1.self_attn.q_proj.scales") {
+      const uint16_t nanBits = 0x7E00u;
+      std::memcpy(t.data.data(), &nanBits, 2);
+    }
+  }
+  const std::filesystem::path nanRoot = directory / "mlx-f16-nan";
+  splash::test::writeSyntheticShard(nanRoot / "model.safetensors", nonFinite);
+  const model::SafetensorsCheckpoint nanCheckpoint(nanRoot);
+  const auto nanImages = model::safetensors::planImages(nanCheckpoint, g, model::safetensors::NormStorage::Multipliers);
+  const model::gguf::Repack *qproj = repackOf(nanImages[1], "language_model.model.layers.1.self_attn.q_proj");
+  bool refusedNan = false;
+  if (qproj) {
+    std::vector<uint8_t> row(model::ggufRowBytes(kQuantFormats[qproj->format], qproj->columns));
+    try {
+      model::readRepackRows(*qproj, 0, 1, row.data());
+    } catch (const model::GgufError &error) {
+      refusedNan = std::string(error.what()).find("non-finite F16 weight") != std::string::npos;
+    }
+  }
+  check(refusedNan, "readRepackRows refuses a non-finite F16 scale");
+}
+
 } // namespace
 
 int main() {
@@ -2513,6 +2697,7 @@ int main() {
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on an F16 MLX checkpoint", [&] { checkSafetensorsFloat16(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }
