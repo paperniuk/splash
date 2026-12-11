@@ -10,10 +10,11 @@
 // q8sgf::tile does over a page. A step takes kSparseSgfBlocks list entries,
 // 32 tokens: the entries' pages and places, and the step's values transposed
 // to [dimension][token] (the dense page's value layout, which PV reads as
-// q8sgf::tile does), go through threadgroup memory; each lane reads its keys
-// and scales from the cache itself. Tokens of a slot past the list's end, of
-// a block a row does not attend, past a row's causal end or, in a tree, off
-// the row's path never contribute.
+// q8sgf::tile does), go through threadgroup memory, and so do NVFP4's keys,
+// expanded once a step (SparseScratch); a lane reads int8 keys and their
+// scales from the cache itself. Tokens of a slot past the list's end, of a
+// block a row does not attend, past a row's causal end or, in a tree, off the
+// row's path never contribute.
 namespace q8sgf {
 
 constant constexpr uint kSparseSgfBlocks = 32 / SPLASH_ATTENTION_BLOCK_TOKENS;
