@@ -2265,6 +2265,24 @@ The test feeds identical synthetic bf16 rows to every layer and compares
 the full vocabulary after six cold prefixes of three repository documents.
 It needs the Python packages `numpy` and `tokenizers`.
 
+On a 32-core GPU M1 Max with Qwen4-35B-A3B UD-Q8_K_XL, automatic weights
+and int8 KV, the default split gave the following errors relative to the
+GPU across all 40 layers. The inputs were 2,048 synthetic rows of unit
+variance before rounding to bf16. Relative L2 divides the norm of the
+difference by that of the GPU output.
+
+| Projection | Relative L2 | RMSE | Largest absolute difference |
+| --- | ---: | ---: | ---: |
+| GDN V | 0.1263% | 0.001526 | 0.0625 |
+| GDN z | 0.1262% | 0.001532 | 0.0625 |
+| Attention Q | 0.1264% | 0.001522 | 0.0625 |
+| Attention output gate | 0.1306% | 0.001377 | 0.0625 |
+
+With `--prefixes 3072 3200 3712 4608`, the mean KL divergence from GPU
+to mixer was 0.01331 nats and the largest was 0.05458. The top token agreed
+on 11 of 12 prefixes. It differed after 3,712 tokens of `internals.md`.
+This sample measures rounding effects on these prompts only.
+
 ## Host steps
 
 A command can run CPU work between its GPU work. A host step
