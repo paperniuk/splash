@@ -134,7 +134,8 @@ on a short prompt. Decode in tok/s, one request / two at once:
 Prose is slower than code because the draft model guesses fewer tokens.
 Flint was measured on 1.5.0-m1 with its fork pull request, Inkling-2-Mini and
 Flash-Next on 1.7.4-m1, Qwen4-35B-A3B on 1.8.0-m1 with its default Inco
-DFlash2 draft; 1.8.0-m1 decodes the other models at 1.7.4-m1's speed.
+DFlash2 draft; 1.8.0-m1.1 decodes at the same speed or slightly faster, and
+reads a cold 20K-token Qwen4 prompt in 24 to 26 s, 4 to 8% less than 1.8.0-m1.
 `--kv-format nvfp4` (4-bit KV, new in 1.8.0) holds about 71% more Qwen4
 tokens in the same memory and decodes at the same speed on M1. Since 1.7.7, Qwen4-35B-A3B and Flash-Next
 keep their state at the end of a reply, so an agent's next turn does not
@@ -222,11 +223,12 @@ follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.8.0-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.8.0 plus the M1/M2 work, with 4-bit KV on M1/M2 and a fix for
-  Qwen4 outputs that changed from run to run
-  ([#145](https://github.com/paperniuk/splash/pull/145)).
-  Thanks to @CarloArpini for #136, #137, #145 and #146.
+- Stable: [1.8.0-m1.1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.8.0 plus the M1/M2 work, with 4-bit KV on M1/M2, faster long
+  Qwen4 prompts and attention LoRA adapters for Inkling-2-Mini (set up by
+  hand, see the release notes).
+  Thanks to @CarloArpini for #148, @alexborshak for #152 and #154, and
+  @wtfsayo for #111.
 - Known gaps: the 35B MoE's expert kernels are not tuned for M1/M2 yet;
   Macs below 64 GB are covered by the kernel tests, not run end to end on
   this release.
