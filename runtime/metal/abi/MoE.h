@@ -114,6 +114,11 @@ constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows)
                              format == GGUF_FMT_Q6K));
 }
 
+// The MMA grid's column path. Q2_0 uses a separate paired gate/up kernel.
+constexpr inline bool moe_mma_grid_column_format(uint32_t format, uint32_t tile_rows) {
+  return format != GGUF_FMT_Q20 && moe_mma_column_format(format, tile_rows);
+}
+
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
 // MOE_MMA_SPLIT times its column tiles (MoeGroupParams): the first of a tile's threadgroups runs its MMAs as before and
 // the others return, while a column tile's threadgroups take a part of its columns each, a lane's column over a part

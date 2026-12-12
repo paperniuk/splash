@@ -232,7 +232,11 @@ bool inside(float got, double exact, double bound) {
 bool mmaTiles(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily < 9; }
 MoeGgufTile moeTile(const MetalBackend &backend) { return mmaTiles(backend) ? MoeGgufTile::Mma : MoeGgufTile::Staged; }
 MoeConfig moeConfig(const MetalBackend &backend, MoeExpertTile tile) {
-  return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend)};
+  const auto calibration = splash::ops::KernelCalibration::of(backend.capabilities()).moe;
+  return MoeConfig{.expertTile = tile,
+                   .ggufTile = moeTile(backend),
+                   .narrowRows = calibration.narrowRows,
+                   .pairColumnLanes = calibration.pairColumnLanes};
 }
 std::vector<FloatTile> floatTiles(const MetalBackend &backend) {
   return mmaTiles(backend) ? std::vector<FloatTile>{FloatTile::Simdgroup}
@@ -1006,7 +1010,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
                      : specializedTo(dispatch.constants, {m.formats[2], shared(2)}),
               label + ": " + dispatch.pipelineName + " bound other formats than the block's as its constants");
     if (!gateUp) continue;
-    const uint32_t params = pass.starts_with("moe_expert_gguf_mma_m") ? 12 : 13;
+    constexpr uint32_t params = 13;
     require(dispatch.buffers.size() == params && dispatch.bytes.size() == 1 &&
                 dispatch.bytes[0].index == params && dispatch.addresses.index == params + 1,
             label + ": " + dispatch.pipelineName + " binds parameters or expert addresses at the wrong index");
@@ -1223,6 +1227,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
 int columnRuns(MetalBackend &backend, Buffers &b, const Model &m, const std::string &formats,
                std::map<std::pair<uint32_t, uint32_t>, GateUp> &products, Stats &stats) {
   int failures = 0;
+  MoeRun single;
   for (const uint32_t rows : {1u, 2u}) {
     const MoePlan plan = MoE::plan(m.shape, rows, moeConfig(backend, MoeExpertTile::M8));
     const std::string label = formats + " column rows=" + std::to_string(rows);
@@ -1231,6 +1236,12 @@ int columnRuns(MetalBackend &backend, Buffers &b, const Model &m, const std::str
     printf("%-20s column rows=%u: column tile %s, against fp64 %s\n", formats.c_str(), rows,
            column ? "ran" : "did not run", column ? "ok" : "FAIL");
     if (!column) ++failures;
+    if (rows == 1) {
+      single = run;
+    } else {
+      const RowComparison first = compareRows(single, run, 1);
+      require(first.compared == 1 && !first.differ, label + ": the second row changed the first");
+    }
   }
   return failures;
 }
@@ -1626,24 +1637,36 @@ int moe(MetalBackend &backend) {
            stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     prefill32(m, products, formats);
   }
-  // A down projection of the formats whose superblocks span 256 of its inputs, Q4_K and Q6_K: Qwen's
-  // expert formats, spanning more than one of them. Rows of 512 inputs hold two, and a GGUF stores no such
-  // block in rows of fewer (MoeFixture.hpp fitting), which is why the biased cases, whose 320 inputs hold
-  // no whole two, give their column tiles to gate/up on a Q4_0 down. With Q4_0 gate and up, whose formats
-  // Apple7/8 keep off the column tile, the down is then the fixture's only pass that reaches the column
-  // tile: on a 14-core M1 Pro these formats took a one-row expert layer 0.237 ms rather than 0.343
-  // (gguf-moe-benchmark 35b, Q4_K gate/up and Q6_K down, 31% faster).
-  if (kIntermediate % 256 != 0 || kIntermediate < 512)
-    printf("column down of two blocks: skipped (%u inputs hold fewer than two of the formats' 256-input blocks)\n",
-           kIntermediate);
-  else
-    for (const Fmt down : {fmtNamed("q4k"), fmtNamed("q6k")}) {
-      const Model m = makeModel(backend, shape,
-                                {fmtNamed("q40"), fmtNamed("q40"), down, fmtNamed("q40"), fmtNamed("q40"), down});
-      std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
-      Stats stats;
-      failures += columnRuns(backend, b, m, formatNames(m), products, stats);
+  const auto checkColumns = [&](Fmt gateUp, Fmt down) {
+    const Model m = makeModel(backend, shape, {gateUp, gateUp, down, gateUp, gateUp, down});
+    std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
+    Stats stats;
+    failures += columnRuns(backend, b, m, formatNames(m), products, stats);
+    // A batch can put one row on routed experts and two on the shared expert.
+    // Pairing lanes on the one-row tiles must preserve every row of the batch.
+    MoeConfig config = moeConfig(backend, MoeExpertTile::M8);
+    if (config.pairColumnLanes) {
+      const auto run = [&] {
+        return runPlan(backend, m, b, MoE::plan(shape, 2, config), products, stats, formatNames(m));
+      };
+      const MoeRun paired = run();
+      config.pairColumnLanes = false;
+      failures += compareRepeat(paired, run(), formatNames(m) + " paired and unpaired columns");
     }
+  };
+  // With Q4_0 gate/up on Apple7/8 only the down pass reaches the column tile.
+  // Its 256-input superblocks need a whole number of blocks in each row.
+  if (kIntermediate % 256 == 0 && kIntermediate >= 512) {
+    for (const Fmt down : {Q4K, Q6K}) checkColumns(Q40, down);
+    // The shared expert takes both rows. Cover paired lanes, the existing
+    // split pass, and a codebook that needs a threadgroup lookup table.
+    if (mmaTiles(backend) && kSharedSlices == 1) {
+      checkColumns(Q4K, Q6K);
+      checkColumns(Q6K, Q4K);
+      checkColumns(IQ4XS, IQ4XS);
+      checkColumns(Q80, Q80);
+    }
+  }
   return failures;
 }
 

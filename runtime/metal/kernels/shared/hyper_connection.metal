@@ -206,6 +206,74 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
   const uint width = kStreams * kNormHidden;
   device float *x = streams + ulong(row) * width;
+  if constexpr (Staged) {
+    static_assert(kStreams == 2 * kStagedStreams, "two staged passes cover the four streams");
+    float mine[kNormValues];
+    for (uint i = 0; i < kNormValues; ++i) mine[i] = x[q * kNormHidden + tid + i * kRowThreads];
+    if (kCombines) {
+      float b[kNormValues];
+      for (uint i = 0; i < kNormValues; ++i) b[i] = float(branch[ulong(row) * kNormHidden + tid + i * kRowThreads]);
+      const float w_q = weights[row * kStreams + q];
+      for (uint i = 0; i < kNormValues; ++i) {
+        mine[i] = hyper_combined(mine[i], b[i], w_q);
+        x[q * kNormHidden + tid + i * kRowThreads] = mine[i];
+      }
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];
+    sum = simd_sum(sum);
+    if (lane == 0) scratch[simdgroup] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale_q = 0.0f;
+    if (lane == 0) {
+      float total = 0.0f;
+      for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+      scale_q = rsqrt(total / kNormHidden + kRmsEpsilon);
+    }
+    scale_q = simd_broadcast_first(scale_q);
+    device bfloat *out = normalized + ulong(row) * width;
+    float ns[kNormValues];
+    for (uint i = 0; i < kNormValues; ++i) ns[i] = norm[q * kNormHidden + tid + i * kRowThreads];
+    for (uint i = 0; i < kNormValues; ++i) {
+      const uint c = q * kNormHidden + tid + i * kRowThreads;
+      mine[i] = mine[i] * scale_q * ns[i];
+      out[c] = bfloat(mine[i]);
+    }
+    if (!p.inject) return;
+    if (q < kStagedStreams) {
+      threadgroup float *values = staged + q * kNormHidden;
+      for (uint i = 0; i < kNormValues; ++i) values[tid + i * kRowThreads] = mine[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float *w = inject + ulong(q) * width;
+    float dot = 0.0f;
+    for (uint s = 0; s < kStagedStreams; ++s) {
+      threadgroup const float *values = staged + s * kNormHidden;
+      float ws[kNormValues];
+      for (uint i = 0; i < kNormValues; ++i) ws[i] = w[s * kNormHidden + tid + i * kRowThreads];
+      for (uint i = 0; i < kNormValues; ++i) dot += ws[i] * values[tid + i * kRowThreads];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (q >= kStagedStreams) {
+      threadgroup float *values = staged + (q - kStagedStreams) * kNormHidden;
+      for (uint i = 0; i < kNormValues; ++i) values[tid + i * kRowThreads] = mine[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = kStagedStreams; s < kStreams; ++s) {
+      threadgroup const float *values = staged + (s - kStagedStreams) * kNormHidden;
+      float ws[kNormValues];
+      for (uint i = 0; i < kNormValues; ++i) ws[i] = w[s * kNormHidden + tid + i * kRowThreads];
+      for (uint i = 0; i < kNormValues; ++i) dot += ws[i] * values[tid + i * kRowThreads];
+    }
+    dot = simd_sum(dot);
+    if (lane == 0) scratch[simdgroup] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
+    weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
+    return;
+  }
   // Values are read again where they are used rather than held across the
   // barriers: held, they cap the kernel below its threads on Apple7/8 (896 on
   // an M1 Max). The arithmetic and its order are unchanged.
@@ -224,7 +292,7 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   // simdgroup % kSimdgroups.
   sum = simd_sum(sum);
   if (lane == 0) scratch[simdgroup] = sum;
-  if (kCombines) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  if (kCombines && !Staged) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   else threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     float total = 0.0f;

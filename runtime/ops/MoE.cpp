@@ -117,6 +117,13 @@ std::string routingKernel(std::string name, MoeShape shape, std::string_view Com
   return name;
 }
 
+// The formats the gate/up pipeline holds, including the shared slices where present.
+std::array<uint32_t, 4> gateUpFormats(const MoePlan &plan, const BlockMoeWeights &weights) {
+  const bool shared = plan.shape().sharedSlices != 0;
+  return {weights.gate.routed.formatId, shared ? weights.gate.shared.formatId : weights.gate.routed.formatId,
+          weights.up.routed.formatId, shared ? weights.up.shared.formatId : weights.up.routed.formatId};
+}
+
 // The formats an expert pass decodes, its pipeline's function constants:
 // each once in ascending order, the last repeated past them, so passes of one
 // format set share a pipeline (moe_gguf.metal, moe_formats).
@@ -178,16 +185,15 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   metal::BufferList gateUpBuffers{
       (direct || plan.narrow()) ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
       direct ? scratch.groupedRoutes : gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-      up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots, weights.expertScales};
-  // Only staged kernels bind grouped routes in a separate slot.
-  if (!mma) gateUpBuffers.push_back(scratch.groupedRoutes);
+      up.shared.plane0, up.shared.plane1Slot(), up.shared.meta, scratch.expertIntermediate, slots,
+      weights.expertScales, scratch.groupedRoutes};
   graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation + (direct ? "_routed8" : ""),
             std::move(gateUpBuffers),
             MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                 up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
                                 plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
             {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+  graph.specialize(passFormats(gateUpFormats(plan, weights)));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
@@ -232,15 +238,16 @@ namespace {
 // that of a step whose passes run around its load (MoE::add).
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
-  // Apple7/8's gate/up pass of split formats runs twice the column tiles (moe_mma_split_format), by the formats its
-  // kernel is specialized for (addExperts).
-  const bool mma = plan.configuration().ggufTile == MoeGgufTile::Mma;
-  const uint32_t gf = shape.sharedSlices ? weights.gate.shared.formatId : weights.gate.routed.formatId;
-  const uint32_t uf = shape.sharedSlices ? weights.up.shared.formatId : weights.up.routed.formatId;
-  const std::array formats{weights.gate.routed.formatId, gf, weights.up.routed.formatId, uf};
-  const bool split = mma && std::ranges::all_of(formats, [&](uint32_t f) {
-    return moe_mma_split_format(f, plan.tileRows());
-  });
+  // Size the grid for the column kernels. Larger expert tiles use the first
+  // threadgroup of each pair, regardless of how many requests supplied the rows.
+  const auto formats = gateUpFormats(plan, weights);
+  const auto supports = [&](auto predicate) {
+    return std::ranges::all_of(formats, [&](uint32_t f) { return predicate(f, plan.tileRows()); });
+  };
+  const bool split = plan.configuration().ggufTile == MoeGgufTile::Mma &&
+                     (supports(moe_mma_split_format) ||
+                      (plan.configuration().pairColumnLanes && plan.rows() <= GGUF_COLUMN_ROWS &&
+                       shape.hiddenSize % 64 == 0 && supports(moe_mma_grid_column_format)));
   return {plan.rows(),
           shape.expertsPerToken,
           plan.tileRows(),
