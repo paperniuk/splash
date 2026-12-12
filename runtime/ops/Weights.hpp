@@ -181,6 +181,24 @@ public:
     }
   }
 
+  // A sparse subset of non-overlapping segments writing at their own columnOffset
+  // into an output matrix of `output` columns (e.g. when ANE fills the gaps).
+  [[nodiscard]] static Projection sparse(uint32_t output, uint32_t input, BlockWeights weights) {
+    if (weights.segments.empty()) throw std::invalid_argument("sparse block projection has no segments");
+    uint32_t covered = 0;
+    for (const QuantizedSegment &s : weights.segments) {
+      if (s.inputSize != input || !s.outputSize || s.columnOffset < covered || s.columnOffset > output ||
+          s.outputSize > output - s.columnOffset)
+        throw std::invalid_argument("sparse block segments do not lie in ascending order inside the projection");
+      covered = s.columnOffset + s.outputSize;
+    }
+    Projection p;
+    p.outputSize = output;
+    p.inputSize = input;
+    p.weights_ = std::move(weights);
+    return p;
+  }
+
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
   [[nodiscard]] ProjectionShape shape() const noexcept {
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;

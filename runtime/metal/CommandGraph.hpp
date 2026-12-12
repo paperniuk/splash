@@ -148,6 +148,23 @@ public:
   void wait(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Wait);
   }
+  // Spins a single GPU thread on a system-coherent uint32 release counter
+  // (host_step_wait) until released[0] >= target or maxLoads iterations pass.
+  void addSpinWait(MetalBuffer released, MetalBuffer seen, uint32_t target, uint32_t maxLoads) {
+    struct Release {
+      uint32_t target;
+      uint32_t maxLoads;
+    } params{target, maxLoads};
+    void *payload = storePayload(sizeof(Release), alignof(Release));
+    std::memcpy(payload, &params, sizeof(Release));
+    ComputeDispatch &dispatch = dispatches_.emplace_back();
+    dispatch.pipelineName = "host_step_wait";
+    dispatch.threadgroups = {1, 1, 1};
+    dispatch.threadsPerThreadgroup = {1, 1, 1};
+    dispatch.buffers.push_back({0, std::move(released)});
+    dispatch.buffers.push_back({2, std::move(seen)});
+    dispatch.bytes.push_back({1, payload, sizeof(Release)});
+  }
   // Ends the Metal command buffer after the dispatches added so far; the
   // next one runs them after it on the same queue (EventStep::Kind::Break).
   void split() { step({}, 0, EventStep::Kind::Break); }

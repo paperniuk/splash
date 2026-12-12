@@ -82,7 +82,8 @@ QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcep
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
                                                                const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
+                                                               QwenPrefillLayers layers, ops::AneFfn *aneFfn,
+                                                               ops::AneMixer *) {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
