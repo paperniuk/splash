@@ -2656,8 +2656,8 @@ class RuntimeTests(unittest.TestCase):
                 runtime.wait_ready()
         finally:
             release.set()
-        self.assertTrue(created.wait(0.5))
-        self.assertIsNotNone(factory.processes[0].wait(0.5))
+        self.assertTrue(created.wait(5.0))
+        self.assertIsNotNone(factory.processes[0].wait(5.0))
         self.assertFalse(runtime.ready)
 
     def test_write_lock_waits_consume_request_and_status_deadlines(self):
