@@ -808,11 +808,12 @@ SERVE_OPTIONS = (
             choices=("original", "auto"),
             default="original",
             help="how a model's weights load (default: original): original loads "
-            "every weight as the model's files store it; auto loads the BF16 "
-            "and F16 projections, experts and output head in the form the "
-            "engine picks, Q8_0 at about half their memory and of the bytes "
-            "a token reads, as Splash 1.7.3 loaded a checkpoint's; experts "
-            "MXFP8 holds exactly load as MXFP8 under either",
+            "every weight as the model's files store it (F16 MLX affine scales, "
+            "biases, bf16-path norms and GDN conv1d/dt_bias round to bf16 at "
+            "preparation); auto loads the BF16 and F16 projections, experts and "
+            "output head in the form the engine picks, Q8_0 at about half their "
+            "memory and of the bytes a token reads, as Splash 1.7.3 loaded a "
+            "checkpoint's; experts MXFP8 holds exactly load as MXFP8 under either",
         ),
         engine=EngineArgument("--weights"),
     ),

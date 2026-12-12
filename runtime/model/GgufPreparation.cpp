@@ -86,7 +86,8 @@ std::vector<float> tensorScales(const gguf::TensorRows &rows, uint64_t start, ui
                                 SourceRead read = SourceRead::Plain) {
   const gguf::TensorScale &scale = rows.scale;
   if (!scale.rowsPerValue) return std::vector<float>(count, 1.0F);
-  const uint64_t valueBytes = scale.bfloat16 ? 2 : 4, first = start / scale.rowsPerValue;
+  const bool half = scale.bfloat16 || scale.float16;
+  const uint64_t valueBytes = half ? 2 : 4, first = start / scale.rowsPerValue;
   std::vector<uint8_t> bytes(((start + count - 1) / scale.rowsPerValue - first + 1) * valueBytes);
   if (first * valueBytes > scale.bytes || bytes.size() > scale.bytes - first * valueBytes)
     throw GgufError("tensor scale of " + rows.name + " is out of bounds");
@@ -95,12 +96,20 @@ std::vector<float> tensorScales(const gguf::TensorRows &rows, uint64_t start, ui
   for (uint64_t row = 0; row < count; ++row) {
     uint32_t bits = 0;
     std::memcpy(&bits, bytes.data() + ((start + row) / scale.rowsPerValue - first) * valueBytes, valueBytes);
-    float value = (scale.bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / scale.divisor;
+    float value = (half ? widenFloat16(uint16_t(bits), scale.float16) : std::bit_cast<float>(bits)) / scale.divisor;
     if (scale.reciprocal) value = 1.0F / value;
     if (!std::isfinite(value)) throw GgufError("non-finite tensor scale of " + rows.name);
     result[row] = value;
   }
   return result;
+}
+
+// Rounds a finite F16 value to nearest bf16 (ties to even); refuses non-finite
+// values, which roundBfloat16 does not preserve.
+uint16_t roundFloat16ToBfloat16(uint16_t bits, const std::string &name) {
+  const float value = widenFloat16(bits);
+  if (!std::isfinite(value)) throw GgufError("non-finite F16 weight in " + name);
+  return roundBfloat16(value);
 }
 
 // The bytes of a native block of a quantized safetensors tensor's format
@@ -130,6 +139,8 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
   const QuantFormat &format = nativeFormat(rows);
   const uint32_t id = gguf_format_of(rows.type);
   const bool affine = quant_affine_format(id);
+  const bool float16Scales = affine && rows.safetensors.scales->dtype == "F16";
+  const bool float16Biases = affine && rows.safetensors.biases->dtype == "F16";
   const uint64_t block = format.block_bytes, groups = rows.rowBytes / block;
   const auto [codes, scaleBytes] = storedBlock(id, format);
   if (column % block || span % block)
@@ -149,8 +160,22 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       const uint8_t *in = codeBytes.data() + b * codes;
       const float scale = g[row + b / spanBlocks];
       if (affine) {
-        std::memcpy(out, scales.data() + 2 * b, 2);
-        std::memcpy(out + 2, biases.data() + 2 * b, 2);
+        if (float16Scales) {
+          uint16_t bits;
+          std::memcpy(&bits, scales.data() + 2 * b, 2);
+          const uint16_t bf16 = roundFloat16ToBfloat16(bits, rows.name);
+          std::memcpy(out, &bf16, 2);
+        } else {
+          std::memcpy(out, scales.data() + 2 * b, 2);
+        }
+        if (float16Biases) {
+          uint16_t bits;
+          std::memcpy(&bits, biases.data() + 2 * b, 2);
+          const uint16_t bf16 = roundFloat16ToBfloat16(bits, rows.name);
+          std::memcpy(out + 2, &bf16, 2);
+        } else {
+          std::memcpy(out + 2, biases.data() + 2 * b, 2);
+        }
         std::memcpy(out + 4, in, codes);
       } else if (id == GGUF_FMT_NVFP4 || id == GGUF_FMT_NVFP464) {
         std::memcpy(out, scales.data() + scaleBytes * b, scaleBytes);
@@ -236,11 +261,6 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
 
 // The values of a block_q8_0.
 constexpr uint32_t kQ8_0BlockValues = kQuantFormats[GGUF_FMT_Q80].block_elements;
-
-// The float the bits of a BF16 or, with float16, an F16 value hold.
-float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
-}
 
 // A block's values as the reference quantize_row_q8_0_ref writes them into a
 // block_q8_0, as GGUF's Q8_0 is made: d = max |x| / 127, stored as the
@@ -443,6 +463,16 @@ void narrowToBfloat16(const uint8_t *values, uint64_t count, uint8_t *to, const 
   }
 }
 
+// Writes the nearest bf16 values (ties to even) of `count` F16 values.
+void float16ToBfloat16(const uint8_t *values, uint64_t count, uint8_t *to, const std::string &name) {
+  for (uint64_t i = 0; i < count; ++i) {
+    uint16_t bits;
+    std::memcpy(&bits, values + 2 * i, 2);
+    const uint16_t bf16 = roundFloat16ToBfloat16(bits, name);
+    std::memcpy(to + 2 * i, &bf16, 2);
+  }
+}
+
 // Writes the F32 values `count` BF16 (or, with float16, F16) values equal.
 void widenToFloat32(const uint8_t *values, uint64_t count, bool float16, uint8_t *to) {
   for (uint64_t i = 0; i < count; ++i) {
@@ -453,16 +483,17 @@ void widenToFloat32(const uint8_t *values, uint64_t count, bool float16, uint8_t
   }
 }
 
-// Writes the F32 values of `rows` rows of `columns` BF16 (or F32) values
+// Writes the F32 values of `rows` rows of `columns` BF16, F16 or F32 values
 // transposed: value c of row r at index c * rows + r.
-void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, bool bfloat16, uint8_t *to) {
+void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, uint32_t type, uint8_t *to) {
+  const bool is16 = type == ggml::kBF16 || type == ggml::kF16, float16 = type == ggml::kF16;
   for (uint64_t r = 0; r < rows; ++r)
     for (uint64_t c = 0; c < columns; ++c) {
       float value;
-      if (bfloat16) {
+      if (is16) {
         uint16_t bits;
         std::memcpy(&bits, values + 2 * (r * columns + c), 2);
-        value = widenBfloat16(bits);
+        value = widenFloat16(bits, float16);
       } else {
         std::memcpy(&value, values + 4 * (r * columns + c), 4);
       }
@@ -470,15 +501,16 @@ void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, 
     }
 }
 
-// Writes the F32 1 + w of `count` BF16 or F32 RMSNorm weights w, which
+// Writes the F32 1 + w of `count` BF16, F16 or F32 RMSNorm weights w, which
 // transformers stores 1 below the weights the norm multiplies by.
-void centeredNorm(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
+void centeredNorm(const uint8_t *values, uint64_t count, uint32_t type, uint8_t *to) {
+  const bool is16 = type == ggml::kBF16 || type == ggml::kF16, float16 = type == ggml::kF16;
   for (uint64_t i = 0; i < count; ++i) {
     float weight;
-    if (bfloat16) {
+    if (is16) {
       uint16_t bits;
       std::memcpy(&bits, values + 2 * i, 2);
-      weight = widenBfloat16(bits);
+      weight = widenFloat16(bits, float16);
     } else {
       std::memcpy(&weight, values + 4 * i, 4);
     }
@@ -504,14 +536,15 @@ uint64_t copyBytes(const gguf::Copy &copy) {
 void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::function<void()>> &tasks) {
   const gguf::TensorRows &rows = copy.source;
   if (copy.conversion == gguf::Conversion::TransposeToFloat32) {
-    const uint64_t bytes = rows.rows * rows.imageRowBytes(), valueBytes = rows.type == ggml::kBF16 ? 2 : 4;
+    const uint64_t bytes = rows.rows * rows.imageRowBytes(),
+                   valueBytes = rows.type == ggml::kBF16 || rows.type == ggml::kF16 ? 2 : 4;
     if (bytes > kLoadStepBytes || rows.imageRowBytes() % valueBytes)
       throw GgufError("a transposed copy is not whole values within one step: " + rows.name);
     tasks.push_back([&copy, image, bytes, valueBytes] {
       const gguf::TensorRows &rows = copy.source;
       std::vector<uint8_t> staging(bytes);
       readRows(rows, 0, rows.rows, 0, rows.imageRowBytes(), staging.data());
-      transposeToFloat32(staging.data(), rows.rows, rows.imageRowBytes() / valueBytes, valueBytes == 2,
+      transposeToFloat32(staging.data(), rows.rows, rows.imageRowBytes() / valueBytes, rows.type,
                          image + copy.destination);
     });
     return;
@@ -536,17 +569,20 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
         case gguf::Conversion::NarrowToBfloat16:
           narrowToBfloat16(staging.data(), count * width / 4, to, rows.name);
           break;
+        case gguf::Conversion::Float16ToBfloat16:
+          float16ToBfloat16(staging.data(), count * width / 2, to, rows.name);
+          break;
         case gguf::Conversion::WidenToFloat32:
           widenToFloat32(staging.data(), count * width / 2, rows.type == ggml::kF16, to);
           break;
         case gguf::Conversion::CenteredNorm: {
-          const bool bfloat16 = rows.type == ggml::kBF16;
-          centeredNorm(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
+          const bool is16 = rows.type == ggml::kBF16 || rows.type == ggml::kF16;
+          centeredNorm(staging.data(), count * width / (is16 ? 2 : 4), rows.type, to);
           break;
         }
         case gguf::Conversion::Decay: {
-          const bool bfloat16 = rows.type == ggml::kBF16;
-          writeGdnDecay(staging.data(), count * width / (bfloat16 ? 2 : 4), bfloat16, to);
+          const bool bfloat16 = rows.type == ggml::kBF16, float16 = rows.type == ggml::kF16;
+          writeGdnDecay(staging.data(), count * width / (bfloat16 || float16 ? 2 : 4), bfloat16, to, float16);
           break;
         }
         case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
@@ -854,6 +890,8 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   const uint32_t id = gguf_format_of(rows.type);
   if (rowReader(rows) != RowReader::Safetensors ||
       !(quant_affine_format(id) || id == GGUF_FMT_MXFP4 || id == GGUF_FMT_MXFP8) ||
+      (quant_affine_format(id) &&
+       (rows.safetensors.scales->dtype == "F16" || rows.safetensors.biases->dtype == "F16")) ||
       rows.order.from != UINT64_MAX ||
       rows.windows != 1 || rows.rows != repack.rows ||
       rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))
