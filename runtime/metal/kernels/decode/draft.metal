@@ -1,5 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/draft_context_kv.h"
+#include "metal/kernels/common/draft_attention_sgf.h"
 #include "metal/kernels/common/draft_context_window.h"
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
@@ -656,17 +657,81 @@ inline void draft_attention_split_body(
         thread_index, lane, simd_group, workspace);                            \
   }
 
+// Apple7/8 register-MMA draft window attention (128 threads = 4 simdgroups, no MPP).
+template <uint QHeads, uint KVHeads, bool Causal>
+inline void draft_attention_sgf_split_body(
+    device bfloat *queries, device bfloat *keys, device bfloat *values,
+    device bfloat *query_keys, device bfloat *query_values,
+    constant DraftAttentionBatchParams &params, uint3 group,
+    uint lane, uint simd_group, threadgroup uint *query_stage) {
+  constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS;
+  constexpr ulong Rows = SPLASH_DRAFT_QUERY_ROWS;
+  constexpr ulong HeadDim = SPLASH_DRAFT_HEAD_DIMENSION;
+  constexpr ulong Attention = draft_attention_width(QHeads);
+  constexpr ulong Window = SPLASH_DRAFT_SLIDING_WINDOW;
+  constexpr ulong PartialFloats = AttentionM * HeadDim + 2 * AttentionM;
+  constexpr uint Groups = draft_query_groups(QHeads);
+  constexpr uint GroupsPerKvHead = Groups / KVHeads;
+  const uint batch = group.y;
+  const uint kv_head = group.x / GroupsPerKvHead;
+  device float *partials =
+      reinterpret_cast<device float *>(queries + params.lanes * Rows * Attention) +
+      ((batch * Groups + group.x) * params.splits + group.z) * PartialFloats;
+  draft_sgf::split_phase_sgf<Causal, SPLASH_DRAFT_ATTENTION_TILE_K64>(
+      queries + batch * Rows * Attention + group.x * AttentionM * HeadDim,
+      keys + kv_head * Window * HeadDim, values + kv_head * Window * HeadDim,
+      query_keys + batch * KVHeads * Rows * HeadDim + kv_head * Rows * HeadDim,
+      query_values + batch * KVHeads * HeadDim * Rows + kv_head * Rows * HeadDim,
+      partials, params.value_stride, params.cache_length[batch], group.z, params.splits,
+      query_stage, simd_group, lane);
+}
+
+#define SPLASH_DRAFT_ATTENTION_SGF_SPLIT(NAME, Q_HEADS, KV_HEADS, CAUSAL)      \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device bfloat *keys0 [[buffer(1)]], device bfloat *keys1 [[buffer(2)]],  \
+      device bfloat *keys2 [[buffer(3)]], device bfloat *keys3 [[buffer(4)]],  \
+      device bfloat *keys4 [[buffer(5)]], device bfloat *keys5 [[buffer(6)]],  \
+      device bfloat *keys6 [[buffer(7)]], device bfloat *keys7 [[buffer(8)]],  \
+      device bfloat *values0 [[buffer(9)]],                                    \
+      device bfloat *values1 [[buffer(10)]],                                   \
+      device bfloat *values2 [[buffer(11)]],                                   \
+      device bfloat *values3 [[buffer(12)]],                                   \
+      device bfloat *values4 [[buffer(13)]],                                   \
+      device bfloat *values5 [[buffer(14)]],                                   \
+      device bfloat *values6 [[buffer(15)]],                                   \
+      device bfloat *values7 [[buffer(16)]],                                   \
+      device bfloat *query_keys [[buffer(17)]],                                \
+      device bfloat *query_values [[buffer(18)]],                              \
+      constant DraftAttentionBatchParams &params [[buffer(19)]],               \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    const uint batch = group.y;                                                \
+    device bfloat *keys = SPLASH_LANE_BINDING(batch, keys0, keys1, keys2,      \
+                                              keys3, keys4, keys5, keys6,      \
+                                              keys7);                          \
+    device bfloat *values = SPLASH_LANE_BINDING(batch, values0, values1,       \
+                                                values2, values3, values4,     \
+                                                values5, values6, values7);    \
+    threadgroup uint query_stage[4 * 32 * (SPLASH_DRAFT_HEAD_DIMENSION / 8)];  \
+    draft_attention_sgf_split_body<Q_HEADS, KV_HEADS, CAUSAL>(                 \
+        queries, keys, values, query_keys, query_values, params, group,        \
+        lane, simd_group, query_stage);                                        \
+  }
+
 // Each pair's kernels: upstream's names at its 128-key tile, and the _k64
-// ones the Apple7/8 hosts pick through DraftAttentionTile.
+// Apple7/8 register-MMA kernels picked through DraftAttentionTile::K64.
 #define SPLASH_DRAFT_ATTENTION_SPLIT_PAIR(q, kv, suffix, kv_suffix)           \
   SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix, q, kv,     \
                                false, SPLASH_DRAFT_ATTENTION_TILE)             \
   SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix##_causal, q, \
                                kv, true, SPLASH_DRAFT_ATTENTION_TILE)          \
-  SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix##_k64, q,   \
-                               kv, false, SPLASH_DRAFT_ATTENTION_TILE_K64)     \
-  SPLASH_DRAFT_ATTENTION_SPLIT(draft_attention_bf16_split##suffix##_causal_k64, \
-                               q, kv, true, SPLASH_DRAFT_ATTENTION_TILE_K64)
+  SPLASH_DRAFT_ATTENTION_SGF_SPLIT(draft_attention_bf16_split##suffix##_k64,   \
+                                   q, kv, false)                               \
+  SPLASH_DRAFT_ATTENTION_SGF_SPLIT(                                            \
+      draft_attention_bf16_split##suffix##_causal_k64, q, kv, true)
 SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_SPLIT_PAIR)
 #undef SPLASH_DRAFT_ATTENTION_SPLIT_PAIR
 

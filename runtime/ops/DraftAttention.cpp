@@ -242,8 +242,12 @@ void DraftAttention::addDecode(
   bindings.push_back(buffers.queryValues);
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
-  graph.add(plan.splitPipeline(), std::move(bindings), params,
-            {groups, lanes, plan.splits()});
+  if (plan.tile() == DraftAttentionTile::K64)
+    graph.add(plan.splitPipeline(), std::move(bindings), params,
+              {groups, lanes, plan.splits()}, {128, 1, 1});
+  else
+    graph.add(plan.splitPipeline(), std::move(bindings), params,
+              {groups, lanes, plan.splits()});
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
             {groups, lanes, 1});
 }

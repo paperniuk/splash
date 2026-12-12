@@ -192,6 +192,24 @@ void draftAttentionPlans() {
         rejects([&] { (void)DraftAttention::plan(shape, 1, splits, tile); },
                 "a draft attention plan splits a ring into 1 to its tiles", "an impossible split count was accepted");
     }
+    // Wide Apple7/8 GPUs double splits on low-group drafts (e.g. 16 query heads
+    // = 4 groups) when 4 splits would under-fill the GPU; narrow GPUs and
+    // Apple9+ keep 4 splits.
+    const DraftAttentionShape narrowDraft{2048, 512, 2560, 2048, 16, 2, 128, true};
+    DeviceCapabilities wide = device(family);
+    wide.gpuCoreCount = 32;
+    const ExecutionPlans widePlans(wide, Int8Activations::On);
+    const auto wideStride = widePlans.draftAttentionWorkspacePerLane(narrowDraft);
+    const auto wideLane1 = widePlans.draftAttention(narrowDraft, 1);
+    const auto wideLane2 = widePlans.draftAttention(narrowDraft, 2);
+    require(wideLane1.splits() == (small ? 8U : 4U) && wideLane2.splits() == 4U,
+            "wide GPU split scaling for narrow draft attention changed");
+    covers(wideStride, wideLane2.workspace(), 2, draftFields);
+    DeviceCapabilities binned = device(family);
+    binned.gpuCoreCount = 14;
+    const ExecutionPlans binnedPlans(binned, Int8Activations::On);
+    require(binnedPlans.draftAttention(narrowDraft, 1).splits() == 4U,
+            "binned GPU should keep 4 draft attention splits");
   }
 }
 
