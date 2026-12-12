@@ -4406,7 +4406,17 @@ Runtime::prefillAsync(const BatchPlan &plan,
       // A partial submission can leave a later producer unencoded forever.
       // Queue ANE work only after Metal accepted every producer. A host
       // join that ran ahead waits for the job's report or cancellation.
-      auto ticket = impl->backend.submitCommandAsync(graph->command(), completion);
+      auto command = graph->command();
+      // With the host joins Metal has little time to wire the next layer's
+      // experts. Keep the set resident only for a fully loaded MoE with
+      // at least a quarter of the recommended working set still free.
+      const auto &device = impl->backend.capabilities();
+      const auto memory = impl->backend.memoryStats();
+      const uint64_t bytes = std::max(memory.allocatedBytes, memory.deviceCurrentAllocatedBytes);
+      command.renewResidency = impl->geometry.target.ffnKind == QwenFfnKind::SparseMoe &&
+                               !impl->model.expertStore() && device.physicalMemoryBytes >= (64ULL << 30) &&
+                               bytes && bytes <= device.recommendedMaxWorkingSetBytes / 4 * 3;
+      auto ticket = impl->backend.submitCommandAsync(command, completion);
       impl->aneMixer->enqueuePending();
       return ticket;
     } catch (const std::exception &error) {

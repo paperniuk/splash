@@ -298,6 +298,9 @@ struct EventStep {
 struct Command {
   std::span<const ComputeDispatch> dispatches;
   std::span<const EventStep> events;
+  // On Apple7/8 allow the residency heartbeat during this submission.
+  // Only for commands with enough room for the entire set.
+  bool renewResidency = false;
 };
 
 struct CommandTiming {

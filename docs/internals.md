@@ -2253,6 +2253,16 @@ chunk, replays it on the GPU and retires the mixer. The persistent prefix
 cache separates modes and cutoffs, and a GPU fallback changes the block
 keys so the engine cannot restore an accelerated prefix after retirement.
 
+On Apple7/8 the residency heartbeat normally pauses during a command.
+With a host join, Metal has little time to wire the next layer's expert
+weights. During a mixer prefill with all MoE experts loaded, the runtime
+allows the heartbeat to renew the set if physical memory is at least
+64 GiB and Metal allocations use at most 75% of the recommended working
+set. It checks the larger of the backend and device byte counts at each
+submission, so the optimization stops as the KV cache grows past that
+limit. Streamed experts, GPU-only commands and decode keep the usual pause.
+The backend never attaches the whole set to the command queue.
+
 The `ane_mixer` object in `/status` reports the selected mode, cutoff, state,
 allocated bytes, commands, evaluations, elapsed ANE time and GPU reruns.
 Idle release drops the bindings and FP16 surfaces. Restore requests memory
