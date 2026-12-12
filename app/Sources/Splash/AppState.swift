@@ -203,7 +203,7 @@ final class AppState {
     /// model starts, stops or fails.
     var status: String {
         guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(serverStatus.phrase)"
+        return "\(displayName(of: model)) · \(L(serverStatus.phrase))"
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
@@ -260,7 +260,7 @@ final class AppState {
             return
         }
         if Self.mustMoveToApplications(Bundle.main.bundleURL) {
-            blocker = Blocker(title: "Move Splash to Applications", symbol: "externaldrive",
+            blocker = Blocker(title: L("Move Splash to Applications"), symbol: "externaldrive",
                               message: "Splash can’t run from the disk image. Drag it to your Applications folder, then open it from there.")
             return
         }
