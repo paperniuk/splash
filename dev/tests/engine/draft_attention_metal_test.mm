@@ -1076,7 +1076,7 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape, const Execu
     return result;
   };
   std::vector<splash::test::BufferExtent> extents{
-      {0, queryRows + uint64_t{lanes} * groupsOf(shape) * kSplits * kPartialBytes, 4, "draft grouped queries"},
+      {0, queryRows + uint64_t{lanes} * groupsOf(shape) * plan.splits() * kPartialBytes, 4, "draft grouped queries"},
       {1, current, 2, "draft query keys"},
       {2, current, 2, "draft query values"}};
   for (uint32_t lane = 0; lane < lanes; ++lane) {
