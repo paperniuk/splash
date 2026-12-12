@@ -132,6 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let updates = Updates()
     /// The question a quit of the user's asks.
     private let question = QuitQuestion()
+    private var powerTimer: Timer?
+    private var powerApplied = false
 
     override convenience init() {
         guard let runtime = Runtime.locate() else {
@@ -189,6 +191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         termination?.resume()
         updates.start()
+        powerTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyPowerCap() }
+        }
+        applyPowerCap()
         Task { await state.launch() }
     }
 
@@ -196,9 +202,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    /// Whole-GPU ceiling while the app's server answers; cleared when it stops or quits.
+    private func applyPowerCap() {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(forKey: "gpuPowerEnabled") as? Bool ?? true
+        let watts = max(20, min(80, defaults.object(forKey: "gpuPowerWatts") as? Int ?? 40))
+        guard GPUPowerCap.shared.supported else { return }
+        if enabled, state.server.answers {
+            guard let current = GPUPowerCap.shared.readMilliwatts() else { return }
+            let target = Int64(watts) * 1000
+            if current <= 0 || current > target + 200 {
+                if GPUPowerCap.shared.setMilliwatts(target) { powerApplied = true }
+            }
+        } else if powerApplied {
+            if let current = GPUPowerCap.shared.readMilliwatts(), current >= Int64(watts) * 1000 - 200 {
+                _ = GPUPowerCap.shared.setMilliwatts(-1000)
+            }
+            powerApplied = false
+        }
+    }
+
     /// The chats' files written before the app ends, a reply stopped as it quit among them, the
     /// drafts, and an API key typed into the Keychain.
     func applicationWillTerminate(_ notification: Notification) {
+        GPUPowerCap.shared.clearIfApplied()
         state.draft.save()
         state.chats.flush()
         state.keepKey()
