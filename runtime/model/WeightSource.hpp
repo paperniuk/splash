@@ -61,6 +61,9 @@ inline constexpr uint64_t kBlockReadBytes = 64 << 10;
 class WeightSource final {
 public:
   explicit WeightSource(const std::filesystem::path &path, WeightReads reads = WeightReads::Uncached);
+  // Takes a private file-backed snapshot of a bounded source. Reading and
+  // restoring an image can never race a write to the original inode.
+  WeightSource(const std::filesystem::path &path, uint64_t maximumSnapshotBytes);
   ~WeightSource();
   WeightSource(const WeightSource &) = delete;
   WeightSource &operator=(const WeightSource &) = delete;

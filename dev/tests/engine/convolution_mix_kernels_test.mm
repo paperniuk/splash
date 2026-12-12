@@ -35,9 +35,11 @@
 #include "message_gate_reference.h"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
+#include "../../../runtime/model/Inkling2LoopSteps.hpp"
 #include "../../../runtime/ops/BlockResidualMix.hpp"
 #include "../../../runtime/ops/KernelCalibration.hpp"
 #include "../../../runtime/ops/LogitFinish.hpp"
+#include "../../../runtime/ops/Lora.hpp"
 #include "../../../runtime/ops/MessageGate.hpp"
 #include "../../../runtime/ops/MoE.hpp"
 #include "../../../runtime/ops/Normalization.hpp"
@@ -1724,6 +1726,124 @@ void gateRefusalTest(MetalBackend &backend) {
         "hidden of 96");
 }
 
+// A rank crossing a simdgroup, unequal input/output widths and a nonzero slice of a fused KV projection.
+void loraTest(MetalBackend &backend) {
+  constexpr uint32_t rows = 5, from = 67, to = 19, rank = 35, stride = 43, column = 21;
+  constexpr float scale = 0.5f;
+  const auto weights = [](uint32_t count, uint32_t period) {
+    std::vector<_Float16> out(count);
+    for (uint32_t i = 0; i < count; ++i) out[i] = (int(i % period) - int(period / 2)) / 16.0f;
+    return out;
+  };
+  std::mt19937 rng(7);
+  const auto x = bf16s(randoms(rng, rows * from, 1));
+  const auto y = bf16s(randoms(rng, rows * stride, 1));
+  const auto a = weights(rank * from, 17), b = weights(to * rank, 11);
+  const auto out = upload(backend, y);
+  CommandGraph graph;
+  ops::addLora(graph, upload(backend, x), upload(backend, a), upload(backend, b),
+               scratch(backend, rows * rank * sizeof(float)), out, rows, {from, to, stride, column, rank, scale});
+  run(backend, graph);
+  const auto got = download<uint16_t>(out, y.size());
+  bool ok = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t j = 0; j < stride; ++j) {
+      const auto i = r * stride + j;
+      if (j < column || j >= column + to) {
+        ok &= got[i] == y[i];
+        continue;
+      }
+      double want = f32(y[i]);
+      for (uint32_t k = 0; k < rank; ++k) {
+        double low = 0;
+        for (uint32_t d = 0; d < from; ++d) low += f32(x[r * from + d]) * double(a[k * from + d]);
+        want += scale * low * double(b[(j - column) * rank + k]);
+      }
+      ok &= closeBf16(f32(got[i]), want);
+    }
+  }
+  check(ok, "strided LoRA projection matches fp64 and preserves adjacent columns");
+}
+
+// Inkling-2-Mini's step scratch holds an adapter's fp32 low-rank rows only
+// with an adapter: a view of exactly a step's rows of the largest rank, apart
+// from every other view, planned as allocated, for a prompt chunk's rows and a
+// verify step's of one lane and two, and takes a rank-32 projection of all of
+// a one-lane verify step's 16 rows (which the message gates' partial sums,
+// 1,728 bytes there, cannot).
+void loraScratchTest(MetalBackend &backend) {
+  using splash::model::Inkling2LoopScratch;
+  const bool simdgroupMma = ops::KernelCalibration::of(backend.capabilities()).simdgroupMma;
+  const splash::model::Inkling2LoopLayout layout;
+  const splash::model::Inkling2LoopShape shape = layout.loopShape();
+  const auto geometryOf = [&](uint32_t lanes, uint32_t rank) {
+    splash::model::QwenTargetGeometry geometry(layout, {});
+    geometry.lanes = lanes;
+    geometry.kvLayout = layout.kvLayout();
+    geometry.stateLayout = layout.gdnStateLayout();
+    geometry.loraRank = rank;
+    return geometry;
+  };
+  bool planned = true, sized = true, apart = true, empty = true;
+  for (const uint32_t lanes : {1u, 2u})
+    for (const uint32_t chunks : {1u, 3u}) {
+      const auto bare = geometryOf(lanes, 0), adapted = geometryOf(lanes, 32);
+      const uint32_t decodeRows = splash::model::decodeStorageRows(lanes);
+      const auto before = splash::model::Inkling2LoopSteps::scratchBytes(bare, shape, chunks, simdgroupMma);
+      const auto after = splash::model::Inkling2LoopSteps::scratchBytes(adapted, shape, chunks, simdgroupMma);
+      const splash::model::Inkling2LoopSteps bareSteps(bare, shape, backend, chunks, simdgroupMma);
+      const splash::model::Inkling2LoopSteps steps(adapted, shape, backend, chunks, simdgroupMma);
+      planned &= steps.allocatedBytes().prefill == after.prefill && steps.allocatedBytes().decode == after.decode &&
+                 bareSteps.allocatedBytes().prefill == before.prefill &&
+                 bareSteps.allocatedBytes().decode == before.decode;
+      const uint64_t rowBytes = 32 * sizeof(float), prefillRows = splash::model::ExecutionLimits::prefillTokenBudget;
+      planned &= after.prefill >= before.prefill + rowBytes * prefillRows &&
+                 after.decode >= before.decode + rowBytes * decodeRows;
+      const Inkling2LoopScratch d = steps.verifyScratch(), p = steps.prefillScratch(0);
+      sized &= d.lora.sizeBytes() == rowBytes * decodeRows && p.lora.sizeBytes() == rowBytes * prefillRows;
+      empty &= !bareSteps.verifyScratch().lora.sizeBytes() && !bareSteps.prefillScratch(0).lora.sizeBytes();
+      for (const Inkling2LoopScratch *scratch : {&d, &p}) {
+        const auto *low = static_cast<const std::byte *>(scratch->lora.contents());
+        const auto *end = low + scratch->lora.sizeBytes();
+        for (const MetalBuffer Inkling2LoopScratch::*field :
+             {&Inkling2LoopScratch::stack, &Inkling2LoopScratch::previous, &Inkling2LoopScratch::residual,
+              &Inkling2LoopScratch::mixed, &Inkling2LoopScratch::messages, &Inkling2LoopScratch::keyInput,
+              &Inkling2LoopScratch::valueInput, &Inkling2LoopScratch::keys, &Inkling2LoopScratch::values,
+              &Inkling2LoopScratch::keyValues, &Inkling2LoopScratch::keyTaps, &Inkling2LoopScratch::valueTaps,
+              &Inkling2LoopScratch::convolvedKeys, &Inkling2LoopScratch::convolvedValues,
+              &Inkling2LoopScratch::relativeStates, &Inkling2LoopScratch::rowSinks,
+              &Inkling2LoopScratch::normalizedMixed, &Inkling2LoopScratch::normalizedMessages,
+              &Inkling2LoopScratch::gateConcat, &Inkling2LoopScratch::gateLow, &Inkling2LoopScratch::gateForget,
+              &Inkling2LoopScratch::gateGain, &Inkling2LoopScratch::gateCounters, &Inkling2LoopScratch::mixSums,
+              &Inkling2LoopScratch::zeros, &Inkling2LoopScratch::tape, &Inkling2LoopScratch::attentionCounters}) {
+          const MetalBuffer &other = scratch->*field;
+          if (!other.sizeBytes()) continue;
+          const auto *begin = static_cast<const std::byte *>(other.contents());
+          apart &= begin >= end || low >= begin + other.sizeBytes();
+        }
+      }
+      if (lanes == 1 && chunks == 1) {
+        // A full verify step's 16 rows at rank 32 into a strided projection.
+        constexpr uint32_t rows = 16, rank = 32, from = 64, to = 24, stride = 40, column = 8;
+        const std::vector<uint16_t> x(rows * from), y(rows * stride);
+        const std::vector<_Float16> a(rank * from), b(to * rank);
+        CommandGraph graph;
+        try {
+          ops::addLora(graph, upload(backend, x), upload(backend, a), upload(backend, b), d.lora,
+                       upload(backend, y), rows, {from, to, stride, column, rank, 1.0f});
+        } catch (const std::exception &error) {
+          std::cout << error.what() << '\n';
+          sized = false;
+        }
+        sized &= decodeRows == rows;
+      }
+    }
+  check(planned, "LoRA scratch is planned as allocated, past the stock scratch by its rows");
+  check(sized, "LoRA scratch is a step's rows of the largest rank, and takes rank 32 on a full verify step");
+  check(apart, "LoRA scratch shares bytes with no other scratch view");
+  check(empty, "no adapter plans no LoRA scratch");
+}
+
 // The finish of rows of logits: the softcap below `tokens`, -inf past it.
 void logitFinishTest(MetalBackend &backend) {
   std::mt19937 rng(3);
@@ -1832,6 +1952,8 @@ int main(int argc, const char *argv[]) {
       gatePathsTest(backend);
       gateGroupBitsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       gateRefusalTest(backend);
+      loraTest(backend);
+      loraScratchTest(backend);
       logitFinishTest(backend);
     } catch (const std::exception &error) {
       std::cerr << "convolution and mix kernel test error: " << error.what() << '\n';

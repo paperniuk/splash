@@ -98,6 +98,10 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
     append(cursor, &Inkling2LoopScratch::tape, bytesFor<uint16_t>(schedule.stateColumns()), 0, false);
     append(cursor, &Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false);
   }
+  // An adapter's low-rank rows are their own tensor (no phase overlays it): a
+  // step's rows of the largest loaded rank, fp32. Without an adapter none is
+  // planned, and every other tensor keeps its stock place.
+  if (g.loraRank) append(cursor, &Inkling2LoopScratch::lora, bytesFor<float>(g.loraRank), 0, false);
 
   const uint64_t transient = cursor;
   uint64_t gate = transient;

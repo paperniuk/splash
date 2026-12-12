@@ -5,11 +5,13 @@
 // by (engine::planStreamedMemory): the images that load whatever streams,
 // and each part that may stream, whole and at its smallest store.
 
+#include "AppleSevenEight.hpp"
 #include "model/GgufImage.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace splash::model {
@@ -39,6 +41,8 @@ struct StreamableWeights final {
   // Why the table cannot stream (gguf::tableRows), which then loads with
   // the weights: among loadedBytes, with no part of its own.
   std::string tableRefusal;
+  // The same sidecar (or its absence) must reach the load we sized.
+  std::optional<Inkling2LoopAdapter> adapter = {};
 };
 
 // The model's weights in `root`, planned from its files' metadata as its
@@ -46,6 +50,7 @@ struct StreamableWeights final {
 // stream as parts of their own: one it does not is among the images that
 // load. Its 16-bit projections take the planes streams.weights gives them.
 [[nodiscard]] StreamableWeights streamableWeights(const std::filesystem::path &root,
-                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams);
+                                                  const ModelDescriptor &descriptor, gguf::PlanOptions streams,
+                                                  bool apple7Or8 = metal::hostUsesApple7Or8());
 
 } // namespace splash::model

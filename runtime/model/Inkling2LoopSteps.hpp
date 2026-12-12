@@ -42,7 +42,9 @@ namespace splash::model {
 // (ops::MoeBuffers::residual); and a decode step's convolution inputs of every
 // application, rows of stateColumns() values, which its commit reads, and its
 // relative attention's counters (ops::RelativeAttention::kCountersBytes, zero
-// between layers). Non-overlapping mix/gate and attention tensors share one
+// between layers); and, only with a LoRA adapter (geometry.loraRank), its
+// low-rank rows (fp32, [rows][loraRank]), a view of their own that no other
+// tensor shares. Non-overlapping mix/gate and attention tensors share one
 // page-aligned transient region past the persistent tensors.
 struct Inkling2LoopScratch final {
   metal::MetalBuffer stack;
@@ -72,6 +74,9 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer zeros;
   metal::MetalBuffer tape;
   metal::MetalBuffer attentionCounters;
+  // A LoRA adapter's low-rank rows, [rows][QwenTargetGeometry::loraRank] fp32;
+  // empty without an adapter.
+  metal::MetalBuffer lora;
   // The rows each plane of `stack` and `previous` holds.
   uint32_t planeRows = 0;
 };

@@ -6,6 +6,7 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <string>
@@ -151,7 +152,8 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout) {
 // allocations are all that loading it allocates, and its fingerprint is its
 // files'.
 Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
-                                            const QwenTargetFiles &files) {
+                                            const QwenTargetFiles &files, WeightImages *images,
+                                            const Inkling2LoopAdapter *adapter) {
   requireInkling2Layout(layout);
   TargetImages &loader = std::visit([](const auto &source) -> TargetImages & { return source.get(); }, files);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
@@ -185,12 +187,14 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
     result.files.push_back(file.record());
   }
   result.experts = experts.store;
+  if (images && adapter) adapter->load(*images, result);
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
 }
 
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWeights &weights) {
+  geometry.loraRank = weights.loraRank;
   for (const Inkling2LoopLayerWeights &layer : weights.layers) {
     geometry.include(layer.mixer.key);
     geometry.include(layer.mixer.value);
