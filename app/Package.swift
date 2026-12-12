@@ -27,7 +27,8 @@ let package = Package(
             // Where the executable finds Sparkle.framework: in Contents/Frameworks of Splash.app, and
             // beside it in .build, for a build run from there.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
-                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"])]
+                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"]),
+                             .linkedFramework("IOKit")]
         ),
         // The fake servers the tests run, Python scripts in Fakes/.
         .testTarget(name: "SplashTests", dependencies: ["Splash"], path: "Tests/SplashTests", resources: [.copy("Fakes")]),

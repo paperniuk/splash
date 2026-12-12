@@ -15,6 +15,7 @@ struct LaunchOptions: View {
         let family = state.family(of: state.selection)
         GroupedSection {
             ForEach(Self.options(.main, for: family)) { OptionRow(option: $0, family: family) }
+            GPUPowerRow()
             // What the model running pays in context for answering more requests at once than four.
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
