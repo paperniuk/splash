@@ -185,7 +185,8 @@ public:
                                  GdnShape shape, uint32_t layer,
                                  GdnStateStrides state,
                                  GdnHeadOrder order,
-                                 LinearInput input);
+                                 LinearInput input,
+                                 bool apple7 = false);
   // The state after the first `rows` rows of the path a lane retained of a
   // decode step's rows, in each of `layers` layers, as a cached state stores
   // it in buffers.fold: those rows folded into the state before them, the
@@ -197,7 +198,7 @@ public:
   // recurrent state as the lane's cell would, in its format.
   static void addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
                       uint32_t layers, uint32_t rows, GdnStateStrides state, uint64_t codesLayerBytes,
-                      bool codes = true);
+                      bool codes = true, bool apple7 = false);
 };
 
 } // namespace splash::ops

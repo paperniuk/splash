@@ -143,7 +143,8 @@ void QwenTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers 
                     {std::move(buffers.state), std::move(buffers.gdnTape), buffers.stepSlot,
                      std::move(buffers.retainedRows), std::move(buffers.fold)},
                     geometry_.gdnShape(), geometry_.stateLayout.layers, rows, geometry_.stateLayout.strides(),
-                    geometry_.stateLayout.cachedRecurrentLayerBytes(), geometry_.stateLayout.cachedCodes);
+                    geometry_.stateLayout.cachedRecurrentLayerBytes(), geometry_.stateLayout.cachedCodes,
+                    backend_.capabilities().isApple7Or8());
 }
 
 void QwenTarget::requireLayers(size_t layers, size_t attentionLayers) const {
@@ -267,7 +268,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
-        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
+        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+        backend_.capabilities().isApple7Or8());
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {

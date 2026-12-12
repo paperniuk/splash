@@ -173,9 +173,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   }
   const bool endCapture = !captures.empty() && captures.back().tokens == tokens;
   const size_t runs = captures.size() - (endCapture ? 1 : 0) + 1;
+  const bool apple7 = backend.capabilities().isApple7Or8();
+  const uint32_t scanRows = apple7 ? SPLASH_GDN_SCAN_STATE_ROWS_APPLE7 : SPLASH_GDN_SCAN_STATE_ROWS;
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
-  const std::string scan =
-      stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
+  const std::string scan = stateKernel(
+      std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix) + (apple7 ? "_apple7" : ""), state);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -205,7 +207,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     graph.add(scan,
               {queries, keys, values, decay, beta, recurrent, recurrentOut,
                rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+              params, {uint64_t{shape.valueHeads} * shape.headDimension / scanRows, 1, 1},
               {SPLASH_GDN_SCAN_THREADS, 1, 1});
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)
@@ -224,7 +226,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
-                             GdnStateStrides state, GdnHeadOrder order, LinearInput input) {
+                             GdnStateStrides state, GdnHeadOrder order, LinearInput input, bool apple7) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
@@ -290,7 +292,9 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                                    buffers.hidden, buffers.tree, buffers.laneRows});
   if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
-  const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
+  const std::string suffix =
+      (input == LinearInput::Plain && apple7) ? std::string("_apple7") : std::string(tableSuffix(input));
+  const std::string name = std::string("verify_gdn_fused") + suffix + std::string(kernel.suffix);
   graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
             std::move(bindings), params, {shape.valueHeads, lanes, 1});
@@ -300,7 +304,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
                   uint32_t layers, uint32_t rows, GdnStateStrides state, uint64_t codesLayerBytes,
-                  bool codesFolded) {
+                  bool codesFolded, bool apple7) {
   const uint64_t codes = codesFolded
                              ? state_codec_layer_bytes(shape.valueHeads * shape.headDimension, shape.headDimension)
                              : state.recurrentLayerBytes;
@@ -322,7 +326,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
   const GDNFoldParams params{state.convolutionLayerBytes, state.recurrentLayerBytes,
                              state.convolutionStateBytes, codesLayerBytes, buffers.stepSlot, rows, 0};
   graph.add(stateKernel(std::string(codesFolded ? "verify_gdn_fold" : "verify_gdn_fold_exact") +
-                            std::string(kernel.scanSuffix),
+                            (apple7 ? "_apple7" : "") + std::string(kernel.scanSuffix),
                         state.format),
             {std::move(buffers.state), std::move(buffers.fold), std::move(buffers.tape),
              std::move(buffers.retainedRows)},
