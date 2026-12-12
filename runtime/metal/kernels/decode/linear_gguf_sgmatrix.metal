@@ -398,13 +398,18 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
                    uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
                    threadgroup uint *arrival) {
   typedef Shape<F, F32> S;
+  typedef Coef<F> C;
+  constexpr uint FG = 4 / S::CG;  // fragments per chain
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
+  const ulong tileSums = table16_sums_per_tile(K);
   const uint units = spans / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
   const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
              plane_row = base % QUANT_TILE_ROWS;
+  constexpr uint NC = GGUF_REGISTER_COLUMNS;
+  threadgroup C *cu = coefs + sg * NC * S::J;
 
   // Weight streams: lane c reads chunk c of each group; a span's two groups
   // of one column are a plane tile of payloads apart.
@@ -416,9 +421,22 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     p0[nf] = w0 + at * F::P0;
     p1[nf] = w1 + at * F::P1;
   }
+  // Apple7/8 load each span's chunks as it starts: without the next span's in
+  // flight more simdgroups fit a core, 3-5% faster at one to four lanes on
+  // an M1 Max.
+  typename F::Chunk cur[2][2], nxt[2][2];
+  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
+      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
+    }
+  };
   typedef TableElem<F32> T;
   device const vec<T, 8> *xt =
       reinterpret_cast<device const vec<T, 8> *>(table + ulong(first) * GGUF_TABLE16_SPAN_VALUES);
+  device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
+  device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS;
 
   float2 acc[L][2];
 #pragma unroll
@@ -487,24 +505,6 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
       }
     }
   } else {
-  typedef Coef<F> C;
-  constexpr uint FG = 4 / S::CG;  // fragments per chain
-  const ulong tileSums = table16_sums_per_tile(K);
-  constexpr uint NC = GGUF_REGISTER_COLUMNS;
-  threadgroup C *cu = coefs + sg * NC * S::J;
-  // Apple7/8 load each span's chunks as it starts: without the next span's in
-  // flight more simdgroups fit a core, 3-5% faster at one to four lanes on
-  // an M1 Max.
-  typename F::Chunk cur[2][2], nxt[2][2];
-  const auto load = [&](thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      ch[nf][0] = F::loadChunk(p0[nf], p1[nf], c);
-      ch[nf][1] = F::loadChunk(p0[nf] + QUANT_TILE_ROWS * F::P0, p1[nf] + QUANT_TILE_ROWS * F::P1, c);
-    }
-  };
-  device const float *seeds = sums + ulong(first) * GGUF_TABLE16_SPAN_SEEDS;
-  device const float *s32 = sums + table16_sums32_offset(K) + ulong(first) * GGUF_TABLE16_SPAN_SUMS;
   load(cur);
   for (uint u = u0; u < u1; ++u) {
     // This unit's coefficients for the simdgroup's NC columns, each decoded
