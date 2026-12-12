@@ -19,10 +19,26 @@ struct SplashApp: App {
             MenuBarPanel()
                 .environment(state)
         } label: {
-            Image(nsImage: SplashMark.menuBarImage(serving: state.server.answers))
-                .accessibilityLabel("Splash")
+            HStack(spacing: 4) {
+                Image(nsImage: SplashMark.menuBarImage(serving: state.server.answers))
+                if let speed = SplashApp.barSpeed(state.server.activity) {
+                    Text(speed)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                }
+            }
+            .accessibilityLabel("Splash")
+            .help("Decode ↓ / Prefill ↑ (tok/s)")
         }
         .menuBarExtraStyle(.window)
+    }
+
+    /// Decode and prefill speed for the menu bar text, once the model has answered.
+    static func barSpeed(_ activity: Server.Activity) -> String? {
+        guard activity.generation != nil || activity.reading != nil else { return nil }
+        let decode = activity.generation.map { String(Int($0.rounded())) } ?? "–"
+        let prefill = activity.reading.map { String(Int($0.rounded())) } ?? "–"
+        return "↓\(decode) ↑\(prefill)"
     }
 }
 
