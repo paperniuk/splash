@@ -15,11 +15,12 @@ struct LaunchOptions: View {
         let family = state.family(of: state.selection)
         GroupedSection {
             ForEach(Self.options(.main, for: family)) { OptionRow(option: $0, family: family) }
+            GPUPowerRow()
             // What the model running pays in context for answering more requests at once than four.
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
             }
-            DisclosureRow(title: "Advanced", open: $advanced)
+            DisclosureRow(title: L("Advanced"), open: $advanced)
                 .background(ViewAnchor { row.view = $0 })
                 .onChange(of: advanced) { if advanced { row.scrollToTop() } else { row.stop() } }
             if advanced {
@@ -28,7 +29,7 @@ struct LaunchOptions: View {
                     if !options.isEmpty {
                         // A band across the card, as a list groups its rows, so that each part
                         // reads as one.
-                        Text(section.rawValue)
+                        Text(L(section.rawValue))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -136,7 +137,7 @@ private struct OptionLabel: View {
     var body: some View {
         let visible = hovered || shown || focused
         HStack(spacing: 4) {
-            Text(title)
+            Text(L(title))
             Button { shown.toggle() } label: {
                 Image(systemName: "info.circle").foregroundStyle(.secondary)
             }
@@ -149,7 +150,7 @@ private struct OptionLabel: View {
             .accessibilityLabel("About \(title)")
             .popover(isPresented: $shown, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(help)
+                    Text(L(help))
                     if let needs { Text(needs).foregroundStyle(.secondary) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -183,7 +184,7 @@ private struct SamplingRows: View {
 
     var body: some View {
         ForEach(Sampling.main) { row($0) }
-        DisclosureRow(title: "More sampling", open: $more)
+        DisclosureRow(title: L("More sampling"), open: $more)
         if more {
             ForEach(Sampling.more) { row($0) }
         }
@@ -298,11 +299,11 @@ private struct ChoicePicker: View {
     var body: some View {
         // A value typed in before, which the choices don't hold.
         let typed = value.flatMap { value in
-            choices.contains { $0.value == value } ? nil : custom.map { PopupItem(id: value, title: $0.title(value)) }
+            choices.contains { $0.value == value } ? nil : custom.map { PopupItem(id: value, title: L($0.title(value))) }
         }
-        let offered = choices.map { PopupItem(id: $0.value, title: $0.title) }
+        let offered = choices.map { PopupItem(id: $0.value, title: L($0.title)) }
         let at = min(standardAt, offered.count)
-        let items = Array(offered[..<at]) + [PopupItem(id: Self.none, title: standard, badge: "Default")] + Array(offered[at...])
+        let items = Array(offered[..<at]) + [PopupItem(id: Self.none, title: L(standard), badge: L("Default"))] + Array(offered[at...])
             + [typed].compactMap { $0 }
             + (custom == nil ? [] : [PopupItem(id: Self.other, title: "Custom…", separated: true)])
         OptionLabeled(title: title, help: help) {

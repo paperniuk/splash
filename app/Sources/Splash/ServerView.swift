@@ -277,7 +277,7 @@ private struct ControlBar: View {
         case .failed where othersFailure:
             Text("Not running")
         default:
-            Text(state.serverStatus.phrase)
+            Text(L(state.serverStatus.phrase))
         }
     }
 
@@ -325,7 +325,7 @@ private struct LateButton: View {
     @State private var armed = false
 
     var body: some View {
-        Button(title) { if armed { action() } }
+        Button(L(title)) { if armed { action() } }
             .task {
                 try? await Task.sleep(for: .milliseconds(500))
                 armed = true
@@ -381,7 +381,7 @@ struct RequestLog: View {
     @State var open = false
 
     var body: some View {
-        DisclosureRow(title: "Requests", open: $open, detail: totals)
+        DisclosureRow(title: L("Requests"), open: $open, detail: totals)
         if open {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -523,7 +523,7 @@ struct SectionTitle: View {
     let text: String
 
     var body: some View {
-        Text(text).font(.headline).foregroundStyle(.primary).textCase(nil)
+        Text(L(text)).font(.headline).foregroundStyle(.primary).textCase(nil)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -661,7 +661,7 @@ private struct ModelRow: View {
         // A projector, which Text only leaves out of the start, says so.
         let projector = files?.projector.map { _ in state.settings(for: model.id).textOnly ? "projector off (Text only)" : "with projector" }
         let detail = ([model.id, model.missing ? "Not found" : model.bytes.map(Format.size), projector,
-                       files?.draft.map { _ in "with draft" }] as [String?])
+                       files?.draft.map { _ in L("with draft") }] as [String?])
             .compactMap { $0 }.joined(separator: " · ")
         Button { state.selection = model.id } label: {
             HStack(spacing: 8) {
@@ -800,7 +800,7 @@ private struct SuggestedRow: View {
             // The anatomy of a model row.
             VStack(alignment: .leading, spacing: 2) {
                 Text(variant.name)
-                Text(([recommended ? "Recommended" : nil, variant.about, Format.size(Format.gigabytes(variant.size))]
+                Text(([recommended ? L("Recommended") : nil, L(variant.about), Format.size(Format.gigabytes(variant.size))]
                     as [String?]).compactMap { $0 }.joined(separator: " · "))
                     .font(.callout)
                     .foregroundStyle(.secondary)

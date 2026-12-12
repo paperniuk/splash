@@ -21,12 +21,14 @@ let package = Package(
             name: "Splash",
             dependencies: [.product(name: "Sparkle", package: "Sparkle"), .product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Sources/Splash",
-            // The Chat's transcript is a web page, in Transcript/.
-            resources: [.copy("Transcript")],
+            // The Chat's transcript is a web page, in Transcript/, and the
+            // menus speak Simplified Chinese through zh-Hans.lproj.
+            resources: [.copy("Transcript"), .copy("zh-Hans.lproj")],
             // Where the executable finds Sparkle.framework: in Contents/Frameworks of Splash.app, and
             // beside it in .build, for a build run from there.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
-                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"])]
+                                           "-Xlinker", "-rpath", "-Xlinker", "@executable_path"]),
+                             .linkedFramework("IOKit")]
         ),
         // The fake servers the tests run, Python scripts in Fakes/.
         .testTarget(name: "SplashTests", dependencies: ["Splash"], path: "Tests/SplashTests", resources: [.copy("Fakes")]),

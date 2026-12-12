@@ -147,7 +147,7 @@ struct Segments<Value: Hashable>: View {
             ForEach(segments, id: \.value) { segment in
                 let picked = segment.value == selected
                 Button { pick(segment.value) } label: {
-                    Text(segment.title)
+                    Text(L(segment.title))
                         .font(height < 28 ? .subheadline.weight(.medium) : .callout.weight(.medium))
                         .foregroundStyle(picked ? .primary : .secondary)
                         .padding(.horizontal, height < 28 ? 11 : 14)
@@ -314,7 +314,7 @@ struct ServerButton: View {
                     .frame(width: 12, height: 12)
                 // Cut at its end: a name cut in its middle keeps its first and last words and cuts
                 // the model away ("DeepSeek-…-4bit-DWQ").
-                Text(state.serverTitle)
+                Text(L(state.serverTitle))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: 220)
