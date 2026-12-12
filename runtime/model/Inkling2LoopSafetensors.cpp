@@ -200,11 +200,12 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
   // release's names (which mlx-lm's earlier conversions keep) or mlx-vlm's
   // and mlx-lm's. The fused kernels take a call's gates in one format
   // (ops::MessageGate): the mixer's q, k and v gates, or the FFN's
-  // (kInkling2LoopGateCalls). A call whose projections mix BF16 and F32, an
+  // (kInkling2LoopGateCalls). A call whose projections mix BF16 and F32 — an
   // F32 one holding BF16's values counting as BF16 (it loads as BF16 rows:
   // gguf::floatKernelType, as mlx-community's conversions keep a
   // gate's forget and gain F32 of the release's BF16 values beside its BF16
-  // down projection), takes its BF16 rows widened to F32, exactly; one of a
+  // down projection), and an F16 one counting as F32 (it widens losslessly to
+  // F32) — takes its BF16 rows widened to F32, exactly; one of a
   // single format keeps it.
   const auto controller = [&](size_t gate, size_t projection) {
     return p + "controllers." + std::string(kControllers[gate]) + "." + std::string(kGateProjections[projection]) +
@@ -220,12 +221,15 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
     const Inkling2LoopGateCall call = inkling2LoopGateCall(gate);
     for (size_t other = call.first; other < call.end; ++other)
       for (size_t projection = 0; projection < kGateProjections.size(); ++projection)
-        if (const SourceTensor *tensor = checkpoint.find(gateTensor(other, projection));
-            tensor && (tensor->dtype == "BF16" || tensor->dtype == "F32")) {
-          const uint32_t stored = tensor->dtype == "BF16" ? ggml::kBF16 : ggml::kF32;
-          (gguf::floatKernelType(stored, options, *tensor->file, tensor->offset, tensor->bytes / 4) == ggml::kBF16
-               ? bfloat16
-               : float32) = true;
+        if (const SourceTensor *tensor = checkpoint.find(gateTensor(other, projection))) {
+          if (tensor->dtype == "F16") {
+            float32 = true;
+          } else if (tensor->dtype == "BF16" || tensor->dtype == "F32") {
+            const uint32_t stored = tensor->dtype == "BF16" ? ggml::kBF16 : ggml::kF32;
+            (gguf::floatKernelType(stored, options, *tensor->file, tensor->offset, tensor->bytes / 4) == ggml::kBF16
+                 ? bfloat16
+                 : float32) = true;
+          }
         }
     return bfloat16 && float32;
   };

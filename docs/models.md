@@ -153,7 +153,10 @@ both, as `GgufImage.cpp`'s does a GGUF: the families' walks and Inkling 2's
 sections plan through the same Builder's primitives (`SafetensorsImage.cpp`).
 Flint's sinks (`self_attn.softmax_offset`) widen to the F32 its GGUF holds, its
 leading layers' FFN is dense and its shared expert, two routed experts wide and
-ungated, runs as two slices.
+ungated, runs as two slices. F16 support covers language-model target tensors
+only: DFlash2 drafts ([Drafts](#drafts)), unquantized PLE tables, and vision
+towers whose values do not fit BF16 exactly ([Vision](#vision)) are not
+supported in F16.
 
 ## Model Optimizer targets
 

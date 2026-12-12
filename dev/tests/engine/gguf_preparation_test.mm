@@ -2123,6 +2123,40 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
             conversionOf(otherPlans, layer + "loop_ffn_ctrl_gain.weight") == model::gguf::Conversion::NarrowToBfloat16,
         "an Inkling-2-Mini GGUF call of gates one of which holds another value loads them all F32, as stored; "
         "its other calls as BF16 rows");
+
+  // A checkpoint whose call of message gates mixes F16 and BF16 counts the F16
+  // tensor as F32 (floatKernelRows widens F16 to F32), so the whole mixed call
+  // widens to F32 while unmixed BF16 calls stay BF16.
+  std::vector<splash::test::SyntheticTensor> mixedF16Shard = bfloatShard;
+  const std::string releaseLayer = models[Release] + "layers." + std::to_string(g.loopFirstLayer) + ".";
+  const std::string f16GateName = releaseLayer + "controllers.attn.down_weight";
+  for (splash::test::SyntheticTensor &tensor : mixedF16Shard) {
+    if (tensor.name != f16GateName) continue;
+    tensor.dtype = "F16";
+    for (size_t offset = 0; offset + 2 <= tensor.data.size(); offset += 2) {
+      uint16_t b = 0;
+      std::memcpy(&b, tensor.data.data() + offset, 2);
+      const uint32_t bits = uint32_t{b} << 16;
+      float value = 0.0f;
+      std::memcpy(&value, &bits, 4);
+      const uint16_t h = f2h(value);
+      std::memcpy(tensor.data.data() + offset, &h, 2);
+    }
+  }
+  splash::test::writeSyntheticShard(directory / "inkling2-mixed-f16-gates" / "target" / "model.safetensors",
+                                    mixedF16Shard);
+  const model::SafetensorsCheckpoint mixedF16Checkpoint(directory / "inkling2-mixed-f16-gates" / "target");
+  const std::vector<model::gguf::Image> mixedF16Plans =
+      model::safetensorsTargetPlan(g).images(mixedF16Checkpoint, reading).images;
+  const std::vector<std::string> mixedF16Written = written(mixedF16Plans);
+  check(conversionOf(mixedF16Plans, f16GateName) == model::gguf::Conversion::WidenToFloat32 &&
+            conversionOf(mixedF16Plans, releaseLayer + "controllers.v.gain_weight") ==
+                model::gguf::Conversion::WidenToFloat32 &&
+            conversionOf(mixedF16Plans, releaseLayer + "controllers.mlp.gain_weight") ==
+                model::gguf::Conversion::None &&
+            mixedF16Written.size() == kept.size(),
+        "an Inkling-2-Mini safetensors call of gates mixing F16 and BF16 widens the whole call to F32; "
+        "its unmixed BF16 calls stay BF16");
 }
 
 } // namespace
