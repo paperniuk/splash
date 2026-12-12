@@ -23,6 +23,10 @@ static_assert(SplashSparsePartitionBlocks % kSparseSgfBlocks == 0,
 
 template <typename CacheElement> struct SparseScratch {
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
+  // Pad 1-byte INT8 rows from 32 B to 40 B (preserving 8 B uint2 alignment)
+  // to avoid 8-way threadgroup bank conflicts across the 8 fm rows; keep
+  // 2-byte BF16/NVFP4 rows at 32 elements (64 B, zero extra shared memory).
+  static constexpr constant uint kValStride = is_same<Staged, int8_t>::value ? 40u : 32u;
   uint entries[kSparseSgfBlocks];
   SplashKvPage pages[kSparseSgfBlocks];
   uint places[kSparseSgfBlocks];
@@ -30,7 +34,7 @@ template <typename CacheElement> struct SparseScratch {
   // token: 8 past the 256 dimensions, so the expansion's stores (16 threads a
   // token) spread over 8 bank groups rather than 4; QK's loads take 4 either
   // way. On an M1 Pro, a 32K prefill takes 93.6 s, against 96.5 s unpadded.
-  alignas(16) Staged values[SPLASH_KV_HEAD_DIMENSION * 32 +
+  alignas(16) Staged values[SPLASH_KV_HEAD_DIMENSION * kValStride +
                             (is_same<CacheElement, SplashKvNvfp4>::value ? 8 * 32 : 0)];
 };
 constant constexpr uint kSparseKeyStride = SPLASH_KV_HEAD_DIMENSION + 8;
@@ -69,6 +73,7 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
   } else {
     constexpr uint PerChunk = 16 / sizeof(CacheElement);
     constexpr uint RowChunks = D / PerChunk;
+    constexpr uint ValStride = SparseScratch<CacheElement>::kValStride;
     for (uint chunk = thread_index; chunk < 32 * RowChunks; chunk += threads) {
       const uint token = chunk / RowChunks, first = chunk % RowChunks * PerChunk;
       const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -82,7 +87,7 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
       thread const CacheElement *element = reinterpret_cast<thread const CacheElement *>(&data);
 #pragma unroll
       for (uint e = 0; e < PerChunk; ++e)
-        scratch.values[(first + e) * 32 + token] = element[e];
+        scratch.values[(first + e) * ValStride + token] = element[e];
     }
   }
 }
@@ -191,7 +196,6 @@ __attribute__((always_inline)) inline void sparse_tile(
   constexpr bool Packed = is_same<CacheElement, SplashKvNvfp4>::value;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint M = 8 * G;
-  constexpr uint N = 32;
   constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
   constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
@@ -222,18 +226,11 @@ __attribute__((always_inline)) inline void sparse_tile(
     ancestors = uint2(tree.rows[tile_row.x].ancestors & (attended ? attended[tile_row.x] : ~0u),
                       tree.rows[tile_row.y].ancestors & (attended ? attended[tile_row.y] : ~0u));
 
-  uint queries[4][8];
-  {
-    device const ushort *q0 = reinterpret_cast<device const ushort *>(tile_queries) + row * D;
-    device const ushort *q1 = q0 + D;
-#pragma unroll
-    for (uint b = 0; b < 4; ++b)
-#pragma unroll
-      for (uint t = 0; t < 8; ++t) {
-        const uint d = 64 * b + block_dimension(fm, t);
-        queries[b][t] = uint(q0[d]) | (uint(q1[d]) << 16);
-      }
-  }
+  // Reload one 64-dim block of queries (8 uints) per QK block instead of
+  // holding all 32 query registers live across the step loop: cuts register
+  // pressure (freeing occupancy on Apple7/8) while tile_queries stays L1-hot.
+  device const ushort *q0 = reinterpret_cast<device const ushort *>(tile_queries) + row * D;
+  device const ushort *q1 = q0 + D;
   float2 output[32];
 #pragma unroll
   for (uint d = 0; d < 32; ++d)
@@ -307,7 +304,13 @@ __attribute__((always_inline)) inline void sparse_tile(
     for (uint s = 0; s < 4; ++s)
       scores[s] = float2(0.0f);
 #pragma unroll
-    for (uint b = 0; b < 4; ++b)
+    for (uint b = 0; b < 4; ++b) {
+      uint qb[8];
+#pragma unroll
+      for (uint t = 0; t < 8; ++t) {
+        const uint d = 64 * b + block_dimension(fm, t);
+        qb[t] = uint(q0[d]) | (uint(q1[d]) << 16);
+      }
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
         KeyRun<Staged> run{};
@@ -325,8 +328,9 @@ __attribute__((always_inline)) inline void sparse_tile(
         }
 #pragma unroll
         for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_pair(queries[b][t]));
+          mma(scores[s], run.step(t), bfloat_pair(qb[t]));
       }
+    }
 
     float2 local_max(-INFINITY);
 #pragma unroll
@@ -374,11 +378,12 @@ __attribute__((always_inline)) inline void sparse_tile(
       nvfp4_values.store(scratch, thread_index, 32 * G);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup const Staged *value_row = scratch.values + fm * N + 4 * fn;
+    constexpr uint ValStride = SparseScratch<CacheElement>::kValStride;
+    threadgroup const Staged *value_row = scratch.values + fm * ValStride + 4 * fn;
 #pragma unroll
     for (uint d = 0; d < 32; ++d) {
       ValueRun<Staged> run;
-      run.load(value_row + d * 8 * N);
+      run.load(value_row + d * 8 * ValStride);
       mma(output[d], run.step(0), weights[0]);
       mma(output[d], run.step(1), weights[1]);
       mma(output[d], run.step(2), weights[2]);
