@@ -112,6 +112,8 @@ def info_plist(version, build, macos_min):
         "CFBundleVersion": build,
         "CFBundleIconFile": "AppIcon",
         "CFBundleIconName": "AppIcon",
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": ["en", "zh-Hans"],
         "LSMinimumSystemVersion": macos_min,
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "NSHighResolutionCapable": True,
@@ -185,10 +187,13 @@ def compile_icon(resources, macos_min):
 
 def copy_resources(products, resources):
     """Copy the app's resource bundle, which SwiftPM built into products, into
-    resources: a bundle at the .app's root would leave it unsealed."""
+    resources: a bundle at the .app's root would leave it unsealed. The
+    localizations beside it are what Bundle.main reads them from."""
     shutil.copytree(
         products / RESOURCE_BUNDLE, resources / RESOURCE_BUNDLE, symlinks=True
     )
+    for lproj in sorted((ROOT / "app/Sources/Splash").glob("*.lproj")):
+        shutil.copytree(lproj, resources / lproj.name)
 
 
 def add_sparkle(frameworks, framework):

@@ -528,7 +528,7 @@ private struct EngineSlot: View {
             let models = state.installed.map { model in
                 PopupItem(id: model.id, title: state.displayName(of: model.id), disabled: !state.canStart(model.id))
             }
-            PopupMenu(header: "Model", items: models + [PopupItem(id: "", title: "Manage Models…", separated: true)],
+            PopupMenu(header: "Model", items: models + [PopupItem(id: "", title: L("Manage Models…"), separated: true)],
                       chosen: state.checkedModel, above: true) { choice in
                 if choice.isEmpty { state.section = .server } else { state.choose(choice) }
             } label: {
