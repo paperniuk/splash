@@ -519,9 +519,8 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   const bool useMma = mma();
   if (plan.configuration().mmaPrefill && !useMma)
     throw std::invalid_argument("Apple7/8's 64-row MMA prefill tiles run on Apple7/8 alone");
-  if (plan.destination() == FloatOutput::Float32 &&
-      (!useMma || w.epilogue != LinearEpilogue::None || p.planeInputs()))
-    throw std::invalid_argument("an fp32 prefill projection requires Apple7/8's plain MMA tile");
+  if (plan.destination() == FloatOutput::Float32 && p.planeInputs())
+    throw std::invalid_argument("an fp32 prefill projection reads its planes' whole rows");
   const uint32_t splits = plan.configuration().splits;
   if (splits > 1 && (!useMma || p.planeInputs()))
     throw std::invalid_argument("split block prefill requires the MMA tile");
@@ -557,8 +556,10 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
       bindings.push_back(b.output);
       // A grid that leaves cores idle runs the narrow tile (prefillColumns).
       const uint32_t tile = prefillColumns(calibration_, w.rows, columns, k);
-      graph.add(prefillKernel(group.front()->name(), epilogue, false) + (tile == GGUF_TILE_COLUMNS ? "" : "_n32"),
-                std::move(bindings), params, {rowTiles, columns / tile, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+      const std::string kernel =
+          prefillKernel(group.front()->name(), epilogue, false) + (tile == GGUF_TILE_COLUMNS ? "" : "_n32");
+      graph.add(kernelInstance(kernel, plan.destination()), std::move(bindings), params,
+                {rowTiles, columns / tile, 1}, {GGUF_PREFILL_THREADS, 1, 1});
     }
     return;
   }
@@ -624,7 +625,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const std::string epilogue(1, epilogueSuffix(w.epilogue));
   for (const QuantizedSegment &s : p.blocks().segments) {
     const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
-    graph.add(std::string("gguf_prefill_int8_") + s.name() + "_" + epilogue,
+    graph.add(kernelInstance(std::string("gguf_prefill_int8_") + s.name() + "_" + epilogue, plan.destination()),
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output,
                epilogueInput(b, w.epilogue)},
               GgufPrefillInt8Params{k, w.rows, storage, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k,

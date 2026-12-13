@@ -39,7 +39,7 @@
 #include "../../../runtime/ops/BlockResidualMix.hpp"
 #include "../../../runtime/ops/KernelCalibration.hpp"
 #include "../../../runtime/ops/LogitFinish.hpp"
-#include "../../../runtime/ops/Lora.hpp"
+#include "../../../runtime/ops/InklingLora.hpp"
 #include "../../../runtime/ops/MessageGate.hpp"
 #include "../../../runtime/ops/MoE.hpp"
 #include "../../../runtime/ops/Normalization.hpp"
@@ -1741,7 +1741,7 @@ void loraTest(MetalBackend &backend) {
   const auto a = weights(rank * from, 17), b = weights(to * rank, 11);
   const auto out = upload(backend, y);
   CommandGraph graph;
-  ops::addLora(graph, upload(backend, x), upload(backend, a), upload(backend, b),
+  ops::addInklingLora(graph, upload(backend, x), upload(backend, a), upload(backend, b),
                scratch(backend, rows * rank * sizeof(float)), out, rows, {from, to, stride, column, rank, scale});
   run(backend, graph);
   const auto got = download<uint16_t>(out, y.size());
@@ -1829,7 +1829,7 @@ void loraScratchTest(MetalBackend &backend) {
         const std::vector<_Float16> a(rank * from), b(to * rank);
         CommandGraph graph;
         try {
-          ops::addLora(graph, upload(backend, x), upload(backend, a), upload(backend, b), d.lora,
+          ops::addInklingLora(graph, upload(backend, x), upload(backend, a), upload(backend, b), d.lora,
                        upload(backend, y), rows, {from, to, stride, column, rank, 1.0f});
         } catch (const std::exception &error) {
           std::cout << error.what() << '\n';

@@ -3,7 +3,7 @@
 #include "model/Inkling2Loop.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockResidualMix.hpp"
-#include "ops/Lora.hpp"
+#include "ops/InklingLora.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/RowCopy.hpp"
@@ -455,7 +455,7 @@ void Inkling2LoopTarget::addAdapter(const PrefillStep &step, const std::optional
                                     const metal::MetalBuffer &input, const metal::MetalBuffer &output, uint32_t from,
                                     uint32_t to, uint32_t stride, uint32_t column) const {
   if (adapter)
-    ops::addLora(step.graph, input, adapter->a, adapter->b, step.scratch.lora, output, step.rows,
+    ops::addInklingLora(step.graph, input, adapter->a, adapter->b, step.scratch.lora, output, step.rows,
                  {from, to, stride, column, adapter->rank, adapter->scale});
 }
 

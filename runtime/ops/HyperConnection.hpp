@@ -26,15 +26,32 @@ struct HyperShape final {
   [[nodiscard]] constexpr uint32_t width() const noexcept { return hidden * streams; }
 };
 
-// The quarters kernel an injecting mix of the quarters' rows runs on the
-// device's family (ExecutionPlans::hyperNormTile): upstream's, or one of the
-// two the Apple7/8 port adds for its registers and threadgroup memory.
-enum class HyperNormTile { Quarters, QuartersMma, Staged };
+// The kernels a mix norm of decode's few rows runs on the device's family
+// (ExecutionPlans::hyperNormTile): upstream's threadgroup per stream, or one
+// of the two the Apple7/8 port adds for its registers and threadgroup memory.
+enum class HyperNormTile { Streams, QuartersMma, Staged };
 
-// The mix norm kernel addNorm runs for `hidden` values per stream: the loaded
-// one, or at the quarters' shape the one `tile` names, of the pair that first
-// combines a block's output into the streams or the other.
-[[nodiscard]] std::string hyperNormKernel(HyperNormTile tile, bool quarters, uint32_t hidden, bool combines = false);
+// The mix norm kernel addNorm runs for `hidden` values per stream: a
+// threadgroup per stream of `groupRows` rows (1 or 2; a mix of decode's few
+// rows) or, for 0, the loaded one of a threadgroup per row; of the kernels
+// that first combine a block's output into the streams or the others.
+[[nodiscard]] std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines = false);
+// The one an injecting mix runs at an Apple7/8 tile.
+[[nodiscard]] std::string hyperNormTileKernel(HyperNormTile tile, uint32_t hidden, bool combines = false);
+
+// What the norm of an injecting mix of up to HYPER_CONNECTION_NORM_STREAM_ROWS
+// rows binds beside its buffers (metal/abi/HyperConnection.h): each row's
+// streams' parts of its injection dots and a counter for each group of rows,
+// zero at allocation and after each norm. Reused serially within one command
+// stream.
+struct HyperNormScratch final {
+  metal::MetalBuffer partials;
+  metal::MetalBuffer counters;
+  static constexpr uint64_t kPartialsBytes = uint64_t{HYPER_CONNECTION_NORM_STREAM_ROWS} *
+                                             HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_MAXIMUM_STREAMS *
+                                             sizeof(float);
+  static constexpr uint64_t kCountersBytes = uint64_t{HYPER_CONNECTION_NORM_STREAM_ROWS} * sizeof(uint32_t);
+};
 
 // A looped Qwen4's entry into a pass after the first
 // (kernels/shared/loop_adapter.metal): `streams` the pass before's exit,
@@ -57,12 +74,26 @@ struct HyperConnection final {
   // (hyper_connection_norm_compiled). With `branch`, the streams first take
   // the block output `branch` by the injection weights `weights` holds, as
   // addCombine adds it, in the same dispatch. A register-tile projection
-  // reading the output prepares its own table. An injecting mix of the
-  // quarters' rows runs the kernel `tile` names (ExecutionPlans::hyperNormTile).
+  // reading the output prepares its own table. Up to
+  // HYPER_CONNECTION_NORM_STREAM_ROWS rows run a threadgroup per stream of
+  // `groupRows` rows (1 or 2, normGroupRows), an injecting mix's on
+  // `scratch`; more a threadgroup per row, whose injection weights differ by
+  // rounding. An Apple7/8 `tile` runs an injecting mix of at most
+  // HYPER_CONNECTION_NORM_QUARTER_ROWS rows on its own kernel, without
+  // `scratch` and `groupRows`, and the rest a threadgroup per row.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                      HyperShape shape, uint32_t rows, HyperNormTile tile = HyperNormTile::Quarters,
-                      metal::MetalBuffer branch = {});
+                      HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {},
+                      const HyperNormScratch &scratch = {}, uint32_t groupRows = 1,
+                      HyperNormTile tile = HyperNormTile::Streams);
+  // The rows each threadgroup of the norm of a mix of `rows` rows takes on
+  // `cores` GPU cores (addNorm's groupRows): one while the mix's threadgroups
+  // of one row are no more than `rowThreadgroupsPerCore`
+  // (KernelCalibration::hyperNorm) a core, else two, which read a stream's
+  // norm and injection weights once for both; 0, a threadgroup a row, past
+  // HYPER_CONNECTION_NORM_STREAM_ROWS rows.
+  [[nodiscard]] static uint32_t normGroupRows(uint32_t rows, uint32_t cores,
+                                              uint32_t rowThreadgroupsPerCore) noexcept;
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).

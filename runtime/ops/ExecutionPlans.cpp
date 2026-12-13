@@ -3,6 +3,7 @@
 #include "metal/abi/Gguf.h"
 #include "ops/BlockResidualMix.hpp"
 #include "ops/DraftSelector.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
 
@@ -24,7 +25,7 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
       attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
 HyperNormTile ExecutionPlans::hyperNormTile(uint32_t rows) const noexcept {
-  if (!calibration().simdgroupMma) return HyperNormTile::Quarters;
+  if (!calibration().simdgroupMma) return HyperNormTile::Streams;
   // The Apple7/8 staged kernel is faster while its rows fit in one wave.
   return rows * 4 <= calibration().cores * 3 ? HyperNormTile::Staged : HyperNormTile::QuartersMma;
 }
@@ -117,11 +118,14 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // from a cold one). The chunk of the most rows runs it over INT8 queries
 // and, without them, over bf16 ones, so no class starts at 225 rows (one
 // there took 0.15 s of Inkling-2-Mini's start) nor, where 129 rows' direct
-// kernel is the most rows', at 129. Every other
+// kernel is the most rows', at 129. A hyper-connected target's mix norms run
+// a threadgroup per stream of one row, then of two, and past 64 rows a
+// threadgroup a row (HyperConnection::normGroupRows): the first rows of each
+// start a class. Every other
 // kernel a chunk's rows pick today changes once along them (selectFloatTile,
 // a MoE router's among them, a narrow MoE step's in-place gate/up reads, to
-// the device's MoeCalibration::narrowRows, the staged norm, the
-// hyper-connection norm's quarters, the block residual mix's, a threadgroup
+// the device's MoeCalibration::narrowRows, the staged norm, the block
+// residual mix's, a threadgroup
 // a row from BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's
 // message gates', message_gate_rows from MessageGate::kFusedRows + 1 (129),
 // and the Neural Engine split, which takes no class's first chunk:
@@ -130,9 +134,9 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan.
 std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                         std::span<const RelativeAttentionVariant> relativeAttention,
-                                                        kv::Layout kvLayout) const {
+                                                        kv::Layout kvLayout, bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool> last{};
+  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool, uint32_t> last{};
   // The relative attention's kernels warmup's chunks run after no history:
   // the most rows' and those of the classes so far.
   std::set<std::string> warmed = relativeKernels(*this, relativeAttention, kvLayout, SPLASH_PREFILL_TOKEN_BUDGET);
@@ -145,7 +149,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes};
+    const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
+                         hyperNorms ? hyperNormClass(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
     if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
       first.push_back(rows);
@@ -168,9 +173,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // rows' routes outnumber its experts), its K partitions and whether the step
 // is narrow (MoePlan::narrow), which runs no gather. Its router's tile changes
 // with them on no device. Its message gates' kernels compute a group of rows
-// of the least power of two that holds a step's (MessageGate::groupRows), and
-// its block residual mixes run a threadgroup a row past 64 rows
-// (BlockResidualMix::rowKernels).
+// of the least power of two that holds a step's (MessageGate::groupRows), its
+// block residual mixes run a threadgroup a row past 64 rows
+// (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
+// threadgroup per stream of one row, of two once the rows outnumber the GPU's
+// cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes,
@@ -195,7 +202,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   };
   std::vector<uint32_t> first;
   std::tuple<std::pair<LinearTile, uint32_t>, std::pair<LinearTile, uint32_t>, bool, uint32_t, bool,
-             uint32_t, uint32_t, uint32_t, bool, bool, uint32_t> last{};
+             uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const std::span<const LinearPlan> passes = simdgroup ? plan.passes() : std::span<const LinearPlan>{};
@@ -218,7 +225,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          gateRows, normalizedGates,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
-                         relativeTile};
+                         relativeTile, kernels.hyperNorms ? hyperNormClass(rows) : 0u};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }
@@ -254,6 +261,20 @@ DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
   return DraftSelector::shards(lanes, calibration().cores, calibration().draft.topThreadgroupsPerFourCores);
+}
+
+uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const {
+  return GDN::decodeSimdgroups(shape, lanes, calibration().cores, calibration().gdn.ownCoreSimdgroups);
+}
+
+uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
+  return HyperConnection::normGroupRows(rows, calibration().cores, calibration().hyperNorm.rowThreadgroupsPerCore);
+}
+
+uint32_t ExecutionPlans::hyperNormClass(uint32_t rows) const {
+  const HyperNormTile tile = hyperNormTile(rows);
+  if (tile == HyperNormTile::Streams) return hyperNormGroupRows(rows);
+  return rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS ? static_cast<uint32_t>(tile) : 0;
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
