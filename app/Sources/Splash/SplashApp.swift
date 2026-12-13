@@ -4,7 +4,6 @@ import SwiftUI
 @main
 struct SplashApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @ObservedObject private var power = PowerSampler.shared
 
     var body: some Scene {
         let state = delegate.state
@@ -20,37 +19,63 @@ struct SplashApp: App {
             MenuBarPanel()
                 .environment(state)
         } label: {
-            HStack(spacing: 4) {
-                Image(nsImage: SplashMark.menuBarImage(serving: state.server.answers))
-                if let speed = SplashApp.barSpeed(state.server.activity, gpuWatts: power.gpuWatts) {
-                    Text(speed)
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                }
-            }
-            .accessibilityLabel("Splash")
-            .help("Decode ↓ / Prefill ↑ (tok/s), GPU power (W)")
+            Image(nsImage: SplashMark.menuBarImage(serving: state.server.answers))
+                .accessibilityLabel("Splash")
         }
         .menuBarExtraStyle(.window)
     }
 
-    /// Decode and prefill speed for the menu bar text, how far a prompt's prefill is, and the
-    /// GPU's power, once the model has answered.
-    static func barSpeed(_ activity: Server.Activity, gpuWatts: Double? = nil) -> String? {
-        var parts: [String] = []
-        if let generation = activity.generation {
-            parts.append("↓\(Int(generation.rounded()))")
-        }
-        if activity.reading != nil || activity.prefillPercent != nil {
-            let reading = activity.reading.map { String(Int($0.rounded())) } ?? "–"
-            let percent = activity.prefillPercent.map { " \($0)%" } ?? ""
-            parts.append("↑\(reading)\(percent)")
-        }
-        if let gpuWatts {
-            parts.append(String(format: "%.1fW", gpuWatts))
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    struct BarMetrics {
+        let prefill: String?
+        let decode: String?
+        let percent: String?
+        let power: String?
     }
+
+    /// The menu bar's figures: decode above prefill on the left, prefill progress above GPU
+    /// power on the right; a figure absent from the server or the sampler is left for the view
+    /// to placehold.
+    static func barMetrics(_ activity: Server.Activity, prefillPercent: Int? = nil,
+                           gpuWatts: Double? = nil) -> BarMetrics {
+        let percentValue = prefillPercent ?? activity.prefillPercent
+        return BarMetrics(
+            prefill: activity.reading.map { "↓\(Int($0.rounded()))" },
+            decode: activity.generation.map { "↑\(Int($0.rounded()))" },
+            percent: percentValue.map { "\($0)%" },
+            power: gpuWatts.flatMap { $0.isFinite ? String(format: "%.1f", $0) : nil }
+        )
+    }
+}
+
+/// The two-line figures in their own status item: MenuBarExtra's label is one line high, so a
+/// label cannot hold both rows. It sits beside the splash mark, which keeps opening the panel.
+private struct MenuBarFigures: View {
+    let state: AppState
+    @ObservedObject private var power = PowerSampler.shared
+
+    var body: some View {
+        let metrics = SplashApp.barMetrics(state.server.activity,
+                                           prefillPercent: state.server.prefillPercent,
+                                           gpuWatts: power.gpuWatts)
+        VStack(alignment: .leading, spacing: -1) {
+            HStack(spacing: 5) {
+                Text(metrics.decode ?? "-").frame(width: 30, alignment: .leading)
+                Text(metrics.percent ?? "-")
+            }
+            HStack(spacing: 5) {
+                Text(metrics.prefill ?? "-").frame(width: 30, alignment: .leading)
+                Text(metrics.power ?? "-")
+            }
+        }
+        .font(.system(size: 8.5, weight: .medium))
+        .monospacedDigit()
+        .fixedSize()
+        .help("Decode ↑ / Prefill ↓ (tok/s), prefill %, GPU power (W)")
+    }
+}
+
+private final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// The menus' commands. Those of the window bring it forward, and open it where it is closed, as
@@ -145,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let question = QuitQuestion()
     private var powerTimer: Timer?
     private var powerApplied = false
+    private var figuresItem: NSStatusItem?
 
     override convenience init() {
         guard let runtime = Runtime.locate() else {
@@ -203,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         termination?.resume()
         updates.start()
         PowerSampler.shared.start()
+        installFiguresItem()
         powerTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyPowerCap() }
         }
@@ -212,6 +239,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// The two-line figures beside the splash mark: MenuBarExtra's own label is one line high, so
+    /// they live in a status item of their own. A click brings the window forward.
+    private func installFiguresItem() {
+        let item = NSStatusBar.system.statusItem(withLength: 60)
+        guard let button = item.button else { return }
+        let host = ClickThroughHostingView(rootView: MenuBarFigures(state: state))
+        host.frame = NSRect(x: 0, y: 0, width: 60, height: NSStatusBar.system.thickness)
+        button.addSubview(host)
+        button.target = self
+        button.action = #selector(showMainWindow)
+        figuresItem = item
+    }
+
+    @objc private func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
     }
 
     /// Whole-GPU ceiling while the app's server answers; cleared when it stops or quits.
@@ -237,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The chats' files written before the app ends, a reply stopped as it quit among them, the
     /// drafts, and an API key typed into the Keychain.
     func applicationWillTerminate(_ notification: Notification) {
+        if let figuresItem { NSStatusBar.system.removeStatusItem(figuresItem) }
         PowerSampler.shared.stop()
         GPUPowerCap.shared.clearIfApplied()
         state.draft.save()
