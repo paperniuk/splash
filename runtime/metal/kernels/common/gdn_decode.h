@@ -425,6 +425,164 @@ inline void gdn_decode_scan(device const State *state_in,
   }
 }
 
+// Apple7/8 coalesced 8-lane float4 pending fold: 16 fp32 columns per lane as
+// 4x float4, 3-step xor reduce (4 state rows per simdgroup).
+template <uint HeadDim, uint Rows>
+inline void gdn_fold_rows_apple7(thread float4 (&state)[4],
+                                 threadgroup const GdnPendingShared<HeadDim, Rows> &pending,
+                                 uint rows, uint value_dim, uint col_base) {
+  for (uint token = 0; token < rows; ++token) {
+    const float d = pending.decay[token];
+    const float b = float(pending.beta[token]);
+    const threadgroup bfloat4 *key4 =
+        reinterpret_cast<threadgroup const bfloat4 *>(pending.keys + token * HeadDim + col_base);
+    float4 kv[4];
+    float4 partial = float4(0.0f);
+#pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+      kv[c] = float4(key4[c]);
+      state[c] *= d;
+      partial = fma(state[c], kv[c], partial);
+    }
+    float memory = (partial.x + partial.y) + (partial.z + partial.w);
+    memory += simd_shuffle_xor(memory, 1u);
+    memory += simd_shuffle_xor(memory, 2u);
+    memory += simd_shuffle_xor(memory, 4u);
+    const float delta = (float(pending.values[token * HeadDim + value_dim]) - memory) * b;
+#pragma unroll
+    for (uint c = 0; c < 4; ++c)
+      state[c] = fma(kv[c], delta, state[c]);
+  }
+}
+
+// Apple7/8 coalesced 8-lane float4 recurrence scan: 4 state rows per simdgroup,
+// 16 fp32 columns per lane, 2-token tree ILP.
+template <uint HeadDim, uint Rows, bool Tree, class State>
+inline void gdn_decode_scan_apple7(device const State *state_in,
+                                   device State *state_out,
+                                   threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
+                                   uint pending, uint rows, uint value_head,
+                                   uint lane, uint simd_group) {
+  constexpr uint RowsPerSg = 4;
+  constexpr uint RowStride = kDecodeSimdgroups * RowsPerSg;
+  constexpr uint Passes = HeadDim / RowStride;
+  static_assert(HeadDim % RowStride == 0 && HeadDim == 128, "8 lanes per row, 16 cols per lane");
+  const uint r_sg = lane >> 3;
+  const uint r_lane = lane & 7u;
+  const uint col_base = r_lane * 16u;
+  threadgroup const float *transformed =
+      reinterpret_cast<threadgroup const float *>(shared.queries);
+
+  for (uint pass = 0; pass < Passes; ++pass) {
+    const uint value_dim = pass * RowStride + simd_group * RowsPerSg + r_sg;
+    const ulong row_offset = (ulong(value_head) * HeadDim + value_dim) * HeadDim + col_base;
+    float4 state[4];
+#pragma unroll
+    for (uint c = 0; c < 4; ++c)
+      state[c] = float4(*reinterpret_cast<device const vec<State, 4> *>(state_in + row_offset + c * 4));
+
+    gdn_fold_rows_apple7<HeadDim, Rows>(state, shared.pending, pending, value_dim, col_base);
+
+#pragma unroll
+    for (uint c = 0; c < 4; ++c)
+      *reinterpret_cast<device vec<State, 4> *>(state_out + row_offset + c * 4) = vec<State, 4>(state[c]);
+
+    if constexpr (Tree) {
+      const float val0 = float(shared.values[value_dim * Rows + r_lane]);
+      const float val1 = (Rows > 8) ? float(shared.values[value_dim * Rows + r_lane + 8u]) : 0.0f;
+      uint token = 0;
+      for (; token + 1 < rows; token += 2) {
+        const uint p0 = shared.paths[token];
+        const uint p1 = shared.paths[token + 1];
+        float r0 = ((p0 >> r_lane) & 1u) ? shared.coefficients[token * Rows + r_lane] * val0 : 0.0f;
+        float r1 = ((p1 >> r_lane) & 1u) ? shared.coefficients[(token + 1) * Rows + r_lane] * val0 : 0.0f;
+        if constexpr (Rows > 8) {
+          if ((p0 >> (r_lane + 8u)) & 1u) r0 += shared.coefficients[token * Rows + r_lane + 8u] * val1;
+          if ((p1 >> (r_lane + 8u)) & 1u) r1 += shared.coefficients[(token + 1) * Rows + r_lane + 8u] * val1;
+        }
+        const threadgroup float4 *q0 =
+            reinterpret_cast<threadgroup const float4 *>(transformed + token * HeadDim + col_base);
+        const threadgroup float4 *q1 =
+            reinterpret_cast<threadgroup const float4 *>(transformed + (token + 1) * HeadDim + col_base);
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+          acc0 = fma(state[c], q0[c], acc0);
+          acc1 = fma(state[c], q1[c], acc1);
+        }
+        r0 += (acc0.x + acc0.y) + (acc0.z + acc0.w);
+        r1 += (acc1.x + acc1.y) + (acc1.z + acc1.w);
+        r0 += simd_shuffle_xor(r0, 1u);
+        r1 += simd_shuffle_xor(r1, 1u);
+        r0 += simd_shuffle_xor(r0, 2u);
+        r1 += simd_shuffle_xor(r1, 2u);
+        r0 += simd_shuffle_xor(r0, 4u);
+        r1 += simd_shuffle_xor(r1, 4u);
+        if (r_lane == 0) {
+          shared.rows[token * HeadDim + value_dim] = bfloat(r0);
+          shared.rows[(token + 1) * HeadDim + value_dim] = bfloat(r1);
+        }
+      }
+      if (token < rows) {
+        const uint p0 = shared.paths[token];
+        float r0 = ((p0 >> r_lane) & 1u) ? shared.coefficients[token * Rows + r_lane] * val0 : 0.0f;
+        if constexpr (Rows > 8) {
+          if ((p0 >> (r_lane + 8u)) & 1u) r0 += shared.coefficients[token * Rows + r_lane + 8u] * val1;
+        }
+        const threadgroup float4 *q0 =
+            reinterpret_cast<threadgroup const float4 *>(transformed + token * HeadDim + col_base);
+        float4 acc0 = float4(0.0f);
+#pragma unroll
+        for (uint c = 0; c < 4; ++c)
+          acc0 = fma(state[c], q0[c], acc0);
+        r0 += (acc0.x + acc0.y) + (acc0.z + acc0.w);
+        r0 += simd_shuffle_xor(r0, 1u);
+        r0 += simd_shuffle_xor(r0, 2u);
+        r0 += simd_shuffle_xor(r0, 4u);
+        if (r_lane == 0)
+          shared.rows[token * HeadDim + value_dim] = bfloat(r0);
+      }
+    } else {
+      for (uint token = 0; token < Rows; ++token) {
+        if (token == rows)
+          break;
+        const float d = shared.decay[token];
+        const float b = float(shared.beta[token]);
+        const threadgroup bfloat4 *key4 =
+            reinterpret_cast<threadgroup const bfloat4 *>(shared.keys + token * HeadDim + col_base);
+        const threadgroup bfloat4 *query4 =
+            reinterpret_cast<threadgroup const bfloat4 *>(shared.queries + token * HeadDim + col_base);
+        float4 kv[4];
+        float4 partial = float4(0.0f);
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+          kv[c] = float4(key4[c]);
+          state[c] *= d;
+          partial = fma(state[c], kv[c], partial);
+        }
+        float memory = (partial.x + partial.y) + (partial.z + partial.w);
+        memory += simd_shuffle_xor(memory, 1u);
+        memory += simd_shuffle_xor(memory, 2u);
+        memory += simd_shuffle_xor(memory, 4u);
+        const float delta = (float(shared.values[value_dim * Rows + token]) - memory) * b;
+        float4 out_partial = float4(0.0f);
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+          state[c] = fma(kv[c], delta, state[c]);
+          out_partial = fma(state[c], float4(query4[c]), out_partial);
+        }
+        float result = (out_partial.x + out_partial.y) + (out_partial.z + out_partial.w);
+        result += simd_shuffle_xor(result, 1u);
+        result += simd_shuffle_xor(result, 2u);
+        result += simd_shuffle_xor(result, 4u);
+        if (r_lane == 0)
+          shared.rows[token * HeadDim + value_dim] = bfloat(result);
+      }
+    }
+  }
+}
+
 // Whether the block's `rows` rows are a chain, each row's parent the row
 // before it, from their paths the prologue left. Every simdgroup reads the
 // same paths, so every thread takes the same branch on it.
@@ -590,7 +748,16 @@ inline void gdn_decode_batch_phase(
       packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
       rows, a_scale, dt_bias, shared, group.x, lane, simd_group);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (gdn_decode_chain(shared, rows, lane)) {
+  if constexpr (metal::is_same_v<Table, gguf_sg::Table16F> && Simdgroups == kDecodeSimdgroups) {
+    if (gdn_decode_chain(shared, rows, lane)) {
+      gdn_decode_scan_apple7<HeadDim, Rows, false, State>(state_in, state_out, shared, pending,
+                                                          rows, group.x, lane, simd_group);
+    } else {
+      gdn_decode_transform<HeadDim, Rows, Simdgroups>(shared, rows, lane, simd_group);
+      gdn_decode_scan_apple7<HeadDim, Rows, true, State>(state_in, state_out, shared, pending,
+                                                         rows, group.x, lane, simd_group);
+    }
+  } else if (gdn_decode_chain(shared, rows, lane)) {
     gdn_decode_scan<HeadDim, Rows, RowsInFlight, false, State, Simdgroups>(state_in, state_out, shared, pending,
                                                                            rows, group.x, lane, simd_group);
   } else {
@@ -656,6 +823,7 @@ template <class Layout> constexpr uint gdn_rows_in_flight() {
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
                         Simdgroups) \
+    alignas(metal::is_same_v<Layout, gguf_sg::Table16F> ? 16 : alignof(GdnDecodeShared<HeadDim, Rows>)) \
     threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
     gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, \
                            gdn_rows_in_flight<Layout>(), Layout, W, State, Simdgroups>( \
@@ -668,6 +836,14 @@ template <class Layout> constexpr uint gdn_rows_in_flight() {
   kernel void Name(GDN_DECODE_BUFFERS(W), \
       constant GDNDecodeBatchParams &params [[buffer(25)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
+                    State, Simdgroups) \
+  }
+// Apple7/8 plain entries (no table): same 8-lane float4 scan as Table16F.
+#define GDN_DECODE_APPLE7_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, W, State, \
+                                 Simdgroups) \
+  kernel void Name(GDN_DECODE_BUFFERS(W), \
+      constant GDNDecodeBatchParams &params [[buffer(25)]], GDN_DECODE_THREADS) { \
+    GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16F, W, \
                     State, Simdgroups) \
   }
 // The out-projection's table (Layout: gguf_sg::Table16, or Apple7/8's gguf_sg::Table16F).
