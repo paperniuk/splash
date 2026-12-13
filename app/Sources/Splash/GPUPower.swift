@@ -9,6 +9,7 @@ final class GPUPowerCap: @unchecked Sendable {
 
     private var service: io_service_t = 0
     private(set) var applied = false
+    private(set) var appliedMilliwatts: Int64?
 
     private init() {
         guard let matching = "AGXAccelerator".withCString({ IOServiceMatching($0) }) else { return }
@@ -34,7 +35,10 @@ final class GPUPowerCap: @unchecked Sendable {
             "AbsoluteTarget": NSNumber(value: milliwatts),
         ]
         let result = IORegistryEntrySetCFProperties(service, properties as CFDictionary)
-        if result == KERN_SUCCESS { applied = milliwatts > 0 }
+        if result == KERN_SUCCESS {
+            applied = milliwatts > 0
+            appliedMilliwatts = milliwatts > 0 ? milliwatts : nil
+        }
         return result == KERN_SUCCESS
     }
 
@@ -72,5 +76,15 @@ struct GPUPowerRow: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 6)
+        .onChange(of: watts) { _, _ in applySoon() }
+        .onChange(of: enabled) { _, _ in applySoon() }
     }
+
+    private func applySoon() {
+        NotificationCenter.default.post(name: .gpuPowerChanged, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let gpuPowerChanged = Notification.Name("gpuPowerChanged")
 }

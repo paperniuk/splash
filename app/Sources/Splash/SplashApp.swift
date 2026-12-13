@@ -170,6 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let question = QuitQuestion()
     private var powerTimer: Timer?
     private var powerApplied = false
+    private var powerObserver: NSObjectProtocol?
     private var figuresItem: NSStatusItem?
 
     override convenience init() {
@@ -233,6 +234,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         powerTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyPowerCap() }
         }
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .gpuPowerChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.applyPowerCap() }
+        }
         applyPowerCap()
         Task { await state.launch() }
     }
@@ -268,7 +274,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if enabled, state.server.answers {
             guard let current = GPUPowerCap.shared.readMilliwatts() else { return }
             let target = Int64(watts) * 1000
-            if current <= 0 || current > target + 200 {
+            // A lower cap is thermal and stays; one this app set may follow the slider up.
+            let mayRaise = GPUPowerCap.shared.appliedMilliwatts == current && current < target - 200
+            if current <= 0 || current > target + 200 || mayRaise {
                 if GPUPowerCap.shared.setMilliwatts(target) { powerApplied = true }
             }
         } else if powerApplied {
@@ -282,6 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The chats' files written before the app ends, a reply stopped as it quit among them, the
     /// drafts, and an API key typed into the Keychain.
     func applicationWillTerminate(_ notification: Notification) {
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
         if let figuresItem { NSStatusBar.system.removeStatusItem(figuresItem) }
         PowerSampler.shared.stop()
         GPUPowerCap.shared.clearIfApplied()
