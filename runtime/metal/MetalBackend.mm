@@ -564,9 +564,8 @@ struct BackendAsyncState {
     // stored before submissionActive clears: the heartbeat's quiet period
     // counts from it (Residency::kQuiet).
     std::atomic<AwakeClock::rep> lastCompletion{0};
-    // The tails committed and not yet ended (CommandTail), under the same
-    // rule: the heartbeat rests for one as for a command. A tail that ends
-    // before its commit returns counts below zero until it does.
+    // The tails being committed or not yet ended (CommandTail), under the
+    // same rule: the heartbeat rests for one as for a command.
     std::atomic<int> tailsInFlight{0};
 
     void tailEnded() noexcept {
