@@ -2302,13 +2302,15 @@ int main(int argc, char **argv) {
         narrowKernelsFoldPathsPastTheirRows(backend, shape, format);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape)) chainHalves(backend, shape, float32);
+    // Apple7/8 never take sixteen simdgroups (kApple7Gdn), and the pipeline's thread limit there can be under 512.
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
           for (LinearInput layout : {LinearInput::Plain, LinearInput::Table16})
             for (const uint32_t lanes : {1U, kMaxLanes})
               for (const uint32_t cap : {SPLASH_GDN_NARROW_ROWS, kRows})
-                sixteenSimdgroups(backend, shape, float32, format, layout, lanes, cap);
+                if (backend.capabilities().appleGpuFamily >= 9)
+                  sixteenSimdgroups(backend, shape, float32, format, layout, lanes, cap);
     std::cout << "gdn_decode_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {
