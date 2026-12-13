@@ -2498,9 +2498,16 @@ struct MetalBackend::Impl {
                         [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                             end->finish(ended);
                         }];
-                        commitEncoded(command);
+                        // Counted before it can run, so that the heartbeat never misses it.
                         if (asyncState->tracksSubmission)
                             asyncState->tailsInFlight.fetch_add(1, std::memory_order_release);
+                        try {
+                            commitEncoded(command);
+                        } catch (...) {
+                            if (asyncState->tracksSubmission)
+                                asyncState->tailsInFlight.fetch_sub(1, std::memory_order_release);
+                            throw;
+                        }
                         tail = std::move(made);
                     } catch (...) {
                         if (!tailLeftOut) {
