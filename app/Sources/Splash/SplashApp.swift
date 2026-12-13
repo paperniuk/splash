@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct SplashApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @ObservedObject private var power = PowerSampler.shared
 
     var body: some Scene {
         let state = delegate.state
@@ -21,24 +22,34 @@ struct SplashApp: App {
         } label: {
             HStack(spacing: 4) {
                 Image(nsImage: SplashMark.menuBarImage(serving: state.server.answers))
-                if let speed = SplashApp.barSpeed(state.server.activity) {
+                if let speed = SplashApp.barSpeed(state.server.activity, gpuWatts: power.gpuWatts) {
                     Text(speed)
                         .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                 }
             }
             .accessibilityLabel("Splash")
-            .help("Decode ↓ / Prefill ↑ (tok/s)")
+            .help("Decode ↓ / Prefill ↑ (tok/s), GPU power (W)")
         }
         .menuBarExtraStyle(.window)
     }
 
-    /// Decode and prefill speed for the menu bar text, once the model has answered.
-    static func barSpeed(_ activity: Server.Activity) -> String? {
-        guard activity.generation != nil || activity.reading != nil else { return nil }
-        let decode = activity.generation.map { String(Int($0.rounded())) } ?? "–"
-        let prefill = activity.reading.map { String(Int($0.rounded())) } ?? "–"
-        return "↓\(decode) ↑\(prefill)"
+    /// Decode and prefill speed for the menu bar text, how far a prompt's prefill is, and the
+    /// GPU's power, once the model has answered.
+    static func barSpeed(_ activity: Server.Activity, gpuWatts: Double? = nil) -> String? {
+        var parts: [String] = []
+        if let generation = activity.generation {
+            parts.append("↓\(Int(generation.rounded()))")
+        }
+        if activity.reading != nil || activity.prefillPercent != nil {
+            let reading = activity.reading.map { String(Int($0.rounded())) } ?? "–"
+            let percent = activity.prefillPercent.map { " \($0)%" } ?? ""
+            parts.append("↑\(reading)\(percent)")
+        }
+        if let gpuWatts {
+            parts.append(String(format: "%.1fW", gpuWatts))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 }
 
@@ -191,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         termination?.resume()
         updates.start()
+        PowerSampler.shared.start()
         powerTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyPowerCap() }
         }
@@ -225,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The chats' files written before the app ends, a reply stopped as it quit among them, the
     /// drafts, and an API key typed into the Keychain.
     func applicationWillTerminate(_ notification: Notification) {
+        PowerSampler.shared.stop()
         GPUPowerCap.shared.clearIfApplied()
         state.draft.save()
         state.chats.flush()

@@ -161,6 +161,8 @@ final class Server {
         var running = 0
         var generation: Double?
         var reading: Double?
+        /// How far the request being prefilled has read its prompt, 0 to 100.
+        var prefillPercent: Int?
         var firstToken: Duration?
         var generated = 0
         var read = 0
@@ -518,12 +520,21 @@ final class Server {
         guard let status = try? JSONDecoder().decode(Status.self, from: data) else { return nil }
         let metrics = status.metrics
         let taken = now.addingTimeInterval(-(status.transport?.status_age_ms ?? 0) / 1000)
+        let prefill = (status.active_requests ?? []).first { request in
+            request.phase == "prefill" && (request.prompt_tokens ?? 0) > 0
+        }
+        let prefillPercent = prefill.flatMap { request -> Int? in
+            guard let total = request.prompt_tokens, total > 0,
+                  let done = request.prompt_processed else { return nil }
+            return min(100, max(0, done * 100 / total))
+        }
         return Report(
             activity: Activity(
                 served: status.requests?.completed ?? 0,
                 running: status.active_requests?.count ?? 0,
                 generation: metrics?.decode_tokens_per_second.flatMap { $0 > 0 ? $0 : nil },
                 reading: metrics?.prefill_tokens_per_second.flatMap { $0 > 0 ? $0 : nil },
+                prefillPercent: prefillPercent,
                 firstToken: metrics?.ttft_ms?.p50.flatMap { $0 > 0 ? .milliseconds($0) : nil },
                 generated: metrics?.decode_output_tokens ?? 0,
                 read: metrics?.prefill_input_tokens ?? 0,
