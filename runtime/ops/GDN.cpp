@@ -174,8 +174,10 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const bool endCapture = !captures.empty() && captures.back().tokens == tokens;
   const size_t runs = captures.size() - (endCapture ? 1 : 0) + 1;
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
+  const bool apple7 = backend.capabilities().isApple7Or8();
+  const uint32_t scanRows = apple7 ? SPLASH_GDN_SCAN_STATE_ROWS_APPLE7 : SPLASH_GDN_SCAN_STATE_ROWS;
   const std::string scan =
-      stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
+      stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix) + (apple7 ? "_apple7" : ""), state);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -205,7 +207,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     graph.add(scan,
               {queries, keys, values, decay, beta, recurrent, recurrentOut,
                rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+              params, {uint64_t{shape.valueHeads} * shape.headDimension / scanRows, 1, 1},
               {SPLASH_GDN_SCAN_THREADS, 1, 1});
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)
