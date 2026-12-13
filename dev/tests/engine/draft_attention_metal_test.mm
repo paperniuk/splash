@@ -1076,7 +1076,7 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape, const Execu
     return result;
   };
   std::vector<splash::test::BufferExtent> extents{
-      {0, queryRows + uint64_t{lanes} * groupsOf(shape) * kSplits * kPartialBytes, 4, "draft grouped queries"},
+      {0, queryRows + uint64_t{lanes} * groupsOf(shape) * plan.splits() * kPartialBytes, 4, "draft grouped queries"},
       {1, current, 2, "draft query keys"},
       {2, current, 2, "draft query values"}};
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -1152,7 +1152,7 @@ int main(int argc, char **argv) {
     const auto tile = boundaryPlan.tile();
     if (argc == 3 && tile != DraftAttentionTile::K128)
       throw std::invalid_argument("an upstream metallib comparison requires Apple9 or newer");
-    const std::array<uint32_t, 5> splitCounts{1, 3, kSplits, 7, DraftAttention::maximumSplits(tile)};
+    const std::array<uint32_t, 6> splitCounts{1, 3, kSplits, 7, 8, DraftAttention::maximumSplits(tile)};
     planGeometry(tile, splitCounts);
     const std::array<uint32_t, kLanes> boundaries{63, 64, 65, 127, 128, 129, 2047, 2049};
     const auto boundaryOutput = runCase(backend, boundaryPlan, boundaries);

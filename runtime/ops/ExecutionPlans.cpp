@@ -240,7 +240,16 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
   const auto tile = calibration().simdgroupMma ? DraftAttentionTile::K64 : DraftAttentionTile::K128;
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits, tile);
+  uint32_t splits = kDraftAttentionSplits;
+  // On Apple7/8 (128-thread register-MMA tile), double a single request's
+  // splits when the default grid (groups x 4) would under-fill a wide GPU
+  // (e.g. Qwen4's 4 groups = 16 threadgroups on a 24+ core Max). Batched
+  // drafts keep 4 splits on every GPU.
+  if (tile == DraftAttentionTile::K64 && lanes == 1 &&
+      uint64_t{draft_query_groups(shape.queryHeads)} * splits < calibration().cores) {
+    splits = std::min(splits * 2, DraftAttention::maximumSplits(tile));
+  }
+  return DraftAttention::plan(shape, lanes, splits, tile);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {
