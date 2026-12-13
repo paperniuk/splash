@@ -353,10 +353,6 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
-    if ((name.starts_with("hyper_connection_norm_quarters_") ||
-         name.starts_with("hyper_connection_combine_norm_quarters_")) &&
-        name.find("_mma_") == std::string_view::npos)
-        return HYPER_CONNECTION_NORM_QUARTER_THREADS;
     if (name.starts_with("block_residual_mix") && name.find("_rows") == std::string_view::npos &&
         name.find("_sums") == std::string_view::npos && name.find("_chunks") == std::string_view::npos)
         return BLOCK_RESIDUAL_MIX_THREADS;

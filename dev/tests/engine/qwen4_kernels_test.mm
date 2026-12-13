@@ -192,9 +192,6 @@ constexpr uint32_t kHidden = model::Qwen4ExpLayout{}.hiddenSize, kStreams = HYPE
 constexpr std::array kNormWidths{HYPER_CONNECTION_NORM_WIDTHS(SPLASH_TEST_NORM_WIDTH)};
 #undef SPLASH_TEST_NORM_WIDTH
 
-// Apple7/8's tiles of an injecting mix's norm (ExecutionPlans::hyperNormTile).
-constexpr std::array kHyperTiles{ops::HyperNormTile::QuartersMma, ops::HyperNormTile::Staged};
-
 void hyperTest(MetalBackend &backend, uint32_t hidden, uint32_t rank) {
   std::mt19937 rng(7);
   const uint32_t rows = 5, streams = kStreams, width = hidden * streams;
@@ -364,9 +361,7 @@ void hyperTableTest(MetalBackend &backend) {
 // compiles the kernels apart, which can move a bf16 value by its last bit;
 // under it (`exact` false) the bits compared agree within that, and
 // test-engine-metal runs the exact comparison uninstrumented
-// (`qwen4-kernels METALLIB bitwise`). Apple7/8's tiles of an injecting mix
-// (ops::HyperNormTile), which run on newer devices too, write the loaded
-// kernel's bits.
+// (`qwen4-kernels METALLIB bitwise`).
 void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   std::mt19937 rng(13);
   const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
@@ -385,7 +380,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     return buffer;
   };
   const ops::HyperNormScratch norms = normScratch(backend);
-  bool okLoaded = true, okGroups = true, okPlain = true, okTiles = true;
+  bool okLoaded = true, okGroups = true, okPlain = true;
   for (const uint32_t rows : {1u, 2u, 3u, 8u, 13u, 16u, 24u, 32u, 63u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
     // The loaded kernel's, addNorm's of groups of one and of two rows, and
@@ -403,13 +398,6 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
       ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized[group], weights[group], shape, rows, {}, norms,
                                     group);
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalized[3], MetalBuffer{}, shape, rows);
-    std::array<MetalBuffer, kHyperTiles.size()> tileRows, tileWeights;
-    for (size_t k = 0; k < kHyperTiles.size(); ++k) {
-      tileRows[k] = zeroed(rowBytes);
-      tileWeights[k] = zeroed(weightBytes);
-      ops::HyperConnection::addNorm(graph, xs, nw, inject, tileRows[k], tileWeights[k], shape, rows, {}, {}, 1,
-                                    kHyperTiles[k]);
-    }
     run(backend, graph);
     // Past the streams kernels' rows, addNorm's kernel is the loaded one.
     const bool streamed = rows <= HYPER_CONNECTION_NORM_STREAM_ROWS;
@@ -424,12 +412,6 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     const bool plain = sameValues(exact, normalized[1], normalized[3], rowBytes);
     okPlain &= plain;
     if (!plain) std::cout << "  a mix without injection differs at " << rows << " rows\n";
-    for (size_t k = 0; k < kHyperTiles.size(); ++k) {
-      const bool tile = sameValues(exact, normalized[0], tileRows[k], rowBytes) &&
-                        sameValues(exact, weights[0], tileWeights[k], weightBytes, true);
-      okTiles &= tile;
-      if (!tile) std::cout << "  Apple7/8's tile " << k << " differs at " << rows << " rows\n";
-    }
   }
   const std::string how = exact ? "bit for bit" : "close to (instrumented)";
   const std::string at = " at hidden " + std::to_string(hidden);
@@ -437,7 +419,6 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   check(okGroups, "hyper norm: groups of one and two rows' rows and weights " + how + " each other's" + at);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
   check(countersZero(norms), "hyper norm: the streams kernels leave their counters at zero" + at);
-  check(okTiles, "hyper norm: Apple7/8's tiles' rows and weights " + how + " the loaded kernel's" + at);
 }
 
 // A mix's norm that first combines the block output before it
@@ -449,7 +430,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
 // kernels, groups of two rows too, and past them on the loaded one; the
 // loaded combining kernel on decode's rows close to them (hyperNormKernelsTest);
 // and for a mix that injects nothing (the last), which leaves the weights
-// before it as they were. Apple7/8's tiles write the loaded kernel's bits.
+// before it as they were.
 void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   std::mt19937 rng(17);
   const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
@@ -474,7 +455,7 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     return buffer;
   };
   const ops::HyperNormScratch norms = normScratch(backend);
-  bool ok = true, okLoaded = true, okTiles = true;
+  bool ok = true, okLoaded = true;
   for (const uint32_t rows : {1u, 2u, 3u, 5u, 8u, 13u, 16u, 24u, 32u, 40u, 48u, 63u, 64u, 65u, 128u, 512u})
     for (const bool injects : {true, false}) {
       const uint64_t streamBytes = uint64_t{rows} * width * 4, rowBytes = uint64_t{rows} * width * 2,
@@ -499,24 +480,7 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
                 {state[3], nw.buffer, injects ? inject : nw.buffer, normalized[3], weights[3], branches},
                 HyperConnectionParams{rows, hidden, streams, rank, injects ? 1u : 0u}, {rows, 1, 1},
                 {HYPER_CONNECTION_ROW_THREADS, 1, 1});
-      // Apple7/8's tiles, from the same streams and weights.
-      std::array<std::array<MetalBuffer, 3>, kHyperTiles.size()> tiled;
-      for (size_t k = 0; k < kHyperTiles.size(); ++k) {
-        tiled[k] = {upload(backend, first(x, uint64_t{rows} * width)), zeroed(rowBytes),
-                    upload(backend, first(before, uint64_t{rows} * streams))};
-        ops::HyperConnection::addNorm(graph, tiled[k][0], nw, injection, tiled[k][1], tiled[k][2], shape, rows,
-                                      branches, {}, 1, kHyperTiles[k]);
-      }
       run(backend, graph);
-      for (const auto &[tileState, tileRows, tileWeights] : tiled) {
-        const bool tile = sameValues(exact, state[3], tileState, streamBytes, true) &&
-                          sameValues(exact, normalized[3], tileRows, rowBytes) &&
-                          sameValues(exact, weights[3], tileWeights, weightBytes, true);
-        okTiles &= tile;
-        if (!tile)
-          std::cout << "  an Apple7/8 combining tile differs at " << rows << " rows"
-                    << (injects ? "" : " without injection") << '\n';
-      }
       const auto same = [&](uint32_t copy, bool bits) {
         return sameValues(bits, state[0], state[copy], streamBytes, true) &&
                sameValues(bits, normalized[0], normalized[copy], rowBytes) &&
@@ -540,9 +504,6 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
                 std::to_string(hidden));
   check(okLoaded, "hyper norm combining the block output: the loaded kernel close to the streams kernels at hidden " +
                       std::to_string(hidden));
-  check(okTiles, std::string("hyper norm combining the block output: Apple7/8's tiles ") +
-                     (exact ? "bit for bit" : "close to (instrumented)") + " the loaded kernel at hidden " +
-                     std::to_string(hidden));
   check(countersZero(norms), "hyper norm combining the block output: counters at zero at hidden " +
                                  std::to_string(hidden));
 }
@@ -1482,9 +1443,8 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   ops::BlockIndexer::addTreeProjectPool(graph, queryRows, keyRows, weights.queryNorm, cosT, sinT, result.queries,
                                         {blockRecords, counts, kLaneRecords, result.keys, pending}, result.blockKeys,
                                         weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf, precise);
-  splash::test::require(graph.dispatches().back().pipelineName ==
-                            (precise ? "block_indexer_project_pool_tree_precise" : "block_indexer_project_pool_tree"),
-                        "unexpected tree indexer pool pipeline");
+  const char *pool = precise ? "block_indexer_project_pool_tree_precise" : "block_indexer_project_pool_tree";
+  splash::test::require(graph.dispatches().back().pipelineName == pool, "unexpected tree indexer pool pipeline");
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
                                    result.rowMasks, treeRowsOf);
   if (!paths.empty()) {

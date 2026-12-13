@@ -555,28 +555,6 @@ void unknownCoreCount() {
   }
 }
 
-// Apple7/8 run the injecting hyper-connection norm on the staged kernel while
-// its rows fit in three quarters of the cores; other families never do.
-void hyperNormPlans() {
-  // A GPU family, the cores its device reports (none: kAssumedGpuCores) and
-  // the most rows it stages.
-  struct Device final {
-    uint32_t family, reportedCores, stagedRows;
-  };
-  for (const auto [family, reportedCores, stagedRows] :
-       {Device{7, 38, 28}, Device{8, 38, 28}, Device{8, 10, 7}, Device{8, 0, DeviceCapabilities::kAssumedGpuCores * 3 / 4},
-        Device{9, 38, 0}, Device{10, 38, 0}, Device{11, 38, 0}}) {
-    DeviceCapabilities capabilities = device(family);
-    capabilities.gpuCoreCount = reportedCores;
-    const ExecutionPlans plans(capabilities, Int8Activations::On);
-    for (uint32_t r = 1; r <= HYPER_CONNECTION_NORM_QUARTER_ROWS; ++r)
-      require(plans.hyperNormTile(r) == (r <= stagedRows ? HyperNormTile::Staged
-                                        : family < 9   ? HyperNormTile::QuartersMma
-                                                       : HyperNormTile::Streams),
-              "the hyper norm tile disagrees with the GPU family and row count");
-  }
-}
-
 // A GPU core count its family does not list reads at the rate a core of the
 // count listed nearest below it times its cores, no faster than the count
 // listed nearest above (DeviceCapabilities::classMemoryBytesPerSecond): the
@@ -841,7 +819,6 @@ int main() {
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
-    hyperNormPlans();
     memoryRates();
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();

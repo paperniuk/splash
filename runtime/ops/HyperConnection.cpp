@@ -44,12 +44,6 @@ std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines) 
          (groupRows ? "streams" + std::to_string(groupRows) + "_" : std::string("loaded_")) + std::to_string(hidden);
 }
 
-std::string hyperNormTileKernel(HyperNormTile tile, uint32_t hidden, bool combines) {
-  if (tile == HyperNormTile::Streams) throw std::invalid_argument("a streams norm is named by its group rows");
-  return std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
-         (tile == HyperNormTile::Staged ? "staged_" : "quarters_mma_") + std::to_string(hidden);
-}
-
 uint32_t HyperConnection::normGroupRows(uint32_t rows, uint32_t cores, uint32_t rowThreadgroupsPerCore) noexcept {
   if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) return 0;
   return uint64_t{rows} * HYPER_CONNECTION_MAXIMUM_STREAMS <= uint64_t{rowThreadgroupsPerCore} * cores ? 1 : 2;
@@ -67,7 +61,7 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                               HyperShape shape, uint32_t rows, metal::MetalBuffer branch,
-                              const HyperNormScratch &scratch, uint32_t groupRows, HyperNormTile tile) {
+                              const HyperNormScratch &scratch, uint32_t groupRows) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -89,15 +83,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            combines ? branch : norm.buffer};
   // Decode's few rows run a threadgroup per stream of groupRows rows, the
   // rest one per row (kernels/shared/hyper_connection.metal).
-  // On Apple7/8 an injecting mix of decode's rows runs a threadgroup of a
-  // quarter per stream each, and every other mix one per row.
-  const bool quarters = tile != HyperNormTile::Streams;
-  if (quarters && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS) {
-    graph.add(hyperNormTileKernel(tile, shape.hidden, combines), std::move(bindings), hyperParams(shape, rows, injects),
-              {rows, 1, 1}, {HYPER_CONNECTION_NORM_QUARTER_THREADS, 1, 1});
-    return;
-  }
-  if (quarters || rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
+  if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
     graph.add(hyperNormKernel(0, shape.hidden, combines), std::move(bindings), hyperParams(shape, rows, injects),
               {rows, 1, 1}, {kThreads, 1, 1});
     return;

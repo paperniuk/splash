@@ -567,25 +567,8 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
 // The rows each threadgroup of a hyper-connected target's mix norm of 1 to 65
 // rows takes (ExecutionPlans::hyperNormGroupRows): a stream of one or two
 // rows, or past 64 rows the whole row (0); with a library, the kernels of
-// those of each width the norms are compiled for, combining or not. On
-// Apple7/8 the tile of those rows instead (ExecutionPlans::hyperNormClass).
+// those of each width the norms are compiled for, combining or not.
 void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
-  if (plans.hyperNormTile(1) != HyperNormTile::Streams) {
-    std::string tiles = "tiles:";
-    for (uint32_t rows = 1; rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS + 1; ++rows)
-      tiles += std::to_string(plans.hyperNormClass(rows));
-    golden.group(name, "hyper-norm", "tiles").add(tiles);
-    if (!library) return;
-#define SPLASH_TEST_NORM_WIDTH(width) width,
-    for (const uint32_t width : {HYPER_CONNECTION_NORM_WIDTHS(SPLASH_TEST_NORM_WIDTH)})
-#undef SPLASH_TEST_NORM_WIDTH
-      for (const bool combines : {false, true}) {
-        library->kernel(name + " hyper norm", hyperNormKernel(0, width, combines));
-        for (const HyperNormTile tile : {HyperNormTile::QuartersMma, HyperNormTile::Staged})
-          library->kernel(name + " hyper norm", hyperNormTileKernel(tile, width, combines));
-      }
-    return;
-  }
   std::string line = "group rows:";
   std::set<uint32_t> groups;
   for (uint32_t rows = 1; rows <= HYPER_CONNECTION_NORM_STREAM_ROWS + 1; ++rows) {
@@ -1280,7 +1263,7 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // prompt past 2,048 tokens, whose kernels a verify does not run). No class's
 // chunk repeats the most rows'. A hyper-connected target's warmup chunks,
 // its own classes', select each kernel of its mix norms a chunk selects
-// (ExecutionPlans::hyperNormClass). Adds each that is not to `misses`. It
+// (ExecutionPlans::hyperNormGroupRows). Adds each that is not to `misses`. It
 // checks one matrix shape and the columns of kFloatColumns; the other kernels
 // a chunk's rows pick, the staged norm (a single threshold today, whose sides
 // the chunks of one row and of the most take) and those of GDN, the draft and
@@ -1347,7 +1330,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), noHistory,
             [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
-  check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormClass(rows); }, 0,
+  check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
         warmed(plans.prefillRowClasses(std::nullopt, {}, {}, true)));
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
@@ -1366,7 +1349,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
               [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
         if (family.hyperConnected())
           check("hyper norm " + f + " " + set.name, noHistory,
-                [&](uint32_t rows, uint32_t) { return plans.hyperNormClass(rows); }, 0, chunks);
+                [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0, chunks);
       }
     }
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
@@ -1448,7 +1431,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // and a target's message gates' group of rows (MessageGate::groupRows),
 // block residual mixes' launch (BlockResidualMix::rowKernels), relative
 // attention's tile (RelativeAttention::decodeTileRows) and hyper-connection
-// mix norms' kernel (ExecutionPlans::hyperNormClass), each width's classes;
+// mix norms' kernel (ExecutionPlans::hyperNormGroupRows), each width's classes;
 // and a MoE target's classes, its tables the most points, fit the startup
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
@@ -1507,7 +1490,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   const std::vector<uint32_t> looped = plans.decodeRowClasses(most, std::nullopt, {true, true});
   check("message gates", looped, gateGroup);
   check("block residual mixes", looped, mixLaunch);
-  const auto normGroup = [&](uint32_t rows) { return plans.hyperNormClass(rows); };
+  const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
   check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
   // Relative attention's tile at each lane cap a step of `lanes` lanes runs
   // at its rows: the wide cap at any rows, the narrow cap up to a draft's

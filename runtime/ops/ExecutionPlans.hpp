@@ -2,7 +2,6 @@
 
 #include "ops/DraftAttention.hpp"
 #include "ops/GDN.hpp"
-#include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -56,8 +55,6 @@ public:
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
   [[nodiscard]] AttentionTile attentionTile() const noexcept { return attentionTile_; }
-  // The tile for an injecting hyper-connection norm at decode's row counts.
-  [[nodiscard]] HyperNormTile hyperNormTile(uint32_t rows) const noexcept;
   // What the target's plans round to int8 activations, as the start's
   // precision line names it: `bf16` with int8 activations off; else `auto`
   // and the int8 paths its plans have selected so far (Int8PathsTaken),
@@ -100,7 +97,7 @@ public:
   // residual mixes' launch (BlockResidualMix::rowKernels), its relative
   // attention's tile (RelativeAttention::decodeTileRows of the step at the
   // wide cap, whose classes hold one tile at the narrow cap too) and its
-  // hyper-connection mix norms' kernel (hyperNormClass).
+  // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
   // On Apple7/8 the gate's input path and the page format matter too, and a
   // given lane cap selects that cap's attention classes. Without a cap the
   // classes cover both caps, for pipeline preparation.
@@ -140,9 +137,6 @@ public:
   // The rows each threadgroup of a hyper-connection mix norm of `rows` rows
   // takes (HyperConnection::normGroupRows).
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
-  // A value for each kernel a hyper-connection mix norm's rows pick, 0 for
-  // the one of a threadgroup a row: the group rows, or Apple7/8's tile.
-  [[nodiscard]] uint32_t hyperNormClass(uint32_t rows) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,

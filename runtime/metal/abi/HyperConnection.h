@@ -24,12 +24,7 @@
 // HYPER_CONNECTION_NORM_STREAM_ROWS rows, and hyper_connection_norm_loaded_w,
 // a threadgroup of HYPER_CONNECTION_ROW_THREADS per row, for the rest; and
 // hyper_connection_combine_norm_streams1_w, _streams2_w and _loaded_w, which
-// first add the block output before the mix into the streams. Apple7/8 run two
-// kernels of their own instead of the streams ones, plain and combining:
-// hyper_connection_norm_quarters_mma_w and hyper_connection_norm_staged_w
-// (ops::ExecutionPlans::hyperNormTile), a threadgroup of
-// HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, for an injecting mix
-// of at most HYPER_CONNECTION_NORM_QUARTER_ROWS rows.
+// first add the block output before the mix into the streams.
 #define HYPER_CONNECTION_NORM_WIDTHS(X) X(2048) X(2560)
 #ifndef __METAL_VERSION__
 // Whether the mix norm's kernels are compiled for `hidden` values per stream.
@@ -45,10 +40,6 @@ inline constexpr bool hyper_connection_norm_compiled(uint32_t hidden) {
 // group of rows (uint32, zero before and after).
 #define HYPER_CONNECTION_NORM_STREAM_ROWS 64u
 #define HYPER_CONNECTION_NORM_GROUP_ROWS 2u
-// Apple7/8: the threads of a quarter per stream of one row, and the most rows
-// of an injecting mix that run them.
-#define HYPER_CONNECTION_NORM_QUARTER_THREADS (HYPER_CONNECTION_MAXIMUM_STREAMS * HYPER_CONNECTION_ROW_THREADS)
-#define HYPER_CONNECTION_NORM_QUARTER_ROWS 64u
 
 // A mix over `streams` streams of `hidden` values per row: its norm and
 // injection (norm), its low-rank gate (low, `rank` values) and its average

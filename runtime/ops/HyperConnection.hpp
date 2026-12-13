@@ -26,18 +26,11 @@ struct HyperShape final {
   [[nodiscard]] constexpr uint32_t width() const noexcept { return hidden * streams; }
 };
 
-// The kernels a mix norm of decode's few rows runs on the device's family
-// (ExecutionPlans::hyperNormTile): upstream's threadgroup per stream, or one
-// of the two the Apple7/8 port adds for its registers and threadgroup memory.
-enum class HyperNormTile { Streams, QuartersMma, Staged };
-
 // The mix norm kernel addNorm runs for `hidden` values per stream: a
 // threadgroup per stream of `groupRows` rows (1 or 2; a mix of decode's few
 // rows) or, for 0, the loaded one of a threadgroup per row; of the kernels
 // that first combine a block's output into the streams or the others.
 [[nodiscard]] std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines = false);
-// The one an injecting mix runs at an Apple7/8 tile.
-[[nodiscard]] std::string hyperNormTileKernel(HyperNormTile tile, uint32_t hidden, bool combines = false);
 
 // What the norm of an injecting mix of up to HYPER_CONNECTION_NORM_STREAM_ROWS
 // rows binds beside its buffers (metal/abi/HyperConnection.h): each row's
@@ -78,14 +71,11 @@ struct HyperConnection final {
   // HYPER_CONNECTION_NORM_STREAM_ROWS rows run a threadgroup per stream of
   // `groupRows` rows (1 or 2, normGroupRows), an injecting mix's on
   // `scratch`; more a threadgroup per row, whose injection weights differ by
-  // rounding. An Apple7/8 `tile` runs an injecting mix of at most
-  // HYPER_CONNECTION_NORM_QUARTER_ROWS rows on its own kernel, without
-  // `scratch` and `groupRows`, and the rest a threadgroup per row.
+  // rounding.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {},
-                      const HyperNormScratch &scratch = {}, uint32_t groupRows = 1,
-                      HyperNormTile tile = HyperNormTile::Streams);
+                      const HyperNormScratch &scratch = {}, uint32_t groupRows = 1);
   // The rows each threadgroup of the norm of a mix of `rows` rows takes on
   // `cores` GPU cores (addNorm's groupRows): one while the mix's threadgroups
   // of one row are no more than `rowThreadgroupsPerCore`

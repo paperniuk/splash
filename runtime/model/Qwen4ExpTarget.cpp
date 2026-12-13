@@ -173,8 +173,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
                                 step.rows, combines ? h.branch : metal::MetalBuffer{},
-                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows),
-                                operators_.hyperNormTile(step.rows));
+                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
@@ -533,8 +532,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
       ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
                                         b.laneRows, {lanes, step.rows, laneCap});
     ops::BlockIndexer::addTreePool(step.graph, pooled, blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                   geometry_.ropeScaling.attentionFactor(), tree,
-                                   operators_.calibration().simdgroupMma);
+                                   geometry_.ropeScaling.attentionFactor(), tree, operators_.calibration().simdgroupMma);
     return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   }
   addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);

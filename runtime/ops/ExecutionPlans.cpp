@@ -24,12 +24,6 @@ ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations
       draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
       attentionTile_(linear_.calibration().simdgroupMma ? AttentionTile::Register : AttentionTile::Mpp) {}
 
-HyperNormTile ExecutionPlans::hyperNormTile(uint32_t rows) const noexcept {
-  if (!calibration().simdgroupMma) return HyperNormTile::Streams;
-  // The Apple7/8 staged kernel is faster while its rows fit in one wave.
-  return rows * 4 <= calibration().cores * 3 ? HyperNormTile::Staged : HyperNormTile::QuartersMma;
-}
-
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
                                                    std::span<const RelativeAttentionVariant> relative) const {
@@ -150,7 +144,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
     const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
-                         hyperNorms ? hyperNormClass(rows) : 0u};
+                         hyperNorms ? hyperNormGroupRows(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
     if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
       first.push_back(rows);
@@ -225,7 +219,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          gateRows, normalizedGates,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
-                         relativeTile, kernels.hyperNorms ? hyperNormClass(rows) : 0u};
+                         relativeTile, kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }
@@ -269,12 +263,6 @@ uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lan
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
   return HyperConnection::normGroupRows(rows, calibration().cores, calibration().hyperNorm.rowThreadgroupsPerCore);
-}
-
-uint32_t ExecutionPlans::hyperNormClass(uint32_t rows) const {
-  const HyperNormTile tile = hyperNormTile(rows);
-  if (tile == HyperNormTile::Streams) return hyperNormGroupRows(rows);
-  return rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS ? static_cast<uint32_t>(tile) : 0;
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {

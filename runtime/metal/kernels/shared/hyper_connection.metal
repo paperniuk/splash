@@ -200,106 +200,6 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
   split_release(counters + group, tid);
 }
 
-// On Apple7/8 the quarters reload their values to fit the register budget.
-// The staged variant works out each
-// stream's values once instead of in every quarter: stream s's quarter leaves
-// them in threadgroup memory, kStagedStreams streams at a time (all four would
-// be 40 KB at 2560 values, over the 32 KB a threadgroup has at any of the
-// widths), where each quarter's thread tid reads the values at its own
-// positions. The dots run in the same order, so both kernels' outputs are bit
-// for bit the same. Combining, stream q's quarter first adds the branch into
-// its values and stores them, as the loaded kernel does, and every later
-// read of the streams comes after the threadgroup's stores are in memory.
-constant constexpr uint kStagedStreams = 2;
-template <uint kNormHidden, bool Staged, bool kCombines>
-inline void hyper_norm_quarter_mma_row(device float *streams, device const float *norm,
-                                   device const float *inject, device bfloat *normalized,
-                                   device float *weights, device const bfloat *branch,
-                                   constant HyperConnectionParams &p, uint row,
-                                   uint thread_id, uint lane, uint simdgroup, threadgroup float *scratch,
-                                   threadgroup float *scales, threadgroup float *staged) {
-  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
-  static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
-  if (row >= p.rows) return;
-  const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
-  const uint width = kStreams * kNormHidden;
-  device float *x = streams + ulong(row) * width;
-  // Values are read again where they are used rather than held across the
-  // barriers: held, they cap the kernel below its threads on Apple7/8 (896 on
-  // an M1 Max). The arithmetic and its order are unchanged.
-  float sum = 0.0f;
-  const float w_q = kCombines ? weights[row * kStreams + q] : 0.0f;
-  for (uint i = 0; i < kNormValues; ++i) {
-    const uint c = q * kNormHidden + tid + i * kRowThreads;
-    float value = x[c];
-    if (kCombines) {
-      value = hyper_combined(value, float(branch[ulong(row) * kNormHidden + tid + i * kRowThreads]), w_q);
-      x[c] = value;
-    }
-    sum += value * value;
-  }
-  // The threadgroup's simdgroup `simdgroup` is quarter q's simdgroup
-  // simdgroup % kSimdgroups.
-  sum = simd_sum(sum);
-  if (lane == 0) scratch[simdgroup] = sum;
-  if (kCombines) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  else threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    float total = 0.0f;
-    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
-    scales[q] = rsqrt(total / kNormHidden + kRmsEpsilon);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  device bfloat *out = normalized + ulong(row) * width;
-  float dot = 0.0f;
-  if (!p.inject) {
-    for (uint i = 0; i < kNormValues; ++i) {
-      const uint c = q * kNormHidden + tid + i * kRowThreads;
-      out[c] = bfloat(x[c] * scales[q] * norm[c]);
-    }
-  } else if constexpr (Staged) {
-    device const float *w = inject + ulong(q) * width;
-    for (uint first = 0; first < kStreams; first += kStagedStreams) {
-      if (q - first < kStagedStreams) {
-        threadgroup float *values = staged + (q - first) * kNormHidden;
-        for (uint i = 0; i < kNormValues; ++i) {
-          const uint c = q * kNormHidden + tid + i * kRowThreads;
-          const float v = x[c] * scales[q] * norm[c];
-          out[c] = bfloat(v);
-          values[tid + i * kRowThreads] = v;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint s = first; s < first + kStagedStreams; ++s) {
-        threadgroup const float *values = staged + (s - first) * kNormHidden;
-        for (uint i = 0; i < kNormValues; ++i)
-          dot += w[s * kNormHidden + tid + i * kRowThreads] * values[tid + i * kRowThreads];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  } else {
-    device const float *w = inject + ulong(q) * width;
-    for (uint s = 0; s < kStreams; ++s) {
-      const float scale = scales[s];
-      for (uint i = 0; i < kNormValues; ++i) {
-        const uint c = s * kNormHidden + tid + i * kRowThreads;
-        const float v = x[c] * scale * norm[c];
-        if (s == q) out[c] = bfloat(v);
-        dot += w[c] * v;
-      }
-    }
-  }
-  if (!p.inject) return;
-  dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0) scratch[simdgroup] = dot;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid != 0) return;
-  float total = 0.0f;
-  for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
-  weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
-}
-
 // Bindings: the streams, the norm, the injection weights, the normalized
 // rows, the mix's weights (combining, the mix before's until it writes its
 // own) and the branch a combining kernel adds (any buffer for the rest).
@@ -338,47 +238,8 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   HYPER_NORM_KERNEL_PAIR(hyper_connection_norm, hidden, false)                                                  \
   HYPER_NORM_KERNEL_PAIR(hyper_connection_combine_norm, hidden, true)
 
-// The quarters' Apple7/8 tiles, compiled for each width of
-// HYPER_CONNECTION_NORM_WIDTHS alongside the pairs above, each plain and
-// combining (addNorm runs one at an injecting mix of the quarters' rows;
-// ops::ExecutionPlans::hyperNormTile picks the tile): quarters_mma reloads
-// every value where it is used, which leaves the 1024 threads within the
-// registers; staged additionally works out each stream's normalized values
-// once, kStagedStreams of them at a time in threadgroup memory
-// (kStagedStreams * the width * 4 bytes plus the same scratch and scales,
-// within the 32 KB an Apple7/8 threadgroup has at any of the widths). Both sum
-// in quarters' order, so their outputs are bit for bit the same as quarters'.
-#define HYPER_NORM_TILED_PAIR(name, hidden, combines)                                                                 \
-  [[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]]                                        \
-  kernel void name##_quarters_mma_##hidden(                                                                           \
-      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                          \
-      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                      \
-      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {                   \
-    threadgroup float scratch[kStreams * kSimdgroups];                                                                \
-    threadgroup float scales[kStreams];                                                                               \
-    hyper_norm_quarter_mma_row<hidden, false, combines>(streams, norm, inject, normalized, weights, branch, p,        \
-                                                        row, thread_id, lane, simdgroup, scratch, scales, nullptr);   \
-  }                                                                                                                   \
-  [[max_total_threads_per_threadgroup(HYPER_CONNECTION_NORM_QUARTER_THREADS)]]                                        \
-  kernel void name##_staged_##hidden(                                                                                 \
-      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                          \
-      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                      \
-      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {                   \
-    threadgroup float scratch[kStreams * kSimdgroups];                                                                \
-    threadgroup float scales[kStreams];                                                                               \
-    threadgroup float staged[kStagedStreams * hidden];                                                                \
-    hyper_norm_quarter_mma_row<hidden, true, combines>(streams, norm, inject, normalized, weights, branch, p,         \
-                                                       row, thread_id, lane, simdgroup, scratch, scales, staged);     \
-  }
-#define HYPER_NORM_TILED_KERNELS(hidden)                                                                              \
-  HYPER_NORM_TILED_PAIR(hyper_connection_norm, hidden, false)                                                         \
-  HYPER_NORM_TILED_PAIR(hyper_connection_combine_norm, hidden, true)
-
 HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
-HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_TILED_KERNELS)
 
-#undef HYPER_NORM_TILED_KERNELS
-#undef HYPER_NORM_TILED_PAIR
 #undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_KERNEL_PAIR
 #undef HYPER_NORM_STREAMS_KERNEL
