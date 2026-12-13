@@ -143,9 +143,11 @@ as its 16-bit values as stored, in the 16-bit form of 64-element blocks where
 its rows are not whole 256-value blocks; rows that are not whole 64-value
 blocks are refused, naming the module and its width. Experts whose 16-bit
 values are exactly MXFP8's load as MXFP8 instead, losslessly, as a GGUF's do. The router, the shared-expert gate, GDN alpha and
-beta and the token table load unquantized as stored, an F32 router or message
-gate of BF16's values as BF16 ([GGUF targets](#gguf-targets)). An affine weight is
-`s * q + z` for its group's bf16 `.scales` and `.biases` and its code `q`,
+beta and the token table load unquantized as stored (an F16 router or indexer
+projection widens losslessly to F32, and an F32 router or message gate of
+BF16's values loads as BF16, [GGUF targets](#gguf-targets)). An affine weight is
+`s * q + z` for its group's bf16 or f16 `.scales` and `.biases` (f16 rounded to
+bf16 at preparation, ties to even) and its code `q`,
 packed little-endian in `.weight`'s 32-bit words at every width; an mxfp4
 weight is an E2M1 code times
 its group's power of two, a uint8 scale, which is GGUF's MXFP4; an mxfp8 weight
@@ -165,13 +167,15 @@ each quantized tensor in the format mlx-lm infers from its tensors, an affine
 `af<bits>g<group>` format of `runtime/metal/abi/QuantFormat.h`, MXFP4, MXFP8
 or NVFP4, at the checkpoint's bits per weight (NVFP4's at 4.625, its tensor scale
 stored once per 256 weights); projections and experts as block planes, a
-quantized token table as native rows and an unquantized one as its bf16 rows.
-The MoE router keeps its format too, a quantized one as native rows, an
-unquantized one as its bf16 or F32 rows, which the float projection runs
-([Kernels](internals.md#kernels)). The MoE selection reads the shared-expert gate in F32,
-so it loads as the F32 values of its quantization, and so do GDN alpha and
-beta unless both are in one format. A Qwen hybrid's norms stay bf16 (Flint's
-widen to the F32 its kernels are compiled for) and the GDN value heads in
+quantized token table as native rows and an unquantized one as its bf16 or f16
+rows. The MoE router keeps its format too, a quantized one as native rows, an
+unquantized one as its bf16 or F32 rows (F16 widened to F32), which the float
+projection runs ([Kernels](internals.md#kernels)). The MoE selection reads the
+shared-expert gate in F32, so it loads as the F32 values of its quantization,
+and so do GDN alpha and beta unless both are in one format. A Qwen hybrid's
+norms stay bf16 (F16 rounded to bf16 where the kernels read bf16, as for GDN
+`conv1d` and `dt_bias`; widened to F32 where the kernels read F32, as for
+centered norms and Flint's) and the GDN value heads in
 MLX's grouped order. A checkpoint's names are mlx-vlm's (`language_model.model.*`,
 as the Qwen releases') or mlx-lm's (`model.*` and `lm_head`, as
 `mlx-community/flint-mixed-3-4bit`'s), told apart by where its token table is,
@@ -182,7 +186,9 @@ both, as `GgufImage.cpp`'s does a GGUF: the families' walks and Inkling 2's
 sections plan through the same Builder's primitives (`SafetensorsImage.cpp`).
 Flint's sinks (`self_attn.softmax_offset`) widen to the F32 its GGUF holds, its
 leading layers' FFN is dense and its shared expert, two routed experts wide and
-ungated, runs as two slices.
+ungated, runs as two slices. DFlash2 drafts
+([Drafts](#drafts)) and vision towers whose values do not fit BF16 exactly
+([Vision](#vision)) are not supported in F16.
 
 For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
 suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac it suggests
@@ -377,16 +383,14 @@ a read. Many of these checkpoints keep their
 unquantized tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
 Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
 as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
-and time bias as the bf16 values the kernels read, which each F16 value must
-equal exactly (a cast of the release's bf16 does) or the load is refused, its
+and time bias as the bf16 values the kernels read, an F16 value bf16 does not
+hold (a cast of the release's bf16 is one it holds) rounded to the nearest, its
 router, gates, GDN alpha and beta and float segments as the F32 values they
 equal, its token table as stored, and its F16 projections and head as any
-16-bit projection does ([16-bit weights](#16-bit-weights)). Loading never
-rounds a weight, and a header names a tensor's type but not its values: the
-installer's check of the headers takes such a checkpoint, and one whose F16
-convolution or time bias holds a value bf16 does not (cast from F32, or
-trained in F16) is refused by the start that loads it, once downloaded,
-naming the tensor (`NAME is not bf16-exact`).
+16-bit projection does ([16-bit weights](#16-bit-weights)). This port rounds
+where upstream Splash refuses the load: F16 values the kernels read as bf16 (an
+MLX weight's scales and biases, norms held as stored, the GDN convolution and
+time bias), each to the nearest bf16, ties to even.
 
 ## Inkling 2's checkpoints
 
@@ -423,7 +427,7 @@ layer's (`middle_cycle_cross_pass_queries`, its q and FFN rows, and
 `_kv_queries`, its k and v rows), its block mix queries in lists of every
 layer's (`attn_res.attn_queries`, `mlp_queries`). A loop layer's message
 gates load as stored, F32 or BF16, an F32 one of BF16's values as BF16
-([GGUF targets](#gguf-targets)). The fused kernels take a call's gates (its
+([GGUF targets](#gguf-targets)) and an F16 one as F32. The fused kernels take a call's gates (its
 q, k and v gates, or its FFN gate) in one format, so a call that mixes the
 two has its BF16 rows widened to F32, exactly: mlx-vlm's conversions keep a
 gate's down projection BF16 and its forget and gain F32, of the release's
@@ -765,8 +769,10 @@ module of its own alike, and every other tensor loads as it always does:
 norms, Flint's sinks, the token and PLE tables and GDN alpha and beta keep
 their stored values (widened to F32 where the kernels read F32; an FP8 PLE
 table its scaled values in bf16, [Model Optimizer
-targets](#model-optimizer-targets)). The tensors
-the float kernels read stay as stored under either mode too: routers, the
+targets](#model-optimizer-targets); an MLX checkpoint's F16 affine scales and
+biases, bf16-path norms, GDN `conv1d` and `dt_bias` rounded to bf16 at
+preparation, [MLX targets](#mlx-targets)). The tensors
+the float kernels read stay as stored under either mode too (F16 widened to F32): routers, the
 shared-expert gate, Inkling 2's message gates and sink and tap projections,
 and the Qwen4 families' QSA indexer projections; under either, an F32
 router, message gate, sink, tap or indexer projection, or GDN alpha and beta,

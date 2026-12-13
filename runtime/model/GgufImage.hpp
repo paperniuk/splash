@@ -126,10 +126,13 @@ struct TensorScale {
   float divisor = 1.0F;
   uint64_t blocks = 0;
   std::optional<float> value{};
+  bool float16 = false;
 
-  // The g of a stored value's bits: an F32's, or a BF16's in the low 16.
+  // The bytes of a stored value.
+  [[nodiscard]] uint64_t valueBytes() const noexcept { return bfloat16 || float16 ? 2 : 4; }
+  // The g of a stored value's bits: an F32's, or a BF16's or F16's in the low 16.
   [[nodiscard]] float g(uint32_t bits) const noexcept {
-    const float quotient = (bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / divisor;
+    const float quotient = (valueBytes() == 2 ? widenFloat16(uint16_t(bits), float16) : std::bit_cast<float>(bits)) / divisor;
     return reciprocal ? 1.0F / quotient : quotient;
   }
 };
@@ -178,7 +181,9 @@ struct Fill {
   std::vector<uint8_t> bytes;
 };
 // How a copy writes each value: as stored, narrowed from F32 or F16 to the
-// bf16 value it equals exactly (rows the kernels read as bf16), widened from
+// bf16 value it equals exactly (rows the kernels read as bf16), rounded from
+// F16 to the nearest bf16 (ties to even; the 16-bit values of an F16
+// checkpoint that the kernels read as bf16), widened from
 // BF16 or F16 to the F32 value it equals (rows the kernels read as F32), as
 // the F32 decay -exp(A_log) of a safetensors GDN's A_log, BF16, F16 or F32, which
 // float(-exp(double)) rounds once, as the F32 values of a quantized tensor's
@@ -189,13 +194,14 @@ struct Fill {
 // shared-expert scalar gate and its quantized tensors of a float projection),
 // as the F32 1 + w of a BF16, F16 or F32 RMSNorm weight w, which a checkpoint
 // stores 1 below the weight the norm multiplies by (exact but where
-// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
+// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16, F16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
 // relative bias is), every row in one step.
 enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
+  RoundToBfloat16,
   WidenToFloat32,
   Decay,
   DequantizeToFloat32,
