@@ -163,6 +163,15 @@ struct BlockIndexer final {
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
                           const IndexerTreeRows &rows, bool precise);
+  // A verify step's projection (addProject's, its layout the rows') and pool
+  // (addTreePool's, its keys the projection's `blocks.keys`) in one dispatch:
+  // the pool reads the rows' fp32 raw keys as the bf16 the projection writes.
+  // `precise`: Apple7/8's precise RoPE, as addTreePool's.
+  static void addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
+                                 const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
+                                 metal::MetalBuffer queries, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
+                                 const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
+                                 const IndexerTreeRows &rows, bool precise);
   // Tree selection shards its radix passes across GPU cores once the largest
   // lane's anchor has more than this many complete blocks (128K tokens), with
   // selectScratchRowBytes() of scratch a row of the step.

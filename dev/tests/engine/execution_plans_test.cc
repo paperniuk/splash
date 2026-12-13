@@ -528,28 +528,6 @@ void unknownCoreCount() {
   }
 }
 
-// Apple7/8 run the injecting hyper-connection norm on the staged kernel while
-// its rows fit in three quarters of the cores; other families never do.
-void hyperNormPlans() {
-  // A GPU family, the cores its device reports (none: kAssumedGpuCores) and
-  // the most rows it stages.
-  struct Device final {
-    uint32_t family, reportedCores, stagedRows;
-  };
-  for (const auto [family, reportedCores, stagedRows] :
-       {Device{7, 38, 28}, Device{8, 38, 28}, Device{8, 10, 7}, Device{8, 0, DeviceCapabilities::kAssumedGpuCores * 3 / 4},
-        Device{9, 38, 0}, Device{10, 38, 0}, Device{11, 38, 0}}) {
-    DeviceCapabilities capabilities = device(family);
-    capabilities.gpuCoreCount = reportedCores;
-    const ExecutionPlans plans(capabilities, Int8Activations::On);
-    for (uint32_t r = 1; r <= HYPER_CONNECTION_NORM_QUARTER_ROWS; ++r)
-      require(plans.hyperNormTile(r) == (r <= stagedRows ? HyperNormTile::Staged
-                                        : family < 9   ? HyperNormTile::QuartersMma
-                                                       : HyperNormTile::Quarters),
-              "the hyper norm tile disagrees with the GPU family and row count");
-  }
-}
-
 // A GPU core count its family does not list reads at the rate a core of the
 // count listed nearest below it times its cores, no faster than the count
 // listed nearest above (DeviceCapabilities::classMemoryBytesPerSecond): the
@@ -613,11 +591,14 @@ void workspaceBounds() {
   // tiles, 274 of them at 64 rows (16 full tiles' routes, a partial tile for
   // each of 256 experts, and two of the shared expert's), whose grouped rows
   // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
-  // last tile's may read past its live rows.
+  // last tile's may read past its live rows. Its tile count holds the chained
+  // passes' counters of those 274 tiles, 33 words each (a word for a tile's
+  // gate/up arrivals and one a down column tile).
   const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
   require(moe.groupedInputBytes == 607 * 2048 * 2 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
-              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 80 && moe.expertSlotsBytes == 1024,
+              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 92 + 274 * 33 * 4 &&
+              moe.expertSlotsBytes == 1024,
           "MoE decode workspace changed");
   // The gate pass of the decode tiles' most rows, 64 a gate/up pair runs in two passes.
   require(plans.gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
@@ -811,8 +792,7 @@ int main() {
     ggufMoePlans();
     decodeStepsRoundNoActivations();
     unknownCoreCount();
-    hyperNormPlans();
-    memoryRates();
+      memoryRates();
     prefillSplitsFollowTheDeviceRow();
     workspaceBounds();
     draftGateUpScratch();

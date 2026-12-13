@@ -18,6 +18,10 @@ namespace {
 
 constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
 
+// The tiles of a verify lane, at most 16 rows (PagedAttention::plan).
+constexpr uint32_t kLaneTiles = SPLASH_TARGET_VERIFY_ROWS / kv::kAttentionTileRows;
+static_assert(SPLASH_TARGET_VERIFY_ROWS % kv::kAttentionTileRows == 0, "a verify lane is whole tiles");
+
 // Whether a layout's attention reads the blocks its index selects, through
 // the sparse kernels and block lists.
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
@@ -256,10 +260,10 @@ AttentionWorkspace AttentionPlan::workspace() const noexcept {
 }
 
 // A sparse sequence's list fills only the first of its splits: the sparse
-// split grid is one-dimensional, x the KV head and then the split
-// (sparse_attention.metal).
+// split grid is one-dimensional, x the KV head, then the tile's part and then
+// the split (sparse_attention.metal).
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
-  if (sparse) return {uint64_t{layout.kvHeads} * dispatch.splits, dispatch.tiles, 1};
+  if (sparse) return {uint64_t{layout.kvHeads} * sparseParts_ * dispatch.splits, dispatch.tiles, 1};
   return {uint64_t{layout.kvHeads} * tileParts(queryHeads, layout), dispatch.tiles, dispatch.splits};
 }
 
@@ -320,6 +324,25 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits, pieceTiles};
   }
+  // A sparse plan of verify lanes, each at most kLaneTiles tiles, runs its
+  // tiles in parts, its splits filling the device's threadgroups a GPU core
+  // (AttentionCalibration::sparseVerifyThreadgroupsPerCore) where the device
+  // is known, no more. Apple7/8's register tile has no kernels of parts
+  // (sparse_attention_sgf.h): its verify lanes run whole tiles.
+  uint64_t tiles = 0;
+  bool verify = sparse && tile != AttentionTile::Register && !sequences.empty();
+  for (const AttentionPlan::Sequence &sequence : plan.sequences()) {
+    tiles += sequence.tiles();
+    verify = verify && sequence.tiles() <= kLaneTiles;
+  }
+  if (verify) {
+    plan.sparseParts_ = SPLASH_SPARSE_VERIFY_PARTS;
+    const uint64_t threadgroups = uint64_t{calibration.sparseVerifyThreadgroupsPerCore} * calibration.cores;
+    const uint64_t fill = calibration.cores ? threadgroups / (uint64_t{layout.kvHeads} * plan.sparseParts_ * tiles)
+                                            : kv::kAttentionMaximumSplits;
+    for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
+      sequence.splits = static_cast<uint32_t>(std::clamp<uint64_t>(fill, 1, sequence.splits));
+  }
   const std::string suffix = splitSuffix(kernel, variant);
   // The register tile has no INT8 query codes: it reads INT8 keys as exact half.
   const bool int8Queries = !sparse && tile != AttentionTile::Register && int8Activations == Int8Activations::On &&
@@ -328,10 +351,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   // the geometry suffix.
   const std::string sgf = tile == AttentionTile::Register ? "_sgf" : "";
   plan.tile_ = tile;
+  const std::string halves = verify ? "_halves" : "";
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split") + sgf, suffix);
+      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" + halves : "_split") + sgf, suffix);
   if (sparse)
-    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located" + sgf, kernel.suffix);
+    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located" + halves + sgf, kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
   group(plan);

@@ -41,10 +41,13 @@ static_assert(kRows == splash::ops::kNarrowLaneRows, "a lane of the narrow cap's
 // attend through block lists, bound before their parameters, and read
 // token-major values; a group of more than eight runs each tile in parts,
 // each a threadgroup of the split with partial slots of its own
-// (splash_attention_tile_part). A dense geometry also runs its INT8-query
-// entries (q8q) on the Mpp tile. The register tile (paged_attention_sgf.h,
-// sparse_attention_sgf.h), which Apple7/8 run, takes the same bindings and
-// grids with 32 threads per eight fused rows of a part.
+// (splash_attention_tile_part). A lane's tile is a verify step's, which the
+// sparse kernels run in the plan's parts (the _halves kernels), each a
+// threadgroup of its rows over the split's entries. A dense geometry also
+// runs its INT8-query entries (q8q) on the Mpp tile. The register tile
+// (paged_attention_sgf.h, sparse_attention_sgf.h), which Apple7/8 run, takes
+// the same bindings and grids with 32 threads per eight fused rows of a part,
+// and runs a verify step's tiles whole (no _halves kernels).
 struct Shape {
   uint32_t kvHeads;
   uint32_t queryHeadsPerKvHead;
@@ -65,8 +68,10 @@ struct Shape {
     return {.attentionLayers = 1, .kvHeads = kvHeads, .headDimension = kHeadDimension,
             .valuesTokenMajor = splash::kv::valuesTokenMajorFor(reads), .reads = reads};
   }
-  // The split and reduce entries, as the plans name them.
+  // The split and reduce entries, as the plans name them, and the parts the
+  // sparse split runs each tile in.
   std::string split() const { return plan().splitPipeline(); }
+  uint32_t sparseParts() const { return plan().sparseParts(); }
   std::string reduce() const { return plan().reducePipeline(); }
   NSUInteger splitThreads() const { return registerTile ? 32 * queryHeadsPerKvHead / parts() : 256; }
 
@@ -688,8 +693,10 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   // The kernel reaches the extents only through the page entries.
   for (id<MTLBuffer> extent : data.extents)
     [encoder useResource:extent usage:MTLResourceUsageRead];
-  // The sparse split's grid is one-dimensional (AttentionPlan::splitGroups).
-  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * splits, width * laneTiles, 1)
+  // The sparse split's grid is one-dimensional, each split's parts of each KV
+  // head (AttentionPlan::splitGroups).
+  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * shape.sparseParts() * splits,
+                                                             width * laneTiles, 1)
                                                : MTLSizeMake(shape.kvHeads * shape.parts(), width * laneTiles, splits)
           threadsPerThreadgroup:MTLSizeMake(shape.splitThreads(), 1, 1)];
   // The plain reduce writes no table: the output rows take the table's and
@@ -1264,7 +1271,7 @@ void run(const char *libraryPath) {
     // read that page whole below their first rows, off their paths' rows
     // too.
     raggedTrees(device, queue, pipelines, shape, 120, 32, true);
-    if (shape.queryHeadsPerKvHead == 12) {
+    if (shape.sparse()) {
       // Tree rows through QSA lists and row masks, causal and sparse, and
       // against their paths as chains.
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);
