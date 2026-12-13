@@ -2481,19 +2481,22 @@ void checkDecodeLaw() {
 // compiles it, with fast math (kv_nvfp4_test.metal): the scale byte of a
 // block whose largest magnitude is each BF16 (0x7F for the non-finite ones),
 // the code of each BF16 at each scale byte, and the 16 values of each scale
-// byte (0x7F's NaN).
+// byte (0x7F's NaN), as BF16 and as the sparse register tile's half in both
+// its orders, every code in every place of a block.
 void checkNvfp4Codec(metal::MetalBackend &backend) {
   namespace nvfp4 = test::nvfp4;
   constexpr uint32_t kValues = 65536, kScales = 126;
   const metal::MetalBuffer values = allocate(backend, kValues * sizeof(uint16_t)),
                            scales = allocate(backend, kValues), codes = allocate(backend, uint64_t{kValues} * kScales),
-                           expanded = allocate(backend, 128 * 16 * sizeof(uint16_t));
+                           expanded = allocate(backend, 128 * 16 * sizeof(uint16_t)),
+                           halves = allocate(backend, 128 * 16 * 32 * sizeof(uint16_t));
   auto *bits = static_cast<uint16_t *>(values.contents());
   for (uint32_t value = 0; value < kValues; ++value) bits[value] = uint16_t(value);
   metal::CommandGraph graph;
   graph.add("test_nvfp4_scale", {values, scales}, {kValues * 16 / 256, 1, 1}, {256, 1, 1});
   graph.add("test_nvfp4_code", {codes}, {kValues / 256, kScales, 1}, {256, 1, 1});
   graph.add("test_nvfp4_expand", {expanded}, {1, 1, 1}, {128, 1, 1});
+  graph.add("test_sparse_nvfp4_expand", {halves}, {1, 128, 1}, {16, 1, 1});
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   const auto *scaleBytes = static_cast<const uint8_t *>(scales.contents());
   for (uint32_t value = 0; value < kValues; ++value) {
@@ -2523,8 +2526,30 @@ void checkNvfp4Codec(metal::MetalBackend &backend) {
               "NVFP4 read of code " + std::to_string(code) + " at scale byte " + std::to_string(scale) +
                   " is not its exact value");
     }
-  std::cout << "NVFP4 codec: every block maximum's scale, every value's code at every scale, every code's read "
-               "PASS\n";
+  // Word 4i + j of a block's half expansion holds dimensions 8i + j and
+  // 8i + j + 4 in the values' order, and 8i + p and 8i + p + 2, p = 0, 1, 4,
+  // 5 for j = 0..3, in the keys' step order.
+  const auto *halfBits = static_cast<const uint16_t *>(halves.contents());
+  for (uint32_t scale = 0; scale < 128; ++scale)
+    for (uint32_t rotation = 0; rotation < 16; ++rotation)
+      for (uint32_t order = 0; order < 2; ++order)
+        for (uint32_t word = 0; word < 8; ++word)
+          for (uint32_t part = 0; part < 2; ++part) {
+            const uint32_t i = word / 4, j = word % 4;
+            const uint32_t dimension =
+                order == 0 ? 8 * i + j + 4 * part : 8 * i + std::array{0U, 1U, 4U, 5U}[j] + 2 * part;
+            const uint32_t code = (dimension + rotation) % 16;
+            const double expected = nvfp4::valueOf(uint8_t(code), uint8_t(scale));
+            const _Float16 actual = std::bit_cast<_Float16>(halfBits[(16 * scale + rotation) * 32 + 16 * order +
+                                                                     2 * word + part]);
+            require(std::isnan(expected) ? std::isnan(float(actual))
+                                         : double(actual) == expected && std::signbit(float(actual)) == bool(code & 8),
+                    "sparse NVFP4 half expansion (" + std::string(order ? "step" : "value") + " order) of code " +
+                        std::to_string(code) + " at dimension " + std::to_string(dimension) + ", scale byte " +
+                        std::to_string(scale) + ", is not its exact value");
+          }
+  std::cout << "NVFP4 codec: every block maximum's scale, every value's code at every scale, every code's read, "
+               "every code's sparse half expansion in both orders PASS\n";
 }
 
 // The store of NVFP4 pages (splash_store_kv_slot) of rows whose blocks hold,

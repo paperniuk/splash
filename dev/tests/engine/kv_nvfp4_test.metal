@@ -1,4 +1,5 @@
 #include "metal/kernels/common/kv_nvfp4.h"
+#include "metal/kernels/common/sparse_attention_sgf.h"
 
 // The NVFP4 codec's steps (kernels/common/kv_nvfp4.h) one input a thread,
 // compiled as the engine compiles them, under the fast math that may fold a
@@ -29,4 +30,23 @@ kernel void test_nvfp4_expand(device ushort *values [[buffer(0)]], uint index [[
   device uint4 *target = reinterpret_cast<device uint4 *>(values + 16 * index);
   target[0] = low;
   target[1] = high;
+}
+
+// The sparse register tile's half expansion (q8sgf::sparse_nvfp4_expand) of
+// every code in every nibble of a block's codes at every scale byte: thread
+// (r, s) expands the block whose dimension k holds code (k + r) % 16, at
+// scale byte s, in the values' order then the keys' step order, as half bits
+// in values[32 (16 s + r) ..].
+kernel void test_sparse_nvfp4_expand(device ushort *values [[buffer(0)]], uint2 index [[thread_position_in_grid]]) {
+  uint2 codes = 0;
+  for (uint k = 0; k < 16; ++k)
+    codes[k / 8] |= ((k + index.x) & 15u) << (4 * (k % 8));
+  device uint4 *target = reinterpret_cast<device uint4 *>(values + 32 * (16 * index.y + index.x));
+  uint4 low, high;
+  q8sgf::sparse_nvfp4_expand<false>(codes, index.y, low, high);
+  target[0] = low;
+  target[1] = high;
+  q8sgf::sparse_nvfp4_expand<true>(codes, index.y, low, high);
+  target[2] = low;
+  target[3] = high;
 }
