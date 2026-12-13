@@ -293,15 +293,24 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
   const uint32_t lanes = plan.lanes, rows = plan.rows, laneRows = lanes * rows;
   uint64_t pages = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) pages += plan.pages[lane];
-  result.index = backend.allocateBuffer(pages * pageBlocks * D * 2, metal::BufferStorage::Shared,
+  // An entry holds its page's index in the low SPLASH_KV_PAGE_INDEX_BITS alone
+  // (abi/KvExtent.h): the index starts at an address that leaves them clear,
+  // and a page past them counts from a later extent.
+  constexpr uint64_t extentPages = uint64_t{SPLASH_KV_PAGE_INDEX_MASK} + 1;
+  constexpr uint64_t extentBytes = extentPages * pageBlocks * D * 2;
+  static_assert(extentBytes % extentPages == 0);
+  result.index = backend.allocateBuffer(pages * pageBlocks * D * 2 + extentPages, metal::BufferStorage::Shared,
                                         "attention-sweep-index", metal::BufferReach::Addressed);
-  auto *pooled = static_cast<uint16_t *>(result.index.contents());
+  const uint64_t skipped = -result.index.gpuAddress() & SPLASH_KV_PAGE_INDEX_MASK;
+  const uint64_t index = result.index.gpuAddress() + skipped;
+  auto *pooled = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(result.index.contents()) + skipped);
   for (uint64_t value = 0; value < pages * pageBlocks * D; ++value) pooled[value] = bfloat16(noise(value, 1));
   uint64_t page = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     metal::MetalBuffer table = sharedBuffer<uint64_t>(backend, plan.pages[lane], "attention-sweep-index-table");
     auto *entries = static_cast<uint64_t *>(table.contents());
-    for (uint32_t index = 0; index < plan.pages[lane]; ++index) entries[index] = result.index.gpuAddress() | page++;
+    for (uint32_t entry = 0; entry < plan.pages[lane]; ++entry, ++page)
+      entries[entry] = (index + page / extentPages * extentBytes) | page % extentPages;
     backend.setTableReach(table, std::span(&result.index, 1));
     result.tables.push_back(std::move(table));
     metal::MetalBuffer pending = sharedBuffer<uint16_t>(backend, BLOCK_INDEXER_PENDING * D, "attention-sweep-pending");
