@@ -236,8 +236,11 @@ void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionB
   bindings.push_back(lengths);
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
-  graph.add(plan.splitPipeline(), std::move(bindings),
-            {groups, lanes, plan.splits()});
+  // Apple7/8's register-MMA window kernels (the K64 tile) run 4 simdgroups a threadgroup.
+  if (plan.tile() == DraftAttentionTile::K64)
+    graph.add(plan.splitPipeline(), std::move(bindings), {groups, lanes, plan.splits()}, {128, 1, 1});
+  else
+    graph.add(plan.splitPipeline(), std::move(bindings), {groups, lanes, plan.splits()});
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries, lengths}, {groups, lanes, 1});
 }
 
