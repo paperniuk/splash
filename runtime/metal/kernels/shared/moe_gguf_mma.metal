@@ -47,6 +47,19 @@ constant uint kMmaMoeFormat0 [[function_constant(0)]];
 constant uint kMmaMoeFormat1 [[function_constant(1)]];
 constant uint kMmaMoeFormat2 [[function_constant(2)]];
 constant uint kMmaMoeFormat3 [[function_constant(3)]];
+
+// Tiles of at most GGUF_COLUMN_ROWS live rows may take the column tile, which rounds differently from the MMA. A
+// build of this file for the tests alone (SPLASH_MMA_STAGED_TILES, dev/native.mk: TEST_STAGED_EXPERTS_LIB) declares
+// moe_gguf.metal's function constant 6, with which the instrumented backend (BackendInstrumentation::stageExpertTiles)
+// runs every tile on the MMA of its live rows, so that a row's bits do not depend on the rows that share its tile. The
+// shipped library does not hold it here: the linker would then reorder the declarations of moe_gguf.metal's kernels.
+#ifdef SPLASH_MMA_STAGED_TILES
+constant bool kMoeStagedOnly [[function_constant(6)]];
+constant bool kMmaMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
+#else
+constant constexpr bool kMmaMoeColumnTiles = true;
+#endif
+
 template <uint Count> struct moe_mma_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if constexpr (Count > 3)
@@ -161,7 +174,7 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
   // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
   // staged MMA.
-  if (moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
+  if (kMmaMoeColumnTiles && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
     float sums[GGUF_COLUMN_ROWS];
     column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
                                              p.input_size / 32, tl, sums);
@@ -169,7 +182,7 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
     return;
   }
-  if (moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
     // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
     // pair tables, which every thread fills first.
@@ -275,7 +288,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     else
       return x + ulong(r) * K;
   };
-  const bool column = moe_column_tile(tiles, t) &&
+  const bool column = kMmaMoeColumnTiles && moe_column_tile(tiles, t) &&
                       (!Routes || (moe_mma_grid_column_format<Rows>(gs.format) &&
                                    moe_mma_grid_column_format<Rows>(us.format)));
   const bool gate_column = column && gs.format == FmtQ20::Id, up_column = column && us.format == FmtQ20::Id;
