@@ -101,15 +101,17 @@ inline void column_dot(device const bfloat *x, uint rows, uint input_size, devic
                            g_begin, g_end, tl, sums);
 }
 
-// column_dot of each of the first `rows` rows on its own (at most Rows), a row's sum bitwise column_dot's, its input
-// row_input(r): one row's registers instead of Rows' let more threads run, where a row's second pass reads weights
-// the first just brought into cache, and a pass of ungrouped rows reads each row in place. The MoE column tiles
-// (moe_gguf_mma.metal) run it: an Inkling-2-Mini expert layer of one row took 0.169 ms against 0.193 at two rows'
-// registers on an M1 Max (gguf-moe-benchmark inkling).
+// Keep one row's registers for a single live row. With two or more live rows, decode each weight once and accumulate
+// every row in column_dot's order. On an M1 Max this cut Q8_0 expert layer time by 4-6% for 2 to 24 pooled rows
+// (gguf-moe-benchmark 35b).
 template <class F, ushort Rows, bool Fp4Raw = false, class RowInput>
 inline void column_dot_rows_independent(RowInput row_input, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                             thread float (&sums)[Rows]) {
+  if (Rows >= 2 && rows >= 2) {
+    column_dot_rows<F, Rows, Fp4Raw>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+    return;
+  }
   for (ushort r = 0; r < Rows; ++r) {
     float one[1] = {0.0f};
     if (r < rows)
