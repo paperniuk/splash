@@ -152,6 +152,16 @@ final class Server {
     /// (`ServedRequest`).
     private(set) var requests: [ServedRequest] = []
 
+    /// How far the latest request still reading its prompt has got, 0 to 100; nil where none is.
+    var prefillPercent: Int? {
+        for request in requests.reversed() where request.running {
+            if case .reading(let read) = request.stage, let input = request.input, input > 0 {
+                return min(100, max(0, read * 100 / input))
+            }
+        }
+        return nil
+    }
+
     /// The server's work since it started, from `/status`: requests served and running, the average
     /// speed of answers and of reading prompts in tokens a second, the median time to an answer's
     /// first token, the tokens it generated, read and took from its cache, and the memory the
