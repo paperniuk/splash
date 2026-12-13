@@ -845,9 +845,7 @@ class ServeOptionsTests(unittest.TestCase):
             )(stall)
             for share in (75, 50):
                 command = relaunch()
-                self.assertEqual(
-                    command[command.index("--gpu-share") + 1], str(share)
-                )
+                self.assertEqual(command[command.index("--gpu-share") + 1], str(share))
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
         """A relaunch after POST /v1/gpu-share starts with the share it

@@ -1378,12 +1378,16 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         const LinearPlan sums = Linear::plan(w, kTiles, FloatOutput::Float32);
         floatOutput(backend, linear, sums, p, storageRows(x, K, chunk, storage), whole, within(dots, true), covered,
                     name);
+        // Against the narrow tile's own bf16 run: on Apple7/8 `whole` is the MMA tile's, whose sums round apart.
         if (K % GGUF_PREFILL_NARROW_STEP == 0) {
           DeviceCapabilities device;
           device.appleGpuFamily = 10;
           device.gpuCoreCount = 40;
-          floatOutput(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), sums, p,
-                      storageRows(x, K, chunk, storage), whole, within(dots, true), covered, name + " narrow");
+          const Linear narrow(device, Int8Activations::Off, StepKind::Prefill);
+          const std::vector<uint16_t> rows = storageRows(x, K, chunk, storage);
+          floatOutput(backend, narrow, sums, p, rows,
+                      run(backend, narrow, tiles, p, nullptr, rows, aux, kPoisonNaN, covered, name + " narrow"),
+                      within(dots, true), covered, name + " narrow");
         }
       }
       if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
