@@ -80,6 +80,9 @@
 // 16 per lane = 8 lanes per row, times the 16 rows; a static_assert in
 // prefill/gdn.metal ties the two literals together.
 #define SPLASH_GDN_SCAN_STATE_ROWS 16u
+// Apple7/8 prefill scan carries two adjacent state rows per lane (32 rows/TG)
+// so 128 threadgroups of a 32-head layer run in one wave on 32 cores.
+#define SPLASH_GDN_SCAN_STATE_ROWS_APPLE7 32u
 #define SPLASH_GDN_SCAN_THREADS 128u
 // The epsilon of every RMS norm the kernels compute, which a target's and a
 // draft's configurations must state. Unsuffixed, so the host compares a
