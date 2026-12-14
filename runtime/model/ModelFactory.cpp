@@ -130,7 +130,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
-          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
+                                         descriptor.oqh);
           return read(loader);
         }
         case TargetSource::Gguf: {

@@ -99,7 +99,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
 
 bool Projection::takesPlaneViews() const noexcept {
   const std::vector<QuantizedSegment> &segments = weights_.segments;
-  return !planeInputs_ && segments.size() == 1 && !segments.front().isFloat() && !rotation;
+  return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
 }
 
 // Every plane holds its rows in tiles of QUANT_TILE_ROWS rows, each tile's
@@ -109,6 +109,7 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   if (weights_.segments.size() != 1 || planeInputs_)
     throw std::invalid_argument("a view of rows takes a projection of one tensor, not a view of its inputs");
   const QuantizedSegment &tensor = weights_.segments.front();
+  if (tensor.isTrellis()) throw std::invalid_argument("trellis rotations require complete projections");
   // Rows `range` of a plane of `rowBytes` bytes a row.
   const auto view = [&](const metal::MetalBuffer &plane, uint64_t rowBytes, RowRange range) {
     return rowBytes ? backend.view(plane, range.first * rowBytes, range.count * rowBytes) : metal::MetalBuffer{};
@@ -226,9 +227,18 @@ std::span<const LinearPlan> LinearPlan::passes() const noexcept {
   return passes_ ? std::span<const LinearPlan>(*passes_) : std::span<const LinearPlan>{};
 }
 
+LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, uint32_t block)
+    : workload_(w), config_(config), destination_(destination), rotated_(true), trellis_(true), block_(block) {
+  validate(w);
+  if (destination == FloatOutput::Float32 && w.epilogue != LinearEpilogue::None)
+    throw std::invalid_argument("an fp32 destination takes a plain projection");
+  requireConfiguration();
+}
+
 LinearPlan LinearPlan::sums() const {
   if (passes_) return LinearPlan(passes_->front().sums(), passes_->back().sums());
-  LinearPlan plan({workload_.matrix, workload_.rows, LinearEpilogue::None}, config_, FloatOutput::Float32);
+  const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
+  LinearPlan plan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
   return plan;
 }
@@ -266,6 +276,11 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   // at 33-34). Past the decode tiles a pair runs as its tensors' own plans, and
   // so does a pair with a LoRA update (addSwiGlu):
   // its up plan, whose tile may stage where the pair's does not.
+  if (shape.trellis)
+    return trellisStorageRows(rows, trellisProjection(calibration_, {{shape.outputSize, shape.inputSize}, rows,
+                                                                      LinearEpilogue::None},
+                                                      shape.weightBits16)
+                                            .tile == LinearTile::GgufPrefill);
   UnitFormats unit = unitFormats(shape);
   uint32_t storage = 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
@@ -293,7 +308,14 @@ LinearPlan Linear::plan(LinearWorkload workload) const {
 LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, FloatOutput destination) {
   return LinearPlan(workload, config, destination);
 }
+LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Projection &p) {
+  return LinearPlan(workload, config, p.destination, p.rotation.block);
+}
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
+  validate(w);
+  // An oQh projection runs the staged matrix tile on this family (trellisStaged), whatever the row count.
+  if (p.isTrellis())
+    return LinearPlan(w, trellisProjection(calibration_, w, p.shape().weightBits16), p.destination, p.rotation.block);
   const std::array<const Projection *, 2> projections{&p, gate};
   // A gate/up pair's 16-row tile follows its tensors' own formats.
   std::array<UnitFormats, 2> tensors{};
@@ -329,6 +351,8 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
     // run the staged tile of their own height.
     LinearConfig config = parent.configuration();
     if (subRows <= 16) config.twentyFourRows = false;
+    // An oQh plan names its codebook block; its sub-plan reads the same one.
+    if (parent.trellis_) return LinearPlan(sw, config, parent.destination(), parent.block_);
     LinearPlan part(sw, config, parent.destination());
     part.rotated_ = parent.rotated_;
     return part;
@@ -343,6 +367,25 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
 
 LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) const {
   if (!rows || rows > SPLASH_PREFILL_TOKEN_BUDGET) throw std::invalid_argument("invalid linear scratch rows");
+  if (shape.trellis) {
+    // The rotated rows of `rows` rows on their plan's tile, as many as any fewer rows' (trellisStorageRows), and the
+    // matrix tile's plans of up to a decode tile's rows (their split partials and counters), each epilogue its
+    // destination takes.
+    const FloatOutput destination = shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16;
+    const LinearMatrix matrix{shape.outputSize, shape.inputSize};
+    LinearScratchSize bound;
+    bound.rotated =
+        trellisRotatedBytes(storageRows(rows, shape), shape.inputSize, shape.rotationBlock, elementBytes(destination));
+    for (uint32_t count = 1; count <= std::min(rows, kMaximumDecodeTileRows); ++count)
+      for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+        if (epilogue == LinearEpilogue::Residual && shape.float32Output) continue;
+        const LinearWorkload w{matrix, count, epilogue};
+        bound.include(
+            LinearPlan(w, trellisProjection(calibration_, w, shape.weightBits16), destination, shape.rotationBlock)
+                .scratchSize());
+      }
+    return bound;
+  }
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each
   // count of rows any tile the device may run it on, an updated pair's up
@@ -411,7 +454,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();
-  requireBytes(b.input, rows * k * 2, "projection input");
+  // An oQh plan reads its live rows: its rotation writes the rows the tile reads into the scratch.
+  requireBytes(b.input, (selected.trellis_ ? w.rows : rows) * k * 2, "projection input");
   if (w.epilogue == LinearEpilogue::HyperMix) {
     requireBytes(b.output, uint64_t{w.rows} * (n / HYPER_CONNECTION_MAXIMUM_STREAMS) * 2, "projection output");
     requireBytes(b.residual, uint64_t{w.rows} * n * 2, "projection normalized");
@@ -425,7 +469,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.sums, scratch.sums, "projection scratch sums");
   requireBytes(b.scratch.partials, scratch.partials, "projection partials");
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
-  if (p.rotation) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  // An oQh plan's rotated rows are of their own size (trellisRotatedBytes, checked where they are written).
+  if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
   // Each pass runs on views of its rows, from its first, and takes what the
   // scratch holds after the pass before it. add() adds an update once, after
   // every pass.
