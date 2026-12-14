@@ -710,8 +710,9 @@ $(TEST_STAGED_MMA_AIR): runtime/metal/kernels/shared/moe_gguf_mma.metal $(KERNEL
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -DSPLASH_MMA_STAGED_TILES -c $< -o $@
 
 # Test libraries, each linked from the AIRs it lists.
-# The production kernels, the Apple7/8 expert ones replaced by those above.
-$(TEST_STAGED_EXPERTS_LIB): $(filter-out %/moe_gguf_mma.air,$(PRODUCTION_AIRS)) $(TEST_STAGED_MMA_AIR)
+# The production kernels, the Apple7/8 expert ones replaced by those above. It
+# relinks whenever the production library does.
+$(TEST_STAGED_EXPERTS_LIB): $(filter-out %/moe_gguf_mma.air,$(PRODUCTION_AIRS)) $(TEST_STAGED_MMA_AIR) $(LIB)
 $(TEST_GGUF_DEQUANT_LIB): $(TEST_GGUF_DEQUANT_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_Q8_LIB): $(TEST_Q8_AIR) $(TEST_RESIDENCY_AIR)
 $(TEST_Q8_ATTENTION_LIB): $(TEST_Q8_KERNEL_AIRS) $(TEST_ATTENTION_STORE_AIR)
@@ -910,7 +911,7 @@ VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
 	print("" if model["vision_format"] == "none" else model["family"].lower())
 test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
-		$(TEST_VISION_ENCODER_TEST) $(LIB) $(TEST_STAGED_EXPERTS_LIB)
+		$(TEST_VISION_ENCODER_TEST) $(LIB) $(TEST_STAGED_EXPERTS_LIB) $(TEST_HOST_STEP_LIB)
 	family=$$($(BUILD_ID_PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \
 		if test -n "$$family"; then \
 			$(METAL_TEST_ENV) $(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" \
