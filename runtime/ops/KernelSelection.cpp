@@ -607,6 +607,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufTile = calibration.simdgroupMma ? MoeGgufTile::Mma : MoeGgufTile::Staged;
+  config.pairSingleRow = calibration.moe.pairSingleRow && step == StepKind::Decode && rows == 1 &&
+                         shape.sharedSlices == 1 && !shape.gateSoftcap && shape.hiddenSize % 64 == 0;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;

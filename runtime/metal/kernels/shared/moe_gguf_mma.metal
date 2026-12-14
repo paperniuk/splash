@@ -434,3 +434,54 @@ template [[host_name("moe_expert_gguf_mma_m8_gate_up_mixed_s0_softcap4_25")]] ke
     moe_expert_gguf_mma_gate_up<8, 2, 0, true>;
 template [[host_name("moe_expert_gguf_mma_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufMmaGateUpKernel
     moe_expert_gguf_mma_gate_up<32, 2, 0, true>;
+
+// A single input row is every expert's input. The gate and up simdgroups
+// each cover 16 columns. Lanes 0-15 add each even group then their partner's
+// odd group, keeping the unsplit column's order (ops/MoE.cpp pairedInput).
+kernel void moe_expert_gguf_mma_m8_paired_gate_up(
+    device bfloat *input [[buffer(0)]],
+    device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
+    device uchar *gsw1 [[buffer(4)]], device uchar *gsmeta [[buffer(5)]],
+    device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
+    device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]],
+    device const uint *slots [[buffer(10)]],
+    device const float *expert_scales [[buffer(11)]],
+    constant MoeGgufGateUpParams &p [[buffer(12)]],
+    constant ulong *chunks [[buffer(13)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeGgufSegment gs = moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size,
+                                              p.gate_routed_format, p.gate_shared_format, slots, chunks,
+                                              p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+  const MoeGgufSegment us = moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size,
+                                              p.up_routed_format, p.up_shared_format, slots, chunks,
+                                              p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+  const uint K = p.input_size, N = p.output_size;
+  static_assert(MOE_MMA_SPLIT == 2 && kSplitWidth == 16);
+  threadgroup half2 table[kQuantPairTableEntries];
+  threadgroup bfloat gate[kSplitWidth];
+  const bool up = simd_group == 1;
+  const MoeGgufSegment s = up ? us : gs;
+  const uint column = group.x * kSplitWidth + simd_lane % kSplitWidth;
+  float total = 0;
+  moe_mma_grid_column<8, 4>(s.format, [&](auto f) {
+    using F = decltype(f);
+    quant_pair_table<F>(table, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+    for (uint g = simd_lane / kSplitWidth; g < K / 32; g += 2) {
+      float one[1];
+      column_dot<F, 1>(input, 1, K, s.w0, s.w1, s.meta, column, g, g + 1, table, one);
+      total += one[0];
+      total += simd_shuffle_down(one[0], kSplitWidth);
+    }
+  });
+  const bfloat value = bfloat(total * moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0));
+  if (!up && simd_lane < kSplitWidth) gate[simd_lane] = value;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (up && simd_lane < kSplitWidth)
+    output[ulong(tile.first_row) * N + column] = bfloat(float(value) * splash_silu(float(gate[simd_lane])));
+}
