@@ -807,7 +807,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
         single.currentStates = singleCurrent;
         single.nextStates = singleNext;
         (void)GDN::addDecode(individualGraph, single, shape, layer, individual.cell.strides(), order,
-                             LinearInput::Plain);
+                             LinearInput::Plain, 8, layout == LinearInput::Table16F);
       }
     }
     if (tables)
@@ -868,8 +868,9 @@ void fusedPreparation(MetalBackend &backend, const GdnShape &shape, uint32_t lan
                        GdnHeadOrder::Grouped, layout);
       },
       "linear table buffer holds", what + " wrote a table without scratch");
+  const bool apple7 = layout == LinearInput::Table16F;
   require(GDN::addDecode(reference, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain)
+                         GdnHeadOrder::Grouped, LinearInput::Plain, 8, apple7)
                   .layout == LinearInput::Plain,
           what + " plain kernel claimed a table");
   tables.addReference(reference, fixture.hidden);
@@ -906,9 +907,10 @@ void tiledHeadOrder(MetalBackend &backend, const GdnShape &shape, uint32_t lanes
   const uint32_t headsPerKey = shape.valueHeads / shape.keyHeads;
   const uint64_t headBytes = uint64_t{shape.headDimension} * 2;
   const std::string what = caseName("tiled GDN", shape, lanes, layout);
+  const bool apple7 = layout == LinearInput::Table16F;
   CommandGraph grouped;
   require(GDN::addDecode(grouped, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain)
+                         GdnHeadOrder::Grouped, LinearInput::Plain, 8, apple7)
                   .layout == LinearInput::Plain,
           what + " grouped reference claimed a table");
   (void)backend.submitCommandAsync(grouped.dispatches()).wait();
@@ -1988,9 +1990,11 @@ void rejectsInvalid(MetalBackend &backend) {
 // before it, so a fold from the state it started from, or from the earlier
 // step's tape slot, stores another state. A lane whose path holds fewer rows
 // leaves the fold's cell as it was.
-void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
+void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format,
+                            bool apple7 = false) {
   const std::string what =
-      "fold vh" + std::to_string(shape.valueHeads) + " " + std::string(formatName(format));
+      "fold" + std::string(apple7 ? " apple7" : "") + " vh" + std::to_string(shape.valueHeads) + " " +
+      std::string(formatName(format));
   // Over the first norm type the shape's families store: the fold reads the
   // tape the step wrote, whichever norms gave its rows.
   Fixture fixture(backend, shape, 1, familyNorms(shape).front());
@@ -2023,7 +2027,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
       buffers.currentStates = current;
       buffers.nextStates = next;
       (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped,
-                           LinearInput::Plain);
+                           LinearInput::Plain, 8, apple7);
     }
   };
   // The step before it leaves its rows in lane 1's slot of parity 1; the
@@ -2063,9 +2067,9 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     std::memset(next[0].contents(), 0, cell.bytes);
     CommandGraph graph;
     GDN::addFold(graph, {fixture.next[0], fixture.tape, stepSlot, retainedRows, fold}, shape, kLayers, rows,
-                 cell.strides(), cell.layout.cachedRecurrentLayerBytes());
+                 cell.strides(), cell.layout.cachedRecurrentLayerBytes(), true, apple7);
     GDN::addFold(graph, {fixture.next[0], fixture.tape, stepSlot, retainedRows, exactFold}, shape, kLayers, rows,
-                 cell.strides(), cell.recurrentLayerBytes, false);
+                 cell.strides(), cell.recurrentLayerBytes, false, apple7);
     addStep(graph, current, next, {stepSlot, fixture.slot(2, 0), first});
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
     if (std::popcount(retained) < static_cast<int>(rows)) {
@@ -2281,7 +2285,8 @@ int main(int argc, char **argv) {
             bfloatState(backend, shape, lanes, float32, layout);
     for (const GdnShape &shape : kShapes)
       for (const GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
-        foldMatchesTheNextStep(backend, shape, format);
+        for (const bool apple7 : {false, true})
+          foldMatchesTheNextStep(backend, shape, format, apple7);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
