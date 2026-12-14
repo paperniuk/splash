@@ -654,6 +654,59 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
           (staged ? " (one lane on the 16-row tile too)" : "") + ", fp32 plain outputs rounding to bf16's");
 }
 
+// Run both grids on the same GPU and with the same unsplit plan. Compare the
+// raw BF16 words, including the padding, after the hyper-connection low step.
+void orderedColumns(MetalBackend &backend) {
+  if (!backend.capabilities().isApple7Or8()) return;
+  DeviceCapabilities device = backend.capabilities();
+  device.gpuCoreCount = 38;
+  const Linear wide(device, Int8Activations::Off, StepKind::Decode);
+  device.gpuCoreCount = 8;
+  const Linear reference(device, Int8Activations::Off, StepKind::Decode);
+  constexpr uint32_t N = 256, K = 8192, columns = N + kPadding;
+  uint32_t cases = 0;
+  for (const Fmt f : tileFormats(LinearTile::GgufColumn)) {
+    if (!testedFormat(f)) continue;
+    const Tensor w = tensor(backend, f, N, K);
+    const Projection down = projection({&w}, columns);
+    for (const Inputs kind : {Inputs::Dense, Inputs::Sparse}) {
+      const auto x = activations(kind, GGUF_COLUMN_ROWS, K);
+      for (uint32_t rows : {1u, 2u}) {
+        const auto input = storageRows(x, K, rows, kLaneRows);
+        const auto plan = wide.plan(down, rows, LinearEpilogue::HyperLow);
+        const std::string label = std::string(fmtName(f)) + " ordered columns, " + std::to_string(rows) + " rows";
+        const auto apply = [&](const Linear &linear) {
+          return run(backend, linear, plan, down, nullptr, input, {}, kPoisonNaN, N, label);
+        };
+        const Outcome expected = apply(reference), actual = apply(wide);
+        if (expected.pipelines != std::vector<std::string>{"gguf_column_l"} ||
+            actual.pipelines != std::vector<std::string>{"gguf_column_l_ordered"})
+          fail(label + " did not exercise both grids");
+        if (expected.output != actual.output) fail(label + " differs from the original reduction");
+        ++cases;
+      }
+    }
+  }
+  // The original grid also handles incomplete lane groups, explicit K
+  // partitions and Apple9+ devices, even when the projection is narrow.
+  device.appleGpuFamily = 9;
+  device.gpuCoreCount = 38;
+  const Linear apple9(device, Int8Activations::Off, StepKind::Decode);
+  const auto fallback = [&](const Linear &linear, uint32_t k, uint32_t splits, const char *label) {
+    const Tensor w = tensor(backend, Q80, N, k);
+    const Projection down = projection({&w}, columns);
+    const auto input = storageRows(activations(Inputs::Dense, 1, k), k, 1, kLaneRows);
+    const auto plan = Linear::plan({{columns, k}, 1, LinearEpilogue::HyperLow},
+                                   {.tile = LinearTile::GgufColumn, .splits = splits}, FloatOutput::BFloat16);
+    const auto out = run(backend, linear, plan, down, nullptr, input, {}, kPoisonNaN, N, label);
+    if (out.pipelines != std::vector<std::string>{"gguf_column_l"}) fail(label);
+  };
+  fallback(wide, 2304, 1, "uneven groups used the ordered grid");
+  fallback(wide, K, 2, "split projection used the ordered grid");
+  fallback(apple9, K, 1, "Apple9 used the ordered grid");
+  section("ordered columns: " + std::to_string(cases) + " BF16 output buffers match the original bitwise");
+}
+
 // A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors
 // [512, K] in every format, and a fused projection of three formats ([512 | 256 | 256, K], each format with the two
 // after it), at K 2048 and 2304 (a split of K whose parts end inside a meta unit), plain, residual, one-pass gate/up
@@ -2801,7 +2854,7 @@ void gatherExtents(MetalBackend &backend) {
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
-// column, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
+// column, ordered, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
 // gather): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
@@ -2974,6 +3027,7 @@ int main(int argc, char **argv) {
         stagedGather(backend);
         gatherExtents(backend);
       }
+      if (wants("ordered")) orderedColumns(backend);
     } catch (const std::exception &e) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;

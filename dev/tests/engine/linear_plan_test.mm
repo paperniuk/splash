@@ -1001,19 +1001,6 @@ void ggufPlans() {
 // weight or more splits on no device here. The column tile takes no more rows, no partition of fewer groups than its
 // simdgroups and no up-with-gate.
 void columnPlans() {
-  // Qwen4's narrow hyper-connection projection needs more K partitions on wide Apple7/8 GPUs.
-  for (const auto [family, cores, bf16, q8] : {std::tuple{7u, 32u, 2u, 4u}, {8u, 38u, 4u, 8u}}) {
-    const Linear linear = gpu(family, cores, StepKind::Decode);
-    for (uint32_t rows : {1u, 2u}) {
-      const auto splits = [&](uint32_t n, uint32_t format) {
-        return linear.plan({{n, 8192}, rows, LinearEpilogue::None}, blockProjection(n, 8192, 1, format))
-            .configuration().splits;
-      };
-      require(splits(256, GGUF_FMT_BF16) == bf16 && splits(256, GGUF_FMT_Q80) == q8 &&
-                  splits(2048, GGUF_FMT_Q4K) == 1,
-              "Apple7/8 column partitions must fill narrow grids and leave wide Q4_K grids whole");
-    }
-  }
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 32U}, {11U, 12U}})
     for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format)
       for (const uint32_t k : {2048U, 4096U}) {

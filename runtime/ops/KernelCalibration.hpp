@@ -662,19 +662,12 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
     .partitionInputs = 1024,
     .maximumSplits = 16};
 
-// Apple7/8's column tile splits K up to 7.5 bits per core so narrow BF16 and
-// Q8_0 grids fill wide GPUs while 64-tile Q4_K projections stay unsplit:
-// Qwen4-35B-A3B's BF16 256 x 8192 hyper-connection down projection takes
-// 0.0175 ms at four splits against 0.0350 unsplit at one row on a 38-core M2 Max.
-inline constexpr ColumnLaw kApple7ColumnLaw{.bits16PerCore = 120, .partitionInputs = 512, .maximumSplits = 8};
-
 // Apple7/8 decode on the register tile's F32 instances wherever every format
 // takes it: the MMA tile's per-element dequantization through threadgroup
 // memory bounds MLX 4-bit decode there. Other plans of up to 32 rows run
 // the staged MMA tile of their rows (kMaximumMmaStagedRows), longer ones the
 // 64-row MMA prefill tile.
 inline constexpr ProjectionCalibration kApple7Projection{
-    .columnSplits = kApple7ColumnLaw,
     .registerSplits = TierLaw{kRegisterTiers},
     .stagedSplits = TierLaw{kMmaTiers},
     .decodeRegister = {{{

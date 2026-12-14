@@ -775,6 +775,19 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     return;
   }
   for (const QuantizedSegment &s : segments) {
+    // When the unsplit grid leaves cores idle, run fewer columns per group.
+    // Each original K interval must divide evenly among the lanes so the
+    // last shuffle still has all its sources.
+    constexpr uint32_t interval = 32 * GGUF_COLUMN_SPLITS * GGUF_COLUMN_ORDERED_LANES;
+    if (mma() && splits == 1 && w.epilogue == LinearEpilogue::HyperLow &&
+        w.matrix.inputSize % interval == 0 &&
+        s.outputSize / GGUF_COLUMN_COLUMNS < calibration_.cores) {
+      graph.add("gguf_column_l_ordered", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output},
+                GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, 1},
+                {s.outputSize / GGUF_COLUMN_ORDERED_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+      specializeFormats(graph, std::array{&s});
+      continue;
+    }
     if (w.epilogue == LinearEpilogue::Residual) {
       add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
       continue;
