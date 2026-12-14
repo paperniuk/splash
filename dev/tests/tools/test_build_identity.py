@@ -501,8 +501,10 @@ class CompileConfigurationTests(unittest.TestCase):
                     and str(header) in prerequisites
                 ):
                     outputs.add(target)
+                    # A test AIR may compile a production kernel with a test
+                    # define, so its source may lie outside dev/.
                     for source in prerequisites:
-                        if source.startswith("dev/"):
+                        if source.startswith("dev/") or source.endswith(".metal"):
                             path = root / source
                             path.parent.mkdir(parents=True, exist_ok=True)
                             path.write_text("// fixture\n")
