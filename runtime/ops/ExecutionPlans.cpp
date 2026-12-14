@@ -165,7 +165,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // only at the accelerator tile's fewest rows, as they fill one 64-row tile
 // (selectFloatTile); and a MoE target's expert tile (32-row tiles once its
 // rows' routes outnumber its experts), its K partitions and whether the step
-// is narrow (MoePlan::narrow), which runs no gather. Its router's tile changes
+// is narrow (MoePlan::narrow) or pairs lanes for one input row. Its router's tile changes
 // with them on no device. Its message gates' kernels compute a group of rows
 // of the least power of two that holds a step's (MessageGate::groupRows), its
 // block residual mixes run a threadgroup a row past 64 rows
@@ -196,7 +196,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   };
   std::vector<uint32_t> first;
   std::tuple<std::pair<LinearTile, uint32_t>, std::pair<LinearTile, uint32_t>, bool, uint32_t, bool,
-             uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, uint32_t> last{};
+             bool, uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const std::span<const LinearPlan> passes = simdgroup ? plan.passes() : std::span<const LinearPlan>{};
@@ -216,7 +216,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          passes.empty() ? std::pair{LinearTile{}, 0U} : height(passes.back()),
                          floats.neuralAccelerator && rows >= floats.minimumRows,
                          uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
-                         uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
+                         config.pairSingleRow, uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          gateRows, normalizedGates,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
                          relativeTile, kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};

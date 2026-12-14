@@ -434,6 +434,7 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
+  bool pairSingleRow = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
