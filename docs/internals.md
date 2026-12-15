@@ -1029,10 +1029,13 @@ every projection
   past 2,048 tokens runs too);
 
 and it prepares the sampling kernels' dispatches without running them
-(`MetalBackend::preparePipelines`). What memory keeps from running
-(`warmup.memory_limited_steps` in `/status`) stays cold, as do the paths no
-warmup takes: a decode width the host refused or the plan does not hold, an
-image and KV on the SSD.
+(`MetalBackend::preparePipelines`). The decodes are of the widths whose step
+costs the start measures (`ExecutionLimits::measuredLanes`: each up to eight,
+then 16, 32 and the start's lanes); each other width creates its cycles'
+pipelines without a step (`warmup.prepared_steps` in `/status`). What memory
+keeps from running (`warmup.memory_limited_steps` in `/status`) stays cold, as
+do the paths no warmup takes: a decode width the host refused or the plan does
+not hold, an image and KV on the SSD.
 From Ready on the backend counts each pipeline it creates
 (`metal.pipelines_created_while_serving`) and logs it once, with its name, its
 function constants and how long it took: as a warning where that was 100 ms or

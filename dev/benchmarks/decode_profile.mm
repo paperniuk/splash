@@ -47,8 +47,8 @@
 // up to a step's most rows (ExecutionLimits::stepRows), and prints each step
 // that created pipelines while serving (the backend logs each with its
 // creation time): the kernels a cycle runs that the start's warmups did not
-// create, any of which fails the check (exit 1). --warmup-widths N warms widths 1 to N
-// alone, as a start whose memory affords N widths does (Bootstrap), and
+// create, any of which fails the check (exit 1). --warmup-widths N warms the widths up to N
+// a start measures alone, as a start whose memory affords N widths does (Bootstrap), and
 // creates the rest's pipelines with no step run, as that start does
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
 // target's cycles plan a draft's block a lane at their floor
@@ -923,21 +923,23 @@ int main(int argc, char **argv) {
                     executor.prefillRowClasses().size(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - classesStarted).count(),
                     mostPipelines, BackendInstrumentation::cachedPipelines(backend));
-        for (uint32_t width = 1; width <= std::min(context.lanes, warmupWidths.value_or(context.lanes)); ++width) {
-          // A start's decode warmup of the lane count, which measures its
-          // classes' costs, and the costs it measured.
+        const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(context.lanes);
+        for (uint32_t width = 1; width <= context.lanes; ++width) {
           const auto started = std::chrono::steady_clock::now();
-          static_cast<void>(executor.warmupDecodeBatch(width));
-          std::printf("B%u decode warmup: %.2f s\n", width,
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-          for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
-            std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
-                        point.cap, point.milliseconds);
-        }
-        // The widths a start's memory does not afford to warm: their cycles'
-        // pipelines, no step run (Bootstrap, Runtime::prepareDecodeBatch).
-        for (uint32_t width = warmupWidths.value_or(context.lanes) + 1; width <= context.lanes; ++width) {
-          const auto started = std::chrono::steady_clock::now();
+          if (width <= warmupWidths.value_or(context.lanes) && std::ranges::binary_search(measured, width)) {
+            // A start's decode warmup of the lane count, which measures its
+            // classes' costs, and the costs it measured.
+            static_cast<void>(executor.warmupDecodeBatch(width));
+            std::printf("B%u decode warmup: %.2f s\n", width,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
+              std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
+                          point.cap, point.milliseconds);
+            continue;
+          }
+          // A width the start's memory does not afford to warm, or one it
+          // does not measure: its cycles' pipelines, no step run (Bootstrap,
+          // Runtime::prepareDecodeBatch).
           static_cast<void>(executor.prepareDecodeBatch(width));
           std::printf("B%u decode pipelines prepared, no warmup step: %.2f s\n", width,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());

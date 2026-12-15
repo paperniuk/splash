@@ -1031,9 +1031,15 @@ target's distribution (`VerifyRowsParams`). `inkling2-target` checks it on
 greedy and sampled lanes: a cycle whose draft draws its tree anew takes the
 same step and its lane verifies the same rows. The start measures the table
 on the Mac before it serves (in the decode warmups, three passes over a step
-of each class at each lane count, each step's median wall time: a first
-start's decode warmups of
-Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s), later
+of each class at each lane count up to eight, then at 16, 32 and the start's
+own, each step's median wall time: a first start's decode warmups of
+Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s; a lane
+count between two measured ones takes the price of its rows at the smaller
+while that one's steps hold them at the step's lane cap, else at the larger,
+and what its lanes add at the slope between the two, a lane adding no less
+than none; one past the widest that memory let the start warm takes that
+one's price at the slope of the widest two, its steps of no more rows than
+that one's last, while those hold more than its anchors), later
 starts of the same build, models and formats on the Mac read it back from
 beside the Neural Engine's calibrations instead, and no cycle changes it. The
 table's steps ran at a few tokens of history, and each attention pass, one
@@ -1045,13 +1051,14 @@ over history: over its lanes, a lane's history in thousands of tokens times
 the passes its rows take. k is one number for the model, none at each start,
 which serving fits: the slope of its cycles' time less their table's price on
 their passes over history, the latest cycles weighing most, from the cycles
-the costs chose that held no constrained lane
+of measured lane counts the costs chose that held no constrained lane
 (`model::StepCosts::observeContext`). A
 lane count whose lanes' state a start cannot hold beside the rest of its
 memory (under `--max-memory`, or where the warmup's allocation fails) is not
-measured: its cycles take a draft's block a lane, `--verify-rows all`'s step,
-as far as the lanes' chances fill it,
-until a start that holds them measures it. A lane holds up to eight rows
+measured: it is priced past the widest measured one, as above, and where
+that one's steps hold no more than its anchors its cycles take a draft's
+block a lane, `--verify-rows all`'s step, as far as the lanes' chances fill
+it, until a start that holds them measures it. A lane holds up to eight rows
 unless the step's rows give one lane more of the lanes' chances, sixteen
 then, at what the 16-row lane cap's GDN kernels and attention tiles add to a
 step of eight rows a lane, which the start also measures. Such a target

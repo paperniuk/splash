@@ -6137,8 +6137,8 @@ void requireNearTies(const ArgmaxChain &chains) {
 // its anchor and at most a verify block's rows; drafts the proposals past
 // its anchor that it verified, accepts no more of them, and commits the rows
 // it retained, no more than it verified and its output budget leaves. After
-// the start's decode warmups, which measure each lane count's step costs on
-// this machine (Runtime::warmupDecodeBatch: the first cycle of four lanes
+// the start's decode warmups, which measure each warmed width's step costs
+// on this machine (Runtime::warmupDecodeBatch: the first cycle of four lanes
 // weighs a measured cost), greedy and sampled lanes decode for more cycles
 // than the budget's refit period, one of them ending at its output budget
 // within its first cycles, the greedy ones' first 256 tokens the target's
@@ -6159,7 +6159,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
   constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
   constexpr uint32_t kCycles = model::VerifyBudget::kRefitCycles + 1;
   const auto warmupsStarted = std::chrono::steady_clock::now();
-  for (uint32_t width = 1; width <= executor.commandLimits().lanes; ++width) {
+  for (const uint32_t width : model::ExecutionLimits::measuredLanes(executor.commandLimits().lanes)) {
     static_cast<void>(executor.warmupDecodeBatch(width));
     // A warmup forces a draft's block a lane, which past four lanes is more
     // than a streamed store's round: it verifies no more than the round, as
@@ -6281,7 +6281,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
   // cycles a line of their own (model::CostLine). Another target's cycles
   // have no floor.
   const std::array<uint32_t, 1> anyClasses{1};
-  model::CostLine line(anyClasses);
+  model::CostLine line(executor.commandLimits().lanes, anyClasses);
   uint32_t floored = 0, short_ = 0;
   const auto choicesOf = [&](bool constrained) {
     std::vector<model::RuntimeInstrumentation::StepChoice> choices =
@@ -7409,7 +7409,7 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
     require(prefill.lanes[0].step.finished &&
                 prefill.lanes[0].step.outputTokensWithoutKv == 1,
             "EOS fixture did not terminate synthetic prefill");
-    for (uint32_t width = 1; width <= executor.commandLimits().lanes; ++width) {
+    for (const uint32_t width : model::ExecutionLimits::measuredLanes(executor.commandLimits().lanes)) {
       const auto result = executor.warmupDecodeBatch(width);
       require(result.lanes.size() == width,
               "prefill EOS skipped the actual decode warmup");
@@ -9948,17 +9948,18 @@ int main(int argc, char **argv) {
                     model::ExecutionLimits::prefillTokenBudget,
             "prefill warmup omitted production wall time or its deterministic result");
     const auto decodeWarmupsStarted = std::chrono::steady_clock::now();
-    // A decode warmup of each width up to the runtime's lanes, the widest's
-    // repeated.
+    // A decode warmup of each width the runtime measures
+    // (ExecutionLimits::measuredLanes), the widest's repeated.
+    const std::vector<uint32_t> widths = model::ExecutionLimits::measuredLanes(lanes);
     std::vector<model::WarmupStepResult> batches;
-    for (uint32_t width = 1; width <= lanes; ++width) batches.push_back(executor.warmupDecodeBatch(width));
+    for (const uint32_t width : widths) batches.push_back(executor.warmupDecodeBatch(width));
     const double decodeWarmupSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - decodeWarmupsStarted).count();
-    for (size_t laneCount = 1; laneCount <= batches.size(); ++laneCount) {
-      const auto &batch = batches[laneCount - 1];
-      require(laneCount == 1 || batch.wallSeconds > 0.0,
-              "real B" + std::to_string(laneCount) + " decode warmup did not report timing");
-      require(batch.lanes.size() == laneCount,
+    for (size_t i = 0; i < widths.size(); ++i) {
+      const auto &batch = batches[i];
+      require(widths[i] == 1 || batch.wallSeconds > 0.0,
+              "real B" + std::to_string(widths[i]) + " decode warmup did not report timing");
+      require(batch.lanes.size() == widths[i],
               "decode warmup omitted a batch-plan lane result");
       for (const auto &lane : batch.lanes)
         require(!lane.step.outputTokens.empty() && lane.committedTokens > 1,
@@ -9973,8 +9974,8 @@ int main(int argc, char **argv) {
     require(repeatedWidest.lanes == widest.lanes,
             "repeated baseline B" + std::to_string(lanes) + " decode changed its deterministic result");
     std::cout << "prefill_2048_wall_seconds=" << prefillWarmup.wallSeconds;
-    for (size_t laneCount = 1; laneCount <= batches.size(); ++laneCount)
-      std::cout << " b" << laneCount << "_cycle_wall_seconds=" << batches[laneCount - 1].wallSeconds;
+    for (size_t i = 0; i < widths.size(); ++i)
+      std::cout << " b" << widths[i] << "_cycle_wall_seconds=" << batches[i].wallSeconds;
     std::cout << " decode_warmups_seconds=" << decodeWarmupSeconds << '\n';
     model::WarmupStepResult historical =
         executor.warmupCompositeStateRestore();
@@ -9993,13 +9994,11 @@ int main(int argc, char **argv) {
     require(!aneFfnFault || (aneFfn && aneFfn->retired() && historicalTelemetry.aneFfnReruns == 1),
             "an armed fault did not stop the split once");
     // --verify-rows auto's cycles, on a runtime of their own admitted in the
-    // main one's place, whose decode warmups measure every lane count's step
+    // main one's place, whose decode warmups measure each warmed width's step
     // costs and remember each; then starts that recall them, which check
     // their level once and measure them all again only where that check
     // finds them stale (StepCosts::stale). The checks hold the rule, not a
     // timing: what a start measures follows the level the runtime reports.
-    // Every lane count the runtime runs.
-    const uint32_t kWidths = lanes;
     std::unordered_map<uint32_t, std::string> remembered;
     // The times each lane count was remembered since the last start.
     std::unordered_map<uint32_t, uint32_t> remembers;
@@ -10037,18 +10036,17 @@ int main(int argc, char **argv) {
               "a target whose experts stream measured a step table");
       std::cout << "streamed_cost_line=PASS\n";
     }
-    for (uint32_t lanes = 1; lanes <= kWidths && !streamed; ++lanes)
-      require(measured(lanes) && remembers[lanes] == 1,
-              "the decode warmups did not measure and remember " + std::to_string(lanes) + " lanes' step costs");
     if (!streamed) {
+      for (const uint32_t width : widths)
+        require(measured(width) && remembers[width] == 1,
+                "the decode warmups did not measure and remember " + std::to_string(width) + " lanes' step costs");
       const std::unordered_map<uint32_t, std::string> first = remembered;
-      // A start that warms one lane up to `widths`, as a start whose memory
-      // affords no more does.
-      const auto warmups = [&](uint32_t widths = 0) {
+      // A start that warms `warmed`: the widths it measures, or those but the
+      // widest, as a start whose memory affords no more does.
+      const auto warmups = [&](std::span<const uint32_t> warmed) {
         remembers.clear();
         budgeted();
-        for (uint32_t width = 1; width <= (widths ? widths : kWidths); ++width)
-          static_cast<void>(runtime->warmupDecodeBatch(width));
+        for (const uint32_t width : warmed) static_cast<void>(runtime->warmupDecodeBatch(width));
       };
       // A start that recalls every lane count checks their level once and
       // measures them all again exactly where the check found them stale
@@ -10058,15 +10056,15 @@ int main(int argc, char **argv) {
         const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
         require(level.has_value(), what + " did not check their level");
         const bool stale = model::StepCosts::stale(*level);
-        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-          require(measured(lanes) && remembers[lanes] == (stale ? 1U : 0U) &&
-                      (remembered.at(lanes) != recalled.at(lanes)) == stale,
+        for (const uint32_t width : widths)
+          require(measured(width) && remembers[width] == (stale ? 1U : 0U) &&
+                      (remembered.at(width) != recalled.at(width)) == stale,
                   what + (stale ? " found them stale and did not measure " : " found them level and measured ") +
-                      std::to_string(lanes) + " lanes again");
+                      std::to_string(width) + " lanes again");
         return *level;
       };
       const auto recalledStarted = std::chrono::steady_clock::now();
-      warmups();
+      warmups(widths);
       const double recalledSeconds =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - recalledStarted).count();
       std::cout << "step_costs_level_ratio=" << followsTheRule(first, "a start that recalled its step costs") << '\n';
@@ -10086,7 +10084,7 @@ int main(int argc, char **argv) {
         line = doubled.str();
       }
       const std::unordered_map<uint32_t, std::string> slowed = remembered;
-      warmups();
+      warmups(widths);
       const double slowedLevel = followsTheRule(slowed, "a start that recalled tables twice their cost");
       require(model::StepCosts::stale(slowedLevel), "a start that recalled tables twice their cost found them level");
       std::cout << "step_costs_slowed_ratio=" << slowedLevel << '\n';
@@ -10094,19 +10092,19 @@ int main(int argc, char **argv) {
       // set has no table for measures every width it warms and replaces the
       // set; one that finds them stale replaces it too, so the tables of
       // widths it does not warm go.
-      if (kWidths > 1) {
-        remembered.erase(kWidths);
-        warmups();
-        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-          require(measured(lanes) && remembers[lanes] == 1,
-                  "a start that warmed past the kept tables did not measure and remember " + std::to_string(lanes) +
+      if (lanes > 1) {
+        remembered.erase(lanes);
+        warmups(widths);
+        for (const uint32_t width : widths)
+          require(measured(width) && remembers[width] == 1,
+                  "a start that warmed past the kept tables did not measure and remember " + std::to_string(width) +
                       " lanes again");
-        for (auto &[lanes, line] : remembered) line = slowed.at(lanes);
-        warmups(kWidths - 1);
+        for (auto &[width, line] : remembered) line = slowed.at(width);
+        warmups(std::span(widths).first(widths.size() - 1));
         const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
-        require(level && model::StepCosts::stale(*level) && !remembered.contains(kWidths),
+        require(level && model::StepCosts::stale(*level) && !remembered.contains(lanes),
                 "a start of fewer widths that recalled tables twice their cost kept the table of " +
-                    std::to_string(kWidths) + " lanes");
+                    std::to_string(lanes) + " lanes");
       }
       // A remembered line of points another build's classes made, beside the
       // first start's tables of the other lane counts: the lane count is not
@@ -10117,11 +10115,11 @@ int main(int argc, char **argv) {
       remembered = first;
       const std::string foreign = "8:8:0.001 16:16:0.001";
       remembered[1] = foreign;
-      warmups();
-      for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-        require(measured(lanes) && remembers[lanes] == 1 && remembered[1] != foreign,
+      warmups(widths);
+      for (const uint32_t width : widths)
+        require(measured(width) && remembers[width] == 1 && remembered[1] != foreign,
                 "a start that recalled a line of another build's steps did not measure and remember " +
-                    std::to_string(lanes) + " lanes again");
+                    std::to_string(width) + " lanes again");
       std::cout << "recalled_step_costs=PASS decode_warmups_seconds=" << recalledSeconds << '\n';
     }
     std::cout << "model_runtime_oracle_test: PASS\n";

@@ -374,6 +374,8 @@ StatusInputs representativeStatus() {
   executorTelemetry.imageRowsBytes = 8;
   executorTelemetry.aneFfnReruns = 1;
   executorTelemetry.verifyBudget = true;
+  executorTelemetry.stepResidualMilliseconds[0] = 0.75;
+  executorTelemetry.stepResidualMilliseconds[3] = -1.25;
   const AneFfnSnapshot aneFfn{AneFfnSnapshot::State::Stopped,
                               "an evaluation did not complete within 2 s",
                               0.235,
@@ -667,6 +669,14 @@ void testWarmupStepsReportMeasurementTruth() {
                   std::string::npos &&
               limited.find("\"decode_b1\":true") != std::string::npos,
           "single-lane status omitted or mislabeled memory-limited steps");
+  // A decode width the start does not measure is prepared without a step.
+  warmup.decodeBatches[1] = WarmupStepStatus::Prepared;
+  const std::string prepared = status();
+  require(prepared.find("\"decode_b2\":false") != std::string::npos &&
+              prepared.find("\"prepared_steps\":[\"decode_b2\"]") != std::string::npos &&
+              prepared.find("\"memory_limited_steps\":[\"decode_b3\",\"decode_b4\",\"composite_state_restore\"]") !=
+                  std::string::npos,
+          "a prepared decode width was reported as run, memory-limited or not listed");
 }
 
 void testMemoryPressureTelemetry() {

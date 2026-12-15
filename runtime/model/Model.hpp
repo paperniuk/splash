@@ -731,12 +731,12 @@ struct ExecutionLimits final {
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
-  // pages a lane past the default's four. A start measures each lane count's
-  // decode steps on it from page 5 (Runtime::measureDecodeSteps), a lane
-  // taking StepCosts::lanePages of the rows its table's steps write of it, a
-  // lane cap's each: a table of 14 points takes at most 8 pages, so four
-  // lanes take at most 37 of the 64 pages and eight 69 of 128. 16 pages a
-  // lane hold tables of up to 28 points at the wide cap and more at the
+  // pages a lane past the default's four. A start measures each measured
+  // width's decode steps on it from page 5 (Runtime::measureDecodeSteps), a
+  // lane taking StepCosts::lanePages of the rows its table's steps write of
+  // it, a lane cap's each: a table of 14 points takes at most 8 pages, so
+  // four lanes take at most 37 of the 64 pages and eight 69 of 128. 16 pages
+  // a lane hold tables of up to 28 points at the wide cap and more at the
   // narrow one (StepCosts::requireRunway refuses more), and keep eight lanes'
   // runway to 128 pages: one extent where extents are 128 pages or more.
   // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
@@ -767,6 +767,19 @@ struct ExecutionLimits final {
   static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
   [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
     return std::min(lanes * targetVerifyRows, maximumStepRows);
+  }
+  // The widths a start of `lanes` lanes warms and whose decode steps it
+  // measures (StepCosts): each up to eight, then 16, 32 and so on below
+  // `lanes`, and `lanes`. A width between two of them is priced from both
+  // (StepCosts::choose), and the start creates its pipelines without a step
+  // (Runtime::prepareDecodeBatch): measuring every width up to 64 would
+  // take 64 widths' warmups at each first start.
+  [[nodiscard]] static std::vector<uint32_t> measuredLanes(uint32_t lanes) {
+    std::vector<uint32_t> widths;
+    for (uint32_t width = 1; width < lanes; width = width < 8 ? width + 1 : 2 * width)
+      widths.push_back(width);
+    widths.push_back(lanes);
+    return widths;
   }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
@@ -967,6 +980,9 @@ struct ModelTelemetry final {
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.
   bool verifyBudget = false;
+  // By lane count, each measured one's decode cycles' walls less their
+  // predicted costs (StepCosts::residual): none before such a cycle.
+  std::array<std::optional<double>, ExecutionLimits::maximumBatchWidth> stepResidualMilliseconds{};
   double lastConstrainedTargetForwardGpuSeconds = 0.0;
   double totalConstrainedTargetForwardGpuSeconds = 0.0;
   double lastConstrainedMaskWaitSeconds = 0.0;
