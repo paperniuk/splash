@@ -145,9 +145,9 @@ def _head_tokens(messages, tools, tokens, openings):
     end = len(tokens)
     for ids in openings:
         index = -1
-        # Its first token found by list.index, the rest checked there: on an
-        # M5 Max a 15,000-token head takes 0.09 ms, where comparing at every
-        # token took 3.1 ms.
+        # Its first token found by index, the rest checked there: on an M5
+        # Max a 15,000-token head takes 0.11 ms, where comparing at every
+        # token takes 1.1 ms.
         while True:
             try:
                 index = tokens.index(ids[0], index + 1, end)
@@ -162,7 +162,7 @@ def _head_tokens(messages, tools, tokens, openings):
 @dataclass
 class RenderedPrompt:
     text: str
-    tokens: list[int] | array
+    tokens: array
     # Described without their pixels (Frontend._prepare_images), and their
     # data URLs.
     images: list
@@ -435,7 +435,7 @@ class Frontend:
         token_count = self._image_token_count(prompt_tokens, prepared)
         if token_count >= self.max_context:
             raise ContextLengthError(token_count, self.max_context - 1)
-        expanded, spans, cursor = [], [], 0
+        expanded, spans, cursor = array("I"), [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
@@ -542,7 +542,7 @@ class Frontend:
             raise APIError(400, "prompt must be one string or one array of token ids")
         if not tokens:
             raise APIError(400, "prompt must not be empty")
-        return list(tokens)
+        return array("I", tokens)
 
     def count_tokens(self, body, *, deadline):
         with self.preparation(deadline) as without_slot:

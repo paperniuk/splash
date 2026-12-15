@@ -841,7 +841,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                         {**body, "add_generation_prompt": False},
                         deadline=fixtures.FOREVER,
                     )
-                    self.assertEqual(
+                    self.assertSequenceEqual(
                         job.prompt_tokens[:-expected],
                         app.tokenizer(history, add_special_tokens=False)["input_ids"],
                     )
@@ -863,7 +863,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             {**body, "add_generation_prompt": False}, deadline=fixtures.FOREVER
         )
         self.assertGreater(job.generation_prompt_tokens, 0)
-        self.assertEqual(
+        self.assertSequenceEqual(
             job.prompt_tokens[: -job.generation_prompt_tokens],
             app.tokenizer(history, add_special_tokens=False)["input_ids"],
         )
@@ -1175,12 +1175,12 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                     # The template follows the reply's <|im_end|> with a line
                     # break the model did not write.
                     rendered = tokens(body(previous), reply=True)
-                    self.assertEqual(rendered[: len(cached)], cached)
+                    self.assertSequenceEqual(rendered[: len(cached)], cached)
                 for label, events in added.items():
                     with self.subTest(name=name, api=api, added=label):
                         following = tokens(body(previous + events))
                         self.assertGreater(len(following), len(cached))
-                        self.assertEqual(following[: len(cached)], cached)
+                        self.assertSequenceEqual(following[: len(cached)], cached)
 
     def test_generation_prompts_need_no_turn_marker(self):
         """Whatever a chat format's markers, the generation prompt is what its
