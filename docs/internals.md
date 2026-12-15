@@ -3642,6 +3642,19 @@ command, a joining lane can take more than one chunk only if it will
 finish too. This lets short turns share the weight reads of a finishing
 prompt without waiting for several chunks of an unfinished one. The rule
 applies when planning the next command. It never interrupts a pass.
+A command cuts a prompt only after whole attention tiles of eight rows
+(`SPLASH_ATTENTION_TILE_ROWS`) or at the prompt's end: a cut and a joiner's
+rows round up to a tile, a lane's own rows and the pair bound down to one. A
+group command's chunk ends the same way: where a lane's rows run past it, the
+chunk ends after the lane's whole tiles in it, up to seven of its rows empty,
+which count against the command's rows (`model::chunkPartRows`). A
+block-sparse target's attention tile walks its rows' blocks together, so a
+row's rounding follows which rows share its tile; cut so, a prompt's tiles
+are those it has alone, whatever shares its commands. The Neural Engine
+split's first step is the exception: it ends at half the command's rows
+(`ops::AneFfn::firstStepRows`), wherever that cuts a lane, as the split's
+share of the FFN follows the command's rows too; the split takes only targets
+whose FFN layers are all dense.
 A lane whose history holds Index pages reads that
 history in each command, whatever its rows, and holds the history's staging
 while it does. Every pass runs all its lanes, decode commands of any priority

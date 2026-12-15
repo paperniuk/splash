@@ -1698,8 +1698,8 @@ constexpr uint32_t kGroupFixtureRows = 2 * model::ExecutionLimits::prefillTokenB
 // prefilled in three commands, then on the same pages and lane in one, as
 // text and, on a target that serves vision, with an image across the first
 // chunk's end, which the group encodes in its first chunk and injects in
-// both; then two lanes, one of whose rows end in the group's first chunk,
-// each against commands of the group's chunks.
+// both; then two lanes, the first of whose rows end in the group's first
+// chunk off an attention tile, each against commands of the group's chunks.
 void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::PageStorage &pages,
                                          const model::QwenStateStorage &states, std::span<const uint32_t> chat,
                                          bool vision) {
@@ -1804,11 +1804,14 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
 
   // Two lanes in one group, the first lane's rows all in its first chunk:
   // each lane leaves what it leaves in commands of the group's chunks, the
-  // first lane's command the first chunk's.
-  constexpr uint32_t firstRows = chunk / 2, secondRows = chunk + chunk / 2;
-  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstRows / kv::kPageTokens),
-                                                       pageRange(firstRows / kv::kPageTokens,
-                                                                 secondRows / kv::kPageTokens)};
+  // first lane's command the first chunk's. The first lane's rows end off an
+  // attention tile, so the chunk ends after the second lane's whole tiles in
+  // it, 1024 rows, its last 4 rows empty (model::chunkPartRows).
+  constexpr uint32_t firstRows = chunk / 2 - 4, secondRows = chunk + chunk / 2;
+  constexpr uint32_t secondCut = (chunk - firstRows) / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS;
+  constexpr uint32_t firstPages = (firstRows + kv::kPageTokens - 1) / kv::kPageTokens;
+  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstPages),
+                                                       pageRange(firstPages, secondRows / kv::kPageTokens)};
   struct Part final {
     uint32_t lane;
     uint32_t begin;
@@ -1864,8 +1867,8 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     }
   };
   startLanes({511, 512});
-  const std::array<Part, 2> firstChunk{{{0, 0, firstRows}, {1, 0, chunk - firstRows}}};
-  const std::array<Part, 1> secondChunk{{{1, chunk - firstRows, secondRows}}};
+  const std::array<Part, 2> firstChunk{{{0, 0, firstRows}, {1, 0, secondCut}}};
+  const std::array<Part, 1> secondChunk{{{1, secondCut, secondRows}}};
   const std::vector<ModelStepResult> firstCommand = command({511, 512}, firstChunk);
   const std::vector<ModelStepResult> secondCommand = command({511, 512}, secondChunk);
   const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].scoreLogits),
