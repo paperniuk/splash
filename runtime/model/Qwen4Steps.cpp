@@ -414,10 +414,14 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
 }
 
 metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
-  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
   if (!layers || layer + layers > geometry_.attentionLayerCount())
     throw std::out_of_range("Qwen4 QSA pending layers");
-  return backend_.view(auxiliary, geometry_.pleHistoryBytes() + layer * layerBytes, layers * layerBytes);
+  return backend_.view(auxiliary, qsaPendingOffset(layer), qsaPendingOffset(layer + layers) - qsaPendingOffset(layer));
+}
+
+uint32_t Qwen4Steps::qsaPendingOffset(uint32_t layer) const {
+  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
+  return static_cast<uint32_t>(geometry_.pleHistoryBytes() + layer * layerBytes);
 }
 
 metal::MetalBuffer Qwen4Steps::priorTokens() const {

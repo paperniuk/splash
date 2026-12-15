@@ -656,6 +656,10 @@ protected:
     // (kv::Layout::blockPage).
     std::array<kv::ChunkedPrefillParams, ExecutionLimits::maximumBatchWidth> chunks{};
     std::vector<ops::LaneTable> pageTables{};
+    // With auxiliary state, a lane table of each sequence's before its rows
+    // and, in a prompt chunk, after them (QwenTargetPrefillSequence::
+    // auxiliaryIn, auxiliaryOut), which every layer of the step reaches.
+    ops::LaneTable auxiliary{};
     // The sequences' attention plan, which every attention layer runs, and
     // with a sliding window (kv::Layout::windowTokens) their windowed plan,
     // which the sliding layers run instead (planAttention).

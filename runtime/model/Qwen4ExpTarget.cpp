@@ -157,9 +157,13 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       // position.
       step.scratch = steps_.verifyScratch(decodeStorageRows(geometry_.lanes));
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
-      for (uint32_t lane = 0; lane < d->step.lanes; ++lane)
+      std::vector<metal::MetalBuffer> indexTables;
+      for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {
         positions[lane] = static_cast<uint32_t>(step.chunks[lane].committed_tokens);
+        indexTables.push_back(step.sequences[lane].indexTable);
+      }
       step.laneBlocks = steps_.verifyBlocks(std::span(positions).first(d->step.lanes));
+      step.indexTables = ops::laneTable({indexTables});
     } else {
       step.scratch = steps_.prefillScratch(index);
       step.blocks = begins ? steps_.preparePrefill(index, chunks[index]) : steps_.prefillBlocks(index, chunks[index]);
@@ -259,26 +263,22 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
                                  ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
-    // Every sequence's rows after its history in one dispatch, by the step's
-    // layout: a prompt sequence's in order, writing its history after them
-    // (and a state captured inside the command the history after its row),
-    // a decode lane's each along its path of the lane's tree, whose commit
-    // writes the history after the path it accepts.
-    std::vector<metal::MetalBuffer> historyIn, historyOut;
+    // Every sequence's rows after its history, the start of its auxiliary
+    // state, in one dispatch, by the step's layout: a prompt sequence's in
+    // order, writing its history after them (and a state captured inside the
+    // command the history after its row), a decode lane's each along its
+    // path of the lane's tree, whose commit writes the history after the path
+    // it accepts.
     ops::LayoutRows layoutRows;
     metal::MetalBuffer tree;
-    for (const QwenTargetPrefillSequence &sequence : step.sequences) {
-      historyIn.push_back(sequence.auxiliaryIn);
-      if (!step.decode) historyOut.push_back(sequence.auxiliaryOut);
-    }
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
       tree = d->tree;
     } else {
       layoutRows = promptRows(step.sequences, rows);
     }
-    ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
-                                        historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
+    ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), step.auxiliary,
+                                        ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
                                         f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
@@ -521,11 +521,9 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const uint32_t keyWidth = geometry_.indexerHeadDimension, queryWidth = geometry_.indexerHeads * keyWidth;
   const uint32_t lanes = d.step.lanes, laneCap = d.step.laneCap;
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> firstPositions{};
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
   bool sparse = false;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     firstPositions[lane] = step.chunks[lane].committed_tokens;
-    indexTables[lane] = step.sequences[lane].indexTable;
     sparse = sparse || ops::BlockIndexer::sparse(firstPositions[lane], laneCap, topBlocks);
   }
   const ops::IndexerTreeRows tree{b.laneRows,
@@ -533,19 +531,18 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
                                   step.rows,
                                   laneCap,
                                   std::span(firstPositions).first(lanes),
-                                  {std::span(indexTables).first(lanes), step.indexOffsets[layer]},
+                                  {step.indexTables, step.indexOffsets[layer]},
                                   topBlocks,
                                   h.maskWords,
                                   h.scoreStride};
   const metal::MetalBuffer queries = rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth);
   // The layer's keys and block keys, which the commit reads after the last
-  // layer, and each lane's pending keys before the step.
+  // layer, and each lane's pending keys before the step, in its auxiliary
+  // state.
   const metal::MetalBuffer keys = rowsOf<uint16_t>(h.qsaKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pending;
-  for (uint32_t lane = 0; lane < lanes; ++lane) pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, layer);
   const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
-                                   step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)};
+                                   step.laneBlocks.laneRecords, keys, step.auxiliary, steps_.qsaPendingOffset(layer)};
   if (!sparse) {
     if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows,
                                  b.linearScratch))
@@ -604,15 +601,11 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
   // Each lane's blocks its accepted path completes into the index, and its
   // QSA pending keys after the path.
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> in, out;
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
-    in[lane] = steps_.qsaPending(buffers.auxiliaryIn[lane], 0, layers);
-    out[lane] = steps_.qsaPending(buffers.auxiliaryOut[lane], 0, layers);
-  }
   const auto positions = steps_.verifyPositions(lanes);
   ops::BlockIndexer::addCommit(graph, {scratch.qsaKeys, scratch.qsaBlockKeys, layers, scratch.keyLayerRows,
                                        buffers.retainedRows, buffers.laneRows, std::span(positions).first(lanes),
-                                       std::span(in).first(lanes), std::span(out).first(lanes),
+                                       std::span(buffers.auxiliaryIn).first(lanes),
+                                       std::span(buffers.auxiliaryOut).first(lanes), steps_.qsaPendingOffset(0),
                                        std::span(buffers.indexTables).first(lanes), buffers.indexLayerBytes});
 }
 
@@ -630,8 +623,6 @@ void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuff
                                buffers.laneRows, step.rows, rows);
   const uint32_t layers = geometry_.kvLayout.attentionLayers;
   const std::array<uint32_t, 1> anchor{buffers.position};
-  const std::array<metal::MetalBuffer, 1> in{steps_.qsaPending(buffers.auxiliaryIn, 0, layers)},
-      out{steps_.qsaPending(buffers.foldAuxiliary, 0, layers)};
   ops::BlockIndexer::addFold(graph,
                              {.keys = scratch.qsaKeys,
                               .blockKeys = scratch.qsaBlockKeys,
@@ -640,8 +631,9 @@ void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuff
                               .paths = buffers.retainedRows,
                               .laneRows = buffers.laneRows,
                               .anchors = anchor,
-                              .pendingIn = in,
-                              .pendingOut = out},
+                              .statesIn = std::span(&buffers.auxiliaryIn, 1),
+                              .statesOut = std::span(&buffers.foldAuxiliary, 1),
+                              .pendingOffset = steps_.qsaPendingOffset(0)},
                              rows);
 }
 

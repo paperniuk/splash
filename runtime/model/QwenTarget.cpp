@@ -213,6 +213,14 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
       tables[index] = chunk.sequences[index].pageTables[page];
     step.pageTables.push_back(ops::laneTable({tables}));
   }
+  if (geometry_.stateLayout.auxiliaryBytes) {
+    std::vector<metal::MetalBuffer> in, out;
+    for (const QwenTargetPrefillSequence &sequence : chunk.sequences) {
+      in.push_back(sequence.auxiliaryIn);
+      out.push_back(sequence.auxiliaryOut);
+    }
+    step.auxiliary = step.decode ? ops::laneTable({in}) : ops::laneTable({in, out});
+  }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
                               chunk.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);

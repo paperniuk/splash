@@ -70,13 +70,15 @@ private:
 
   // A step's family state: the shared one, its scratch, the QSA blocks each
   // prompt sequence's rows complete or each decode lane's rows may complete,
-  // where each attention layer's QSA index sits in the extents the index
-  // tables reach, and a prefill command's last step's PLE rows its stage
-  // reads ahead (Qwen4Steps::readAhead).
+  // a decode step's lane table of its lanes' index tables, which every
+  // attention layer's QSA reaches, where each attention layer's QSA index
+  // sits in the extents the index tables reach, and a prefill command's last
+  // step's PLE rows its stage reads ahead (Qwen4Steps::readAhead).
   struct PrefillStep : QwenTarget::PrefillStep {
     Qwen4Scratch scratch{};
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
+    ops::LaneTable indexTables{};
     std::span<const uint32_t> indexOffsets{};
     bool singleStep = false;
     uint32_t rangeFirst = 0;

@@ -138,10 +138,10 @@ struct IndirectGrid {
 };
 
 // Dispatches up to these binding counts keep their bindings inline, so
-// encoding one allocates nothing; a dispatch past them moves to the heap. 28
-// buffers covers the widest production dispatches of eight lanes: the short
-// convolution and the block indexer commit.
-inline constexpr size_t kInlineBufferBindings = 28;
+// encoding one allocates nothing; a dispatch past them moves to the heap. 20
+// buffers covers the widest production dispatch, the message gates' tiled
+// kernel (three gates' weights, norms, scratch and outputs).
+inline constexpr size_t kInlineBufferBindings = 20;
 // Production dispatches bind at most one parameter struct.
 inline constexpr size_t kInlineBytesBindings = 1;
 // The most bytes setBytes passes, which bounds a dispatch's parameter struct

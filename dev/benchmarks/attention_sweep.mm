@@ -464,14 +464,14 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       plan.lanes * plan.rows,
                                       plan.rows,
                                       indexer->firstPositions,
-                                      {indexer->tables, 0},
+                                      {ops::laneTable({indexer->tables}), 0},
                                       kQsaTopBlocks,
                                       qsa.words,
                                       qsa.words * 32};
       BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                        indexer->ropeSin, indexer->queries,
                                        {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
-                                        indexer->pending},
+                                        ops::laneTable({indexer->pending}), 0},
                                        indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
                                        rows);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
