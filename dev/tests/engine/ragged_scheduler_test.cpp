@@ -2111,6 +2111,31 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
           "promotion past its rows");
 }
 
+// A promotion bound beside a waiting prompt of a higher own priority keeps
+// an isolated command within the isolated bound (Apple7/8's 2 s a Metal
+// command buffer, 384 rows here as in testIsolatedPrefillStaysWithinItsBound),
+// and a lane that runs no group, whose command its chunk bound never lowers,
+// counts no bound cut.
+void testAPromotionKeepsTheIsolatedBound() {
+  Sim sim(test::kDense27B, {.limits = limits(),
+                            .isolatedBoundMilliseconds = kDefaultPrefillCommandMilliseconds,
+                            .isolatedBuffers = 1,
+                            .tailAlignment = 128});
+  measureACommand(sim, 1, kChunk, 5.0 * kChunk);
+  sim.lane(2, 0, 20'000);
+  sim.decoder(3, RequestPriority::Foreground);
+  sim.scheduler.promoteStarved(sim.now, nullptr);
+  sim.now += 10'001.0;
+  sim.scheduler.promoteStarved(sim.now, nullptr);
+  sim.scheduler.cancel(3);
+  sim.scheduler.remove(3);
+  sim.scheduler.submit(request(4, 24, RequestPriority::Foreground));
+  const BatchPlan plan = sim.plan();
+  require(sim.scheduler.priority(2) == RequestPriority::Foreground && plan.items.front().requestId == 2 &&
+              rowsOf(plan) == 384 && sim.scheduler.snapshot().boundCuts == 0,
+          "a promoted isolated command took " + std::to_string(rowsOf(plan)) + " rows, past its isolated bound");
+}
+
 // A promotion runs at most a chunk while a request of a higher own priority
 // waits to prefill behind it; beside a Foreground decoder alone it runs the
 // group an unpromoted turn runs. A group interrupted between passes retries
@@ -2316,6 +2341,7 @@ constexpr test::TestCase kTests[] = {
     {"testTheContendedFloorIsConfigured", testTheContendedFloorIsConfigured},
     {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
     {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
+    {"testAPromotionKeepsTheIsolatedBound", testAPromotionKeepsTheIsolatedBound},
     {"testAPromotionBetweenPassesYieldsToAHigherPriority", testAPromotionBetweenPassesYieldsToAHigherPriority},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };

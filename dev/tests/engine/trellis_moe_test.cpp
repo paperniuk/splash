@@ -537,7 +537,7 @@ uint64_t checkLoad(metal::MetalBackend &backend) {
     const std::array<uint32_t, 3> grid{MoE::expertLoadGroups(params), experts, 3};
     metal::CommandGraph graph;
     MoE::addExpertLoad(graph, upload(staged), chunks, upload(slots), upload(sources), params, experts,
-                       {upload(grid), 0});
+                       {upload(grid), 0}, backend.capabilities().gpuClass());
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     for (uint32_t z = 0; z < 3; ++z)
       for (uint32_t slot = 0; slot < experts; ++slot) {

@@ -737,6 +737,10 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.chainedPasses = false;
     config.gateUpPartitions = config.downPartitions = 1;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
+    // Apple7/8's MMA passes have 8- and 32-row tiles only: an ordinary block
+    // of a model with trellis blocks runs a 16-row plan on the staged tiles.
+    if (config.ggufTile == MoeGgufTile::Mma && config.expertTile == MoeExpertTile::M16)
+      config.ggufTile = MoeGgufTile::Staged;
   }
   return config;
 }

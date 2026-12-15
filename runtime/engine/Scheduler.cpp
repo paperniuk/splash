@@ -662,15 +662,15 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // An isolated command stays within the isolated bound; a group, whose
   // passes already end its command buffers, keeps its rows.
   // Only a cut or a promotion's bound counts (scheduler.bound_cuts), not the
-  // isolated bound.
+  // isolated bound: a promotion's chunk lowers only a group's rows.
   const bool promotion = !cut && bounded(*leader.request);
   const uint32_t unitRows = cut         ? cutRows(leader)
-                            : promotion ? kChunk
+                            : promotion ? (group ? kChunk : isolatedRows(leader))
                             : group     ? groupRows(leader)
                                         : isolatedRows(leader);
   if (unitRows < lanes.front().rows) {
     lanes.front().rows = unitRows;
-    result.boundCuts += cut || promotion;
+    result.boundCuts += cut || (promotion && group);
   }
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
