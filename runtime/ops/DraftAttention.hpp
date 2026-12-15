@@ -112,9 +112,8 @@ public:
                         const metal::MetalBuffer &lengths,
                         const DraftAttentionPlan &plan);
   // Writes the attention's parameters of `plan` to `lengths` from the host,
-  // each lane's cache length of `cacheLengths` and the lanes past the plan's
-  // at zero, as addAhead writes them; no command that reads them may be in
-  // flight.
+  // each lane's cache length of `cacheLengths`, as addAhead writes them; no
+  // command that reads them may be in flight.
   static void writeLengths(const metal::MetalBuffer &lengths,
                            std::span<const uint32_t> cacheLengths,
                            const DraftAttentionPlan &plan);

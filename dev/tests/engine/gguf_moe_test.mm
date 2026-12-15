@@ -1935,11 +1935,11 @@ int chunkedSlots(MetalBackend &backend) {
 // The rows and the router are the case's own, so those kinds are: every row
 // routes experts 0 to kTopK - 2 and, but for each lane's first row, which
 // takes expert kTopK + lane alone (the column tile in both runs), expert
-// kTopK - 1, whose tiles stay staged in both runs. The steps: a full batch's
-// lanes of 8, 5, 2, 1, 7, 3, 8 and 1 rows packed from row 0 of a step of 64,
-// its last 29 rows of no lane; and lanes of 6, 2, 3, 1, 4, 5, 1 and 7 rows at
-// rows 2, 10, 18, 21, 26, 33, 40 and 50 of a step of 60, the rows around them
-// of no lane.
+// kTopK - 1, whose tiles stay staged in both runs. The steps' lanes are
+// packed from row 0, as the selector lays them out, and their rows of no lane
+// follow them: a full batch's lanes of 8, 5, 2, 1, 7, 3, 8 and 1 rows of a
+// step of 64, its last 29 rows of no lane; and three lanes of 6, 2 and 3 rows
+// of a step of 60, its last 49.
 int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
                   const std::vector<SplashLaneRows> &lanes) {
   const MoeShape shape = kShape;
@@ -2357,8 +2357,7 @@ int main(int argc, const char *argv[]) {
                            permutedSlots(backend) +
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
-                           laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,
-                                         {{2, 6}, {10, 2}, {18, 3}, {21, 1}, {26, 4}, {33, 5}, {40, 1}, {50, 7}}) +
+                           laneRowsRoute(backend, "lanes of 6/2/3 rows, 49 of no lane", 60, {{0, 6}, {6, 2}, {8, 3}}) +
                            chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";

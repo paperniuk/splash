@@ -1090,8 +1090,9 @@ void mixConvPrecisionTest(MetalBackend &backend) {
 // its rows: Inkling-2-Mini's FFN mix (one query over three states) with the
 // rows its gate reads normalized, or through its norm. Two lanes and a row of
 // no lane (a tree of 8 rows, as convTreeTest's, and a chain of 3) on a
-// residual; a lane of 16 rows at a block boundary (no residual); a lane of
-// one row. Uninstrumented (`exact`) the current rows and every output
+// residual; five lanes (those two, then chains of 1, 5 and 2) and two rows of
+// no lane; a lane of 16 rows at a block boundary (no residual); a lane of one
+// row. Uninstrumented (`exact`) the current rows and every output
 // bit for bit, under shader validation, which compiles the kernels apart,
 // within a bf16 step; the tape, copies, bit for bit either way; in one
 // dispatch; a row of no lane's current row and tape not written. And eight
@@ -1106,6 +1107,7 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
     bool residual;
   };
   std::vector<Case> cases{{"two lanes and a row of no lane", {{0, 8}, {8, 3}}, 12, true},
+                          {"five lanes and two rows of no lane", {{0, 8}, {8, 3}, {11, 1}, {12, 5}, {17, 2}}, 21, true},
                           {"a lane of 16 rows at a block boundary", {{0, 16}}, 16, false},
                           {"a lane of one row", {{0, 1}}, 1, true}};
   Case wide{"eight lanes of 9 rows", {}, 72, true};

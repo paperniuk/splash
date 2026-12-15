@@ -1839,10 +1839,13 @@ kernel void draft_select_tree(
 // tree each is), packed in lane order, and after them the rows of no lane,
 // each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
 // numbered in preorder, the earlier-taken (likelier) child first, so that
-// the likeliest path of its tree lies on its first rows. Every candidate row
+// the likeliest path of its tree lies on its first rows. A thread for each
+// of its lanes' verify block rows, so that every candidate row (a lane's rows
+// past its anchor) and every row of the step has one: every candidate row
 // ranks itself among the others in a thread of its own, the cap and floor
-// walk the ranks in one thread, and each lane lays out its rows in one; one
-// thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// walk the ranks in one thread, and each row of the step is written in one;
+// one thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// Its arrays hold the most lanes'.
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],
@@ -1856,8 +1859,6 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   constexpr uint Candidates = Lanes * (Rows - 1);
-  static_assert(Candidates <= SPLASH_VERIFY_ROWS_THREADS && Lanes * Rows <= SPLASH_VERIFY_ROWS_THREADS,
-                "a thread a candidate row and a step row");
   threadgroup uint first_candidate[Lanes + 1];
   threadgroup float estimate_of[Candidates];
   threadgroup float ranked[Candidates];
@@ -1917,7 +1918,7 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   // past it.
   threadgroup uint placed[Lanes][Rows];
   const uint lane = index / Rows, row = index % Rows;
-  const bool laid = lane < params.lanes && row < rows[lane];
+  const bool laid = row < rows[lane];
   device const SplashTreeRow *lane_tree = trees + lane * Rows;
   const uint path = laid ? lane_tree[row].ancestors : 0u;
   if (laid) {

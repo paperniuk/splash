@@ -227,18 +227,15 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
 }
 
 // Whether a verified grouping leaves routed route `route` out: its row lies
-// in no lane's rows, which no lane verifies (MoeGroupParams).
+// past the last lane's rows, so in no lane's, which no lane verifies
+// (MoeGroupParams).
 template <uint Shared, bool Verified>
 inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constant MoeGroupParams &params,
                                  uint route) {
   if (!Verified)
     return false;
-  const uint row = route / (params.top_k + Shared);
-  for (uint lane = 0; lane < params.lanes; ++lane)
-    // Wraps past the rows for a row before the lane's.
-    if (row - lane_rows[lane].first < lane_rows[lane].rows)
-      return false;
-  return true;
+  const SplashLaneRows last = lane_rows[params.lanes - 1];
+  return route / (params.top_k + Shared) >= last.first + last.rows;
 }
 
 // Sorts one command's routes by expert into tiles of at most tile_rows routes

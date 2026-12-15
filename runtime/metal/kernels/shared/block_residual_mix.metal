@@ -253,8 +253,8 @@ kernel void block_residual_mix_convolved(
   constant ShortConvolutionParams &c = params.convolution;
   const uint row = group.x;
   if (row >= p.rows || group.y) return;
-  const uint s = block_residual_mix_lane(layout, c.sequences, row);
-  if (s < c.sequences)
+  const uint s = splash_lane_of_row(layout, c.sequences, row);
+  if (s != ~0u)
     block_residual_mix_convolve<kMixThreads>(input, splash_lane_buffer<const bfloat>(lanes, s), taps, residual,
                                              current, layout[s], tree, tape, c, row, tid);
   const BlockResidualMixRow<float> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,

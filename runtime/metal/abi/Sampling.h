@@ -335,11 +335,6 @@ struct VerifyRowsParams {
   float floor;
 };
 
-// The threads that lay a cycle's rows out (draft_verify_rows): a thread for
-// each of the most lanes' verify block rows, so that every candidate row and
-// every row of a step has one.
-#define SPLASH_VERIFY_ROWS_THREADS (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
-
 static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 bytes on both sides");
 
 // Acceptance of each lane's rows (SplashLaneRows) of the command's packed

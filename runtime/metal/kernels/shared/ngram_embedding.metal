@@ -201,11 +201,10 @@ kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
 // qwen4PleRows on the CPU): heads of the 2- to ngram-gram hashes of the row's
 // token and those before it on its path, cut at EOS or the sequence's start.
 // A thread per row of the step (of whole threadgroups, whose threads past the
-// step's rows write nothing): its lane is the last whose first row is at most
-// it. A row of no lane, past that lane's rows (VerifyRowsParams), takes
-// the table rows of lane 0's anchor, whose token it carries: rows of the
-// table, which the step's PLE gathers by them, and the same rows, which a
-// streamed table stages once.
+// step's rows write nothing). A row of no lane (VerifyRowsParams) takes the
+// table rows of lane 0's anchor, whose token it carries: rows of the table,
+// which the step's PLE gathers by them, and the same rows, which a streamed
+// table stages once.
 kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  device const SplashTreeRow *tree [[buffer(1)]],
                                  device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -214,12 +213,9 @@ kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  constant NgramHashParams &p [[buffer(5)]],
                                  uint index [[thread_position_in_grid]]) {
   if (index >= p.rows) return;
-  uint lane = 0;
-  for (uint l = 1; l < min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH)); ++l)
-    lane = index >= lane_rows[l].first ? l : lane;
-  // The row hashed; the difference wraps for a row before lane 0's.
-  uint at = index;
-  if (index - lane_rows[lane].first >= lane_rows[lane].rows) {
+  // The row hashed and its lane.
+  uint lane = splash_lane_of_row(lane_rows, p.lanes, index), at = index;
+  if (lane == ~0u) {
     lane = 0;
     at = lane_rows[0].first;
   }

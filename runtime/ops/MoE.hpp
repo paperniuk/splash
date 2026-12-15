@@ -503,10 +503,11 @@ struct MoeBuffers final {
   MoeScratch scratch;
   // A decode step's `lanes` lanes: each lane's rows of the step, a
   // SplashLaneRows a lane, as the draft selector lays them out on the device
-  // (ops::DraftSelector::addVerifyRows). Its routing routes its lanes' rows
-  // alone, no row of no lane (moe_group_routes_verified*), and a streamed
-  // load predicts the next MoE block's experts from the rows it routes. A
-  // prompt chunk has no lanes: every row routes.
+  // (ops::DraftSelector::addVerifyRows), packed from row 0. Its routing
+  // routes its lanes' rows alone, no row of no lane
+  // (moe_group_routes_verified*), and a streamed load predicts the next MoE
+  // block's experts from the rows it routes. A prompt chunk has no lanes:
+  // every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
 };

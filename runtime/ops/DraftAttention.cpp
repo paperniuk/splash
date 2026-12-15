@@ -266,7 +266,7 @@ void DraftAttention::addAhead(metal::CommandGraph &graph, metal::MetalBuffer ret
   graph.add("draft_ahead",
             {std::move(retained), std::move(laneRows), std::move(outputTokens), std::move(tokens),
              std::move(positions), std::move(lengths)},
-            params, {1, 1, 1}, {kMaximumLanes * kRopeRows, 1, 1});
+            params, {1, 1, 1}, {uint64_t{lanes} * kRopeRows, 1, 1});
 }
 
 void DraftAttention::addContextPrefill(

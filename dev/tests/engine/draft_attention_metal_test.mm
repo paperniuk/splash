@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -305,9 +306,9 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
 // retained, its draft block's tokens its anchor, the last token it retained
 // by its lane rows, then the mask token (the mask token alone for a lane that
 // retained none), and the attention's parameters with each lane's cache
-// length, the lanes past the step's at zero, byte for byte those the host
-// writes (DraftAttention::writeLengths); and the attention over the lengths
-// the GPU wrote, bitwise the one over the host's.
+// length, byte for byte those the host writes (DraftAttention::writeLengths),
+// the lanes past the step's untouched; and the attention over the lengths the
+// GPU wrote, bitwise the one over the host's.
 void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
                const std::array<uint32_t, kLanes> &starts, const std::array<uint32_t, kLanes> &retained,
                uint32_t splits) {
@@ -369,7 +370,7 @@ void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
           "a draft step ahead wrote other attention parameters");
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
     if (lane >= lanes) {
-      require(params->cache_length[lane] == 0, "a draft step ahead left a lane past its own a cache length");
+      require(params->cache_length[lane] == 0xa5a5a5a5u, "a draft step ahead wrote a lane past its own");
       continue;
     }
     const uint32_t start = starts[lane] + retained[lane];
@@ -382,18 +383,18 @@ void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
     for (uint32_t row = 1; row < kRows; ++row)
       require(written[lane * kRows + row] == kMaskToken, "a draft step ahead wrote the wrong block token");
   }
-  require(std::memcmp(params, hostLengths.contents(), sizeof(DraftAttentionBatchParams)) == 0,
+  require(std::memcmp(params, hostLengths.contents(),
+                      offsetof(DraftAttentionBatchParams, cache_length) + lanes * sizeof(uint32_t)) == 0,
           "a draft step ahead wrote other attention parameters than the host writes");
   require(std::memcmp(ahead.contents(), given.contents(), uint64_t{lanes} * kRows * shape.attentionSize * 2) == 0,
           "the draft attention over lengths the GPU wrote differs from the one over the host's");
 }
 
 // The attention's parameters the host writes (DraftAttention::writeLengths)
-// over stale bytes: the window, the plan's lanes and splits, each lane's
-// cache length and the lanes past the plan's at zero. A count of lengths
-// other than the plan's lanes, a length past the context limit and a buffer
-// short of the parameters are refused before a byte is written, and a buffer
-// the host cannot see is refused.
+// over stale bytes: the window, the plan's lanes and splits, and each lane's
+// cache length. A count of lengths other than the plan's lanes, a length past
+// the context limit and a buffer short of the parameters are refused before a
+// byte is written, and a buffer the host cannot see is refused.
 void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
   MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
   const std::array<uint32_t, kLanes> cacheLengths{SPLASH_MAXIMUM_CONTEXT_TOKENS, 0, 2047, 2048, 6000, 1, 8191, 300};
@@ -405,9 +406,8 @@ void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
                                    DraftAttention::plan(shape, lanes, splits));
       require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
               "the host wrote other attention parameters");
-      for (uint32_t lane = 0; lane < kLanes; ++lane)
-        require(params->cache_length[lane] == (lane < lanes ? cacheLengths[lane] : 0),
-                "the host wrote the wrong cache lengths");
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        require(params->cache_length[lane] == cacheLengths[lane], "the host wrote the wrong cache lengths");
     }
   const DraftAttentionPlan plan = DraftAttention::plan(shape, 3, kSplits);
   std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
