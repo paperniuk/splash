@@ -2223,7 +2223,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
 // (PagedAttention::addBlockLists), each lane's after the lanes' before it
 // as Qwen4ExpTarget lays them out, whose bitmaps must reach the rows' last
 // block and whose lists and counts the scratch must hold, a 16-row lane's
-// two tiles' each; the native window's scratch refuses rows at the end of
+// four tile parts' each; the native window's scratch refuses rows at the end of
 // YaRN's, to both. Qwen4-35B-A3B's native window, the runtime's 1,048,576
 // tokens, which no YaRN stretches, takes the same rows.
 void qsaScratchCoversWindow(MetalBackend &backend) {

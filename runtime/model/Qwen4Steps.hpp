@@ -33,7 +33,7 @@ class SparseRowStore;
 // queries, raw keys (a decode step's keys of every attention layer,
 // keyLayerRows rows apart, which its commit reads), scores of scoreRows rows
 // of scoreStride each, block bitmaps of maskWords words per row, and the
-// block lists of the attention's tiles of rows (listStride entries each,
+// block lists of the attention's tiles' parts (listStride entries each,
 // ops::AttentionBlocks) with their counts; a decode step's also its rows'
 // block keys of every attention layer (as its raw keys) and row masks
 // (ops::BlockIndexer::addTreePool, addTreeSelect). A streamed PLE

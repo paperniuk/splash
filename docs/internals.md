@@ -1722,10 +1722,11 @@ kernels compiled for 24 and for 16 query heads over two KV heads
 `_vt` for their token-major values as their pages' commit is):
 a query row attends only to the blocks of 4 tokens its block mask names
 within its causal history, the mask a bitmap per row over the history's
-blocks (`metal/abi/PagedAttention.h`). The rows of a tile (8 of a verify lane's,
-or 8 of a prefill chunk's) attend through one list, the union of
-their blocks in block order, each entry a block and the rows of the tile that
-attend it (`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
+blocks (`metal/abi/PagedAttention.h`). A tile (8 of a verify lane's rows, or
+8 of a prefill chunk's) runs in two parts of 4 rows, a threadgroup each, and
+each part's rows attend through one list, the union of their blocks in block
+order, each entry a block and the rows of the part that attend it
+(`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
 The split kernels (`kernels/shared/sparse_attention.metal`) share a list out
 among their splits in units of 8 blocks, at least 48 a split
 (`SPLASH_SPARSE_SPLIT_BLOCKS`), so that a lane's split count follows its own
@@ -1746,8 +1747,8 @@ selections make, and `pages`), and `--qsa indexer` the indexer itself before
 them; each case reports the mean entries of its lists.
 
 Where some of a verify's listed blocks are on the SSD, a host step after the
-layer's selection resolves each lane's lists, one a tile of its rows at the
-step's lane cap, the lanes' one after another and a tile past a lane's rows
+layer's selection resolves each lane's lists, two a tile of its rows at the
+step's lane cap, the lanes' one after another and a list past a lane's rows
 empty, through the hot block cache (`KvBlockCache::addResolve`) into a
 location per entry: the block's place in
 the cache, or `SPLASH_ATTENTION_PAGED` for a block its page holds. The located

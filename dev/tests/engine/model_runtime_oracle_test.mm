@@ -5339,7 +5339,7 @@ constexpr uint32_t kSiblingSparseBoundary = 65 * kv::kPageTokens;
 // whose tree mask the page prompts hold, its lists every block. Past the
 // index's budget (kSiblingSparseBoundary) two lanes select their blocks
 // along their paths (ops::BlockIndexer::addTreeSelect) and attend through
-// lists of them, a tile's list the union of its rows' blocks: a sibling's
+// lists of them, a part's list the union of its rows' blocks: a sibling's
 // selection moves a path row's blocks to other steps and splits of the list,
 // whose fp32 sums then run in another order (q8_flash_attention_metal_test's
 // treeAgainstChains reads the same at 4094 tokens). There the two steps agree
