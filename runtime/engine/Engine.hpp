@@ -350,7 +350,9 @@ public:
   // the lanes' projected growth and highest priority, and the cache the
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
-  // up to date, and the others from a probe of this pass alone.
+  // up to date, and the others from a probe of this pass alone. Idle for
+  // WriteBehind::kDelayMilliseconds, past which the cache takes a
+  // conversation as paused, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request
@@ -1467,6 +1469,8 @@ private:
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
   std::optional<Cache::IdleReply> idleReply_;
+  // When the latest request left the engine (sweepTerminal).
+  double idleSinceMilliseconds_ = 0.0;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
   // When the latest command retired, or the pause after it ended, until a
   // tick finds nothing to do.

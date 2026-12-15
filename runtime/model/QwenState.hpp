@@ -123,9 +123,10 @@ struct QwenCachedBuffers final {
 
 // Free buffers available for reuse: a lane takes two cells, the draft rings
 // and a context window, a cached state a cached cell and a window. Both
-// return them here; idle buffers are released only by reclaim. A cached cell
-// is no lane's cell, nor the other way round. The empty cell of cells of no
-// bytes (QwenStateStorage) is never pooled.
+// return them here; idle buffers are released by reclaim, and beyond those
+// the next lane starts from once the engine idles (Engine::collectLandings).
+// A cached cell is no lane's cell, nor the other way round. The empty cell of
+// cells of no bytes (QwenStateStorage) is never pooled.
 struct QwenBufferPool final {
   std::vector<std::shared_ptr<QwenGdnCell>> cells;
   std::vector<std::shared_ptr<QwenGdnCell>> cachedCells;

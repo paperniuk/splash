@@ -2573,8 +2573,11 @@ void Engine::sweepTerminal(double now) {
       if (active.waitedForMemory)
         noteMemoryWait(active);
   }
-  if (weights_ && swept && requests_.empty())
-    weights_->idleFrom(now);
+  if (swept && requests_.empty()) {
+    idleSinceMilliseconds_ = now;
+    if (weights_)
+      weights_->idleFrom(now);
+  }
 }
 
 bool Engine::releaseIdleWeights(double now) {

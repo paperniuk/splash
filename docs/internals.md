@@ -2531,7 +2531,15 @@ take is skipped, not a stop:
    whose own the next start takes once it ends, it keeps none, since a lane's
    cells serve no cached state (after two concurrent chats at a 22 GB limit
    another lane's kept beside one in service left 22 cached 4K-token chats
-   where 24 fit).
+   where 24 fit). Once the engine has held no request for 10 s
+   (`WriteBehind::kDelayMilliseconds`, past which the cache takes a
+   conversation as paused), its control pass gives back every idle buffer
+   beyond a lane's, as the start does (`Engine::collectLandings`): a burst's
+   next turns, which follow its replies by a tool's run or a reader's, start
+   from its lanes' buffers, and once its conversations pause the host has them
+   back, not at the idle release. The period has no option of its own: a
+   shorter one would give back the buffers of conversations the cache takes as
+   going on, a longer one keep them for conversations it takes as paused.
 2. Cached units that free memory now (copied, dead or needing no write, an
    opportunistic state among them), in the cache's one order
    (`Cache::walkFor`).
