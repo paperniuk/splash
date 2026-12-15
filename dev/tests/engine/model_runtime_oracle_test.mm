@@ -7438,6 +7438,44 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
             << " decode_stop=" << decodeStop << '\n';
 }
 
+// The runtime's step scratch given back and taken again while it holds no
+// request, as an idle engine's goes with its weights (model::StepScratch),
+// holds what a constructed one's does: a prompt's prefill and first decode
+// cycle select from the same logits, bit for bit, and commit the same tokens.
+void requireStepScratchComesBackWhole(model::Runtime &executor, const metal::MetalBackend &backend,
+                                      std::span<const uint32_t> prompt, const std::vector<uint32_t> &pages) {
+  struct Run final {
+    std::vector<std::vector<float>> prefill, decode;
+    std::vector<uint32_t> tokens;
+    bool operator==(const Run &) const = default;
+  };
+  const auto run = [&] {
+    Run result;
+    beginCold(executor, makeRequest(1, std::vector<uint32_t>(prompt.begin(), prompt.end()), 16), 0);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+    ModelStepResult prefilled = prefillChunk(executor, 1, 0, prompt, pages);
+    result.prefill = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    result.tokens = firstStep(executor, std::move(prefilled), 1, prompt.size(), pages).outputTokens;
+    result.decode = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    executor.end(1);
+    return result;
+  };
+  const Run constructed = run();
+  model::WeightMemory &scratch = *executor.stepScratch();
+  const uint64_t held = backend.memoryStats().allocatedBytes;
+  scratch.release();
+  const uint64_t left = backend.memoryStats().allocatedBytes;
+  require(scratch.released() && left < held, "the step scratch's release freed no memory");
+  require(scratch.restore(metal::admittedWithin) && !scratch.released() &&
+              backend.memoryStats().allocatedBytes == held,
+          "the step scratch did not come back whole in one part");
+  require(!constructed.prefill.empty() && run() == constructed,
+          "a prompt after the step scratch went and came back computed other logits or tokens");
+  std::cout << "step_scratch=PASS released_mib=" << ((held - left) >> 20) << '\n';
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7972,6 +8010,7 @@ int main(int argc, char **argv) {
     EngineRequest reusedId = makeRequest(1, {1}, 1);
     beginCold(executor, reusedId, 0);
     executor.end(1);
+    requireStepScratchComesBackWhole(executor, backend, prompt128, pageTable);
 
     // Direct score-only prefill: raw final-position logits, no sampling or
     // decode. The greedy first generated token must be the max among options.

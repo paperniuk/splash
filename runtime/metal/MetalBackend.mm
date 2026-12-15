@@ -2822,6 +2822,25 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     impl_->sampleDeviceMemory();
 }
 
+void MetalBackend::restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                                 std::string_view what) {
+    uint64_t bytes = 0;
+    for (const MetalBuffer &buffer : buffers) bytes += buffer.sizeBytes();
+    size_t restored = 0;
+    const AllocationResult admitted = admit(bytes, [&] {
+        try {
+            for (; restored < buffers.size(); ++restored) restoreMemory(buffers[restored]);
+        } catch (const MetalAllocationError &) {
+            while (restored) releaseMemory(buffers[--restored]);
+            throw;
+        }
+    });
+    if (!admitted)
+        throw MetalAllocationError("unable to restore " + std::string(what) + ": " +
+                                       allocationFailureName(admitted.failure),
+                                   admitted.failure);
+}
+
 void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const MetalBuffer> reached) {
     const auto owned = [&](const MetalBuffer &buffer) {
         return buffer.impl_ && buffer.impl_->allocation->accounting.get() == impl_->accounting.get();

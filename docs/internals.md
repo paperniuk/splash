@@ -443,16 +443,17 @@ N s`. The governor admits each image's memory
 (`MemoryGovernor::allocationAdmission`) as memory the waiting requests need:
 neither the host's margins nor macOS's warning refuse it, as for a request in
 service, and it fits the engine's limit, since the cache does not grow while the
-engine holds no request; critical pressure refuses it. The [expert
-store](server.md#streamed-experts) comes back at its floor: its floor chunks and
-staging in one part, which fits as the images do, since they were live when it
-was released. Its elastic chunks stay released, and the control pass takes them
-back as it does any chunk given back. A refused image, or one the driver or its
-writer cannot allocate, stays released, and the images before it stay. The
-step scratch comes back after the store, in one part: Metal allocates each of
-its buffers zeroed and its owner writes again what it wrote at construction
-(the RoPE frequencies, the counters and rows that steps leave zero), so the
-next request finds what a start's first request does. The
+engine holds no request; critical pressure refuses it. The step scratch comes
+back next, in one part, and its owners write again what they wrote at
+construction (the RoPE frequencies, the counters and rows that steps leave
+zero), so the next request finds what a start's first request does. The [expert
+store](server.md#streamed-experts) comes back after it at its floor: its floor
+chunks and staging in one part, which fits as the images do, since they were
+live when it was released. Its elastic chunks stay released, and the control
+pass takes them back as it does any chunk given back; the store comes last so
+that its growth never takes the memory every step needs. A refused image, or
+one the driver or its writer cannot allocate, stays released, and the images
+before it stay. The
 requests wait for memory as a start refused memory does, each on its own clock,
 counted in `admission.waiting_memory`: the image is tried again at every tick,
 at least every 0.1 s, and a request fails with `resource_timeout` once the try

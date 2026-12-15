@@ -466,6 +466,12 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  // Restores `buffers` in one admission of their bytes, all of them or none:
+  // a buffer the driver refuses leaves every one released and throws, and a
+  // refused admission throws MetalAllocationError with the cause, naming
+  // `what`.
+  void restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                     std::string_view what);
   // Names the Addressed buffers whose GPU addresses the bytes of `table`, a
   // view of a Shared buffer, hold: each encoder that uses the table makes
   // them resident (useResources, for reading and writing) as the command is

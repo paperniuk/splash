@@ -1534,28 +1534,10 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   Impl &impl = *impl_;
   if (!impl.released) throw std::logic_error("expert memory is not released");
   // The floor chunks and the staging come back in one part, or none of them.
-  std::vector<const metal::MetalBuffer *> floor{&impl.staging};
+  std::vector<metal::MetalBuffer> floor{impl.staging};
   for (const Impl::Size &size : impl.sizes)
-    for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(&size.buffers[chunk]);
-  uint64_t bytes = 0;
-  for (const metal::MetalBuffer *buffer : floor) bytes += buffer->sizeBytes();
-  std::vector<const metal::MetalBuffer *> restored;
-  const metal::AllocationResult admitted = admit(bytes, [&] {
-    try {
-      for (const metal::MetalBuffer *buffer : floor) {
-        impl.backend.restoreMemory(*buffer);
-        restored.push_back(buffer);
-      }
-    } catch (const metal::MetalAllocationError &) {
-      // A buffer the driver refused leaves them all released.
-      for (const metal::MetalBuffer *buffer : restored) impl.backend.releaseMemory(*buffer);
-      throw;
-    }
-  });
-  if (!admitted)
-    throw metal::MetalAllocationError(std::string("unable to restore the expert chunks: ") +
-                                          metal::allocationFailureName(admitted.failure),
-                                      admitted.failure);
+    for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(size.buffers[chunk]);
+  impl.backend.restoreMemory(floor, admit, "the expert chunks");
   // The elastic chunks stay released: growTowardCap() takes them back, their
   // slots free, as memory allows.
   for (Impl::Size &size : impl.sizes) {
