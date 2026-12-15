@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 
 #include <cstdint>
 #include <span>
@@ -83,8 +84,9 @@ struct DraftDecodeAttentionBuffers final {
   // behind them. The attention leaves its rows in the query rows' place, in
   // [row][query head][dimension] order, the output projection's input.
   metal::MetalBuffer groupedQueries;
-  std::span<const metal::MetalBuffer> persistentKeys;
-  std::span<const metal::MetalBuffer> persistentValues;
+  // Each lane's key and value rings of the layer, a table of those two sets
+  // (laneTable).
+  LaneTable rings;
   metal::MetalBuffer queryKeys;
   metal::MetalBuffer queryValues;
 };
@@ -142,13 +144,12 @@ public:
   // which the step's proposer writes): the path's context rows among the
   // lane's of contextKv, its i-th at the lane's start position plus i,
   // rotated by the lane's RoPE row i (a lane's RoPE rows hold its verify
-  // block's positions, SPLASH_TARGET_VERIFY_ROWS a lane).
+  // block's positions, SPLASH_TARGET_VERIFY_ROWS a lane), into the lane's
+  // key and value rings, a table of those two sets (laneTable).
   static void addContextCommit(
       metal::CommandGraph &graph, metal::MetalBuffer contextKv,
       metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
-      metal::MetalBuffer ropeSin,
-      std::span<const metal::MetalBuffer> persistentKeys,
-      std::span<const metal::MetalBuffer> persistentValues,
+      metal::MetalBuffer ropeSin, const LaneTable &rings,
       metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
       std::span<const uint32_t> startPositions, const StepRows &step,
       DraftAttentionShape shape);

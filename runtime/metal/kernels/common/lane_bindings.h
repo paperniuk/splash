@@ -3,7 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 
 // A batched kernel binds a per-lane tensor once per lane
-// (ops::appendLaneBindings): lane `lane`'s binding of the eight. A macro, not
+// (ops::laneBindings): lane `lane`'s binding of the eight. A macro, not
 // a function: the compiler keeps the chain as selects only where it is
 // written in place, and turns a function's into branches. Eight lanes are
 // the most this binding form holds: the kernel that binds the most per-lane

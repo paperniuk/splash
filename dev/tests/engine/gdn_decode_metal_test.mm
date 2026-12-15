@@ -285,8 +285,16 @@ struct Fixture final {
   // the device.
   GdnDecodeBuffers decodeBuffers(uint32_t layer) const {
     steps->write(std::span(blocks).first(lanes));
-    return steps->into({packedLayer[layer], convWeights, current, next, tape, {}, {}, 0, 0, decayWeights, timeBias,
+    return steps->into({packedLayer[layer], convWeights, cells(lanes), tape, {}, {}, 0, 0, decayWeights, timeBias,
                         mixerNorm, hidden, tree});
+  }
+  // The cells of its first `count` lanes, and of lane `lane` alone, as a step
+  // reaches them (GdnDecodeBuffers::states).
+  LaneTable cells(uint32_t count) const {
+    return laneTable({std::span(current).first(count), std::span(next).first(count)});
+  }
+  LaneTable laneCells(uint32_t lane) const {
+    return laneTable({std::span(current).subspan(lane, 1), std::span(next).subspan(lane, 1)});
   }
 
   // Row `token` of lane `lane` in layer `layer` of the packed projection.
@@ -619,12 +627,24 @@ void requireUntouched(const Fixture &fixture, uint32_t lane,
     require(tape[index] == 0, where + ": idle lane tape was written");
 }
 
+// Every layer's step of the fixture's lanes, whose kernel reaches the cells
+// through a table it writes after its parameters (ops::laneTable): each
+// lane's current cell, then its next, for exactly the step's lanes.
 void encodeDecode(const Fixture &fixture, CommandGraph &graph, const std::string &where) {
-  for (uint32_t layer = 0; layer < kLayers; ++layer)
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
     require(GDN::addDecode(graph, fixture.decodeBuffers(layer), fixture.shape, layer, fixture.cell.strides(),
                            GdnHeadOrder::Grouped, LinearInput::Plain)
                     .layout == LinearInput::Plain,
             where + ": plain GDN claimed a table");
+    const auto &table = graph.dispatches().back().addresses;
+    require(table.writes && table.index == graph.dispatches().back().buffers.size() + 1 &&
+                table.buffers->size() == 2 * fixture.lanes,
+            where + ": the step does not write a table of its lanes' cells after its parameters");
+    for (uint32_t lane = 0; lane < fixture.lanes; ++lane)
+      require((*table.buffers)[2 * lane].sameView(fixture.current[lane]) &&
+                  (*table.buffers)[2 * lane + 1].sameView(fixture.next[lane]),
+              where + ": the table does not hold each lane's current cell, then its next");
+  }
 }
 
 void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
@@ -763,7 +783,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
     batched.fillPacked();
     individual.fillPacked();
     std::array<uint32_t, kMaxLanes> storage{};
-    std::array<MetalBuffer, kMaxLanes> current, next;
+    std::vector<MetalBuffer> current(lanes), next(lanes);
     std::array<GdnDecodeBlock, kMaxLanes> blocks{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       const uint32_t stateLane = storage[lane] = (lane + cycle) % kMaxLanes;
@@ -774,10 +794,7 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
         std::memcpy(static_cast<uint16_t *>(batched.packedLayer[layer].contents()) + lane * batched.packedStride,
                     individual.packedRow(layer, stateLane, 0), batched.packedStride * 2);
     }
-    for (uint32_t lane = lanes; lane < kMaxLanes; ++lane) {
-      current[lane] = current[0];
-      next[lane] = next[0];
-    }
+    const LaneTable cells = laneTable({current, next});
     std::optional<PreparedTables> tables;
     if (layout != LinearInput::Plain)
       tables.emplace(backend, layout, width, lanes);
@@ -790,22 +807,17 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
                                 std::array{GdnDecodeBlock{0, kRows, individual.blocks[storage[lane]].tape}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       auto buffers = batchBlocks.into(batched.decodeBuffers(layer));
-      buffers.currentStates = current;
-      buffers.nextStates = next;
+      buffers.states = cells;
       if (tables)
         buffers.linearScratch = tables->scratch();
       prepared = GDN::addDecode(batchGraph, buffers, shape, layer, batched.cell.strides(), order, layout);
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const uint32_t stateLane = storage[lane];
         auto single = singleBlocks[lane].into(individual.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> singleCurrent, singleNext;
-        singleCurrent.fill(individual.current[stateLane]);
-        singleNext.fill(individual.next[stateLane]);
         single.packed = backend.view(individual.packedLayer[layer], stateLane * individual.packedStride * 2,
                                      individual.packedStride * 2);
         single.hidden = backend.view(individual.hidden, stateLane * hiddenBytes, hiddenBytes);
-        single.currentStates = singleCurrent;
-        single.nextStates = singleNext;
+        single.states = individual.laneCells(stateLane);
         (void)GDN::addDecode(individualGraph, single, shape, layer, individual.cell.strides(), order,
                              LinearInput::Plain);
       }
@@ -1025,8 +1037,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
   requireStates([&](CommandGraph &graph, GdnStateStrides strides, std::span<const MetalBuffer> current,
                     std::span<const MetalBuffer> next) {
     GdnDecodeBuffers changed = decode;
-    changed.currentStates = current;
-    changed.nextStates = next;
+    changed.states = laneTable({current.first(lanes), next.first(lanes)});
     encodeDecode(graph, changed, strides);
   });
 
@@ -1207,12 +1218,8 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
       prepared = GDN::addDecode(packedGraph, buffers, shape, layer, cell.strides(), order, layout);
       for (uint32_t lane = 0; lane < kBlocks; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> current, next;
-        current.fill(alone.current[lane]);
-        next.fill(alone.next[lane]);
         single.packed = view(alone.packedLayer[layer], lane * alone.packedStride * 2, alone.packedStride * 2);
-        single.currentStates = current;
-        single.nextStates = next;
+        single.states = alone.laneCells(lane);
         single.hidden = view(alone.hidden, lane * kRows * hiddenRowBytes, kRows * hiddenRowBytes);
         if (tables) single.linearScratch = laneTables[lane].scratch();
         (void)GDN::addDecode(aloneGraph, single, shape, layer, cell.strides(), order, layout);
@@ -1313,9 +1320,12 @@ void decodeStep(MetalBackend &backend, const Fixture &fixture, const Cell &cell,
                 std::span<const GdnDecodeBlock> blocks) {
   CommandGraph graph;
   const StepBlocks step(backend, blocks);
-  for (uint32_t layer = 0; layer < kLayers; ++layer)
-    (void)GDN::addDecode(graph, step.into(fixture.decodeBuffers(layer)), fixture.shape, layer, cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain);
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+    GdnDecodeBuffers buffers = step.into(fixture.decodeBuffers(layer));
+    buffers.states = fixture.cells(step.lanes);
+    (void)GDN::addDecode(graph, buffers, fixture.shape, layer, cell.strides(), GdnHeadOrder::Grouped,
+                         LinearInput::Plain);
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
@@ -1423,12 +1433,8 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
                            LinearInput::Plain);
       for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> current, next;
-        current.fill(alone.current[lane]);
-        next.fill(alone.next[lane]);
         single.packed = view(alone.packedLayer[layer], lane * alone.packedStride * 2, alone.packedStride * 2);
-        single.currentStates = current;
-        single.nextStates = next;
+        single.states = alone.laneCells(lane);
         single.hidden = view(alone.hidden, lane * kRows * hiddenRowBytes, kRows * hiddenRowBytes);
         single.tree = view(alone.tree, lane * kRows * sizeof(TreeRow), kRows * sizeof(TreeRow));
         (void)GDN::addDecode(aloneGraph, single, shape, layer, cell.strides(), order, LinearInput::Plain);
@@ -1900,22 +1906,18 @@ void rejectsInvalid(MetalBackend &backend) {
         },
         "invalid GDN decode geometry", "a GDN decode took a lane cap out of range or fewer rows than lanes");
   // A pending path of a row past a step's, or without its anchor's row; a
-  // step's tape misaligned, or overlapping the pending tape of its own lane
-  // or of another, or another lane's step.
+  // step's tape misaligned.
   const uint64_t tape = fixture.tapeBytes;
   for (const std::array<GdnTapeLane, 2> lanes :
        {std::array{GdnTapeLane{0, tape, chainPath(kRows + 1)}, GdnTapeLane{2 * tape, 3 * tape, 0}},
         std::array{GdnTapeLane{0, tape, 0b110}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape + 8, 0}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape - 16, 0}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape, 0}, GdnTapeLane{2 * tape, 16, 0}},
-        std::array{GdnTapeLane{0, tape, 0}, GdnTapeLane{3 * tape, tape + 16, 0}}})
+        std::array{GdnTapeLane{0, tape + 8, 0}, GdnTapeLane{2 * tape, 3 * tape, 0}}})
     rejects(
         [&] { withTapes(lanes); },
-        "invalid GDN decode tape", "a GDN decode took a pending path of no step's rows or overlapping tapes");
+        "invalid GDN decode tape", "a GDN decode took a pending path of no step's rows or a misaligned tape");
   // Offset arithmetic must not wrap either when selecting a layer or when
-  // reaching the end of its tape. Otherwise the extent/overlap checks can
-  // accept an offset far outside the buffer without submitting it here.
+  // reaching the end of its tape. Otherwise the extent check can accept an
+  // offset far outside the buffer without submitting it here.
   const uint64_t nearEnd = std::numeric_limits<uint64_t>::max() - 15;
   for (const bool pending : {false, true})
     for (const auto &[slot, layer] :
@@ -1944,6 +1946,17 @@ void rejectsInvalid(MetalBackend &backend) {
         encode(buffers);
       },
       "norm weight buffer holds", "bf16 norm weights were read as F32");
+  // The cells of other lanes than the step's, and a table of sets of other
+  // lanes.
+  rejects(
+      [&] {
+        auto buffers = fixture.decodeBuffers(0);
+        buffers.states = fixture.cells(2);
+        encode(buffers);
+      },
+      "lane table holds 4 buffers, needs 2", "a GDN decode took the cells of other lanes than its step's");
+  rejects([&] { (void)laneTable({std::span(fixture.current).first(2), std::span(fixture.next).first(1)}); },
+          "a lane table's sets hold the same lanes", "a lane table of sets of other lanes was built");
   // A fold takes one to all of a step's rows of every layer, from an aligned
   // tape slot whose layers the tape holds, into a cached cell as large as
   // the state's, whose layers each hold a layer's codes.
@@ -2015,13 +2028,12 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
         reinterpret_cast<float *>(state)[index] = value;
     }
   }
-  const auto addStep = [&](CommandGraph &graph, std::span<const MetalBuffer> current,
-                           std::span<const MetalBuffer> next, GdnTapeLane tape) {
+  const auto addStep = [&](CommandGraph &graph, const MetalBuffer &current, const MetalBuffer &next,
+                           GdnTapeLane tape) {
     fixture.blocks[0] = {0, kRows, tape};
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       GdnDecodeBuffers buffers = fixture.decodeBuffers(layer);
-      buffers.currentStates = current;
-      buffers.nextStates = next;
+      buffers.states = laneTable({std::span(&current, 1), std::span(&next, 1)});
       (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped,
                            LinearInput::Plain);
     }
@@ -2031,13 +2043,13 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   // of parity 0.
   fixture.blocks[0].tape = {fixture.slot(1, 0), fixture.slot(1, 1), 0};
   CommandGraph before;
-  addStep(before, fixture.current, fixture.next, fixture.blocks[0].tape);
+  addStep(before, fixture.current[0], fixture.next[0], fixture.blocks[0].tape);
   (void)backend.submitCommandAsync(before.dispatches()).wait();
   const std::array<uint32_t, kMaxLanes> pending{3};
   fixture.advance(pending);
   fixture.fillPacked();
   CommandGraph step;
-  addStep(step, fixture.current, fixture.next, fixture.blocks[0].tape);
+  addStep(step, fixture.current[0], fixture.next[0], fixture.blocks[0].tape);
   (void)backend.submitCommandAsync(step.dispatches()).wait();
   const uint64_t stepSlot = fixture.blocks[0].tape.stepSlot, pendingSlot = fixture.blocks[0].tape.pendingSlot;
 
@@ -2045,9 +2057,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   const MetalBuffer retainedRows = sharedBuffer(backend, 4), fold = sharedBuffer(backend, cached);
   // A cached state in the running format (--cached-states exact): a lane's cell.
   const MetalBuffer exactFold = sharedBuffer(backend, cell.bytes);
-  std::array<MetalBuffer, kMaxLanes> current, next;
-  current.fill(sharedBuffer(backend, cell.bytes));
-  next.fill(sharedBuffer(backend, cell.bytes));
+  const MetalBuffer current = sharedBuffer(backend, cell.bytes), next = sharedBuffer(backend, cell.bytes);
   const auto bytes = [](const MetalBuffer &buffer, uint64_t offset) {
     return static_cast<const uint8_t *>(buffer.contents()) + offset;
   };
@@ -2059,8 +2069,8 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     std::memset(fold.contents(), 0xA5, cached);
     std::memset(exactFold.contents(), 0xA5, cell.bytes);
     *static_cast<uint32_t *>(retainedRows.contents()) = retained;
-    std::memcpy(current[0].contents(), fixture.next[0].contents(), cell.bytes);
-    std::memset(next[0].contents(), 0, cell.bytes);
+    std::memcpy(current.contents(), fixture.next[0].contents(), cell.bytes);
+    std::memset(next.contents(), 0, cell.bytes);
     CommandGraph graph;
     GDN::addFold(graph, {fixture.next[0], fixture.tape, stepSlot, retainedRows, fold}, shape, kLayers, rows,
                  cell.strides(), cell.layout.cachedRecurrentLayerBytes());
@@ -2078,10 +2088,10 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     const uint32_t valueRows = shape.valueHeads * kHeadDim;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       const uint64_t rowsAt = layer * cell.convLayerBytes;
-      require(!std::memcmp(bytes(fold, rowsAt), bytes(next[0], rowsAt), carried),
+      require(!std::memcmp(bytes(fold, rowsAt), bytes(next, rowsAt), carried),
               where + ": the fold's convolution rows are not the next step's");
       // The next step's recurrent state, widened where the cell holds bf16.
-      const uint8_t *stateAt = bytes(next[0], cell.convBytes + layer * cell.recurrentLayerBytes);
+      const uint8_t *stateAt = bytes(next, cell.convBytes + layer * cell.recurrentLayerBytes);
       std::vector<float> values(uint64_t{valueRows} * kHeadDim);
       for (uint64_t index = 0; index < values.size(); ++index)
         values[index] = format == GdnStateFormat::BFloat16
@@ -2092,7 +2102,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
                            expected.data(), expected.size()),
               where + ": the fold's codes are not the codec's of the next step's state");
       const uint64_t stateAtExact = cell.convBytes + layer * cell.recurrentLayerBytes;
-      require(!std::memcmp(bytes(exactFold, rowsAt), bytes(next[0], rowsAt), carried) &&
+      require(!std::memcmp(bytes(exactFold, rowsAt), bytes(next, rowsAt), carried) &&
                   !std::memcmp(bytes(exactFold, stateAtExact), stateAt,
                                values.size() * (format == GdnStateFormat::BFloat16 ? 2 : 4)),
               where + ": an exact fold is not the next step's state bit for bit");
@@ -2110,7 +2120,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14}};
   for (uint32_t row = 0; row < kRows; ++row) static_cast<TreeRow *>(fixture.tree.contents())[row] = branched.node(row);
   CommandGraph tree;
-  addStep(tree, fixture.current, fixture.next, {pendingSlot, stepSlot, chainPath(3)});
+  addStep(tree, fixture.current[0], fixture.next[0], {pendingSlot, stepSlot, chainPath(3)});
   (void)backend.submitCommandAsync(tree.dispatches()).wait();
   const std::vector<uint32_t> deepest = branched.path(kRows - 1);
   for (uint32_t rows = 1; rows <= deepest.size(); ++rows) {
@@ -2172,8 +2182,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
                           std::span<const MetalBuffer> nextStates, const Cell &cell) {
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       GdnDecodeBuffers buffers = fixture.decodeBuffers(layer);
-      buffers.currentStates = currentStates;
-      buffers.nextStates = nextStates;
+      buffers.states = laneTable({currentStates.first(lanes), nextStates.first(lanes)});
       if (tables) buffers.linearScratch = tables->scratch();
       (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped, layout);
     }

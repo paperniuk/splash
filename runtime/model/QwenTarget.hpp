@@ -349,19 +349,19 @@ struct QwenTargetPrefillBuffers final {
 // What a decode step's layers read and write beside a prompt chunk's
 // buffers, a decode cycle's target forward being the prompt forward over the
 // step's rows (QwenTargetPrefillChunk::decode): the step's lanes and rows
-// (ops::StepRows); the lanes' GDN states before and after the step and their
-// decode tapes (ops::GdnTapeLane); the step's rows' places in their lanes'
-// trees (ops::TreeRow), which the GDN and attention layers read; and the
-// rows the draft reads (the captured layers'
+// (ops::StepRows); the lanes' GDN states before and after the step, one table
+// every GDN layer reads (ops::GdnDecodeBuffers::states), and their decode
+// tapes (ops::GdnTapeLane), a lane each; the step's rows' places in their
+// lanes' trees (ops::TreeRow), which the GDN and attention layers read; and
+// the rows the draft reads (the captured layers'
 // rows), the final norm's rows and the logits of every row of the step. A
 // lane's auxiliary state before the step and its pages' block index are its
 // sequence's (QwenTargetPrefillSequence::auxiliaryIn, indexTable).
 struct QwenTargetDecodeBuffers final {
   ops::StepRows step{};
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> currentGdnStates;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> nextGdnStates;
+  ops::LaneTable gdnStates;
   metal::MetalBuffer gdnTape;
-  std::array<ops::GdnTapeLane, ExecutionLimits::maximumBatchWidth> gdnTapeLanes{};
+  std::span<const ops::GdnTapeLane> gdnTapeLanes;
   metal::MetalBuffer tree;
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;

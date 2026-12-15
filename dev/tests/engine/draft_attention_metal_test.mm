@@ -214,7 +214,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   // past the ring, but a masked NaN value still reaches its row as
   // 0 x NaN, which the finiteness check below rejects.
   const uint64_t tailElements = uint64_t{128} * kHeadDim;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
     keys.push_back(randomBfloat(backend, ringElements + tailElements, random,
                                 "draft keys"));
     values.push_back(randomBfloat(backend, ringElements + tailElements, random,
@@ -238,7 +238,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
   DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph graph;
-  DraftAttention::addDecode(graph, {queries, keys, values, queryKeys, queryValues}, lengths, plan);
+  DraftAttention::addDecode(graph, {queries, laneTable({keys, values}), queryKeys, queryValues}, lengths, plan);
   const auto dispatches = graph.dispatches();
   require(dispatches.size() == 2 &&
               dispatches[0].threadgroups.x == groupsOf(shape) &&
@@ -248,6 +248,14 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
               dispatches[1].threadgroups.y == lanes &&
               dispatches[1].threadgroups.z == 1,
           "draft attention core dispatch changed");
+  // The split reaches each lane's key ring, then its value ring, through a
+  // table it reads after the attention's parameters.
+  const auto &rings = dispatches[0].addresses;
+  require(!rings.writes && rings.index == dispatches[0].buffers.size() && rings.buffers->size() == 2 * lanes,
+          "draft attention does not read a table of its lanes' rings after its parameters");
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    require((*rings.buffers)[2 * lane].sameView(keys[lane]) && (*rings.buffers)[2 * lane + 1].sameView(values[lane]),
+            "draft attention's table does not hold each lane's key ring, then its value ring");
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
 
   const auto *output = static_cast<const uint16_t *>(queries.contents());
@@ -329,10 +337,11 @@ void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   // writes, one over the lengths the host writes.
   const uint64_t ringElements = ringElementsOf(shape);
   std::vector<MetalBuffer> keys, values;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
     keys.push_back(randomBfloat(backend, ringElements, random, "draft keys"));
     values.push_back(randomBfloat(backend, ringElements, random, "draft values"));
   }
+  const LaneTable rings = laneTable({keys, values});
   MetalBuffer queryKeys = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random, "qk");
   MetalBuffer queryValues = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random, "qv");
   const uint64_t queryBytes = plan.workspace().groupedQueriesBytes;
@@ -343,14 +352,14 @@ void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   CommandGraph graph;
   DraftAttention::addAhead(graph, counts, laneRows, outputTokens, tokens, positions, lengths,
                            std::span(starts).first(lanes), kMaskToken, plan);
-  DraftAttention::addDecode(graph, {ahead, keys, values, queryKeys, queryValues}, lengths, plan);
+  DraftAttention::addDecode(graph, {ahead, rings, queryKeys, queryValues}, lengths, plan);
   std::array<uint32_t, kLanes> cacheLengths{};
   for (uint32_t lane = 0; lane < lanes; ++lane) cacheLengths[lane] = starts[lane] + retained[lane];
   MetalBuffer hostLengths =
       backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "host lengths");
   std::memset(hostLengths.contents(), 0xa5, hostLengths.sizeBytes());
   DraftAttention::writeLengths(hostLengths, std::span(cacheLengths).first(lanes), plan);
-  DraftAttention::addDecode(graph, {given, keys, values, queryKeys, queryValues}, hostLengths, plan);
+  DraftAttention::addDecode(graph, {given, rings, queryKeys, queryValues}, hostLengths, plan);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
   const auto *written = static_cast<const uint32_t *>(tokens.contents());
@@ -628,13 +637,12 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   const auto ring = allocate(ringBytes);
   auto *const empty = static_cast<uint16_t *>(ring.contents());
   std::fill_n(empty, ringBytes / 2, uint16_t{0x7FC0});
-  std::array<MetalBuffer, kLanes> rings;
-  rings.fill(ring);
+  const std::vector<MetalBuffer> rings(lanes, ring);
   const std::array<uint32_t, kLanes> cacheLengths{};
   const auto lengths = allocate(sizeof(DraftAttentionBatchParams));
   DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph attention;
-  DraftAttention::addDecode(attention, {queries, rings, rings, queryKeys, queryValues}, lengths, plan);
+  DraftAttention::addDecode(attention, {queries, laneTable({rings, rings}), queryKeys, queryValues}, lengths, plan);
   static_cast<void>(backend.submitCommandAsync(attention.dispatches()).wait());
   require(preparedKeys == snapshot(queryKeys, workspace.queryKeysBytes) &&
               preparedValues == snapshot(queryValues, workspace.queryValuesBytes),
@@ -769,17 +777,24 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   MetalBuffer retainedRows = backend.allocateBuffer(
       sizeof(retainedMasks), BufferStorage::Shared, "draft retained rows");
   std::memcpy(retainedRows.contents(), retainedMasks, sizeof(retainedMasks));
-  std::array<MetalBuffer, kLanes> laneKeys, laneValues;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
-    laneKeys[lane] = lane < kCommitLanes ? ring() : laneKeys[0];
-    laneValues[lane] = lane < kCommitLanes ? ring() : laneValues[0];
+  std::vector<MetalBuffer> laneKeys, laneValues;
+  for (uint32_t lane = 0; lane < kCommitLanes; ++lane) {
+    laneKeys.push_back(ring());
+    laneValues.push_back(ring());
   }
+  const LaneTable laneRings = laneTable({laneKeys, laneValues});
   const std::array<LaneRows, kCommitLanes> blocks{{{0, kRows}, {kRows, kRows}, {2 * kRows, kRows}}};
   const MetalBuffer laneRows = laneRowsBuffer(backend, blocks);
   CommandGraph commit;
   DraftAttention::addContextCommit(commit, laneKv, keyNorm, laneCos, laneSin,
-                                   laneKeys, laneValues, retainedRows, laneRows,
-                                   starts, stepOf(blocks), shape);
+                                   laneRings, retainedRows, laneRows, starts,
+                                   stepOf(blocks), shape);
+  // The commit reaches each lane's rings through a table it writes after its
+  // parameters.
+  const auto &written = commit.dispatches().back().addresses;
+  require(written.writes && written.index == commit.dispatches().back().buffers.size() + 1 &&
+              written.buffers == laneRings,
+          "the context commit does not write its lanes' rings through a table after its parameters");
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   for (uint32_t lane = 0; lane < kCommitLanes; ++lane)
     check(laneKeys[lane], laneValues[lane],
@@ -800,9 +815,9 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
     rejects(
         [&] {
           DraftAttention::addContextCommit(invalid, laneKv, keyNorm, laneCos,
-                                           laneSin, laneKeys, laneValues,
-                                           retainedRows, laneRows, positions,
-                                           stepOf(blocks), shape);
+                                           laneSin, laneRings, retainedRows,
+                                           laneRows, positions, stepOf(blocks),
+                                           shape);
         },
         "invalid draft batch width",
         "a context commit of no lanes or more than a batch was accepted");
@@ -843,21 +858,20 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
     return result;
   };
   const auto rings = [&](uint32_t count) {
-    std::array<MetalBuffer, kLanes> result;
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      result[lane] = lane < count ? buffer(ringElements * 2, nullptr) : result[0];
+    std::vector<MetalBuffer> result;
+    for (uint32_t lane = 0; lane < count; ++lane) result.push_back(buffer(ringElements * 2, nullptr));
     return result;
   };
-  const std::array<MetalBuffer, kLanes> keys = rings(kLanes), values = rings(kLanes);
+  const std::vector<MetalBuffer> keys = rings(kLanes), values = rings(kLanes);
   CommandGraph commit;
-  DraftAttention::addContextCommit(commit, kv, keyNorm, ropeCos, ropeSin, keys, values,
+  DraftAttention::addContextCommit(commit, kv, keyNorm, ropeCos, ropeSin, laneTable({keys, values}),
                                    buffer(sizeof(retained), retained.data()), laneRowsBuffer(backend, packed), starts,
                                    stepOf(packed), shape);
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   const uint64_t ropeLaneBytes = uint64_t{kRopeRows} * kHeadDim / 2 * sizeof(float);
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
     const LaneRows block = packed[lane];
-    const std::array<MetalBuffer, kLanes> laneKeys = rings(1), laneValues = rings(1);
+    const std::vector<MetalBuffer> laneKeys = rings(1), laneValues = rings(1);
     const std::array<LaneRows, 1> own{{{0, block.rows}}};
     CommandGraph alone;
     DraftAttention::addContextCommit(
@@ -865,8 +879,8 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
         buffer(uint64_t{block.rows} * kRowWidth * 2,
                static_cast<const uint16_t *>(kv.contents()) + uint64_t{block.first} * kRowWidth),
         keyNorm, buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeCos.contents()) + lane * ropeLaneBytes),
-        buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + lane * ropeLaneBytes), laneKeys,
-        laneValues, buffer(sizeof(uint32_t), &retained[lane]), laneRowsBuffer(backend, own),
+        buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + lane * ropeLaneBytes),
+        laneTable({laneKeys, laneValues}), buffer(sizeof(uint32_t), &retained[lane]), laneRowsBuffer(backend, own),
         std::span(starts).subspan(lane, 1), stepOf(own), shape);
     static_cast<void>(backend.submitCommandAsync(alone.dispatches()).wait());
     require(std::memcmp(keys[lane].contents(), laneKeys[0].contents(), ringElements * 2) == 0 &&
@@ -890,9 +904,9 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr std::array<uint32_t, 4> path{0, 2, 5, 6};
   const std::array<uint32_t, 2> pathMasks{0b1, 0b1100101};
   const std::array<LaneRows, 2> tree{{{0, 3}, {3, 8}}};
-  const std::array<MetalBuffer, kLanes> pathKeys = rings(2), pathValues = rings(2);
+  const std::vector<MetalBuffer> pathKeys = rings(2), pathValues = rings(2);
   CommandGraph followed;
-  DraftAttention::addContextCommit(followed, kv, keyNorm, ropeCos, ropeSin, pathKeys, pathValues,
+  DraftAttention::addContextCommit(followed, kv, keyNorm, ropeCos, ropeSin, laneTable({pathKeys, pathValues}),
                                    buffer(sizeof(pathMasks), pathMasks.data()), laneRowsBuffer(backend, tree),
                                    std::span(starts).first(2), stepOf(tree), shape);
   static_cast<void>(backend.submitCommandAsync(followed.dispatches()).wait());
@@ -902,15 +916,15 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
                 static_cast<const uint16_t *>(kv.contents()) + uint64_t{tree[1].first + path[i]} * kRowWidth,
                 kRowWidth * 2);
   const uint32_t prefix = (1u << path.size()) - 1;
-  const std::array<MetalBuffer, kLanes> chainKeys = rings(1), chainValues = rings(1);
+  const std::vector<MetalBuffer> chainKeys = rings(1), chainValues = rings(1);
   const std::array<LaneRows, 1> contiguous{{{0, uint32_t(path.size())}}};
   CommandGraph chain;
   DraftAttention::addContextCommit(
       chain, buffer(gathered.size() * 2, gathered.data()), keyNorm,
       buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeCos.contents()) + ropeLaneBytes),
-      buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + ropeLaneBytes), chainKeys, chainValues,
-      buffer(sizeof(prefix), &prefix), laneRowsBuffer(backend, contiguous), std::span(starts).subspan(1, 1),
-      stepOf(contiguous), shape);
+      buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + ropeLaneBytes),
+      laneTable({chainKeys, chainValues}), buffer(sizeof(prefix), &prefix), laneRowsBuffer(backend, contiguous),
+      std::span(starts).subspan(1, 1), stepOf(contiguous), shape);
   static_cast<void>(backend.submitCommandAsync(chain.dispatches()).wait());
   require(std::memcmp(pathKeys[1].contents(), chainKeys[0].contents(), ringElements * 2) == 0 &&
               std::memcmp(pathValues[1].contents(), chainValues[0].contents(), ringElements * 2) == 0 &&
@@ -1182,12 +1196,10 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
                                  DraftAttention::addPrepare(graph, {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]},
                                                             plan);
                                });
-  // Every lane's rings follow the query rows and current keys and values; a
-  // batch binds a ring for each of its lanes, those past the plan's unread.
+  // Every lane's key rings, then its value rings, follow the query rows and
+  // current keys and values: a table of the plan's lanes.
   const auto rings = [](const Buffers &b, size_t first) {
-    std::array<MetalBuffer, kLanes> result;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) result[lane] = b[first + std::min(lane, lanes - 1)];
-    return result;
+    return laneTable({std::span(b).subspan(first, lanes), std::span(b).subspan(first + lanes, lanes)});
   };
   std::vector<splash::test::BufferExtent> extents{
       {0, queryRows + uint64_t{lanes} * groupsOf(shape) * kSplits * kPartialBytes, 4, "draft grouped queries"},
@@ -1199,7 +1211,7 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
   }
   extents.push_back({3 + 2 * lanes, sizeof(DraftAttentionBatchParams), 4, "draft attention lengths"});
   splash::test::requireExtents(backend, extents, [&](CommandGraph &graph, const Buffers &b) {
-    DraftAttention::addDecode(graph, {b[0], rings(b, 3), rings(b, 3 + lanes), b[1], b[2]}, b[3 + 2 * lanes], plan);
+    DraftAttention::addDecode(graph, {b[0], rings(b, 3), b[1], b[2]}, b[3 + 2 * lanes], plan);
   });
   splash::test::requireExtents(backend,
                                Extents{{0, contextTokens * contextRow, 2, "draft context K/V"},
@@ -1224,8 +1236,8 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
   }
   const std::array<uint32_t, lanes> starts{2044, 0, 4101};
   splash::test::requireExtents(backend, extents, [&](CommandGraph &graph, const Buffers &b) {
-    DraftAttention::addContextCommit(graph, b[0], b[1], b[2], b[3], rings(b, 6), rings(b, 6 + lanes), b[4], b[5],
-                                     starts, {lanes, lanes * kRows, kRows}, shape);
+    DraftAttention::addContextCommit(graph, b[0], b[1], b[2], b[3], rings(b, 6), b[4], b[5], starts,
+                                     {lanes, lanes * kRows, kRows}, shape);
   });
   const uint64_t windowBytes = DraftAttention::contextWindowBytes(shape.hiddenSize);
   const uint64_t contextRows = uint64_t{contextTokens} * shape.hiddenSize * 2;

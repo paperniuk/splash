@@ -4,7 +4,6 @@
 #include "metal/abi/GDN.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 #include "ops/StateCodec.hpp"
 
 #include <algorithm>
@@ -114,17 +113,6 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
   return std::max(uint64_t{layer} * strides.convolutionLayerBytes + carriedBytes(shape),
                   strides.convolutionStateBytes + uint64_t{layer} * strides.recurrentLayerBytes +
                       recurrentBytes(shape, strides.format));
-}
-
-// Each running lane's current and next state cells reach the end of layer
-// `layer`'s state.
-void requireStates(const GdnShape &shape, GdnStateStrides strides, uint32_t layer, uint32_t lanes,
-                   std::span<const metal::MetalBuffer> current, std::span<const metal::MetalBuffer> next) {
-  const uint64_t bytes = stateBytes(shape, strides, layer);
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
-    requireBytes(current[lane], bytes, "GDN current state");
-    requireBytes(next[lane], bytes, "GDN next state");
-  }
 }
 
 } // namespace
@@ -247,15 +235,13 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   requireBytes(buffers.tree, uint64_t{rows} * sizeof(SplashTreeRow), "GDN tree rows");
   requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "GDN lane rows");
   // Each lane reads its pending rows' tape of this layer and writes its
-  // step's; no step's tape may overlap a tape another lane, or the step's own
-  // lane, reads or writes.
+  // step's.
   const uint64_t tapeBytes = gdnTapeLayerBytes(shape);
   // Validate the complete layer extent before adding the slot offset. An
-  // overflowing offset could otherwise wrap past both the overlap and
-  // buffer-extent checks below.
+  // overflowing offset could otherwise wrap past the buffer-extent check
+  // below.
   const uint64_t layerOffset = uint64_t{layer} * tapeBytes;
   const uint64_t lastSlot = std::numeric_limits<uint64_t>::max() - layerOffset - tapeBytes;
-  const auto overlaps = [&](uint64_t a, uint64_t b) { return a < b + tapeBytes && b < a + tapeBytes; };
   // A kernel holds every row of a lane's block and of its pending path.
   uint32_t most = buffers.laneCap;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -270,32 +256,25 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
     if ((tape.pendingPath && !(tape.pendingPath & 1)) || tape.pendingPath >> SPLASH_TARGET_VERIFY_ROWS ||
         params.pending_tape[lane] % 16 || params.step_tape[lane] % 16)
       throw std::invalid_argument("invalid GDN decode tape");
-    for (uint32_t other = 0; other <= lane; ++other)
-      if (overlaps(params.step_tape[lane], params.pending_tape[other]) ||
-          overlaps(params.step_tape[other], params.pending_tape[lane]) ||
-          (other != lane && overlaps(params.step_tape[lane], params.step_tape[other])))
-        throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
   }
-  // The widest production dispatch: two inputs, two states per lane, seven
-  // tensors and two scratch buffers.
-  static_assert(2 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + 2 <= metal::kInlineBufferBindings,
-                "GDN decode bindings outgrow the inline binding capacity");
-  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
+  // Each running lane's cells reach the end of layer `layer`'s state.
+  const uint64_t cellBytes = stateBytes(shape, state, layer);
+  requireLaneTable(buffers.states, lanes, {{cellBytes, "GDN current state"}, {cellBytes, "GDN next state"}});
+  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights, buffers.tape, buffers.decayWeights,
+                             buffers.timeBias, buffers.mixerNorm.buffer, buffers.hidden, buffers.tree,
+                             buffers.laneRows};
   const bool prepare = input != LinearInput::Plain;
-  if (prepare)
+  if (prepare) {
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
-  appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
-  requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
-  bindings.insert(bindings.end(), {buffers.tape, buffers.decayWeights, buffers.timeBias, buffers.mixerNorm.buffer,
-                                   buffers.hidden, buffers.tree, buffers.laneRows});
-  if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
+  }
   const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
   graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
                         state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
             std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * simdgroups, 1, 1});
+  graph.addresses(buffers.states, true);
   if (!prepare) return {};
   return {buffers.hidden, input};
 }

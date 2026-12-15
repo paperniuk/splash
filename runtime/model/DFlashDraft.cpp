@@ -280,11 +280,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
 
 void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
                             const metal::MetalBuffer &lengths) const {
-  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || buffers.rings.size() != weights_.layout.layers)
     throw std::invalid_argument("invalid draft decode batch");
-  }
   const DFlashDraftLayout &layout = weights_.layout;
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const auto attentionPlan =
@@ -317,8 +314,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
-    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
-                                                     buffers.persistentValues[layer], buffers.queryKeys,
+    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.rings[layer], buffers.queryKeys,
                                                      buffers.queryValues};
     ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
@@ -400,10 +396,8 @@ void DFlashDraft::addContextCommit(
     std::span<const uint32_t> startPositions, const ops::StepRows &step) const {
   const uint32_t lanes = static_cast<uint32_t>(startPositions.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || step.lanes != lanes ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+      buffers.rings.size() != weights_.layout.layers)
     throw std::invalid_argument("invalid draft context batch");
-  }
   ops::requireStepRows(step);
   const DFlashDraftLayout &layout = weights_.layout;
   // The context projections run over the step's rows, on the draft's plans
@@ -438,8 +432,7 @@ void DFlashDraft::addContextCommit(
                         projection, kvPlan);
     ops::DraftAttention::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
-        buffers.ropeSin, buffers.persistentKeys[layer],
-        buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
+        buffers.ropeSin, buffers.rings[layer], buffers.retainedRows, buffers.laneRows,
         startPositions, step, layout.attentionShape());
   }
 }

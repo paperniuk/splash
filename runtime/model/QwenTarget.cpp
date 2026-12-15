@@ -274,9 +274,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     hidden = ops::GDN::addDecode(
         step.graph,
-        {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
-         std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
-         mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
+        {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnTape, d->gdnTapeLanes, b.laneRows, step.rows,
+         d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {

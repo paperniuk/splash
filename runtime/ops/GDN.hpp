@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
@@ -123,10 +124,13 @@ struct GdnTapeLane final {
 struct GdnDecodeBuffers final {
   metal::MetalBuffer packed;
   metal::MetalBuffer convolutionWeights;
-  std::span<const metal::MetalBuffer> currentStates;
-  std::span<const metal::MetalBuffer> nextStates;
+  // Each lane's state cells, a table of two sets (laneTable): the cell
+  // before the step, which it reads, and the cell after it, which it writes.
+  LaneTable states;
   metal::MetalBuffer tape;
-  // Each lane's tape, whose first rows its block's rows are.
+  // Each lane's tape, whose first rows its block's rows are. No step slot
+  // overlaps a pending slot or another lane's step slot, as the decode
+  // arena's do not (model::DecodeArena::gdnTapeSlot).
   std::span<const GdnTapeLane> tapes;
   // Each lane's block of the step's `rows` rows (SplashLaneRows: its first
   // row and rows, ascending, not overlapping), which the step's proposer

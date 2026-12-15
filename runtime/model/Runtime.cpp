@@ -2768,29 +2768,29 @@ struct Runtime::Impl {
     }
   }
 
-  // Batch lanes beyond the active width replay the last active request so
-  // every padded M32 lane binds valid state.
+  // The request of a batch's lane `lane`.
   static Request &laneEntry(std::span<Request *const> entries, uint32_t lane) {
-    Request *entry = entries[std::min<size_t>(lane, entries.size() - 1)];
+    Request *entry = entries[lane];
     if (!entry)
       throw std::invalid_argument("empty decode batch lane");
     return *entry;
   }
 
-  void bindDraftRings(
-      std::span<Request *const> entries,
-      std::vector<std::array<MetalBuffer, kLaneCount>> &keys,
-      std::vector<std::array<MetalBuffer, kLaneCount>> &values) const {
-    keys.resize(geometry.draft.layers);
-    values.resize(geometry.draft.layers);
+  // Each draft layer's table of the key and value rings of `entries`' lanes
+  // (DFlashDecodeBuffers::rings).
+  std::vector<ops::LaneTable> draftRings(std::span<Request *const> entries) const {
+    std::vector<ops::LaneTable> rings;
+    rings.reserve(geometry.draft.layers);
+    std::vector<MetalBuffer> keys(entries.size()), values(entries.size());
     for (uint32_t layer = 0; layer < geometry.draft.layers; ++layer) {
-      for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
-        const auto &ring =
-            states.draft(laneEntry(entries, lane).stateLane)[layer];
-        keys[layer][lane] = ring.keys;
-        values[layer][lane] = ring.values;
+      for (uint32_t lane = 0; lane < entries.size(); ++lane) {
+        const DFlashDraftRingLayer &ring = states.draft(laneEntry(entries, lane).stateLane)[layer];
+        keys[lane] = ring.keys;
+        values[lane] = ring.values;
       }
+      rings.push_back(ops::laneTable({keys, values}));
     }
+    return rings;
   }
 
   // Lanes of storage a draft step of `lanes` lanes binds (draftStepLanes).
@@ -2858,7 +2858,7 @@ struct Runtime::Impl {
     buffers.ropeCos = d(DecodeTensor::DraftRopeCos);
     buffers.ropeSin = d(DecodeTensor::DraftRopeSin);
     buffers.gateScratch = decodeArena->gateScratch();
-    bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
+    buffers.rings = draftRings(entries);
     return buffers;
   }
 
@@ -3229,32 +3229,34 @@ struct Runtime::Impl {
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, lanes);
-    QwenTargetDecodeBuffers decode;
-    decode.step = step;
-    decode.gdnTape = decodeArena->all(DecodeTensor::GdnTape);
-    decode.tree = decodeArena->batchSlice(DecodeTensor::TreeRows, lanes);
-    decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
-    decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
-    decode.logits = decodeArena->all(DecodeTensor::Logits);
-    std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
-    for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
+    std::vector<MetalBuffer> current(lanes), next(lanes);
+    std::array<ops::GdnTapeLane, kLaneCount> tapes{};
+    std::vector<QwenTargetPrefillSequence> sequences(lanes);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
       Request &entry = laneEntry(entries, lane);
       const LaneTables tables = laneTables(entry.stateLane);
-      decode.currentGdnStates[lane] = states.current(entry.stateLane).stateBase;
-      decode.nextGdnStates[lane] = states.next(entry.stateLane).stateBase;
-      if (lane >= lanes) continue;
+      current[lane] = states.current(entry.stateLane).stateBase;
+      next[lane] = states.next(entry.stateLane).stateBase;
       const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
       const uint32_t tapeLane = ownTapes ? lane : entry.stateLane;
-      decode.gdnTapeLanes[lane] = {decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity),
-                                   decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1),
-                                   metadata.pendingPath};
+      tapes[lane] = {decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity),
+                     decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1), metadata.pendingPath};
       sequences[lane] = {.lane = lane,
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
                          .auxiliaryIn = states.current(entry.stateLane).auxiliary};
     }
-    const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode};
+    QwenTargetDecodeBuffers decode;
+    decode.step = step;
+    decode.gdnStates = ops::laneTable({current, next});
+    decode.gdnTape = decodeArena->all(DecodeTensor::GdnTape);
+    decode.gdnTapeLanes = std::span(tapes).first(lanes);
+    decode.tree = decodeArena->batchSlice(DecodeTensor::TreeRows, lanes);
+    decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
+    decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
+    decode.logits = decodeArena->all(DecodeTensor::Logits);
+    const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode};
     static_cast<void>(
         targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
   }
@@ -3309,7 +3311,7 @@ struct Runtime::Impl {
     buffers.ropeSin = d(DecodeTensor::DraftRopeSin);
     buffers.retainedRows = d(DecodeTensor::RetainedRows);
     buffers.laneRows = d(DecodeTensor::LaneLayout);
-    bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
+    buffers.rings = draftRings(entries);
     draftModel.addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
   }
 
