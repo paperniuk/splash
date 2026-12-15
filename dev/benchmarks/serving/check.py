@@ -766,9 +766,10 @@ def load_notes(run: Run) -> list[str]:
     not answered by kind, and how long the server took to go idle after its
     load; what that idle held beyond the idle before the load
     (clients.memory_left), and what a release left; and the lanes in use
-    on average, the share of the samples with a request queued while a lane
-    was free, the requests held behind a refusal on average, and each role's
-    share of the prefilled tokens."""
+    and those decoding on average and at most, as a decode mix fills them,
+    the share of the samples with a request queued while a lane was free,
+    the requests held behind a refusal on average, and each role's share of
+    the prefilled tokens."""
 
     def size(count):
         return "unknown" if count is None else mebibytes(count)
@@ -809,15 +810,19 @@ def load_notes(run: Run) -> list[str]:
                 f"{size(released['kv.allocated_bytes'])}"
             )
         notes.append(line)
-        means = {
-            path: extent and extent[1] for path, extent in summary["gauges"].items()
-        }
+        gauges = summary["gauges"]
+        means, most = (
+            {path: extent and extent[at] for path, extent in gauges.items()}
+            for at in (1, 2)
+        )
         shares = {role: m["prefill_share"] for role, m in summary["roles"].items()}
         notes.append(
             f"{level} lanes: in use {means['state.active_lanes']} (prefilling "
             f"{means['scheduler.prefilling']}, decoding "
-            f"{means['scheduler.decoding']}) on average; a request queued while a "
-            f"lane was free in {means[clients.QUEUED_LANE_FREE]} of the samples; "
+            f"{means['scheduler.decoding']}) on average and "
+            f"{most['state.active_lanes']} (decoding {most['scheduler.decoding']}) "
+            f"at most; a request queued while a lane was free in "
+            f"{means[clients.QUEUED_LANE_FREE]} of the samples; "
             f"{means['admission.held_behind_refusal']} held behind a refusal on "
             f"average; prefill shares {shares}"
         )

@@ -2761,6 +2761,17 @@ class LoadScenarioTests(unittest.TestCase):
         (window,) = summary["windows"]
         self.assertEqual(window["admission.held_behind_refusal"], [1, 1.0, 1])
         self.assertEqual(window["model_timing.prefill.total_wall_ms"], 7500.0)
+        # The check reads them out on average and at most.
+        self.level(8, [0.0, 100.0], events=[level_summary(8, 30, (), samples)])
+        (line,) = [n for n in self.judged()["notes"] if n.startswith("load n=8 lanes")]
+        self.assertTrue(
+            line.startswith(
+                "load n=8 lanes: in use 4.5 (prefilling None, decoding None) on "
+                "average and 8 (decoding None) at most; a request queued while a "
+                "lane was free in 0.5 of the samples; 1.0 held behind a refusal on "
+                "average"
+            )
+        )
 
     def test_the_recovery_reports_what_nothing_holds_the_pool_and_leaks(self):
         def values(memory, charged, footprint, kv, states, cached, cells):
