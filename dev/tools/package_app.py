@@ -52,11 +52,12 @@ MACH_O_MAGICS = frozenset(
 # SwiftPM builds beside the executable, which the app reads from
 # Contents/Resources (Bundle.resources, app/Sources/Splash/WebPage.swift).
 RESOURCE_BUNDLE = "Splash_Splash.bundle"
-# Signing identifiers of the runtime's two programs, by their paths in the
+# Signing identifiers of the runtime's programs, by their paths in the
 # runtime; codesign names every other file after itself.
 IDENTIFIERS = {
     "python/bin/python3": f"{BUNDLE_ID}.python",
     "engine/splash": f"{BUNDLE_ID}.engine",
+    "lora/engine/splash": f"{BUNDLE_ID}.lora-engine",
 }
 # The disk image's signing identifier; codesign would name it after its file,
 # which carries the version.

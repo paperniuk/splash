@@ -151,6 +151,29 @@ def python_distribution():
     return cached
 
 
+def _stage_lora_runtime(destination):
+    startup = ROOT / "lora/startup.py"
+    if not startup.is_file():
+        return
+    target = destination / "lora"
+    target.mkdir()
+    shutil.copy2(startup, target / "startup.py")
+    view = (ROOT / "build/lora-engine/package-source").resolve(strict=True)
+    for folder, names in (
+        ("server", (*SERVER_FILES, "lora_registry.py")),
+        ("server/dialects", DIALECT_FILES),
+        ("server/chat-assets", CHAT_ASSET_FILES),
+        ("engine", ENGINE_FILES),
+    ):
+        (target / folder).mkdir()
+        source = view / ("build" if folder == "engine" else folder)
+        for name in names:
+            shutil.copy2(source / name, target / folder / name)
+    for name in OPTIONAL_ENGINE_FILES:
+        if (view / "build" / name).is_file():
+            shutil.copy2(view / "build" / name, target / "engine" / name)
+
+
 def stage_runtime(destination, version):
     """Copy the allowlisted files Splash ships into destination and write its
     release.json."""
@@ -162,6 +185,7 @@ def stage_runtime(destination, version):
     for name in OPTIONAL_ENGINE_FILES:
         if (ROOT / "build" / name).exists():
             shutil.copy2(ROOT / "build" / name, destination / "engine" / name)
+    _stage_lora_runtime(destination)
     for name in LICENSE_FILES:
         shutil.copy2(ROOT / name, destination / name)
     (destination / "release.json").write_text(

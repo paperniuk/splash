@@ -79,6 +79,12 @@ HOST_STEP_LIB := $(BUILD)/host-step.metallib
 
 all: $(TARGET)
 
+.PHONY: lora
+lora:
+	+@$(BUILD_ID_PYTHON) lora/view.py --build "$(MAKE)"
+
+package app dmg release-app: lora
+
 # The installer checks a model's configuration with the engine (build/splash
 # model-check) before it downloads any weight. It takes the models' own lock
 # for what it writes; the download holds up no other setup of the

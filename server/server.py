@@ -24,6 +24,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+if __name__ == "__main__" and any(
+    arg.startswith("--lor") and "--lora-root".startswith(arg.split("=", 1)[0])
+    for arg in sys.argv[1:sys.argv.index("--") if "--" in sys.argv else None]
+):
+    from lora.startup import select_direct_server
+
+    select_direct_server(sys.argv[1:], Path(__file__).resolve().parents[1])
+
 from install import assembly
 from install.models import ModelError
 

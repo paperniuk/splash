@@ -26,6 +26,16 @@ if __name__ == "__main__" and not __package__:
 # The options, the record and the console serve shares with the server, in
 # modules of the standard library alone: the launcher runs before .venv
 # exists.
+_lora_builds = ()
+if __name__ == "__main__" and sys.argv[1:2] == ["serve"] and any(
+    arg == "--lora-root" or arg.startswith("--lora-root=")
+    for arg in sys.argv[2:sys.argv.index("--") if "--" in sys.argv else None]
+):
+    from lora.startup import launcher_builds, select_launcher
+
+    select_launcher(Path(__file__).resolve().parents[1])
+    _lora_builds = launcher_builds()
+
 from server import diagnostics, serve_options, serve_record, unix_socket
 
 from . import clients, paths
@@ -166,6 +176,7 @@ def _ensure_runtime():
             for command in (
                 ["make", "platform-check", "install-environment"],
                 ["make", "-j4", "all"],
+                *_lora_builds,
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
@@ -424,6 +435,10 @@ def _server(args, model_dir, record):
         PYTHONPATH=str(ROOT),
         **serve_options.serve_environment(args),
     )
+    if getattr(args, "lora_root", None) is not None:
+        from lora.startup import select_launcher_server
+
+        select_launcher_server(command, environment, ROOT)
     return command, environment
 
 

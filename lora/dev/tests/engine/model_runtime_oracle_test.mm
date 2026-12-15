@@ -1,0 +1,12096 @@
+#include "AneFirstFfnInstrumentation.hpp"
+#include "AneSparseReference.hpp"
+#include "AwakeClock.hpp"
+#include "ChainRows.hpp"
+#include "Checked.hpp"
+#include "LinearNumerics.hpp"
+#include "PenaltyReference.hpp"
+#include "StateCodecReference.hpp"
+#include "TestChecks.hpp"
+#include "TestFiles.hpp"
+#include "TestKvTier.hpp"
+#include "TestKvPool.hpp"
+#include "engine/Cache.hpp"
+#include "ane/ProgramInstrumentation.hpp"
+#include "engine/Bootstrap.hpp"
+#include "engine/KvPool.hpp"
+#include "engine/RuntimeResources.hpp"
+#include "engine/MemoryGovernor.hpp"
+#include "engine/MemoryPlan.hpp"
+#include "engine/NativeArguments.hpp"
+#include "engine/Types.hpp"
+#include "metal/BackendInstrumentation.hpp"
+#include "model/ALoRA.hpp"
+#include "model/ExpertStore.hpp"
+#include "model/AdapterExecution.hpp"
+#include "model/KvBlockCache.hpp"
+#include "model/KvCopyRead.hpp"
+#include "model/KvHistoryStream.hpp"
+#include "model/Runtime.hpp"
+#include "model/Qwen4Exp.hpp"
+#include "model/Qwen4Steps.hpp"
+#include "model/RuntimeInstrumentation.hpp"
+#include "model/QwenState.hpp"
+#include "model/SparseRowStore.hpp"
+#include "model/SpilledKvReads.hpp"
+#include "model/SsdReaders.hpp"
+#include "model/VerifyBudget.hpp"
+#include "ops/KvSlotFormat.hpp"
+#include "ops/PageStorage.hpp"
+#include "ops/RowCopy.hpp"
+#include "ops/Sampling.hpp"
+#include "ops/AneFfnCoordinateCapture.hpp"
+#include "ops/Vision.hpp"
+#include "tools/LoadOptions.hpp"
+#include "AneLayerReplayChecks.hpp"
+#include "AneMixerReplayChecks.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+#include <unistd.h>
+
+namespace splash::model {
+extern std::atomic<uint64_t> testDenseFfnEligibilityCalls;
+}
+
+namespace splash::model::mixer_replay {
+Trace *active = nullptr;
+}
+
+namespace splash::ops::ane_first_ffn {
+struct Capture {
+  metal::MetalBuffer buffer;
+  uint32_t rows, columns;
+  bool f32;
+};
+struct LastJoin {
+  metal::MetalBuffer buffer;
+  uint32_t layer, token;
+};
+struct Trace {
+  std::array<std::vector<Capture>, static_cast<size_t>(Point::Count)> points;
+  std::vector<LastJoin> lastJoins;
+};
+static Trace *trace = nullptr;
+static uint32_t lastTokenPosition = 0;
+static std::optional<std::pair<uint32_t, uint32_t>> pendingSplitJoin;
+struct ReplayOperands {
+  metal::MetalBuffer input, residual;
+  std::vector<std::pair<uint32_t, uint32_t>> tiles;
+  uint32_t rows;
+};
+static ReplayOperands *replayOperands = nullptr;
+static bool replaying = false;
+
+bool active() noexcept { return trace != nullptr; }
+uint32_t lastToken() noexcept { return lastTokenPosition; }
+bool replayActive() noexcept { return replaying; }
+bool wantsReplayOperands(uint32_t layer) noexcept { return replayOperands && layer == 9; }
+
+void captureReplayOperands(metal::MetalBackend &, metal::CommandGraph &graph, metal::MetalBuffer input,
+                           metal::MetalBuffer residual, uint32_t rows, uint32_t hidden,
+                           uint32_t firstPosition) {
+  auto &dst = *replayOperands;
+  if (firstPosition > dst.rows || rows > dst.rows - firstPosition)
+    throw std::logic_error("replay operand tile outside the captured prompt");
+  RowCopy::add(graph, std::move(input), {0, hidden, 0}, dst.input, {firstPosition, hidden, 0}, rows, hidden);
+  RowCopy::add(graph, std::move(residual), {0, hidden, 0}, dst.residual, {firstPosition, hidden, 0}, rows, hidden);
+  dst.tiles.emplace_back(firstPosition, rows);
+}
+
+void captureLastJoin(metal::MetalBackend &backend, metal::CommandGraph &graph, metal::MetalBuffer buffer,
+                     uint32_t hidden, uint32_t layer, uint32_t row) {
+  auto copy = backend.allocateBuffer(uint64_t{hidden} * 2, metal::BufferStorage::Shared, "FFN last token");
+  RowCopy::add(graph, std::move(buffer), {row, hidden, 0}, copy, {0, hidden, 0}, 1, hidden);
+  trace->lastJoins.push_back({std::move(copy), layer, lastTokenPosition});
+}
+
+void expectSplitLastJoin(uint32_t layer, uint32_t row) {
+  if (pendingSplitJoin) throw std::logic_error("overlapping split FFN last-token captures");
+  pendingSplitJoin.emplace(layer, row);
+}
+
+void captureSplitLastJoin(metal::MetalBackend &backend, metal::CommandGraph &graph, metal::MetalBuffer buffer,
+                          uint32_t hidden, uint32_t layer) {
+  if (!pendingSplitJoin) return;
+  const auto [expected, row] = *pendingSplitJoin;
+  if (layer != expected) throw std::logic_error("split FFN last-token capture joined the wrong layer");
+  pendingSplitJoin.reset();
+  captureLastJoin(backend, graph, std::move(buffer), hidden, layer, row);
+}
+
+void capture(metal::MetalBackend &backend, metal::CommandGraph &graph, Point point,
+             metal::MetalBuffer buffer, uint32_t rows, uint32_t stride, bool f32,
+             uint32_t columns, uint32_t offset) {
+  auto copy = backend.allocateBuffer(uint64_t{rows} * columns * (f32 ? 4 : 2),
+                                     metal::BufferStorage::Shared, "first FFN trace");
+  const RowRegion from{offset / stride, stride, offset % stride};
+  if (f32) RowCopy::addFloat(graph, std::move(buffer), from, copy, {0, columns, 0}, rows, columns);
+  else RowCopy::add(graph, std::move(buffer), from, copy, {0, columns, 0}, rows, columns);
+  trace->points[static_cast<size_t>(point)].push_back({std::move(copy), rows, columns, f32});
+}
+} // namespace splash::ops::ane_first_ffn
+
+using namespace splash;
+using namespace splash::engine;
+using metal::BackendInstrumentation;
+
+namespace {
+
+// --cached-states exact: cached states keep the running format, not codes.
+bool exactCachedStates = false;
+
+[[noreturn]] void fail(const std::string &message) {
+  throw std::runtime_error(message);
+}
+
+using splash::test::rejects;
+using splash::test::require;
+
+namespace first_ffn = ops::ane_first_ffn;
+
+void compareFirstFfn(const std::array<first_ffn::Trace, 4> &traces, uint32_t rows, uint32_t hidden) {
+  using first_ffn::Point;
+  const auto read = [&](size_t run, Point point, uint32_t row, uint32_t col = 0) {
+    const auto &captures = traces[run].points[static_cast<size_t>(point)];
+    uint32_t totalRows = 0;
+    for (const auto &c : captures) totalRows += c.rows;
+    require(totalRows == rows, "first FFN diagnostic missing rows at point " +
+                                std::to_string(static_cast<unsigned>(point)));
+    for (const auto &c : captures) {
+      if (row >= c.rows) {
+        row -= c.rows;
+        continue;
+      }
+      require(col < c.columns, "first FFN diagnostic missing capture column");
+      const auto idx = uint64_t{row} * c.columns + col;
+      if (c.f32) return static_cast<const float *>(c.buffer.contents())[idx];
+      const auto bits = static_cast<const uint16_t *>(c.buffer.contents())[idx];
+      return point == Point::AneBasePartial || point == Point::AneRankPartial ||
+                 point == Point::AneIntermediateScale || point == Point::AneTokenScale
+          ? float(std::bit_cast<_Float16>(bits)) : test::bf16ToFloat(bits);
+    }
+    fail("first FFN diagnostic row out of range");
+  };
+  const auto bf = [](float value) { return test::bf16ToFloat(test::floatToBf16(value)); };
+  const auto exact = [](float a, float b) {
+    return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+  };
+  const auto join = [&](size_t run, uint32_t row, float correction) {
+    const float base = read(run, Point::DownBase, row);
+    if (run < 2) return bf((base + correction) + read(run, Point::Residual, row));
+    const float partial = read(run, Point::AneBasePartial, row);
+    const float scale = read(run, Point::AneIntermediateScale, row) * read(run, Point::AneTokenScale, row);
+    const float contracted = bf(std::fma(partial, scale, base) + correction);
+    const float separate = bf((base + partial * scale) + correction);
+    return exact(contracted, separate) ? contracted : std::numeric_limits<float>::quiet_NaN();
+  };
+  const auto activation = [&](float gate, float up) {
+    const double real = double(up) * (double(gate) / (1.0 + std::exp(-double(gate))));
+    // Do not pick a row within a few FP32 steps of a BF16 rounding boundary.
+    const float rounded = float(real);
+    const float wiggle = std::numeric_limits<float>::epsilon() * 4 * std::abs(rounded);
+    return exact(bf(rounded - wiggle), bf(rounded + wiggle))
+        ? bf(rounded) : std::numeric_limits<float>::quiet_NaN();
+  };
+  uint32_t matched = 0, stable = 0, discriminating = 0;
+  bool reportedEffectDifference = false;
+  for (uint32_t row = 0; row < rows; ++row) {
+    bool sameInput = true;
+    for (const Point point : {Point::Input, Point::Residual}) {
+      for (uint32_t col = 0; col < hidden && sameInput; ++col) {
+        const float first = read(0, point, row, col);
+        for (size_t run = 1; run < traces.size(); ++run)
+          sameInput &= exact(first, read(run, point, row, col));
+      }
+    }
+    if (!sameInput) continue;
+    ++matched;
+    using Values = std::array<float, 4>; // GPU A/Z, split A/Z.
+    Values gate{}, up{}, active{}, rank{}, correction{}, joined{};
+    const float input = read(0, Point::Input, row);
+    bool distinguishesControls = true;
+    for (size_t run = 0; run < traces.size(); ++run) {
+      const float b = run % 2 == 0 ? 0.125F : 0.0F;
+      gate[run] = bf(read(run, Point::GateBase, row) + input * 0.25F * b);
+      up[run] = bf(read(run, Point::UpBase, row) + input * 0.25F * b);
+      active[run] = activation(gate[run], up[run]);
+      const float t = read(run, Point::Intermediate, row) * 0.25F;
+      rank[run] = t;
+      correction[run] = run < 2 ? rank[run] * b : std::fma(rank[run], b, +0.0F);
+      joined[run] = join(run, row, correction[run]);
+      if (run % 2 == 0) {
+        const float omitted = join(run, row, 0), wrong = join(run, row, -correction[run]);
+        distinguishesControls &= std::isfinite(joined[run]) && std::isfinite(omitted) && std::isfinite(wrong) &&
+                                 !exact(joined[run], omitted) && !exact(joined[run], wrong);
+      }
+    }
+    discriminating += distinguishesControls;
+    stable += std::ranges::all_of(active, [](float v) { return std::isfinite(v); }) &&
+              std::ranges::all_of(joined, [](float v) { return std::isfinite(v); });
+    const auto verify = [&](const char *label, size_t run, float actual, float expected) {
+      if (!std::isfinite(expected) || exact(actual, expected)) return;
+      std::ostringstream message;
+      message << std::setprecision(9) << "layer 0 path-local mismatch at " << label << ", row " << row
+              << ", channel 0, case " << run << " (GPU A/Z, split A/Z)"
+              << ", input=" << input << ", residual=" << read(run, Point::Residual, row)
+              << ", gate_base=" << read(run, Point::GateBase, row) << ", up_base=" << read(run, Point::UpBase, row)
+              << ", SwiGLU=" << read(run, Point::Intermediate, row) << ", rank=" << rank[run]
+              << ", B=" << (run % 2 ? 0.0F : 0.125F) << ", correction=" << correction[run]
+              << ", down_base=" << read(run, Point::DownBase, row);
+      if (run >= 2)
+        message << ", ANE partial=" << read(run, Point::AneBasePartial, row)
+                << ", intermediate_scale=" << read(run, Point::AneIntermediateScale, row)
+                << ", token_scale=" << read(run, Point::AneTokenScale, row);
+      message << ", expected bits 0x" << std::hex << std::bit_cast<uint32_t>(expected)
+              << ", actual bits 0x" << std::bit_cast<uint32_t>(actual);
+      fail(message.str());
+    };
+    const auto check = [&](const char *label, Point point, const Values &expected, bool effect, uint32_t col = 0) {
+      Values actual{};
+      for (size_t run = 0; run < traces.size(); ++run) {
+        actual[run] = read(run, point, row, col);
+        verify(label, run, actual[run], expected[run]);
+      }
+      const double gpu = double(actual[0]) - actual[1], split = double(actual[2]) - actual[3];
+      if (effect && gpu != split && !reportedEffectDifference &&
+          std::ranges::all_of(expected, [](float v) { return std::isfinite(v); })) {
+        reportedEffectDifference = true;
+        std::cout << std::setprecision(9) << "layer 0 first correctly predicted effect difference row=" << row
+                  << " channel=0 at " << label << ": GPU=" << gpu << " split=" << split;
+        for (size_t run = 0; run < actual.size(); ++run)
+          std::cout << " case" << run << '=' << actual[run] << "/0x" << std::hex
+                    << std::bit_cast<uint32_t>(actual[run]) << std::dec;
+        std::cout << "; GPU join=bf(down+delta+residual), split join=bf(partial*scale+down_with_residual+delta)\n";
+      }
+    };
+    const auto control = [&](Point before, Point after, const char *label) {
+      Values values{};
+      for (size_t run = 0; run < traces.size(); ++run) values[run] = read(run, before, row, 1);
+      check(label, after, values, false, 1);
+    };
+    control(Point::GateBase, Point::GateUpdated, "gate/untouched");
+    control(Point::UpBase, Point::UpUpdated, "up/untouched");
+    check("gate/update", Point::GateUpdated, gate, true);
+    check("up/update", Point::UpUpdated, up, true);
+    check("SwiGLU", Point::Intermediate, active, true);
+    for (size_t run = 2; run < traces.size(); ++run) {
+      verify("split GPU down-rank projection", run, read(run, Point::GpuDownRank, row),
+             read(run, Point::Intermediate, row) * 0.25F);
+      const float partial = read(run, Point::AneRankPartial, row);
+      verify("split ANE partial for zero trailing down-A coefficients", run, partial == 0 ? 0.0F : partial, 0.0F);
+    }
+    check("down/rank", Point::DownRank, rank, true);
+    for (size_t run = 2; run < traces.size(); ++run)
+      verify("split down-B correction", run, read(run, Point::Correction, row), correction[run]);
+    for (size_t run = 0; run < 2; ++run)
+      verify("GPU down-B update", run, read(run, Point::DownUpdated, row),
+             read(run, Point::DownBase, row) + correction[run]);
+    check("down/join", Point::Joined, joined, true);
+  }
+  std::cout << "layer 0 rows=" << rows << " matched_input=" << matched << " stable_references=" << stable
+            << " distinguishes_omission_and_sign_reversal=" << discriminating
+            << " observed_effect_difference=" << reportedEffectDifference << '\n';
+  require(discriminating > 0, "no matched layer 0 row distinguished omission and sign reversal");
+}
+
+void summarizeLastFfnJoins(const std::array<first_ffn::Trace, 4> &traces,
+                           uint32_t layers, uint32_t hidden, uint32_t lastToken) {
+  for (const auto &trace : traces)
+    require(trace.lastJoins.size() == layers, "missing or extra FFN joins for the last prompt token");
+  for (uint32_t layer = 0; layer < layers; ++layer) {
+    std::array<const uint16_t *, 4> bits{};
+    for (size_t run = 0; run < traces.size(); ++run) {
+      const auto &join = traces[run].lastJoins[layer];
+      require(join.layer == layer && join.token == lastToken, "FFN capture is not the requested layer/token");
+      bits[run] = static_cast<const uint16_t *>(join.buffer.contents());
+    }
+    double gpuSq = 0, splitSq = 0, diffSq = 0, maxDiff = 0;
+    uint32_t maxChannel = 0;
+    for (uint32_t col = 0; col < hidden; ++col) {
+      const double gpu = double(test::bf16ToFloat(bits[0][col])) - test::bf16ToFloat(bits[1][col]);
+      const double split = double(test::bf16ToFloat(bits[2][col])) - test::bf16ToFloat(bits[3][col]);
+      const double diff = split - gpu;
+      require(std::isfinite(diff), "nonfinite FFN adapter effect");
+      gpuSq += gpu * gpu;
+      splitSq += split * split;
+      diffSq += diff * diff;
+      if (std::abs(diff) > maxDiff) {
+        maxDiff = std::abs(diff);
+        maxChannel = col;
+      }
+    }
+    std::cout << std::setprecision(9) << "FFN last token=" << lastToken << " layer=" << layer
+              << " residual_rms=" << std::sqrt(diffSq / hidden) << " gpu_effect_rms=" << std::sqrt(gpuSq / hidden)
+              << " split_effect_rms=" << std::sqrt(splitSq / hidden) << " max_channel=" << maxChannel
+              << " max_abs_residual=" << maxDiff << '\n';
+  }
+}
+
+void replayLayer9(metal::MetalBackend &backend, const ops::Linear &linear,
+                  const ops::SwiGluProjections &layer, const ops::AneFfn &serving,
+                  const first_ffn::ReplayOperands &operands,
+                  const std::array<ops::AneFfn::LoraLayer, 2> &factors, float probeWeight) {
+  namespace witness = test::ane_replay;
+  using first_ffn::Point;
+  constexpr uint32_t probe = 3994;
+  const auto rows = operands.rows, hidden = layer.down->outputSize, intermediate = layer.down->inputSize;
+  const auto firstRows = serving.firstStepRows(rows);
+  require(probe < hidden && firstRows < rows &&
+              operands.tiles == std::vector{std::pair{0u, firstRows}, std::pair{firstRows, rows - firstRows}},
+          "layer 9 replay did not capture both production tiles");
+  const auto allocate = [&](uint64_t bytes) {
+    return bytes ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "layer 9 replay") : metal::MetalBuffer{};
+  };
+  auto size = linear.scratchSize(layer.gate->shape(), rows);
+  size.include(linear.scratchSize(layer.up->shape(), rows));
+  size.include(linear.scratchSize(layer.down->shape(), rows));
+  size.include(ops::AneFfn::prefillScratchSize(linear, layer.gate->shape(), rows));
+  const auto bf16Rows = [&](uint32_t width) { return allocate((uint64_t{rows} + 128) * width * 2); };
+  const ops::PrefillFfnBuffers buffers{operands.input, bf16Rows(intermediate), bf16Rows(intermediate),
+      {.input = allocate(size.input), .sums = allocate(size.sums), .partials = allocate(size.partials),
+       .counters = allocate(size.counters), .rotated = allocate(size.rotated)}};
+  const auto output = bf16Rows(hidden), rankScratch = allocate(uint64_t{rows} * 32 * sizeof(float));
+  const auto weight = std::span(&layer, 1);
+  const auto shares = serving.shares();
+  ops::AneFfn split(backend, linear, weight, shares, serving.rows(), nullptr, std::nullopt, 32);
+  ops::AneFfn splitBase(backend, linear, weight, shares, serving.rows(), nullptr);
+  std::array<witness::Sample, witness::Count> samples;
+  for (size_t i = 0; i < samples.size(); ++i) {
+    const bool adapted = i < witness::GpuBase;
+    auto *ane = i == witness::SplitBase ? &splitBase : (i == witness::SplitA || i == witness::SplitZ ? &split : nullptr);
+    first_ffn::Trace trace;
+    first_ffn::trace = adapted ? &trace : nullptr;
+    first_ffn::replaying = ane && adapted;
+    metal::CommandGraph graph;
+    const auto tap = [&](Point point, const metal::MetalBuffer &src, uint32_t stride, uint32_t col = 0, bool f32 = false) {
+      first_ffn::capture(backend, graph, point, src, rows, stride, f32, 1, col);
+    };
+    if (ane) {
+      const auto before = ane->served();
+      const auto prepared = adapted ? ops::AneFfn::prepareLora(backend, weight, shares,
+                                                             std::span(&factors[i - witness::SplitA], 1)) : nullptr;
+      require(ane->begin(ops::AneFfn::Steps::Two, prepared), "layer 9 replay could not start ANE");
+      for (const auto &[first, count] : operands.tiles) {
+        const auto tile = [&](const metal::MetalBuffer &buffer) {
+          const uint64_t offset = uint64_t{first} * hidden * 2;
+          return backend.view(buffer, offset, buffer.sizeBytes() - offset);
+        };
+        auto ffn = buffers;
+        ffn.normalized = tile(buffers.normalized);
+        ane->add(graph, 0, ffn, tile(operands.residual), tile(output), count);
+        ane->join(graph);
+      }
+      require(ane->finish(ane->commit(graph, {}).wait()), "layer 9 replay ANE command failed");
+      require(ane->served().commands == before.commands + 1 &&
+                  ane->served().evaluations == before.evaluations + operands.tiles.size(),
+              "layer 9 replay did not serve both evaluations on ANE");
+      std::cout << "layer 9 replay case=" << i << " ANE commands=1 evaluations=" << operands.tiles.size() << '\n';
+    } else {
+      if (adapted) {
+        const auto &f = factors[i];
+        linear.addProjection(graph, buffers.normalized, *layer.gate, buffers.gateScratch, rows, buffers.scratch, rows);
+        tap(Point::GateBase, buffers.gateScratch, intermediate);
+        ops::addLoRA(graph, buffers.normalized, f[0], buffers.gateScratch, rankScratch, rows, hidden, intermediate);
+        tap(Point::GateUpdated, buffers.gateScratch, intermediate);
+        linear.addProjection(graph, buffers.normalized, *layer.up, buffers.intermediate, rows, buffers.scratch, rows);
+        tap(Point::UpBase, buffers.intermediate, intermediate);
+        ops::addLoRA(graph, buffers.normalized, f[1], buffers.intermediate, rankScratch, rows, hidden, intermediate);
+        tap(Point::UpUpdated, buffers.intermediate, intermediate);
+        ops::addLoRASwiGlu(graph, buffers.gateScratch, buffers.intermediate, rows * intermediate);
+        tap(Point::Intermediate, buffers.intermediate, intermediate);
+        const auto accumulator = allocate((uint64_t{rows} + 128) * hidden * sizeof(float));
+        linear.add(graph, {.input = buffers.intermediate, .output = accumulator, .scratch = buffers.scratch},
+                   *layer.down, linear.accumulatorPlan(*layer.down, rows));
+        tap(Point::DownBase, accumulator, hidden, 0, true);
+        tap(Point::DownBaseProbe, accumulator, hidden, probe, true);
+        ops::addLoRAFloatOutput(graph, buffers.intermediate, f[2], accumulator, rankScratch,
+                                0, rows, intermediate, hidden);
+        require(intermediate > 8192, "layer 9 replay expects a staged GPU down rank");
+        tap(Point::DownRank, rankScratch, f[2].rank, 0, true);
+        tap(Point::DownUpdated, accumulator, hidden, 0, true);
+        tap(Point::DownUpdatedProbe, accumulator, hidden, probe, true);
+        ops::addLoRAResidual(graph, accumulator, operands.residual, output, rows * hidden);
+      } else {
+        linear.addSwiGlu(graph, layer, buffers, operands.residual, output, rows);
+      }
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    }
+    first_ffn::trace = nullptr;
+    first_ffn::replaying = false;
+    const auto observed = [&](Point point, bool half = false, uint32_t col = 0) {
+      const auto &captures = trace.points[static_cast<size_t>(point)];
+      require(captures.size() == (ane ? operands.tiles.size() : 1),
+              "missing layer 9 trace point " + std::to_string(static_cast<unsigned>(point)));
+      const auto &c = captures.back();
+      require(col < c.columns && c.rows == (ane ? rows - firstRows : rows), "wrong layer 9 trace tile");
+      const auto offset = uint64_t{c.rows - 1} * c.columns + col;
+      if (c.f32) return static_cast<const float *>(c.buffer.contents())[offset];
+      const auto bits = static_cast<const uint16_t *>(c.buffer.contents())[offset];
+      return half ? float(std::bit_cast<_Float16>(bits)) : test::bf16ToFloat(bits);
+    };
+    const uint64_t last = uint64_t{rows - 1} * hidden;
+    const auto *from = static_cast<const uint16_t *>(output.contents()) + last;
+    auto &s = samples[i];
+    s.joined = {test::bf16ToFloat(from[0]), test::bf16ToFloat(from[probe])};
+    if (!adapted) continue;
+    s.gateBase = observed(Point::GateBase);
+    s.gate = observed(Point::GateUpdated);
+    s.upBase = observed(Point::UpBase);
+    s.up = observed(Point::UpUpdated);
+    s.swiglu = observed(Point::Intermediate);
+    s.rank = observed(Point::DownRank);
+    s.downBase = {observed(Point::DownBase), observed(Point::DownBaseProbe)};
+    if (ane) {
+      s.gpuRank = observed(Point::GpuDownRank);
+      s.aneRank = observed(Point::AneRankPartial, true);
+      s.anePartial = {observed(Point::AneBasePartial, true), observed(Point::AneBasePartialProbe, true)};
+      s.intermediateScale = observed(Point::AneIntermediateScale, true);
+      s.tokenScale = observed(Point::AneTokenScale, true);
+      s.correction = {observed(Point::Correction), observed(Point::CorrectionProbe)};
+      require(s.joined == std::array{observed(Point::Joined), observed(Point::JoinedProbe)}, "wrong split output tile");
+    } else {
+      s.downUpdated = {observed(Point::DownUpdated), observed(Point::DownUpdatedProbe)};
+    }
+  }
+  const uint64_t last = uint64_t{rows - 1} * hidden;
+  const auto *residual = static_cast<const uint16_t *>(operands.residual.contents()) + last;
+  const auto *input = static_cast<const uint16_t *>(operands.input.contents()) + last;
+  std::cout << "layer 9 operand source=split-zero-B position=" << rows - 1 << " tiles=" << firstRows << '+'
+            << rows - firstRows << '\n';
+  witness::compare(samples, test::bf16ToFloat(input[0]),
+                   {test::bf16ToFloat(residual[0]), test::bf16ToFloat(residual[probe])}, probeWeight);
+}
+
+// Checks each greedy decision of a penalized request against the logits of
+// the forward that made it (RuntimeInstrumentation::captureTargetLogits):
+// every logit of each row the request selected from, as the penalty kernel
+// must rewrite it (PenaltyReference.hpp) from the prompt and the counts of
+// the tokens selected before that row, a verify row's draft prefix included,
+// and the selected token the best of them.
+class PenaltyProbe final {
+public:
+  PenaltyProbe(model::Runtime &runtime, uint32_t vocabulary,
+               std::span<const uint32_t> prompt, ops::SamplingPenalties penalties,
+               bool enabled)
+      : runtime_(runtime), vocabulary_(vocabulary), penalties_(penalties), enabled_(enabled) {
+    if (!enabled_) return;
+    prompt_.resize(vocabulary_);
+    counts_.resize(vocabulary_);
+    // Only repetition reads the prompt's tokens.
+    if (penalties_.repetition != 1.0F)
+      for (const uint32_t token : prompt) prompt_.at(token) = 1;
+    model::RuntimeInstrumentation::captureTargetLogits(runtime_, true);
+  }
+  ~PenaltyProbe() {
+    if (enabled_) model::RuntimeInstrumentation::captureTargetLogits(runtime_, false);
+  }
+  PenaltyProbe(const PenaltyProbe &) = delete;
+  PenaltyProbe &operator=(const PenaltyProbe &) = delete;
+
+  // After a prefill: checks the first token it selected, if it selected one.
+  void initial(const ModelStepResult &result) {
+    if (!enabled_ || !result.firstToken) return;
+    require(take(), "penalty probe missed the first token's forward");
+    std::fill(counts_.begin(), counts_.end(), 0);
+    row(0, *result.firstToken);
+    ++initials_;
+  }
+
+  // Before a decode command of request `requestId`: drops what earlier
+  // commands copied, and notes the anchor the command emits first, which the
+  // request's last selection left pending.
+  void beforeDecode(uint64_t requestId) {
+    if (!enabled_) return;
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(runtime_));
+    const auto anchor = model::RuntimeInstrumentation::pendingToken(runtime_, requestId);
+    require(anchor.has_value(), "penalized decode has no pending anchor to check");
+    anchor_ = *anchor;
+  }
+
+  // After it: checks the tokens it selected, given those `emitted` before.
+  void decoded(std::span<const uint32_t> emitted, const ModelStepResult &result) {
+    if (!enabled_) return;
+    require(!result.outputTokens.empty() && result.outputTokens.front() == anchor_,
+            "penalty probe lost the already-selected anchor");
+    if (!take()) {
+      require(result.outputTokens.size() == 1 && result.outputTokensWithoutKv == 1,
+              "penalty probe missed a target forward");
+      return; // A previously selected terminal anchor needs no new forward.
+    }
+    std::fill(counts_.begin(), counts_.end(), 0);
+    for (const uint32_t token : emitted) ++counts_.at(token);
+    ++counts_.at(anchor_); // Selected before this command, not yet emitted.
+    const auto next = model::RuntimeInstrumentation::pendingToken(runtime_, result.requestId);
+    require(next.has_value(), "penalty probe has no selected continuation");
+    const size_t retained = result.outputTokens.size() - result.outputTokensWithoutKv;
+    // The retained rows are a path of the lane's tree, in depth order.
+    const uint32_t path = model::RuntimeInstrumentation::lastRetainedRows(runtime_, 0);
+    require(retained > 0 && std::popcount(path) == static_cast<int>(retained) && (path & 1),
+            "penalty probe retention is not a path of the verified rows");
+    size_t index = 0;
+    for (uint32_t rows = path; rows; rows &= rows - 1, ++index) {
+      const uint32_t selected = index + 1 < retained ? result.outputTokens[index + 1] : *next;
+      row(std::countr_zero(rows), selected);
+      ++counts_.at(selected); // Accepted path prefix for the next row.
+    }
+    if (result.outputTokensWithoutKv)
+      require(result.outputTokens.back() == *next, "terminal penalty anchor changed");
+  }
+
+  void report() const {
+    if (!enabled_) return;
+    require(initials_ == 1 && rows_ > 1, "penalty probe did not cover initial and verify policies");
+    std::cout << "penalty_same_forward=PASS rows=" << rows_ << '\n';
+  }
+
+private:
+  // The rows the last capturing command since the last take copied, if one
+  // ran.
+  bool take() {
+    std::vector<std::vector<float>> lanes = model::RuntimeInstrumentation::takeTargetLogits(runtime_);
+    if (lanes.empty()) return false;
+    require(lanes.size() == 1, "penalty probe expects a B1 command");
+    raw_ = std::move(lanes.front());
+    return true;
+  }
+
+  // Every logit of row `index` as the penalty kernel must rewrite it under
+  // counts_, and `selected`, the token selected from it, the best of them.
+  void row(size_t index, uint32_t selected) {
+    const size_t offset = index * vocabulary_;
+    require(offset + vocabulary_ <= raw_.size(), "penalty probe has no raw logit row");
+    const auto raw = std::span(raw_).subspan(offset, vocabulary_);
+    const auto actual =
+        model::RuntimeInstrumentation::lastLogits(runtime_, 0).subspan(offset, vocabulary_);
+    float best = -std::numeric_limits<float>::infinity();
+    for (uint32_t token = 0; token < vocabulary_; ++token) {
+      if (!test::penaltyMatches(actual[token], raw[token], counts_[token], prompt_[token] != 0,
+                                penalties_))
+        fail("penalized logits differ from the penalty reference at token " +
+             std::to_string(token));
+      if (!test::unselectableLogit(actual[token]))
+        best = std::max(best, actual[token]);
+    }
+    require(selected < vocabulary_ && !test::unselectableLogit(actual[selected]) &&
+                actual[selected] == best,
+            "a greedy token is not the best of its penalized logits");
+    ++rows_;
+  }
+  model::Runtime &runtime_;
+  uint32_t vocabulary_;
+  ops::SamplingPenalties penalties_;
+  bool enabled_;
+  std::vector<float> raw_;
+  std::vector<uint8_t> prompt_;
+  std::vector<uint32_t> counts_;
+  uint32_t anchor_ = 0;
+  uint64_t rows_ = 0, initials_ = 0;
+};
+
+std::string mebibytes(uint64_t bytes) {
+  return std::to_string(bytes >> 20) + " MiB";
+}
+
+// The oracle loads and allocates without production's memory guard, and it
+// injects every refusal its checks expect. When macOS cannot give it memory
+// it needs, or it cannot tell, the run stops here, saying why: a check would
+// otherwise fail for the wrong reason, or catch the refusal as its own.
+[[noreturn]] void stopForHostMemory(const std::string &reason) {
+  std::cerr << "model_runtime_oracle_test: FAIL: " << reason << '\n';
+  std::exit(1);
+}
+
+// The last allocation of the oracle that was refused (governedFor): the
+// bytes it asked for, and the governor's limit and what it charged then.
+struct OracleRefusal final {
+  uint64_t requestedBytes = 0, limitBytes = 0, chargedBytes = 0;
+};
+OracleRefusal lastRefusal;
+
+// A refusal of `failure`'s cause, as a check it fails names it, with what
+// the governor said to the last refused allocation.
+std::string refused(metal::AllocationFailure failure) {
+  return std::string(" (") + metal::allocationFailureName(failure) + ": " +
+         std::to_string(lastRefusal.requestedBytes) + " bytes requested, the governor's limit " +
+         std::to_string(lastRefusal.limitBytes) + " bytes, " + std::to_string(lastRefusal.chargedBytes) +
+         " bytes charged)";
+}
+
+// The admission of what the oracle allocates for `need` through `governor`,
+// inside the oracle's Floor claim, so that only its limit and macOS's
+// critical pressure refuse it. It reads macOS's level before each allocation, as the
+// engine's control pass reads it between commands, and stops the run at
+// critical pressure or when it cannot read the level; any other refusal it
+// keeps in lastRefusal.
+metal::AllocationAdmission governedFor(MemoryGovernor &governor, std::string need) {
+  return [admit = governor.allocationAdmission(), &governor, need = std::move(need)](
+             uint64_t bytes, const std::function<void()> &allocate) {
+    const std::optional<MemoryPressure> pressure = querySystemMemoryPressure();
+    if (!pressure)
+      stopForHostMemory("cannot read macOS's memory pressure to allocate " + mebibytes(bytes) + " for " + need);
+    governor.setPressure(*pressure);
+    const metal::AllocationResult result = admit(bytes, allocate);
+    if (result.failure == metal::AllocationFailure::HostPressure)
+      stopForHostMemory("the memory governor refused " + mebibytes(bytes) + " for " + need +
+                        " under macOS's critical memory pressure; close other programs and retry");
+    if (!result) {
+      const MemoryGovernorSnapshot memory = governor.snapshot();
+      lastRefusal = {bytes, memory.limitBytes, memory.chargedBytes};
+    }
+    return result;
+  };
+}
+
+// The texts the checks run, in the target's tokenizer and chat format: the
+// Qwen families' (one tokenizer), Flint's or Inkling 2's. Each family's chat
+// prompts end where its assistant reasons, in an open think block (Flint's
+// and Inkling 2's models open one themselves; the prompt opens it as Qwen's
+// template does), and the vocabulary sizes the constraint masks.
+struct OracleTokens final {
+  uint32_t vocabulary = 0;
+  // "List every prime number between 1 and 60, then check each one by trial
+  // division before you answer." from the user, which both Qwen models and
+  // Flint think through for well over the tokens the thinking tests decode.
+  std::vector<uint32_t> thinkingPrompt;
+  // The tokenizer's </think>, and the ends the thinking tests close thinking
+  // with: the close alone, and "Considering the limited time, I have to give
+  // the solution based on the thinking directly now.\n</think>".
+  uint32_t thinkEnd = 0;
+  std::array<std::vector<uint32_t>, 2> thinkingEnds;
+  // A system prompt, "Reasoning effort is set to xhigh. Please think
+  // carefully through the task, validate key assumptions, consider plausible
+  // alternatives, and prioritize correctness, consistency, and clarity in the
+  // final answer.", and "Hello" from the user.
+  std::vector<uint32_t> samplingSeed;
+  // "Count upward from 1, writing each number and its English name on a new
+  // line. Continue until you reach 200." from the user, answered without
+  // thinking: an empty think block.
+  std::vector<uint32_t> productionSeed;
+
+  [[nodiscard]] uint32_t maskWords() const noexcept { return (vocabulary + 31) / 32; }
+};
+const OracleTokens kQwenTokens{
+    .vocabulary = 248320,
+    // <|im_start|>user\n...<|im_end|>\n<|im_start|>assistant\n<think>\n
+    .thinkingPrompt = {248045, 846,  198,  826,  1396, 9944, 1324, 1881, 220,  16,     321,
+                       220,    21,   15,   11,   1179, 1716, 1754, 799,  539,  8818,   12436,
+                       1518,   488,  4087, 13,   248046, 198, 248045, 74455, 198, 248068, 198},
+    .thinkEnd = 248069,
+    .thinkingEnds = {std::vector<uint32_t>{248069},
+                     std::vector<uint32_t>{79939, 279, 6973, 854, 11, 353, 599, 310, 2873, 279, 6093, 3018, 383, 279,
+                                           7047, 5774, 1381, 13, 198, 248069}},
+    // <|im_start|>system\n...<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n
+    // <|im_start|>assistant\n<think>\n
+    .samplingSeed = {248045, 8678,  198,   24342, 286,    4879,  369,   716,   310,   830,   11553,
+                     13,     5044,  1683,  15060, 1472,   279,   3274,  11,    9307,  1328,  30800,
+                     11,     2814,  47675, 25605, 11,     321,   60445, 55404, 11,    27224, 11,
+                     321,    30246, 303,   279,   1534,   4087,  13,    248046, 198,  248045, 846,
+                     198,    9419,  248046, 198,  248045, 74455, 198,   248068, 198},
+    // ...<|im_start|>assistant\n<think>\n\n</think>\n\n
+    .productionSeed = {248045, 846,   198,  2427,   38453, 494, 220, 16,   11,    4237, 1754,  1324, 321,  1141,
+                       6163,   803,   383,  264,    491,   1500, 13, 14569, 2980, 488,  5372,  220,  17,   15,
+                       15,     13,    248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271}};
+const OracleTokens kFlintTokens{
+    .vocabulary = 150144,
+    // <|user|>...<|assistant|><think>
+    .thinkingPrompt = {150003, 1203, 1201, 8622, 1067, 1270,  220, 16,   299,   220,   1114,  11,    977,
+                       1855,   1218, 703,  491,  8263, 10866, 1483, 361, 3087, 13,    150004, 150006},
+    .thinkEnd = 150007,
+    .thinkingEnds = {std::vector<uint32_t>{150007},
+                     std::vector<uint32_t>{53034, 269, 5414, 739, 11, 331, 521, 295, 2563, 269, 3119, 2163, 358, 269,
+                                           5458, 4466, 1387, 501, 150007}},
+    // <|system|>...<|user|>Hello<|assistant|><think>
+    .samplingSeed = {150002, 31751, 281,   4048,  332,   798,   295,   782,   11480, 13,   7064,  1469,  10491, 1110,
+                     269,    4284,  11,    12537, 1555,  18543, 11,    1846,  39595, 16599, 11,  299,   21498, 46930,
+                     11,     18024, 11,    299,   16917, 293,   269,   2547,  3087,  13,    150003, 9479, 150004, 150006},
+    // <|user|>...<|assistant|><think></think>
+    .productionSeed = {150003, 3201, 29915, 497,  220,  16,   11,    3758, 1218, 1067,   299,    869,    5095,  1060, 358,
+                       260,    618,  1507,  13,   27110, 2843, 361, 4495, 220,  905,    13,     150004, 150006, 150007}};
+// Inkling 2's template opens no assistant message: its model opens its own,
+// a thinking message <|message_model|><|content_thinking|> closed by
+// <|end_message|>, after the effort the template tells it (0.9, its default).
+const OracleTokens kInklingTokens{
+    .vocabulary = 201024,
+    // <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>
+    // <|message_user|><|content_text|>...<|end_message|><|message_model|><|content_thinking|>
+    .thinkingPrompt = {200002, 200004, 34182,  279,    154554, 150628, 25,     220,    15,     13,
+                       24,     200010, 200000, 200004, 1738,   150710, 152200, 150107, 150134, 220,
+                       16,     149880, 220,    68273,  11,     150126, 150918, 150154, 150011, 149910,
+                       156703, 155775, 150463, 149941, 150893, 13,     200010, 200001, 200008},
+    .thinkEnd = 200010,
+    .thinkingEnds = {std::vector<uint32_t>{200010},
+                     std::vector<uint32_t>{51187, 279, 149876, 153534, 150038, 11, 149904, 149952, 149882, 150865,
+                                           149876, 150493, 150567, 149894, 149876, 154762, 152721, 150386, 13, 198,
+                                           200010}},
+    // <|message_system|><|content_text|>...<|end_message|>, the effort, and
+    // <|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_thinking|>
+    .samplingSeed = {200002, 200004, 34358,  279,    154554, 149884, 150076, 149882, 149924, 1327,   13,
+                     155958, 150634, 164966, 150225, 149876, 152103, 11,     161158, 150452, 163684, 11,
+                     150476, 189677, 174005, 11,     149880, 158321, 928,    150845, 1255,   11,     175568,
+                     11,     149880, 185382, 149881, 149876, 150400, 150893, 13,     200010, 200002, 200004,
+                     34182,  279,    154554, 150628, 25,     220,    15,     13,     24,     200010, 200000,
+                     200004, 32269,  200010, 200001, 200008},
+    // ...<|end_message|><|message_model|><|content_thinking|><|end_message|>
+    // <|message_model|><|content_text|>
+    .productionSeed = {200002, 200004, 34182,  279,    154554, 150628, 25,     220,    15,     13,     24,
+                       200010, 200000, 200004, 2635,   187399, 149920, 220,    16,     11,     152979, 150154,
+                       150107, 149880, 150114, 152692, 150231, 149894, 149878, 150046, 150264, 13,     188959,
+                       151319, 149941, 155939, 220,    68058,  13,     200010, 200001, 200008, 200010, 200001,
+                       200004}};
+// The target's texts (oracleTokens), which main chooses before any check
+// runs; the Qwen families' until then.
+const OracleTokens *targetTokens = &kQwenTokens;
+// The target head's rows past its tokens, which its logit finish sets to -inf
+// (QwenTargetDimensions::tokens; Inkling 2's 966).
+uint32_t targetPaddingRows = 0;
+// The side of the pixel patches the model's tower counts an image in
+// (ModelCapabilities::imagePatchPixels: Qwen's 16, Inkling 2's 20), which main
+// sets with the target's texts: an image request's pixels are of that side.
+uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
+[[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
+  if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
+  return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
+}
+
+struct Similarity final {
+  double cosine = 0.0;
+  double maximumAbsolute = 0.0;
+  double leftNorm = 0.0;
+  double rightNorm = 0.0;
+};
+
+class SimilarityAccumulator final {
+public:
+  void add(float left, float right) {
+    const double a = left;
+    const double b = right;
+    dot_ += a * b;
+    leftSquare_ += a * a;
+    rightSquare_ += b * b;
+    maximumAbsolute_ = std::max(maximumAbsolute_, std::abs(a - b));
+  }
+
+  [[nodiscard]] Similarity result() const {
+    const double denominator = std::sqrt(leftSquare_ * rightSquare_);
+    const double cosine = denominator > 0.0
+                              ? dot_ / denominator
+                              : (leftSquare_ == rightSquare_ ? 1.0 : 0.0);
+    return {cosine, maximumAbsolute_, std::sqrt(leftSquare_),
+            std::sqrt(rightSquare_)};
+  }
+
+private:
+  double dot_ = 0.0;
+  double leftSquare_ = 0.0;
+  double rightSquare_ = 0.0;
+  double maximumAbsolute_ = 0.0;
+};
+
+const uint16_t *bfloatContents(const metal::MetalBuffer &buffer,
+                               const std::string &label) {
+  if (!buffer.contents() || buffer.sizeBytes() % sizeof(uint16_t)) {
+    fail(label + " is not CPU-visible BF16 storage");
+  }
+  return static_cast<const uint16_t *>(buffer.contents());
+}
+
+// Two buffers of nothing (a target without GDN layers' state halves) are
+// alike.
+Similarity compareBfloat(const metal::MetalBuffer &left,
+                         const metal::MetalBuffer &right,
+                         uint64_t maximumSamples = 262144) {
+  require(left.sizeBytes() == right.sizeBytes(),
+          "BF16 comparison shape mismatch");
+  if (!left.sizeBytes()) return SimilarityAccumulator{}.result();
+  const uint64_t elements = left.sizeBytes() / sizeof(uint16_t);
+  const uint64_t stride = std::max<uint64_t>(1, elements / maximumSamples);
+  const uint16_t *a = bfloatContents(left, "left BF16 buffer");
+  const uint16_t *b = bfloatContents(right, "right BF16 buffer");
+  SimilarityAccumulator accumulator;
+  for (uint64_t index = 0; index < elements; index += stride) {
+    accumulator.add(test::bf16ToFloat(a[index]), test::bf16ToFloat(b[index]));
+  }
+  return accumulator.result();
+}
+
+Similarity compareFloat(const metal::MetalBuffer &left,
+                        const metal::MetalBuffer &right,
+                        uint64_t maximumSamples = 262144) {
+  require(left.sizeBytes() == right.sizeBytes(),
+          "FP32 comparison shape mismatch");
+  if (!left.sizeBytes()) return SimilarityAccumulator{}.result();
+  require(left.contents() && right.contents() &&
+              left.sizeBytes() % sizeof(float) == 0,
+          "FP32 comparison buffer is not CPU-visible");
+  const uint64_t elements = left.sizeBytes() / sizeof(float);
+  const uint64_t stride = std::max<uint64_t>(1, elements / maximumSamples);
+  const auto *a = static_cast<const float *>(left.contents());
+  const auto *b = static_cast<const float *>(right.contents());
+  SimilarityAccumulator accumulator;
+  for (uint64_t index = 0; index < elements; index += stride) {
+    accumulator.add(a[index], b[index]);
+  }
+  return accumulator.result();
+}
+
+// compareBfloat and compareFloat for copies of a buffer's bytes.
+Similarity compareBfloatBytes(const std::vector<uint8_t> &left,
+                              const std::vector<uint8_t> &right) {
+  require(left.size() == right.size() && left.size() % sizeof(uint16_t) == 0,
+          "BF16 comparison shape mismatch");
+  SimilarityAccumulator accumulator;
+  for (size_t index = 0; index < left.size(); index += sizeof(uint16_t)) {
+    uint16_t a = 0, b = 0;
+    std::memcpy(&a, left.data() + index, sizeof a);
+    std::memcpy(&b, right.data() + index, sizeof b);
+    accumulator.add(test::bf16ToFloat(a), test::bf16ToFloat(b));
+  }
+  return accumulator.result();
+}
+
+Similarity compareFloatBytes(const std::vector<uint8_t> &left,
+                             const std::vector<uint8_t> &right) {
+  require(left.size() == right.size() && left.size() % sizeof(float) == 0,
+          "FP32 comparison shape mismatch");
+  SimilarityAccumulator accumulator;
+  for (size_t index = 0; index < left.size(); index += sizeof(float)) {
+    float a = 0, b = 0;
+    std::memcpy(&a, left.data() + index, sizeof a);
+    std::memcpy(&b, right.data() + index, sizeof b);
+    accumulator.add(a, b);
+  }
+  return accumulator.result();
+}
+
+std::vector<uint8_t> bytesOf(const metal::MetalBuffer &buffer) {
+  if (!buffer.sizeBytes()) return {};
+  const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
+  require(bytes != nullptr, "a state buffer is not CPU-visible");
+  return {bytes, bytes + buffer.sizeBytes()};
+}
+
+// The state a decode step leaves a lane: its lengths, its GDN cell, which
+// holds the state before the step's rows, and the rows it retained, which wait
+// on its tape for the next step to fold in, and its draft rings' rows of the
+// positions they hold, each layer's keys then values; and whether its target
+// has GDN layers, whose rows wait so.
+struct CommittedState final {
+  model::QwenLogicalLengths lengths;
+  uint32_t pendingPath = 0;
+  std::vector<uint8_t> cell;
+  std::vector<uint8_t> retained;
+  std::vector<std::vector<uint16_t>> rings;
+  bool gdn = false;
+};
+
+CommittedState committedState(const model::Runtime &executor, const model::QwenStateStorage &states,
+                              uint32_t lane) {
+  const auto &metadata = states.metadata(lane);
+  // A cell of no bytes (a target without GDN layers') holds nothing.
+  CommittedState state{metadata.lengths, metadata.pendingPath, bytesOf(states.current(lane).stateBase),
+                       model::RuntimeInstrumentation::pendingGdnRows(executor, metadata.requestId), {},
+                       states.layout().target.layers != 0};
+  // A ring's keys are [head][slot][dimension] and its values [head][dimension]
+  // [slot]; position p is slot p % window.
+  const auto layout = states.layout().draft;
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  for (const auto &ring : states.draft(lane)) {
+    const uint16_t *keys = bfloatContents(ring.keys, "draft keys");
+    const uint16_t *values = bfloatContents(ring.values, "draft values");
+    std::vector<uint16_t> keyRows, valueRows;
+    for (uint32_t head = 0; head < layout.kvHeads; ++head)
+      for (uint64_t position = metadata.lengths.draftBase; position < metadata.lengths.draftEnd(); ++position)
+        for (uint32_t dimension = 0; dimension < layout.headDimension; ++dimension) {
+          const uint64_t slot = position % window;
+          keyRows.push_back(keys[(uint64_t{head} * window + slot) * layout.headDimension + dimension]);
+          valueRows.push_back(values[(uint64_t{head} * layout.headDimension + dimension) * window + slot]);
+        }
+    state.rings.push_back(std::move(keyRows));
+    state.rings.push_back(std::move(valueRows));
+  }
+  return state;
+}
+
+// Two commits of the same rows by the same target arithmetic leave the same
+// bytes: the cells, the retained counts and the retained rows must match, so
+// that the next step of either lane folds the same state, and so must the
+// draft rings. The GDN kernel tests independently check the fold of each
+// retained count against FP64. A target without GDN layers retains no rows:
+// its cells hold nothing, or an auxiliary state its commit writes after every
+// retained row (Inkling 2's convolutions').
+void requireSameCommittedState(const CommittedState &left, const CommittedState &right,
+                               const std::string &label) {
+  require(left.lengths == right.lengths && left.pendingPath && left.pendingPath == right.pendingPath,
+          label + ": the logical state differs");
+  require(left.cell == right.cell, label + ": the GDN cell differs");
+  require(left.retained.empty() != left.gdn && left.retained == right.retained,
+          label + ": the retained GDN rows differ");
+  for (size_t ring = 0; ring < left.rings.size(); ++ring)
+    require(ring < right.rings.size() && left.rings[ring] == right.rings[ring],
+            label + ": the draft " + (ring % 2 ? "values" : "keys") + " of layer " + std::to_string(ring / 2) +
+                " differ");
+}
+
+// Budgeted greedy decoding and masked verification of the same prefix must
+// commit identical state.
+void requireCommittedStateIdentical(const model::Runtime &executor,
+                                    const model::QwenStateStorage &states,
+                                    uint32_t budgetLane, uint32_t maskedLane,
+                                    const std::string &label) {
+  requireSameCommittedState(committedState(executor, states, budgetLane),
+                            committedState(executor, states, maskedLane),
+                            label + " between budget and mask commits");
+}
+
+EngineRequest makeRequest(uint64_t id, std::vector<uint32_t> prompt,
+                          uint32_t maximumNewTokens) {
+  EngineRequest result;
+  result.id = id;
+  result.prompt = std::move(prompt);
+  result.maxNewTokens = maximumNewTokens;
+  return result;
+}
+
+// The runtime's pool of this name (model::PoolState::name).
+model::ElasticPool &poolNamed(model::Runtime &runtime, std::string_view name) {
+  for (model::ElasticPool *pool : runtime.pools())
+    if (pool->state().name == name)
+      return *pool;
+  throw std::runtime_error("the runtime has no pool " + std::string(name));
+}
+
+// Gives back what the requests left idle, as the engine's reclaim may: the
+// pooled state buffers, then every unit of the pools that cost only their
+// rebuild (model::PoolState::rebuildOnly). Returns the bytes.
+uint64_t releaseIdle(model::Runtime &runtime) {
+  uint64_t bytes = 0;
+  while (const uint64_t buffer = runtime.releaseIdleBuffer(false))
+    bytes += buffer;
+  for (model::ElasticPool *pool : runtime.pools())
+    if (pool->state().rebuildOnly)
+      bytes += pool->release(UINT64_MAX);
+  return bytes;
+}
+
+void beginCold(model::Runtime &runtime, const EngineRequest &request,
+               uint32_t lane) {
+  runtime.beginColdRequest(request.modelView(), lane);
+}
+
+// The oracle's blocks: base page p's window unit, of a windowed target, is
+// the pages p + (j + 1) x stride for j below blockPages - 1, past every base
+// page the checks address.
+struct OracleBlocks final {
+  uint32_t blockPages = 1;
+  uint32_t stride = 0;
+};
+OracleBlocks oracleBlocks;
+
+// The page that holds a layer of the block on base page `page`.
+uint32_t pageOfLayer(const kv::Layout &layout, uint32_t page, uint32_t layer) {
+  const uint32_t at = layout.blockPage(layer);
+  return at ? page + at * oracleBlocks.stride : page;
+}
+
+// Gives an item the revision of its page list the way the engine's cache
+// does: a request's revision moves whenever its list differs from the last
+// one it named, which it keeps below the first page that differs. Growing
+// tables then take the runtime's incremental page-table writes. Its window
+// tables follow its base pages (OracleBlocks).
+ModelBatchItem withRevision(ModelBatchItem item) {
+  struct Named final {
+    uint64_t revision = 0;
+    uint32_t firstChanged = 0;
+    std::vector<uint32_t> pages;
+    std::vector<std::vector<uint32_t>> windows;
+  };
+  static std::unordered_map<uint64_t, Named> named;
+  Named &last = named[item.requestId];
+  if (!last.revision || !std::ranges::equal(last.pages, item.pageTable)) {
+    last.firstChanged = static_cast<uint32_t>(
+        std::ranges::mismatch(last.pages, item.pageTable).in1 - last.pages.begin());
+    ++last.revision;
+    last.pages.assign(item.pageTable.begin(), item.pageTable.end());
+    last.windows.assign(oracleBlocks.blockPages - 1, {});
+    for (uint32_t table = 0; table < last.windows.size(); ++table)
+      for (const uint32_t page : last.pages)
+        last.windows[table].push_back(page + (table + 1) * oracleBlocks.stride);
+  }
+  item.windowTables = last.windows;
+  item.pageTableRevision = last.revision;
+  item.pageTableFirstChanged = last.firstChanged;
+  return item;
+}
+
+void restoreActivePrefix(model::Runtime &executor, uint64_t requestId,
+                         uint32_t promptTokens, uint32_t boundary,
+                         const std::shared_ptr<const CompositeState> &state) {
+  require(!executor.beginRestore(requestId, boundary, state, true, {}),
+          "resident restore returned a read");
+  executor.setDraftContextPlan(requestId, planDraftContext(boundary, promptTokens, {}));
+}
+
+// Passes a lane's GDN state through the codes a cached state stores it as
+// (ops::StateCodec): what a lane that restores a state captured there holds.
+// The lane keeps its draft rings, window and lengths, and the runtime is not
+// told: a teacher that goes on from here computes what a restored lane does.
+void decodeLane(model::QwenStateStorage &states, uint32_t lane) {
+  metal::AllocationFailure refusal;
+  const std::shared_ptr<model::QwenStateReservation> reservation = states.reserve(refusal);
+  require(reservation != nullptr, "the buffers of a lane's cached form were refused");
+  states.storeState(lane, *reservation);
+  const auto state = states.seal(*reservation, states.metadata(lane).lengths);
+  require(!states.beginRestore(lane, *state, true, {}, [] {}), "a resident restore returned a read");
+}
+
+// Whether a chunk encodes an image, counted on the backend that runs it.
+struct ImageEncodes final {
+  const metal::MetalBackend &backend;
+  bool encodes = false;
+};
+
+// A chunk captures the request's states at `capturedAt`, inside it or at its end, in
+// buffers reserved for them before it is submitted; a chunk that commits
+// returns them in order. A chunk that encodes images runs their encodes as a
+// command of its own ahead of the chunk's, whose time is reported apart and
+// leaves the chunk's a sample of its rows.
+ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
+                             uint32_t logicalPosition,
+                             std::span<const uint32_t> inputTokens,
+                             const std::vector<uint32_t> &pageTable,
+                             std::optional<ImageEncodes> images = {},
+                             std::span<const uint32_t> capturedAt = {}) {
+  const uint32_t tokenCount = static_cast<uint32_t>(inputTokens.size());
+  BatchPlan plan{.kind = WorkKind::Prefill,
+                 .items = {{requestId, tokenCount}},
+                 .decodeStage = DecodeStage::Regular};
+  std::unique_ptr<ModelBatchTicket> ticket;
+  const uint64_t commands = images ? BackendInstrumentation::submittedCommands(images->backend) : 0;
+  {
+    // The items go once the command is submitted, as the engine's do.
+    ModelBatchItem item =
+        withRevision({requestId, logicalPosition, tokenCount, pageTable});
+    item.inputTokens = inputTokens;
+    for (const uint32_t boundary : capturedAt) {
+      metal::AllocationFailure refusal;
+      std::shared_ptr<StateReservation> reservation =
+          executor.reserveState(requestId, boundary, refusal);
+      require(reservation != nullptr, "the buffers of a state to capture were refused");
+      item.stateCaptures.push_back({boundary, std::move(reservation)});
+    }
+    ticket = executor.submit(plan, std::span<const ModelBatchItem>(&item, 1), {});
+  }
+  auto result = ticket->wait();
+  if (images) {
+    require(BackendInstrumentation::submittedCommands(images->backend) - commands == (images->encodes ? 2u : 1u) &&
+                (ticket->sample().imageEncodeMilliseconds > 0.0) == images->encodes &&
+                ticket->sample().representative,
+            "a chunk's image encodes did not run as a command of their own ahead of it");
+  }
+  require(result.size() == 1 && result[0].consumedPromptTokens == tokenCount,
+          "prefill result mismatch");
+  const std::vector<std::shared_ptr<const CompositeState>> &captured = result[0].capturedStates;
+  require(captured.size() == (result[0].failure.empty() ? capturedAt.size() : 0) &&
+              std::ranges::all_of(captured, [](const auto &state) { return state != nullptr; }),
+          "a prefill chunk did not return the states it captured, or a failed one returned some");
+  return std::move(result[0]);
+}
+
+// Sections that compare decode cycles need requests whose prompt did not end
+// the sequence already; the runtime emits a stop token from prefill itself.
+void requireOpen(const ModelStepResult &prefilled, const char *section) {
+  require(prefilled.outputTokens.empty(),
+          (std::string(section) + ": prompt ended right after prefill").c_str());
+}
+
+// Request `requestId`'s lookup index holds `tokens` (model::LookupIndex).
+void requireLookupIndex(const model::Runtime &executor, uint64_t requestId, std::span<const uint32_t> tokens,
+                        const char *where) {
+  require(std::ranges::equal(model::RuntimeInstrumentation::lookupTokens(executor, requestId), tokens),
+          std::string(where) + ": the lookup index does not hold the request's tokens");
+}
+
+// `history` and the anchor request `requestId` holds pending, if any: what its
+// lookup index holds once its prompt ended.
+std::vector<uint32_t> withAnchor(const model::Runtime &executor, uint64_t requestId,
+                                 std::span<const uint32_t> history) {
+  std::vector<uint32_t> tokens(history.begin(), history.end());
+  if (const auto anchor = model::RuntimeInstrumentation::pendingToken(executor, requestId))
+    tokens.push_back(*anchor);
+  return tokens;
+}
+
+void prefillToken(model::Runtime &executor, uint64_t requestId,
+                  uint32_t logicalPosition, uint32_t token,
+                  const std::vector<uint32_t> &pageTable) {
+  const std::array<uint32_t, 1> input{token};
+  requireOpen(
+      prefillChunk(executor, requestId, logicalPosition, input, pageTable),
+      "single-token prefill");
+}
+
+ModelStepResult decodeOne(model::Runtime &executor, uint64_t requestId,
+                          uint64_t logicalPosition,
+                          const std::vector<uint32_t> &pageTable,
+                          DecodeStage decodeStage = DecodeStage::Regular) {
+  BatchPlan plan{.kind = WorkKind::Decode,
+                 .items = {{requestId, 0}},
+                 .decodeStage = decodeStage};
+  ModelBatchItem item = withRevision({requestId, logicalPosition, 0, pageTable});
+  auto result =
+      executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
+  require(result.size() == 1 && result[0].requestId == requestId,
+          "decode result mismatch");
+  return std::move(result[0]);
+}
+
+// A stop token or a one-token budget is emitted by prefill itself; otherwise
+// the first output tokens come from one decode cycle, which commits first the
+// first token the prefill reported (the engine sends that one ahead).
+ModelStepResult firstStep(model::Runtime &executor, ModelStepResult prefilled,
+                          uint64_t requestId, uint64_t logicalPosition,
+                          const std::vector<uint32_t> &pageTable) {
+  if (!prefilled.outputTokens.empty())
+    return prefilled;
+  ModelStepResult decoded =
+      decodeOne(executor, requestId, logicalPosition, pageTable);
+  require(!prefilled.firstToken || (!decoded.outputTokens.empty() &&
+                                    decoded.outputTokens.front() ==
+                                        *prefilled.firstToken),
+          "the first cycle did not commit the first token prefill reported");
+  return decoded;
+}
+
+struct PendingMaskedDecode final {
+  std::unique_ptr<ModelBatchTicket> ticket;
+  std::vector<ModelMaskRequest> maskRequests;
+};
+
+PendingMaskedDecode
+beginMaskedDecode(model::Runtime &executor, const BatchPlan &plan,
+                  std::span<const ModelBatchItem> items) {
+  PendingMaskedDecode pending;
+  pending.ticket = executor.submit(plan, items, [] {});
+  while (pending.maskRequests.empty()) {
+    pending.ticket->advance();
+    pending.maskRequests = pending.ticket->takeMaskRequests();
+    require(!pending.ticket->ready(),
+            "constrained decode completed before receiving its mask");
+    if (pending.maskRequests.empty())
+      std::this_thread::yield();
+  }
+  return pending;
+}
+
+std::vector<ModelStepResult>
+finishMaskedDecode(PendingMaskedDecode pending) {
+  while (!pending.ticket->ready()) {
+    pending.ticket->advance();
+    require(pending.ticket->takeMaskRequests().empty(),
+            "constrained decode requested its mask twice");
+    if (!pending.ticket->ready())
+      std::this_thread::yield();
+  }
+  return pending.ticket->wait();
+}
+
+PendingMaskedDecode
+beginMaskedDecodeOne(model::Runtime &executor, uint64_t requestId,
+                     uint64_t logicalPosition,
+                     const std::vector<uint32_t> &pageTable) {
+  BatchPlan plan{.kind = WorkKind::Decode,
+                 .items = {{requestId, 0}},
+                 .decodeStage = DecodeStage::Regular};
+  const std::array items{withRevision({requestId, logicalPosition, 0, pageTable})};
+  return beginMaskedDecode(executor, plan, items);
+}
+
+std::vector<uint32_t> pageRange(uint32_t first, uint32_t count) {
+  std::vector<uint32_t> result;
+  result.reserve(count);
+  for (uint32_t page = 0; page < count; ++page) {
+    result.push_back(first + page);
+  }
+  return result;
+}
+
+std::vector<uint32_t> singletonMasks(std::span<const uint32_t> tokens) {
+  const uint32_t maskWords = targetTokens->maskWords();
+  std::vector<uint32_t> result(uint64_t{tokens.size()} * maskWords, 0);
+  for (uint32_t row = 0; row < tokens.size(); ++row) {
+    require(tokens[row] < targetTokens->vocabulary, "singleton mask token is invalid");
+    result[uint64_t{row} * maskWords + tokens[row] / 32] |=
+        1U << (tokens[row] % 32);
+  }
+  return result;
+}
+
+// The depth of each row of a mask request's tree, its anchor's 0.
+std::vector<uint32_t> maskDepths(const ModelMaskRequest &request) {
+  std::vector<uint32_t> depths(request.simulationTokens.size(), 0);
+  for (size_t row = 1; row < depths.size(); ++row) depths[row] = depths.at(request.parents.at(row)) + 1;
+  return depths;
+}
+
+// The rows of a mask request's tree down `path`, its tokens from the
+// anchor's on; the tree must hold the path.
+std::vector<uint32_t> pathRows(const ModelMaskRequest &request, std::span<const uint32_t> path) {
+  const std::vector<uint32_t> &tokens = request.simulationTokens;
+  require(!path.empty() && !tokens.empty() && tokens.front() == path.front(),
+          "a mask request's anchor is not its path's first token");
+  std::vector<uint32_t> rows{0};
+  for (uint32_t row = 1; row < tokens.size() && rows.size() < path.size(); ++row)
+    if (request.parents.at(row) == rows.back() && tokens[row] == path[rows.size()]) rows.push_back(row);
+  require(rows.size() == path.size(), "a mask request's tree does not hold the committed path");
+  return rows;
+}
+
+// The least token from `from` on that no child of a tree's row is.
+uint32_t unlikeChildren(const ModelMaskRequest &request, uint32_t row, uint32_t from) {
+  for (uint32_t child = 1; child < request.simulationTokens.size(); ++child)
+    if (request.parents.at(child) == row && request.simulationTokens[child] == from)
+      return unlikeChildren(request, row, from + 1);
+  return from;
+}
+
+// Singleton masks of a mask request's tree, one before its anchor and one
+// after each of its rows, that walk it down `path`: before the anchor
+// path[0], after the path's row of depth d path[d + 1], after its last row
+// `after`, which no child of that row may be, so the walk ends there, and
+// `other` after every row off the path.
+std::vector<uint32_t> pathMasks(const ModelMaskRequest &request, std::span<const uint32_t> path, uint32_t after,
+                                uint32_t other) {
+  const std::vector<uint32_t> rows = pathRows(request, path);
+  require(unlikeChildren(request, rows.back(), after) == after, "a path's last token is one of its row's children");
+  std::vector<uint32_t> tokens(request.simulationTokens.size() + 1, other);
+  tokens[0] = path[0];
+  for (size_t depth = 0; depth + 1 < rows.size(); ++depth) tokens[1 + rows[depth]] = path[depth + 1];
+  tokens[1 + rows.back()] = after;
+  return singletonMasks(tokens);
+}
+
+// Gives the request a mask the runtime must take.
+void provideMask(model::Runtime &executor, uint64_t requestId,
+                 std::span<const uint32_t> words) {
+  const std::optional<std::string> rejected =
+      executor.provideMask(requestId, words, {});
+  require(!rejected, "the runtime rejected a usable token mask: " +
+                         rejected.value_or(""));
+}
+
+// The convolution and recurrent halves of a GDN cell, which hold BF16 values
+// and the recurrent state's format (FP32 or BF16); of a target without GDN
+// layers, nothing (an empty buffer).
+metal::MetalBuffer convolutionHalf(const metal::MetalBackend &backend,
+                                   const model::GdnParityBuffers &gdn,
+                                   const model::GdnStateLayout &layout) {
+  if (!layout.layers) return {};
+  return backend.view(gdn.stateBase, 0, layout.convolutionBytes());
+}
+
+metal::MetalBuffer recurrentHalf(const metal::MetalBackend &backend,
+                                 const model::GdnParityBuffers &gdn,
+                                 const model::GdnStateLayout &layout) {
+  if (!layout.layers) return {};
+  return backend.view(gdn.stateBase, layout.convolutionBytes(),
+                      layout.recurrentBytes());
+}
+
+using StateSamples = std::vector<std::pair<std::string, std::vector<float>>>;
+
+// The ring rows of positions from `capturedFrom` on, which the chunks after a
+// restore captured from their own rows, are sampled apart as captured_* rings:
+// compareCommittedSamples holds them bit for bit.
+StateSamples sampleCommittedState(const metal::MetalBackend &backend,
+                                  const model::QwenStateStorage &states,
+                                  uint32_t lane,
+                                  uint64_t capturedFrom = std::numeric_limits<uint64_t>::max()) {
+  StateSamples result;
+  const auto add = [&](std::string name, const metal::MetalBuffer &buffer,
+                       bool bfloat) {
+    std::vector<float> values;
+    const uint64_t count = buffer.sizeBytes() / (bfloat ? 2 : 4);
+    const uint64_t stride = std::max<uint64_t>(1, count / 65536);
+    for (uint64_t index = 0; index < count; index += stride) {
+      values.push_back(bfloat ? test::bf16ToFloat(static_cast<const uint16_t *>(
+                                                 buffer.contents())[index])
+                             : static_cast<const float *>(buffer.contents())[index]);
+    }
+    result.emplace_back(std::move(name), std::move(values));
+  };
+  const auto &gdn = states.current(lane);
+  const auto &target = states.layout().target;
+  const bool bfloatState = target.format == ops::GdnStateFormat::BFloat16;
+  if (target.layers) {
+    add("convolution", convolutionHalf(backend, gdn, target), true);
+    add("recurrent", recurrentHalf(backend, gdn, target), bfloatState);
+    add("first_convolution", gdn.convolutionLayers.front(), true);
+    add("first_recurrent", gdn.recurrentLayers.front(), bfloatState);
+  }
+  const auto &lengths = states.metadata(lane).lengths;
+  const auto layout = states.layout().draft;
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  const uint64_t elements = uint64_t{layout.kvHeads} * lengths.draftLength *
+                            layout.headDimension;
+  const uint64_t stride = std::max<uint64_t>(1, elements / 65536);
+  const auto &ring = states.draft(lane);
+  for (uint32_t layer = 0; layer < ring.size(); ++layer) {
+    const auto *keys = bfloatContents(ring[layer].keys, "draft keys");
+    const auto *values = bfloatContents(ring[layer].values, "draft values");
+    std::vector<float> keySamples, valueSamples, capturedKeys, capturedValues;
+    for (uint64_t index = 0; index < elements; index += stride) {
+      const uint32_t dimension = index % layout.headDimension;
+      const uint32_t position = (index / layout.headDimension) % lengths.draftLength;
+      const uint32_t head = index / (uint64_t{layout.headDimension} * lengths.draftLength);
+      const uint32_t ring = (lengths.draftBase + position) % window;
+      const bool captured = lengths.draftBase + position >= capturedFrom;
+      (captured ? capturedKeys : keySamples).push_back(test::bf16ToFloat(
+          keys[(uint64_t{head} * window + ring) * layout.headDimension + dimension]));
+      (captured ? capturedValues : valueSamples).push_back(test::bf16ToFloat(
+          values[(uint64_t{head} * layout.headDimension + dimension) * window + ring]));
+    }
+    result.emplace_back("draft_key_" + std::to_string(layer), std::move(keySamples));
+    result.emplace_back("draft_value_" + std::to_string(layer), std::move(valueSamples));
+    if (!capturedKeys.empty()) {
+      result.emplace_back("captured_key_" + std::to_string(layer), std::move(capturedKeys));
+      result.emplace_back("captured_value_" + std::to_string(layer), std::move(capturedValues));
+    }
+  }
+  // The context window's rows of the rings' positions, byte for byte: a
+  // restore copies the window and computes the rings from it again.
+  if (lengths.draftLength && lengths.hasCurrentContextWindow()) {
+    const auto *bytes = static_cast<const uint8_t *>(states.window(lane).contents());
+    const uint64_t codeBytes = layout.contextWidth / 2;
+    const uint64_t groupBytes = uint64_t{layout.contextWidth} / SPLASH_DRAFT_CONTEXT_GROUP * 4;
+    const uint64_t rowBytes = codeBytes + groupBytes;
+    const uint64_t total = uint64_t{lengths.draftLength} * rowBytes;
+    std::vector<float> samples;
+    for (uint64_t index = 0; index < total; index += std::max<uint64_t>(1, total / 65536)) {
+      const uint64_t slot = (lengths.draftBase + index / rowBytes) % window;
+      const uint64_t offset = index % rowBytes;
+      samples.push_back(bytes[offset < codeBytes
+                                  ? slot * codeBytes + offset
+                                  : draft_context_codes_bytes(layout.contextWidth) +
+                                        slot * groupBytes + (offset - codeBytes)]);
+    }
+    result.emplace_back("context_window", std::move(samples));
+  }
+  return result;
+}
+
+// Compares every tensor bit for bit, but for `restoredRings` the draft rings,
+// which a restore computed again from the 4-bit context window: they must stay
+// close to the rings computed from the rows themselves.
+void compareCommittedSamples(const StateSamples &before,
+                              const StateSamples &after,
+                              bool restoredRings = false) {
+  require(before.size() == after.size(), "preemption state sample shape changed");
+  for (const auto &[name, values] : before) {
+    const auto other = std::ranges::find(after, name, &StateSamples::value_type::first);
+    require(other != after.end(), "preemption state sample shape changed: " + name);
+    const std::vector<float> &compared = other->second;
+    require(values.size() == compared.size(), "preemption tensor sample shape changed");
+    if (!restoredRings || !name.starts_with("draft_")) {
+      require(values == compared,
+              "regenerated state differs from independent teacher forcing: " + name);
+      continue;
+    }
+    SimilarityAccumulator comparison;
+    for (size_t index = 0; index < values.size(); ++index)
+      comparison.add(values[index], compared[index]);
+    const Similarity result = comparison.result();
+    std::cout << "restored_ring " << name << " cosine=" << result.cosine
+              << " maximum_absolute=" << result.maximumAbsolute << '\n';
+    require(result.cosine >= 0.99, "rings computed again from the context window drifted: " + name);
+  }
+}
+
+// What Metal allocates for a buffer of `bytes` in `storage`, rounded to that
+// storage's granularity: an image's buffers of 20-pixel patches are no whole
+// pages, and the runtime counts its rows as allocated.
+uint64_t allocationBytes(metal::MetalBackend &backend, uint64_t bytes, metal::BufferStorage storage) {
+  return backend.allocateBuffer(bytes, storage, "allocation probe").allocatedBytes();
+}
+
+// The bytes an image's embedding rows take, as the embedding cache counts
+// them.
+uint64_t embeddingAllocationBytes(metal::MetalBackend &backend, const model::LoadedModel &model,
+                                  const ImageSpan &span) {
+  return allocationBytes(backend,
+                         uint64_t{span.grid().mergedTokens()} * model.vision.tensors.layout.outputHiddenSize *
+                             sizeof(uint16_t),
+                         metal::BufferStorage::Private);
+}
+
+// The bytes staging an image adds to the device's allocations: its pixels'
+// and its embedding rows'.
+uint64_t imageAllocationBytes(metal::MetalBackend &backend, const model::LoadedModel &model, const ImageSpan &span) {
+  return allocationBytes(backend, span.pixelBytes(imagePatchPixels), metal::BufferStorage::Shared) +
+         embeddingAllocationBytes(backend, model, span);
+}
+
+// The bytes a start claims for an image nothing holds yet, before it
+// allocates them: its pixels' and its embedding rows', each in whole pages
+// (16 KiB), so that a budget one byte under a start's claims refuses it.
+uint64_t imageClaimBytes(const model::LoadedModel &model, const ImageSpan &span) {
+  return alignUp(span.pixelBytes(imagePatchPixels)) +
+         alignUp(uint64_t{span.grid().mergedTokens()} * model.vision.tensors.layout.outputHiddenSize *
+                 sizeof(uint16_t));
+}
+
+struct AllocationFault final {
+  int remaining = -1;
+  bool throwAfterAllocation = false;
+  uint64_t remainingBytes = std::numeric_limits<uint64_t>::max();
+};
+
+void requireAtomicImageAdmission(model::Runtime &executor,
+                                 metal::MetalBackend &backend,
+                                 const model::QwenStateStorage &states,
+                                 const model::LoadedModel &model,
+                                 AllocationFault &fault) {
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const uint64_t originalSubmissions =
+      BackendInstrumentation::submittedCommands(backend);
+  EngineRequest image = makeRequest(93, {1, 2}, 1);
+  image.images = {{0, 1, 2, 2, 139, 431}};
+  image.imagePixels.resize(image.images.front().pixelBytes(imagePatchPixels));
+  // At the budget the engine retries a denied start after each reclaim
+  // step. A start is one admission, so a request whose lane does not fit is
+  // refused before its encoder arena, sized for its image, or its image
+  // buffers are built.
+  {
+    const ImageSpan &span = image.images.front();
+    const uint64_t attemptBytes =
+        ops::ImageEncoder::scratchBytes(model.vision.tensors.layout,
+                                        span.gridHeight * span.gridWidth) +
+        imageClaimBytes(model, span) + states.layout().laneBytes();
+    fault.remainingBytes = attemptBytes - 1;
+    const StateAdmission denied = executor.begin(image.modelView());
+    const uint64_t unspent = fault.remainingBytes;
+    fault = {};
+    require(!denied.granted() &&
+                denied.failure == StateFailure::MemoryPressure &&
+                unspent == attemptBytes - 1 &&
+                backend.memoryStats().allocatedBytes == originalBytes,
+            "an image request whose lane did not fit built its encoder or "
+            "image buffers");
+  }
+  for (bool resume : {false, true}) {
+    EngineRequest text = image;
+    text.images.clear();
+    text.imagePixels.clear();
+    if (resume) {
+      require(executor.begin(text.modelView()).granted(),
+              "full-lane resume setup failed");
+      executor.suspend(text.id);
+    }
+    for (uint32_t lane = 0; lane < executor.commandLimits().lanes; ++lane) {
+      text.id = 100 + lane;
+      require(executor.begin(text.modelView()).granted(),
+              "full-lane image setup failed");
+    }
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    fault = {0};
+    const StateAdmission denied = resume ? executor.resume(image.modelView())
+                                        : executor.begin(image.modelView());
+    require(!denied.granted() &&
+                denied.failure == StateFailure::ConcurrencyLimit &&
+                fault.remaining == 0 &&
+                backend.memoryStats().allocatedBytes == before,
+            "full execution lanes attempted image memory admission");
+    fault = {};
+    for (uint32_t lane = 0; lane < executor.commandLimits().lanes; ++lane)
+      executor.end(100 + lane);
+    require((resume ? executor.resume(image.modelView())
+                    : executor.begin(image.modelView())).granted(),
+            "image could not retry after an execution lane became free");
+    executor.end(image.id);
+    releaseIdle(executor);
+    require(backend.memoryStats().allocatedBytes == originalBytes,
+            "full-lane image test leaked resources");
+  }
+  for (bool resume : {false, true}) {
+    if (resume) {
+      EngineRequest text = image;
+      text.images.clear();
+      text.imagePixels.clear();
+      require(executor.begin(text.modelView()).granted(),
+              "image resume setup failed");
+      executor.suspend(text.id);
+      // The suspended lane's buffers go back: what a reclaim finds after a
+      // failed start below is then that start's own.
+      releaseIdle(executor);
+    }
+    for (bool sharedVision : {false, true}) {
+      EngineRequest keeper = image;
+      keeper.id = 94;
+      if (sharedVision)
+        require(executor.begin(keeper.modelView()).granted(),
+                "shared vision setup failed");
+      const uint64_t before = backend.memoryStats().allocatedBytes;
+      // The start is one admission, of the encoder when none exists, the
+      // image pixels and embeddings and the lane's cells and ring: it is
+      // refused, or fails after it allocated them all.
+      for (bool throwing : {false, true}) {
+        fault = {0, throwing};
+        bool threw = false;
+        try {
+          const StateAdmission admission = resume
+              ? executor.resume(image.modelView())
+              : executor.begin(image.modelView());
+          require(!admission.granted() &&
+                      admission.failure == StateFailure::MemoryPressure,
+                  "image allocation denial was not retryable");
+        } catch (const std::runtime_error &error) {
+          require(std::string(error.what()) == "injected image allocation",
+                  "unexpected image admission exception");
+          threw = true;
+        }
+        fault = {};
+        require(threw == throwing, "image admission exception was lost");
+        require(backend.memoryStats().allocatedBytes == before,
+                "failed image admission retained or removed shared buffers");
+        require(releaseIdle(executor) == 0,
+                "failed image admission created false reclamation progress");
+      }
+      if (sharedVision) {
+        executor.end(keeper.id);
+        releaseIdle(executor);
+      }
+    }
+    // The same request can still be admitted after every failure mode.
+    require((resume ? executor.resume(image.modelView())
+                    : executor.begin(image.modelView())).granted(),
+            "image request could not retry after allocation failure");
+    executor.end(image.id);
+    releaseIdle(executor);
+    require(backend.memoryStats().allocatedBytes == originalBytes,
+            "image admission test leaked resources");
+  }
+  require(BackendInstrumentation::submittedCommands(backend) ==
+              originalSubmissions,
+          "image allocation regression unexpectedly submitted GPU work");
+  std::cout << "image_admission_atomic_rollback=PASS\n";
+}
+
+// An image whose rows straddle a chunk boundary is encoded by the first
+// chunk; the reclaimer may drop the idle encoder before the second chunk
+// injects the remaining rows from the retained embeddings. Rows served from
+// the embedding cache stay held by their request when the cache is dropped.
+void requireImageRowsAfterReclaim(model::Runtime &executor,
+                                  metal::MetalBackend &backend,
+                                  model::QwenStateStorage &states,
+                                  const model::LoadedModel &model,
+                                  AllocationFault &fault) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const uint64_t encodesBefore = executor.telemetry().imageEncodes;
+  const uint64_t reusesBefore = executor.telemetry().imageEmbeddingReuses;
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  EngineRequest request = makeRequest(95, prompt, 1);
+  request.images = {{56, 16, 8, 8, 151, 433}};
+  request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 7 + 3);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const StateAdmission admission = executor.begin(request.modelView());
+  require(admission.granted(), "straddling image request was not admitted");
+  executor.setDraftContextPlan(
+      request.id, planDraftContext(0, static_cast<uint32_t>(prompt.size()), {}));
+  prefillChunk(executor, request.id, 0,
+               std::span<const uint32_t>(prompt).first(64), pages, ImageEncodes{backend, true});
+  const ImageSpan &span = request.images.front();
+  const uint64_t encoderBytes = ops::ImageEncoder::scratchBytes(
+      model.vision.tensors.layout, span.gridHeight * span.gridWidth);
+  // The encoder, its only image encoded, is a unit of a pool that costs only
+  // its rebuild, which a start may take (model::PoolState::rebuildOnly), as
+  // the image cache is.
+  const model::PoolState arena = poolNamed(executor, "vision_arena").state();
+  require(arena.rebuildOnly && arena.releaseUnitBytes == encoderBytes &&
+              poolNamed(executor, "embeddings").state().rebuildOnly,
+          "an idle encoder's " + std::to_string(arena.releaseUnitBytes) +
+              " bytes are not a unit that costs only its rebuild, or the image cache's are not");
+  // Nothing else is idle, so the pass releases exactly the encoder arena.
+  const uint64_t reclaimed = releaseIdle(executor);
+  require(reclaimed == encoderBytes,
+          "encoder whose only image is encoded survived reclaim");
+  prefillChunk(executor, request.id, 64,
+               std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
+  require(executor.telemetry().imageEncodes == encodesBefore + 1,
+          "straddling image was not encoded exactly once");
+  executor.end(request.id);
+
+  // Free only pooled state, keeping the image cache. A cache-only request
+  // must fit a fresh lane's state without recreating the reclaimed encoder.
+  while (states.releaseOneIdle(false)) {
+  }
+  const uint64_t stateBytes = states.layout().laneBytes();
+  const uint64_t beforeReuse = backend.memoryStats().allocatedBytes;
+  request.id = 96;
+  fault.remainingBytes = stateBytes;
+  const StateAdmission repeated = executor.begin(request.modelView());
+  const uint64_t remainingBytes = fault.remainingBytes;
+  fault = {};
+  require(repeated.granted() && remainingBytes == 0 &&
+              backend.memoryStats().allocatedBytes == beforeReuse + stateBytes &&
+              executor.telemetry().imageEmbeddingReuses == reusesBefore + 1,
+          "cached image required more than its fresh request state");
+
+  // A mixed hit/miss must keep the cached rows while admitting new resources.
+  // Fail the start's admission, by refusal and by an exception after it
+  // allocated, and leave both the cache and live request intact. Only the
+  // admitted attempt counts its cache hit as a reuse.
+  EngineRequest mixed = request;
+  mixed.id = 97;
+  mixed.images.push_back({80, 16, 8, 8, 157, 439});
+  mixed.imagePixels.resize(2 * request.imagePixels.size());
+  const uint64_t beforeMixed = backend.memoryStats().allocatedBytes;
+  const uint64_t reusedBeforeMixed = executor.telemetry().imageEmbeddingReuses;
+  for (bool throwing : {false, true}) {
+    fault = {0, throwing};
+    bool threw = false;
+    try {
+      const StateAdmission denied = executor.begin(mixed.modelView());
+      require(!denied.granted() && denied.failure == StateFailure::MemoryPressure,
+              "mixed image allocation denial was not retryable");
+    } catch (const std::runtime_error &error) {
+      require(std::string(error.what()) == "injected image allocation",
+              "unexpected mixed image admission exception");
+      threw = true;
+    }
+    fault = {};
+    require(threw == throwing &&
+                backend.memoryStats().allocatedBytes == beforeMixed,
+            "mixed image admission changed preexisting buffers on failure");
+  }
+  const uint64_t missingImageBytes = imageAllocationBytes(backend, model, mixed.images.back());
+  const bool mixedGranted = executor.begin(mixed.modelView()).granted();
+  const uint64_t mixedAllocated = backend.memoryStats().allocatedBytes - beforeMixed;
+  require(mixedGranted && executor.telemetry().imageEmbeddingReuses == reusedBeforeMixed + 1 &&
+              mixedAllocated == encoderBytes + missingImageBytes + stateBytes,
+          "mixed image retry did not reuse the cache and allocate only its miss: allocated " +
+              std::to_string(mixedAllocated) + " bytes for an encoder of " + std::to_string(encoderBytes) +
+              ", the miss's " + std::to_string(missingImageBytes) + " and a state of " + std::to_string(stateBytes));
+  executor.end(mixed.id);
+
+  // The cache-only request still holds its rows: dropping their cache entry
+  // frees nothing, so the reclaimer must not credit those bytes.
+  const uint64_t heldBytes = backend.memoryStats().allocatedBytes;
+  const uint64_t released = releaseIdle(executor);
+  require(released == heldBytes - backend.memoryStats().allocatedBytes,
+          "reclaim credited cached rows a live request still holds");
+  executor.end(request.id);
+
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "image requests leaked resources");
+  std::cout << "image_rows_after_reclaim=PASS\n";
+}
+
+void requireRepeatedImagePlacements(model::Runtime &executor,
+                                     metal::MetalBackend &backend,
+                                     model::QwenStateStorage &states,
+                                     AllocationFault &fault) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  EngineRequest request = makeRequest(98, prompt, 1);
+  request.images = {{16, 16, 8, 8, 163, 443}};
+  request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 11 + 5);
+  require(executor.begin(request.modelView()).granted(),
+          "single image allocation fixture was not admitted");
+  const uint64_t singleImageBytes =
+      backend.memoryStats().allocatedBytes - originalBytes;
+  executor.end(request.id);
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "single image allocation fixture retained memory");
+
+  const auto pixels = request.imagePixels;
+  for (uint32_t offset : {80U, 104U}) {
+    ImageSpan repeated = request.images.front();
+    repeated.offset = offset;
+    request.images.push_back(repeated);
+    request.imagePixels.insert(request.imagePixels.end(), pixels.begin(),
+                               pixels.end());
+  }
+  fault.remainingBytes = singleImageBytes;
+  const StateAdmission admitted = executor.begin(request.modelView());
+  const uint64_t remaining = fault.remainingBytes;
+  fault = {};
+  require(admitted.granted() && remaining == 0 &&
+              backend.memoryStats().allocatedBytes ==
+                  originalBytes + singleImageBytes,
+          "repeated placements allocated multiple image buffers");
+  const uint32_t lane = *admitted.lane;
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const std::array<uint32_t, 1> checkpoints{64};
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), checkpoints));
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  prefillChunk(executor, request.id, 0,
+               std::span<const uint32_t>(prompt).first(64), pages, ImageEncodes{backend, true});
+  auto checkpoint = executor.snapshot(request.id);
+  require(checkpoint != nullptr, "image prefix checkpoint allocation failed");
+  // The teacher goes on from the state the checkpoint holds.
+  decodeLane(states, lane);
+  prefillChunk(executor, request.id, 64,
+               std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
+  require(executor.telemetry().imageEncodes == encodes + 1,
+          "repeated image placements encoded more than once");
+  const auto expected = sampleCommittedState(backend, states, lane);
+  executor.end(request.id);
+  releaseIdle(executor);
+
+  // The first placement is covered by the prefix, but its later duplicates
+  // still need their shared image data after the embedding cache is reclaimed.
+  request.id = 99;
+  const StateAdmission restored = executor.begin(request.modelView());
+  require(restored.granted(), "repeated image restore was not admitted");
+  restoreActivePrefix(executor, request.id, prompt.size(), 64, checkpoint);
+  prefillChunk(executor, request.id, 64,
+               std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, true});
+  require(executor.telemetry().imageEncodes == encodes + 2,
+          "prefix restore discarded data for a later image placement");
+  // The checkpoint's rows come back into the rings from the context window.
+  compareCommittedSamples(
+      expected, sampleCommittedState(backend, states, *restored.lane), true);
+  executor.end(request.id);
+  checkpoint.reset();
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "repeated image placements retained resources");
+  std::cout << "repeated_image_placements=PASS\n";
+}
+
+// A restore at a full window: the chunk after it stores its rows into the
+// window slots of the oldest restored positions and writes their ring slots,
+// so the rings computed again from the window must come before them: a later
+// rebuild would overwrite the chunk's captured rings, which match bit for bit.
+// The restored lane matches the cold teacher-forced lane that made the
+// checkpoint and went on from the state it holds.
+void requireFullWindowRestore(model::Runtime &executor,
+                              const metal::MetalBackend &backend,
+                              model::QwenStateStorage &states) {
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  constexpr uint32_t boundary = window + 64;
+  std::vector<uint32_t> prompt(boundary + 64);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  const std::span<const uint32_t> tokens(prompt);
+  const std::vector<uint32_t> pages = pageRange(0, prompt.size() / kv::kPageTokens);
+  EngineRequest request = makeRequest(104, prompt, 1);
+  beginCold(executor, request, 0);
+  const std::array<uint32_t, 1> checkpoints{boundary};
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), checkpoints));
+  prefillChunk(executor, request.id, 0, tokens.first(window), pages);
+  prefillChunk(executor, request.id, window, tokens.subspan(window, boundary - window), pages);
+  auto checkpoint = executor.snapshot(request.id);
+  require(checkpoint != nullptr, "full-window checkpoint allocation failed");
+  decodeLane(states, 0);
+  prefillChunk(executor, request.id, boundary, tokens.subspan(boundary), pages);
+  const auto expected = sampleCommittedState(backend, states, 0, boundary);
+  executor.end(request.id);
+  // With the idle rings reclaimed, the restored lane's rings hold none of the
+  // teacher's rows: only the rebuild puts them back.
+  releaseIdle(executor);
+
+  request.id = 105;
+  beginCold(executor, request, 0);
+  restoreActivePrefix(executor, request.id, prompt.size(), boundary, checkpoint);
+  prefillChunk(executor, request.id, boundary, tokens.subspan(boundary), pages);
+  compareCommittedSamples(expected, sampleCommittedState(backend, states, 0, boundary), true);
+  executor.end(request.id);
+  std::cout << "full_window_restore=PASS\n";
+}
+
+// A cached state's GDN cell and context window, as a restore copies them
+// into the lane of a probe request, which ends after. The restore takes the
+// lengths of a state at `boundary` with its whole draft window.
+struct StateBytes final {
+  std::vector<uint8_t> cell;
+  std::vector<uint8_t> window;
+};
+
+StateBytes restoredBytes(model::Runtime &executor, const model::QwenStateStorage &states,
+                         uint64_t probe, uint32_t lane, std::span<const uint32_t> prompt,
+                         uint32_t boundary, const std::shared_ptr<const CompositeState> &state) {
+  beginCold(executor, makeRequest(probe, {prompt.begin(), prompt.end()}, 1), lane);
+  require(!executor.beginRestore(probe, boundary, state, true, {}), "resident restore returned a read");
+  const uint32_t window = std::min(boundary, model::ExecutionLimits::draftContextTokens);
+  require(states.metadata(lane).lengths ==
+              model::QwenLogicalLengths{boundary, boundary - window, window, boundary},
+          "a captured state's lengths are not those of its boundary");
+  StateBytes bytes{bytesOf(states.current(lane).stateBase), bytesOf(states.window(lane))};
+  executor.end(probe);
+  return bytes;
+}
+
+// The rows of the positions a context window holds at `boundary`, the last
+// 2048 before it (slot position % 2048): each slot's codes, then its group
+// parameters. The window's other slots hold nothing a restore reads.
+std::vector<uint8_t> windowRows(const std::vector<uint8_t> &window, uint32_t width, uint64_t boundary) {
+  constexpr uint64_t slots = model::ExecutionLimits::draftContextTokens;
+  const uint64_t codeBytes = width / 2;
+  const uint64_t groupBytes = uint64_t{width} / SPLASH_DRAFT_CONTEXT_GROUP * 4;
+  const uint64_t parameters = draft_context_codes_bytes(width);
+  std::vector<uint8_t> rows;
+  for (uint64_t position = boundary - std::min(boundary, slots); position < boundary; ++position) {
+    const auto codes = window.begin() + static_cast<std::ptrdiff_t>((position % slots) * codeBytes);
+    const auto groups = window.begin() + static_cast<std::ptrdiff_t>(parameters + (position % slots) * groupBytes);
+    rows.insert(rows.end(), codes, codes + static_cast<std::ptrdiff_t>(codeBytes));
+    rows.insert(rows.end(), groups, groups + static_cast<std::ptrdiff_t>(groupBytes));
+  }
+  return rows;
+}
+
+// The context window of a state captured at `boundary` inside a command over
+// [begin, end) holds, in the slot of each position of its window, the row
+// the lane's window held as the command found it where the command's rows
+// from end - 2048 on took that slot, and the row the command left in it
+// otherwise. Returns how many positions came from the window as the command
+// found it.
+uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::vector<uint8_t> &before,
+                           const std::vector<uint8_t> &after, uint32_t width, uint64_t end,
+                           uint64_t boundary, const std::string &label) {
+  constexpr uint64_t window = model::ExecutionLimits::draftContextTokens;
+  const uint64_t codeBytes = width / 2;
+  const uint64_t groupBytes = uint64_t{width} / SPLASH_DRAFT_CONTEXT_GROUP * 4;
+  // Every slot's codes come first, then every slot's group parameters.
+  const uint64_t parameters = draft_context_codes_bytes(width);
+  uint64_t found = 0;
+  for (uint64_t position = boundary - std::min(boundary, window); position < boundary; ++position) {
+    const uint64_t slot = position % window;
+    const bool overwritten = position + window < end;
+    const std::vector<uint8_t> &lane = overwritten ? before : after;
+    found += overwritten;
+    require(std::memcmp(captured.data() + slot * codeBytes, lane.data() + slot * codeBytes, codeBytes) == 0 &&
+                std::memcmp(captured.data() + parameters + slot * groupBytes,
+                            lane.data() + parameters + slot * groupBytes, groupBytes) == 0,
+            label + ": the window's row of position " + std::to_string(position) + " is not the lane's " +
+                (overwritten ? "before the command" : "after it"));
+  }
+  return found;
+}
+
+// A prefill command captures states at boundaries inside it and at its end
+// (ModelBatchItem::stateCaptures). Two requests prefill one prompt in the same
+// commands, the second capturing its states at 1024 and 2080 inside its second
+// command, [480, 2112), and at its end. With an fp32 state the GDN runs
+// between captured states are invisible: both read the same logits and leave the
+// same KV, GDN cell and context window. A captured state's window holds the rows
+// of positions whose slots the command's later rows took as the lane's
+// window held them before the command, before 2048 and once the ring wraps,
+// and the others as the command left them; the state at the command's end is
+// the lane's. A restore from a captured state, whose first command computes the
+// rings again from the window and captures a state of its own, continues within
+// the partition tolerance of a restore from commands that ended where the
+// states were captured. Commands compare only where the partition left their
+// arithmetic alike, the ended commands' KV of the rows both computed equal to
+// the capturing command's bit for bit: a Neural Engine split that ran in one
+// and not the other (an armed fault, --ane-ffn-fault, can stop it inside the
+// command that captures the states), or a kernel a command's row count picks,
+// such as a GGUF float projection's tile, leaves them only as close as any
+// two partitions.
+void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::MetalBackend &backend,
+                                     const kv::PageStorage &pages, model::QwenStateStorage &states,
+                                     const ops::AneFfn *aneFfn, std::span<const uint32_t> chat) {
+  constexpr uint32_t split = 480, firstCaptured = 1024, secondCaptured = 2080, end = 2112, longer = 2144;
+  require(pages.pageCount() > 120, "the KV pool cannot hold the captured-state fixture");
+  std::vector<uint32_t> prompt(longer);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = chat[index % chat.size()];
+  const std::span<const uint32_t> tokens(prompt);
+  const std::span<const uint32_t> shorter = tokens.first(end);
+  // Score requests read raw logits.
+  const auto scoring = [](uint64_t id, std::span<const uint32_t> scored) {
+    EngineRequest request = makeRequest(id, {scored.begin(), scored.end()}, 0);
+    for (uint32_t option = 0; option < model::ExecutionLimits::maximumScoreOptions; ++option)
+      request.scoreTokens.push_back(1000 + 37 * option);
+    return request;
+  };
+  const auto table = [](std::initializer_list<std::vector<uint32_t>> parts) {
+    std::vector<uint32_t> result;
+    for (const std::vector<uint32_t> &part : parts)
+      result.insert(result.end(), part.begin(), part.end());
+    return result;
+  };
+  // The commands before `split` are the same in every request, so their pages
+  // are shared.
+  const std::vector<uint32_t> prefix = pageRange(0, split / kv::kPageTokens);
+  const std::vector<uint32_t> plainPages = table({prefix, pageRange(15, 51)});
+  const std::vector<uint32_t> capturingPages = table({prefix, pageRange(66, 51)});
+  const std::array<uint32_t, 2> boundaries{firstCaptured, secondCaptured};
+  const std::array<uint32_t, 3> capturedAt{firstCaptured, secondCaptured, end};
+  const uint32_t width = states.layout().draft.contextWidth;
+  const bool bfloatState = states.layout().target.format == ops::GdnStateFormat::BFloat16;
+  // A prefill of the fixture, which commits, and whether its FFN ran split:
+  // the split serves each command it completes (ops::AneFfn::served), not one
+  // the GPU ran again alone.
+  const auto prefill = [&](uint64_t id, uint32_t position, std::span<const uint32_t> input,
+                           const std::vector<uint32_t> &pageTable, std::span<const uint32_t> captureAt = {}) {
+    const uint64_t served = aneFfn ? aneFfn->served().commands : 0;
+    ModelStepResult result = prefillChunk(executor, id, position, input, pageTable, {}, captureAt);
+    require(result.failure.empty(), "a captured-state fixture's prefill failed: " + result.failure);
+    return std::pair{std::move(result), aneFfn && aneFfn->served().commands != served};
+  };
+
+  beginCold(executor, scoring(401, shorter), 0);
+  executor.setDraftContextPlan(401, planDraftContext(0, end, boundaries));
+  prefill(401, 0, shorter.first(split), plainPages);
+  const auto [plain, plainSplit] = prefill(401, split, shorter.subspan(split), plainPages);
+  // A score request, which no decode cycle reads a lookup index of, has
+  // none.
+  requireLookupIndex(executor, 401, {}, "a score request's prompt");
+  beginCold(executor, scoring(402, shorter), 1);
+  executor.setDraftContextPlan(402, planDraftContext(0, end, boundaries));
+  prefill(402, 0, shorter.first(split), capturingPages);
+  const std::vector<uint8_t> before = bytesOf(states.window(1));
+  // A fault armed for an evaluation past these stops the split inside the
+  // command that captures the states (--ane-ffn-fault).
+  if (aneFfn)
+    std::cout << "evaluations_before_capturing_command=" << aneFfn->served().evaluations << '\n';
+  const auto [capturing, capturingSplit] = prefill(402, split, shorter.subspan(split), capturingPages, capturedAt);
+  const std::vector<uint8_t> after = bytesOf(states.window(1));
+  if (!bfloatState && plainSplit == capturingSplit) {
+    require(capturing.scoreLogits == plain.scoreLogits, "capturing states changed the command's logits");
+    for (uint32_t page = 0; page < 51; ++page) {
+      const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
+      for (size_t tensor = 0; tensor < left.size(); ++tensor)
+        require(left[tensor].size() == right[tensor].size() &&
+                    std::memcmp(left[tensor].data(), right[tensor].data(), left[tensor].size()) == 0,
+                "capturing states changed the command's KV");
+    }
+    require(states.metadata(0).lengths == states.metadata(1).lengths &&
+                bytesOf(states.current(0).stateBase) == bytesOf(states.current(1).stateBase) &&
+                bytesOf(states.window(0)) == after,
+            "capturing states changed the lane's GDN cell, context window or lengths");
+  }
+  executor.end(401);
+  std::vector<StateBytes> capturedBytes;
+  for (size_t index = 0; index < capturedAt.size(); ++index)
+    capturedBytes.push_back(restoredBytes(executor, states, 410, 3, tokens, capturedAt[index], capturing.capturedStates[index]));
+  // Below 2048 the command's rows from 2048 on take the first slots; past it
+  // the ring wraps.
+  require(requireCapturedWindow(capturedBytes[0].window, before, after, width, end, firstCaptured, "captured at 1024") == 64 &&
+              requireCapturedWindow(capturedBytes[1].window, before, after, width, end, secondCaptured, "captured at 2080") == 32 &&
+              requireCapturedWindow(capturedBytes[2].window, before, after, width, end, end, "captured at 2112") == 0,
+          "captured windows took the wrong positions from the lane's window before the command");
+  require(std::memcmp(before.data(), after.data(), uint64_t{64} * width / 2) != 0,
+          "the command left the slots it overwrote as they were");
+  // The lane's state as its codes hold it.
+  decodeLane(states, 1);
+  require(capturedBytes[2].cell == bytesOf(states.current(1).stateBase) && capturedBytes[2].window == after,
+          "the state captured at the command's end is not the lane's");
+
+  // A restore from the state captured at 2080, whose command captures 2112 and
+  // computes the rings from the window first.
+  const std::vector<uint32_t> resumedPages = table({prefix, pageRange(66, 50), {117, 118}});
+  beginCold(executor, scoring(403, tokens), 2);
+  restoreActivePrefix(executor, 403, longer, secondCaptured, capturing.capturedStates[1]);
+  const std::array<uint32_t, 1> resumedBoundary{end};
+  executor.setDraftContextPlan(403, planDraftContext(secondCaptured, longer, resumedBoundary));
+  const std::vector<uint8_t> resumedBefore = bytesOf(states.window(2));
+  const ModelStepResult resumed =
+      prefill(403, secondCaptured, tokens.subspan(secondCaptured), resumedPages, resumedBoundary).first;
+  const StateBytes resumedCaptured =
+      restoredBytes(executor, states, 410, 3, tokens, end, resumed.capturedStates.front());
+  require(requireCapturedWindow(resumedCaptured.window, resumedBefore, bytesOf(states.window(2)), width, longer, end,
+                            "captured after a restore") == 32,
+          "the window captured after a restore took the wrong positions from the restored window");
+
+  // The same restore from the state of commands that ended at 1024 and
+  // 2080, where a bf16 state was rounded as the captured states rounded it.
+  beginCold(executor, makeRequest(404, prompt, 1), 0);
+  executor.setDraftContextPlan(404, planDraftContext(0, longer, boundaries));
+  const std::vector<uint32_t> teacherPages = table({prefix, pageRange(15, 50)});
+  prefill(404, 0, tokens.first(split), teacherPages);
+  const bool teacherSplit = prefill(404, split, tokens.subspan(split, firstCaptured - split), teacherPages).second;
+  const bool laterSplit =
+      prefill(404, firstCaptured, tokens.subspan(firstCaptured, secondCaptured - firstCaptured), teacherPages).second;
+  bool alike = true;
+  for (uint32_t page = 0; page < 50 && alike; ++page) {
+    const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
+    for (size_t tensor = 0; tensor < left.size() && alike; ++tensor)
+      alike = left[tensor].size() == right[tensor].size() &&
+              std::memcmp(left[tensor].data(), right[tensor].data(), left[tensor].size()) == 0;
+  }
+  std::shared_ptr<const CompositeState> ended = executor.snapshot(404);
+  require(ended != nullptr, "the snapshot of commands that ended at the captured boundaries failed");
+  executor.end(404);
+  beginCold(executor, scoring(405, tokens), 0);
+  restoreActivePrefix(executor, 405, longer, secondCaptured, ended);
+  beginCold(executor, makeRequest(410, prompt, 1), 3);
+  restoreActivePrefix(executor, 410, longer, secondCaptured, capturing.capturedStates[1]);
+  const model::GdnStateLayout &gdn = states.layout().target;
+  const auto similar = [&](uint32_t left, uint32_t right) {
+    const Similarity convolution = compareBfloat(convolutionHalf(backend, states.current(left), gdn),
+                                                 convolutionHalf(backend, states.current(right), gdn));
+    const metal::MetalBuffer a = recurrentHalf(backend, states.current(left), gdn),
+                             b = recurrentHalf(backend, states.current(right), gdn);
+    const Similarity recurrent = bfloatState ? compareBfloat(a, b) : compareFloat(a, b);
+    return std::pair{convolution.cosine, recurrent.cosine};
+  };
+  const auto [capturedConvolution, capturedRecurrent] = similar(0, 3);
+  executor.end(410);
+  executor.setDraftContextPlan(405, planDraftContext(secondCaptured, longer, resumedBoundary));
+  const ModelStepResult fromEnded =
+      prefill(405, secondCaptured, tokens.subspan(secondCaptured), table({teacherPages, {119, 120}}), resumedBoundary)
+          .first;
+  const auto [convolution, recurrent] = similar(0, 2);
+  SimilarityAccumulator logits;
+  for (size_t option = 0; option < resumed.scoreLogits.size(); ++option)
+    logits.add(resumed.scoreLogits[option], fromEnded.scoreLogits[option]);
+  std::cout << "captured_state_partition captured_conv_cos=" << capturedConvolution << " captured_recurrent_cos=" << capturedRecurrent
+            << " continued_conv_cos=" << convolution << " continued_recurrent_cos=" << recurrent
+            << " logits_cos=" << logits.result().cosine << " split=" << capturingSplit << '/' << plainSplit << '/'
+            << teacherSplit << '/' << laterSplit << " kv_alike=" << alike << '\n';
+  const double bound = bfloatState ? 0.99 : 0.999;
+  require(!alike || (capturedConvolution > bound && capturedRecurrent > bound && convolution > bound &&
+                     recurrent > bound && logits.result().cosine > bound),
+          "a restore from a captured state left the partition tolerance of one from commands that ended there");
+  for (const uint64_t id : {402U, 403U, 405U})
+    executor.end(id);
+  // Later checks compare whole draft rings, which the pool would hand out
+  // with what these long prompts left in them: they take fresh ones.
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  std::cout << "states_captured_inside_commands=PASS\n";
+}
+
+// The rows of the prefill group and prefill passes fixtures: two chunks and
+// a part of a third, whose pages the oracle's KV pool holds where the
+// target's experts stream.
+constexpr uint32_t kGroupFixtureRows = 2 * model::ExecutionLimits::prefillTokenBudget + 512;
+
+// A prefill group (a lane's command of more than a chunk's rows, which a
+// target whose experts stream runs layer by layer) leaves what commands of
+// its chunks leave, bit for bit: the same score logits, KV, GDN cell (with
+// Qwen3.8-Flash-Next's PLE history), draft rings and window and lengths, and
+// the same states captured inside a chunk, at a chunk's end and at the
+// group's end. One prompt of three chunks (2048, 2048 and 512 rows; the
+// middle one carries its state through the group's scratch cell) is
+// prefilled in three commands, then on the same pages and lane in one, as
+// text and, on a target that serves vision, with an image across the first
+// chunk's end, which the group encodes in its first chunk and injects in
+// both; then two lanes, one of whose rows end in the group's first chunk,
+// each against commands of the group's chunks.
+void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::PageStorage &pages,
+                                         const model::QwenStateStorage &states, std::span<const uint32_t> chat,
+                                         bool vision) {
+  constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  if (executor.commandLimits().commandRows <= chunk) {
+    std::cout << "prefill_group=SKIP (the target runs no prefill groups)\n";
+    return;
+  }
+  constexpr uint32_t rows = kGroupFixtureRows;
+  const std::vector<uint32_t> pageTable = pageRange(0, rows / kv::kPageTokens);
+  require(pages.pageCount() >= pageTable.size(), "the KV pool cannot hold the prefill group fixture");
+  // The requests prefill `rows` of it; a restore probe needs a prompt past
+  // the last captured state.
+  std::vector<uint32_t> prompt(rows + kv::kPageTokens);
+  for (uint32_t index = 0; index < prompt.size(); ++index) prompt[index] = chat[index % chat.size()];
+  const std::span<const uint32_t> tokens(prompt);
+  const auto scoring = [&](uint64_t id) {
+    EngineRequest request = makeRequest(id, {prompt.begin(), prompt.begin() + rows}, 0);
+    for (uint32_t option = 0; option < model::ExecutionLimits::maximumScoreOptions; ++option)
+      request.scoreTokens.push_back(1000 + 37 * option);
+    return request;
+  };
+  // The same pixels in every request, under a digest of its own, so that
+  // each request encodes the image itself.
+  const auto withImage = [&](EngineRequest request) {
+    request.images = {{chunk - 16, 64, 16, 16, request.id, 0}};
+    request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+    for (size_t index = 0; index < request.imagePixels.size(); ++index)
+      request.imagePixels[index] = static_cast<uint8_t>(index * 13 + 7);
+    return request;
+  };
+  constexpr std::array<uint32_t, 4> capturedAt{1024, chunk, chunk + 1024, rows};
+  const auto prefill = [&](uint64_t id, uint32_t begin, uint32_t end) {
+    std::vector<uint32_t> captures;
+    for (const uint32_t boundary : capturedAt)
+      if (boundary > begin && boundary <= end) captures.push_back(boundary);
+    ModelStepResult result =
+        prefillChunk(executor, id, begin, tokens.subspan(begin, end - begin), pageTable, {}, captures);
+    require(result.failure.empty(), "a prefill group fixture's prefill failed: " + result.failure);
+    return result;
+  };
+  // What a prefill left on the pages and in the lane.
+  const auto kvBytes = [&] {
+    std::vector<std::vector<uint8_t>> bytes;
+    for (const uint32_t page : pageTable)
+      for (const auto &tensor : pages.spans(page)) {
+        const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
+        bytes.emplace_back(data, data + tensor.size());
+      }
+    return bytes;
+  };
+  // Every captured state holds a whole draft window (planDraftContext).
+  const auto start = [&](uint64_t id, bool image) {
+    beginCold(executor, image ? withImage(scoring(id)) : scoring(id), 0);
+    executor.setDraftContextPlan(id, planDraftContext(0, rows, capturedAt));
+  };
+  const uint32_t width = states.layout().draft.contextWidth;
+  const auto oneLane = [&](bool image) {
+    const uint64_t chunks = image ? 503 : 501, grouped = chunks + 1;
+    const std::string which = image ? "a prefill group with an image" : "a prefill group";
+    start(chunks, image);
+    std::vector<std::shared_ptr<const CompositeState>> chunked;
+    ModelStepResult last;
+    for (uint32_t begin = 0; begin < rows; begin += chunk) {
+      last = prefill(chunks, begin, std::min(rows, begin + chunk));
+      chunked.insert(chunked.end(), last.capturedStates.begin(), last.capturedStates.end());
+    }
+    const std::vector<std::vector<uint8_t>> chunkedKv = kvBytes();
+    const model::QwenLogicalLengths chunkedLengths = states.metadata(0).lengths;
+    const std::vector<uint8_t> chunkedCell = bytesOf(states.current(0).stateBase);
+    const std::vector<std::vector<uint16_t>> chunkedRings = committedState(executor, states, 0).rings;
+    const std::vector<uint8_t> chunkedWindow = bytesOf(states.window(0));
+    executor.end(chunks);
+    start(grouped, image);
+    const ModelStepResult group = prefill(grouped, 0, rows);
+    require(group.scoreLogits == last.scoreLogits, which + ": its score logits differ from its chunks'");
+    require(kvBytes() == chunkedKv, which + ": its KV differs from its chunks'");
+    require(states.metadata(0).lengths == chunkedLengths && bytesOf(states.current(0).stateBase) == chunkedCell,
+            which + ": its GDN cell, PLE history or lengths differ from its chunks'");
+    require(committedState(executor, states, 0).rings == chunkedRings && bytesOf(states.window(0)) == chunkedWindow,
+            which + ": its draft rings or window differ from its chunks'");
+    executor.end(grouped);
+    require(chunked.size() == capturedAt.size() && group.capturedStates.size() == capturedAt.size(),
+            which + " or its chunks did not capture every state");
+    // A state's window holds the rows of the positions below its boundary; a
+    // state captured before a whole window's rows keeps in its other slots
+    // what its lane held, which differs between the requests.
+    for (size_t index = 0; index < capturedAt.size(); ++index) {
+      const StateBytes left = restoredBytes(executor, states, 510, 2, tokens, capturedAt[index], chunked[index]);
+      const StateBytes right =
+          restoredBytes(executor, states, 510, 2, tokens, capturedAt[index], group.capturedStates[index]);
+      const std::string at = std::to_string(capturedAt[index]);
+      require(left.cell == right.cell, "the GDN cell of the state " + which + " captured at " + at +
+                                           " differs from its chunks'");
+      require(windowRows(left.window, width, capturedAt[index]) == windowRows(right.window, width, capturedAt[index]),
+              "the window of the state " + which + " captured at " + at + " differs from its chunks'");
+    }
+  };
+  oneLane(false);
+  if (vision)
+    oneLane(true);
+
+  // Two lanes in one group, the first lane's rows all in its first chunk:
+  // each lane leaves what it leaves in commands of the group's chunks, the
+  // first lane's command the first chunk's.
+  constexpr uint32_t firstRows = chunk / 2, secondRows = chunk + chunk / 2;
+  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstRows / kv::kPageTokens),
+                                                       pageRange(firstRows / kv::kPageTokens,
+                                                                 secondRows / kv::kPageTokens)};
+  struct Part final {
+    uint32_t lane;
+    uint32_t begin;
+    uint32_t end;
+  };
+  // One command of the parts of the requests `ids` (by lane): their score
+  // results by lane.
+  const auto command = [&](std::array<uint64_t, 2> ids, std::span<const Part> parts) {
+    BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (const Part &part : parts) {
+      plan.items.push_back({ids[part.lane], part.end - part.begin});
+      ModelBatchItem item = withRevision({ids[part.lane], part.begin, part.end - part.begin, lanePages[part.lane]});
+      item.inputTokens = tokens.subspan(part.begin, part.end - part.begin);
+      items.push_back(std::move(item));
+    }
+    std::vector<ModelStepResult> results = executor.submit(plan, items, {})->wait();
+    require(results.size() == parts.size() &&
+                std::ranges::all_of(results, [](const ModelStepResult &result) { return result.failure.empty(); }),
+            "a two-lane prefill group fixture's prefill failed");
+    return results;
+  };
+  // A lane's window rows are those of its positions: a lane of fewer rows
+  // than a window keeps in its other slots what it held before, which
+  // differs between the requests.
+  struct LaneState final {
+    std::vector<float> scores;
+    std::vector<std::vector<uint8_t>> kv;
+    model::QwenLogicalLengths lengths;
+    std::vector<uint8_t> cell;
+    std::vector<std::vector<uint16_t>> rings;
+    std::vector<uint8_t> windowRows;
+  };
+  const auto laneState = [&](uint32_t lane, std::vector<float> scores) {
+    std::vector<std::vector<uint8_t>> bytes;
+    for (const uint32_t page : lanePages[lane])
+      for (const auto &tensor : pages.spans(page)) {
+        const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
+        bytes.emplace_back(data, data + tensor.size());
+      }
+    const model::QwenLogicalLengths lengths = states.metadata(lane).lengths;
+    return LaneState{std::move(scores), std::move(bytes), lengths,
+                     bytesOf(states.current(lane).stateBase), committedState(executor, states, lane).rings,
+                     windowRows(bytesOf(states.window(lane)), width, lengths.targetTokens)};
+  };
+  const auto startLanes = [&](std::array<uint64_t, 2> ids) {
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const uint32_t laneRows = lane ? secondRows : firstRows;
+      EngineRequest request = makeRequest(ids[lane], {prompt.begin(), prompt.begin() + laneRows}, 0);
+      request.scoreTokens = scoring(ids[lane]).scoreTokens;
+      beginCold(executor, request, lane);
+      executor.setDraftContextPlan(ids[lane], planDraftContext(0, laneRows, {}));
+    }
+  };
+  startLanes({511, 512});
+  const std::array<Part, 2> firstChunk{{{0, 0, firstRows}, {1, 0, chunk - firstRows}}};
+  const std::array<Part, 1> secondChunk{{{1, chunk - firstRows, secondRows}}};
+  const std::vector<ModelStepResult> firstCommand = command({511, 512}, firstChunk);
+  const std::vector<ModelStepResult> secondCommand = command({511, 512}, secondChunk);
+  const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].scoreLogits),
+                                              laneState(1, secondCommand[0].scoreLogits)};
+  executor.end(511);
+  executor.end(512);
+  startLanes({521, 522});
+  const std::array<Part, 2> together{{{0, 0, firstRows}, {1, 0, secondRows}}};
+  const std::vector<ModelStepResult> grouped = command({521, 522}, together);
+  for (uint32_t lane = 0; lane < 2; ++lane) {
+    const LaneState state = laneState(lane, grouped[lane].scoreLogits);
+    const LaneState &chunked = chunkedLanes[lane];
+    const std::string which = "lane " + std::to_string(lane) + " of a two-lane prefill group";
+    require(!state.scores.empty() && state.scores == chunked.scores,
+            which + ": its score logits differ from its chunks'");
+    require(state.kv == chunked.kv && state.lengths == chunked.lengths && state.cell == chunked.cell,
+            which + ": its KV, GDN cell, PLE history or lengths differ from its chunks'");
+    require(state.rings == chunked.rings && state.windowRows == chunked.windowRows,
+            which + ": its draft rings or window rows differ from its chunks'");
+  }
+  executor.end(521);
+  executor.end(522);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  std::cout << "prefill_group_matches_its_chunks=PASS" << (vision ? " images=PASS" : " images=SKIP") << '\n';
+}
+
+// A prefill command run in passes over the target's layers
+// (BatchPlan::passes), each its own command, leaves what it leaves run
+// whole: its score logits, KV, GDN cell, PLE history, lengths, draft rings
+// and window, and the states it captures, at three passes and at the most
+// (CommandLimits::maximumPasses), and with an image its first pass
+// encodes when the target serves vision; so does each lane of a command of
+// two, each capturing a state inside its rows and one at their end. On a
+// runtime whose commands hold a prefill group's chunks, the command spans
+// three chunks, its image the first chunk's end, and the second lane's rows
+// run past the first chunk; on one of one chunk, they keep to the chunk, the
+// image past the states inside it. A
+// pass before the last returns its requests' ids alone. A runtime whose
+// commands run whole (the Neural Engine's FFN split) skips it.
+void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStorage &pages,
+                                    const model::QwenStateStorage &states, std::span<const uint32_t> chat,
+                                    bool vision) {
+  const model::CommandLimits limits = executor.commandLimits();
+  const uint32_t passes = limits.maximumPasses;
+  if (passes <= 1) {
+    std::cout << "prefill_passes=SKIP (the runtime runs its prefill commands whole)\n";
+    return;
+  }
+  constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  const bool grouped = limits.commandRows > chunk;
+  const uint32_t rows = grouped ? kGroupFixtureRows : chunk;
+  const std::vector<uint32_t> pageTable = pageRange(0, rows / kv::kPageTokens);
+  require(pages.pageCount() >= pageTable.size(), "the KV pool cannot hold the prefill passes fixture");
+  std::vector<uint32_t> prompt(rows + kv::kPageTokens);
+  for (uint32_t index = 0; index < prompt.size(); ++index) prompt[index] = chat[index % chat.size()];
+  const std::span<const uint32_t> tokens(prompt);
+  const std::array<uint32_t, 3> capturedAt =
+      grouped ? std::array<uint32_t, 3>{1024, chunk + 1024, rows} : std::array<uint32_t, 3>{512, 1024, rows};
+  const uint32_t imageAt = (grouped ? chunk : 3 * chunk / 4) - 16;
+  const uint32_t width = states.layout().draft.contextWidth;
+  struct Run final {
+    std::vector<float> scores;
+    std::vector<std::vector<uint8_t>> kv;
+    model::QwenLogicalLengths lengths;
+    std::vector<uint8_t> cell;
+    std::vector<std::vector<uint16_t>> rings;
+    std::vector<uint8_t> window;
+    std::vector<StateBytes> captured;
+  };
+  const auto run = [&](uint64_t id, uint32_t split, bool image) {
+    EngineRequest request = makeRequest(id, {prompt.begin(), prompt.begin() + rows}, 0);
+    for (uint32_t option = 0; option < model::ExecutionLimits::maximumScoreOptions; ++option)
+      request.scoreTokens.push_back(1000 + 37 * option);
+    // The same pixels in every request, under a digest of its own, so that
+    // each request encodes the image itself.
+    if (image) {
+      request.images = {{imageAt, 64, 16, 16, id, 0}};
+      request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+      for (size_t index = 0; index < request.imagePixels.size(); ++index)
+        request.imagePixels[index] = static_cast<uint8_t>(index * 13 + 7);
+    }
+    beginCold(executor, request, 0);
+    executor.setDraftContextPlan(id, planDraftContext(0, rows, capturedAt));
+    ModelStepResult last;
+    {
+      ModelBatchItem item = withRevision({id, 0, rows, pageTable});
+      item.inputTokens = tokens.first(rows);
+      for (const uint32_t boundary : capturedAt) {
+        metal::AllocationFailure refusal;
+        std::shared_ptr<StateReservation> reservation = executor.reserveState(id, boundary, refusal);
+        require(reservation != nullptr, "the buffers of a state to capture were refused");
+        item.stateCaptures.push_back({boundary, std::move(reservation)});
+      }
+      BatchPlan plan{
+          .kind = WorkKind::Prefill, .items = {{id, rows}}, .decodeStage = DecodeStage::Regular, .passes = split};
+      for (; plan.pass < split; plan = followingPass(plan, executor.commandLimits().layers)) {
+        const uint32_t pass = plan.pass;
+        std::vector<ModelStepResult> results = executor.submit(plan, std::span(&item, 1), {})->wait();
+        require(results.size() == 1 && results[0].requestId == id && results[0].failure.empty(),
+                "a prefill command's pass failed");
+        if (pass + 1 < split)
+          require(!results[0].consumedPromptTokens && results[0].capturedStates.empty() &&
+                      results[0].scoreLogits.empty() && !results[0].finished,
+                  "a pass before a command's last committed something");
+        else
+          last = std::move(results[0]);
+      }
+    }
+    require(last.consumedPromptTokens == rows && last.capturedStates.size() == capturedAt.size(),
+            "a command's last pass did not commit its rows and states");
+    Run result{last.scoreLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
+               committedState(executor, states, 0).rings, bytesOf(states.window(0)), {}};
+    for (const uint32_t page : pageTable)
+      for (const auto &tensor : pages.spans(page)) {
+        const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
+        result.kv.emplace_back(data, data + tensor.size());
+      }
+    executor.end(id);
+    for (size_t index = 0; index < capturedAt.size(); ++index) {
+      StateBytes state = restoredBytes(executor, states, 540, 1, tokens, capturedAt[index], last.capturedStates[index]);
+      state.window = windowRows(state.window, width, capturedAt[index]);
+      result.captured.push_back(std::move(state));
+    }
+    return result;
+  };
+  for (const bool image : vision ? std::vector{false, true} : std::vector{false}) {
+    const Run whole = run(image ? 631 : 531, 1, image);
+    require(!whole.scores.empty(), "a prefill command run whole scored nothing");
+    for (const uint32_t split : {3u, passes}) {
+      const Run passed = run((image ? 631 : 531) + split, split, image);
+      const std::string which =
+          "a prefill command" + std::string(image ? " with an image" : "") + " in " + std::to_string(split) + " passes";
+      require(passed.scores == whole.scores, which + ": its score logits differ from the command run whole");
+      require(passed.kv == whole.kv, which + ": its KV differs from the command run whole");
+      require(passed.lengths == whole.lengths && passed.cell == whole.cell,
+              which + ": its GDN cell, PLE history or lengths differ from the command run whole");
+      require(passed.rings == whole.rings && passed.window == whole.window,
+              which + ": its draft rings or window differ from the command run whole");
+      for (size_t index = 0; index < capturedAt.size(); ++index)
+        require(passed.captured[index].cell == whole.captured[index].cell &&
+                    passed.captured[index].window == whole.captured[index].window,
+                which + ": the state it captured at " + std::to_string(capturedAt[index]) +
+                    " differs from the command run whole");
+    }
+  }
+
+  const uint32_t firstRows = grouped ? chunk / 2 : chunk / 4, secondRows = grouped ? chunk + chunk / 2 : chunk / 2;
+  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstRows / kv::kPageTokens),
+                                                       pageRange(firstRows / kv::kPageTokens,
+                                                                 secondRows / kv::kPageTokens)};
+  const std::array<std::array<uint32_t, 2>, 2> laneCaptures{
+      {{firstRows / 2, firstRows}, {secondRows / 3 / kv::kPageTokens * kv::kPageTokens, secondRows}}};
+  struct LaneRun final {
+    std::vector<float> scores;
+    std::vector<std::vector<uint8_t>> kv;
+    model::QwenLogicalLengths lengths;
+    std::vector<uint8_t> cell;
+    std::vector<std::vector<uint16_t>> rings;
+    std::vector<uint8_t> windowRows;
+    std::vector<StateBytes> captured;
+  };
+  // The two lanes' command in `split` passes: what each lane leaves.
+  const auto runLanes = [&](uint64_t first, uint32_t split) {
+    const std::array<uint64_t, 2> ids{first, first + 1};
+    BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular, .passes = split};
+    std::vector<ModelBatchItem> items;
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const uint32_t laneRows = lane ? secondRows : firstRows;
+      EngineRequest request = makeRequest(ids[lane], {prompt.begin(), prompt.begin() + laneRows}, 0);
+      for (uint32_t option = 0; option < model::ExecutionLimits::maximumScoreOptions; ++option)
+        request.scoreTokens.push_back(1000 + 37 * option);
+      beginCold(executor, request, lane);
+      executor.setDraftContextPlan(ids[lane], planDraftContext(0, laneRows, laneCaptures[lane]));
+      plan.items.push_back({ids[lane], laneRows});
+      ModelBatchItem item = withRevision({ids[lane], 0, laneRows, lanePages[lane]});
+      item.inputTokens = tokens.first(laneRows);
+      for (const uint32_t boundary : laneCaptures[lane]) {
+        metal::AllocationFailure refusal;
+        std::shared_ptr<StateReservation> reservation = executor.reserveState(ids[lane], boundary, refusal);
+        require(reservation != nullptr, "the buffers of a state to capture were refused");
+        item.stateCaptures.push_back({boundary, std::move(reservation)});
+      }
+      items.push_back(std::move(item));
+    }
+    std::vector<ModelStepResult> last;
+    for (; plan.pass < split; plan = followingPass(plan, executor.commandLimits().layers)) {
+      const uint32_t pass = plan.pass;
+      std::vector<ModelStepResult> results = executor.submit(plan, items, {})->wait();
+      require(results.size() == 2 && results[0].requestId == ids[0] && results[1].requestId == ids[1] &&
+                  results[0].failure.empty() && results[1].failure.empty(),
+              "a two-lane prefill command's pass failed");
+      if (pass + 1 < split)
+        require(std::ranges::all_of(results,
+                                    [](const ModelStepResult &result) {
+                                      return !result.consumedPromptTokens && result.capturedStates.empty() &&
+                                             result.scoreLogits.empty() && !result.finished;
+                                    }),
+                "a pass before a two-lane command's last committed something");
+      else
+        last = std::move(results);
+    }
+    items.clear();
+    std::array<LaneRun, 2> runs;
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      require(last[lane].consumedPromptTokens == plan.items[lane].tokenCount &&
+                  last[lane].capturedStates.size() == laneCaptures[lane].size(),
+              "a two-lane command's last pass did not commit a lane's rows and states");
+      LaneRun &run = runs[lane];
+      run.scores = last[lane].scoreLogits;
+      for (const uint32_t page : lanePages[lane])
+        for (const auto &tensor : pages.spans(page)) {
+          const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
+          run.kv.emplace_back(data, data + tensor.size());
+        }
+      run.lengths = states.metadata(lane).lengths;
+      run.cell = bytesOf(states.current(lane).stateBase);
+      run.rings = committedState(executor, states, lane).rings;
+      run.windowRows = windowRows(bytesOf(states.window(lane)), width, run.lengths.targetTokens);
+    }
+    for (const uint64_t id : ids)
+      executor.end(id);
+    for (uint32_t lane = 0; lane < 2; ++lane)
+      for (size_t index = 0; index < laneCaptures[lane].size(); ++index) {
+        const uint32_t boundary = laneCaptures[lane][index];
+        StateBytes state = restoredBytes(executor, states, 560, 0, tokens, boundary, last[lane].capturedStates[index]);
+        state.window = windowRows(state.window, width, boundary);
+        runs[lane].captured.push_back(std::move(state));
+      }
+    return runs;
+  };
+  const std::array<LaneRun, 2> whole = runLanes(551, 1);
+  for (const uint32_t split : {3u, passes}) {
+    const std::array<LaneRun, 2> passed = runLanes(551 + 2 * split, split);
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const std::string which = "lane " + std::to_string(lane) + " of a two-lane prefill command in " +
+                                std::to_string(split) + " passes";
+      require(!passed[lane].scores.empty() && passed[lane].scores == whole[lane].scores,
+              which + ": its score logits differ from the command run whole");
+      require(passed[lane].kv == whole[lane].kv, which + ": its KV differs from the command run whole");
+      require(passed[lane].lengths == whole[lane].lengths && passed[lane].cell == whole[lane].cell,
+              which + ": its GDN cell, PLE history or lengths differ from the command run whole");
+      require(passed[lane].rings == whole[lane].rings && passed[lane].windowRows == whole[lane].windowRows,
+              which + ": its draft rings or window rows differ from the command run whole");
+      for (size_t index = 0; index < laneCaptures[lane].size(); ++index)
+        require(passed[lane].captured[index].cell == whole[lane].captured[index].cell &&
+                    passed[lane].captured[index].window == whole[lane].captured[index].window,
+                which + ": the state it captured at " + std::to_string(laneCaptures[lane][index]) +
+                    " differs from the command run whole");
+    }
+  }
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  std::cout << "prefill_passes_match_whole=PASS passes=3," << passes << (vision ? " images=PASS" : " images=SKIP")
+            << " lanes=2\n";
+}
+
+// A command's sample counts as weights read on demand the bytes the expert
+// store read for it, and no row a streamed PLE table read (WorkCount), on a
+// target whose experts and table both stream (--expert-memory,
+// --ple-memory): the first decode of `prompt`, whose verify reads inside the
+// command the rows of the answer it starts, n-grams no command before it
+// took, after a warm-up of a chunk that read both. (runtime_resources_test's
+// start that streams a table runs no command.)
+void requireWeightReadsAreTheStoresAlone(model::Runtime &executor, const model::LoadedModel &model,
+                                         const std::vector<uint32_t> &prompt) {
+  const model::ExpertStore *store = model.expertStore();
+  const model::SparseRowStore *table = model.streamedTable();
+  if (!store || !table) {
+    std::cout << "weight_reads=SKIP (the target does not stream both its experts and a PLE table)\n";
+    return;
+  }
+  uint64_t storeBefore = store->readBytes(), tableBefore = table->stats().readBytes;
+  (void)executor.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+  const uint64_t warmupStore = store->readBytes() - storeBefore, warmupTable = table->stats().readBytes - tableBefore;
+  require(warmupTable, "the warm-up read no row of the streamed PLE table");
+  require(warmupStore, "the warm-up read no expert");
+  constexpr uint64_t id = 600;
+  const std::vector<uint32_t> pages = pageRange(0, 8);
+  beginCold(executor, makeRequest(id, prompt, 16), 0);
+  requireOpen(prefillChunk(executor, id, 0, prompt, pages), "the weight reads' decode");
+  const BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+  const ModelBatchItem item = withRevision({id, prompt.size(), 0, pages});
+  storeBefore = store->readBytes();
+  tableBefore = table->stats().readBytes;
+  const std::unique_ptr<ModelBatchTicket> ticket = executor.submit(plan, std::span(&item, 1), {});
+  const std::vector<ModelStepResult> decoded = ticket->wait();
+  require(decoded.size() == 1 && decoded[0].failure.empty(), "the weight reads' decode failed");
+  const uint64_t decodeStore = store->readBytes() - storeBefore, decodeTable = table->stats().readBytes - tableBefore;
+  require(decodeTable, "the decode read no row of the streamed PLE table");
+  require(ticket->sample().work.weightReadBytes == decodeStore,
+          "a decode's weight reads are not the bytes the expert store read for it alone");
+  executor.end(id);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  std::cout << "weight_reads=PASS warmup_experts=" << warmupStore << " warmup_table=" << warmupTable
+            << " decode_experts=" << decodeStore << " decode_table=" << decodeTable << '\n';
+}
+
+// A command's ticket holds the buffers of the states it captures once the
+// items it was submitted with are gone, as the engine's are once it has
+// submitted them: they go back to the pool only with the states the command
+// sealed into them, or unsealed once a ticket dropped unconsumed has waited
+// for its command.
+void requireCapturesOutliveTheirItems(model::Runtime &executor,
+                                      const model::QwenStateStorage &states,
+                                      std::span<const uint32_t> chat) {
+  constexpr uint32_t tokens = 96;
+  constexpr std::array<uint32_t, 2> boundaries{64, tokens};
+  std::vector<uint32_t> prompt(tokens);
+  for (uint32_t index = 0; index < tokens; ++index)
+    prompt[index] = chat[index % chat.size()];
+  const auto idle = [&] { return std::pair{states.idleCachedCells(), states.idleWindows()}; };
+  // A state's cached cell goes back to the idle pool beside its window, but a
+  // cell of no bytes (a target without GDN layers'), which the pool does not
+  // count.
+  const uint32_t cells = states.layout().target.cellBytes() ? 2 : 0;
+  // The prompt's one command for request `id` over `pages`, which captures
+  // its states at the boundaries; its items go before it is waited for.
+  const std::vector<uint32_t> firstPages = pageRange(116, tokens / kv::kPageTokens);
+  const std::vector<uint32_t> secondPages = pageRange(120, tokens / kv::kPageTokens);
+  const auto submit = [&](uint64_t id, const std::vector<uint32_t> &pages) {
+    beginCold(executor, makeRequest(id, prompt, 1), 0);
+    executor.setDraftContextPlan(id, planDraftContext(0, tokens, std::span(boundaries).first(1)));
+    ModelBatchItem item = withRevision({id, 0, tokens, pages});
+    item.inputTokens = prompt;
+    for (const uint32_t boundary : boundaries) {
+      metal::AllocationFailure refusal;
+      item.stateCaptures.push_back({boundary, executor.reserveState(id, boundary, refusal)});
+      require(item.stateCaptures.back().reservation != nullptr,
+              "the buffers of a state to capture were refused");
+    }
+    const BatchPlan plan{.kind = WorkKind::Prefill,
+                         .items = {{id, tokens}},
+                         .decodeStage = DecodeStage::Regular};
+    std::unique_ptr<ModelBatchTicket> ticket =
+        executor.submit(plan, std::span<const ModelBatchItem>(&item, 1), {});
+    const auto reserved = idle();
+    item = {};
+    require(idle() == reserved, "a captured state's buffers went back while its command ran");
+    return std::pair{std::move(ticket), reserved};
+  };
+  {
+    auto [ticket, reserved] = submit(420, firstPages);
+    std::vector<ModelStepResult> result = ticket->wait();
+    require(result.size() == 1 && result[0].failure.empty() &&
+                result[0].capturedStates.size() == boundaries.size() && idle() == reserved,
+            "the command did not seal its states into the buffers reserved for them");
+    result.clear();
+    require(idle() == std::pair{reserved.first + cells, reserved.second + 2},
+            "the captured states' buffers did not go back with the states");
+  }
+  executor.end(420);
+  {
+    auto [ticket, reserved] = submit(421, secondPages);
+    ticket.reset();
+    require(idle() == std::pair{reserved.first + cells, reserved.second + 2},
+            "a ticket dropped unconsumed did not give back its states' buffers");
+  }
+  executor.end(421);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  std::cout << "captures_outlive_their_items=PASS\n";
+}
+
+// A decode cycle's captured state (Runtime::encodeDecodeCaptures, whose fold
+// stores the state's codes) holds the codes the codec makes of the state the
+// lane itself holds at that page, bit for bit: a cycle that retains exactly
+// the rows before its page captures it, and the lane's next cycle, which
+// folds those rows as the capture did, leaves the lane's cell at that state.
+// Restored, the capture gives that cell's convolution rows and its
+// recurrent state through the codes (StateCodecReference.hpp), and the
+// auxiliary state of a target whose fold writes it (Inkling-2-Mini's
+// convolutions) as the capturing cycle's commit left it in the lane. Beside
+// it, a prefill of the same tokens captured at the same page: its own
+// arithmetic for the rows past the prompt leaves a state a little off the
+// decode's, so its codes are compared for the record only.
+void requireDecodeCaptureMatchesTheLane(model::Runtime &executor, model::QwenStateStorage &states,
+                                        std::span<const uint32_t> chat) {
+  if (!executor.capturesInDecode()) {
+    std::cout << "decode_capture=SKIP (the target folds no state in decode)\n";
+    return;
+  }
+  const std::vector<uint32_t> decodePages = pageRange(100, 5), prefillPages = pageRange(105, 5);
+  const auto promptOf = [&](uint32_t length) {
+    std::vector<uint32_t> tokens(length);
+    for (uint32_t index = 0; index < length; ++index)
+      tokens[index] = chat[index % chat.size()];
+    return tokens;
+  };
+  // Request `id` on lane 0 from `length` prompt tokens to its first cycle,
+  // which captures the page at `boundary` when given one; the rows it
+  // retained. It never selects a stop token: a first cycle that keeps a
+  // short reply and its end ends its request (the 35B's from 95 of these
+  // tokens keeps three and a stop token), and the check runs a cycle after.
+  const auto firstCycle = [&](uint64_t id, uint32_t length, std::optional<uint32_t> boundary,
+                              std::vector<std::shared_ptr<const CompositeState>> &captured) {
+    const std::vector<uint32_t> tokens = promptOf(length);
+    EngineRequest request = makeRequest(id, tokens, 64);
+    request.flags = RequestIgnoreEndOfSequence;
+    beginCold(executor, request, 0);
+    executor.setDraftContextPlan(id, planDraftContext(0, length, {}));
+    const ModelStepResult prefilled = prefillChunk(executor, id, 0, tokens, decodePages);
+    require(prefilled.failure.empty() && prefilled.outputTokens.empty(),
+            "a decode capture's prompt ended right after prefill");
+    const BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item = withRevision({id, length, 0, decodePages});
+    if (boundary) {
+      metal::AllocationFailure refusal;
+      item.stateCaptures.push_back({*boundary, executor.reserveState(id, *boundary, refusal)});
+      require(item.stateCaptures.back().reservation != nullptr, "the buffers of a decode capture were refused");
+    }
+    std::vector<ModelStepResult> results = executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
+    require(results.size() == 1 && results[0].failure.empty() && !results[0].finished,
+            "a decode capture's cycle failed or ended its request");
+    captured = std::move(results[0].capturedStates);
+    return std::pair{static_cast<uint32_t>(states.metadata(0).lengths.targetTokens - length),
+                     std::move(results[0].outputTokens)};
+  };
+  // A prompt whose first cycle retains exactly the rows before a page, the
+  // most of them found, so that the fold takes several rows where it can.
+  // The cycles take a forced step of a draft's block, the 8 rows the search
+  // spans before each page: a forced step teaches neither the step's choice
+  // nor the lookup's rates, so the capturing cycle repeats the one the
+  // search found.
+  uint32_t prompt = 0, boundary = 0;
+  std::vector<std::shared_ptr<const CompositeState>> none;
+  model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::draftQueryRows);
+  for (const uint32_t page : {96U, 128U})
+    for (uint32_t length = page - 8; length < page; ++length) {
+      const uint32_t retained = firstCycle(440 + length, length, std::nullopt, none).first;
+      executor.end(440 + length);
+      if (length + retained == page && (!prompt || page - length > boundary - prompt)) {
+        prompt = length;
+        boundary = page;
+      }
+    }
+  require(prompt != 0, "no prompt of 88 to 127 tokens had a first cycle that ended at a page");
+  std::vector<std::shared_ptr<const CompositeState>> captured;
+  const auto [retained, generated] = firstCycle(430, prompt, boundary, captured);
+  require(prompt + retained == boundary && captured.size() == 1 && generated.size() >= retained,
+          "the capturing cycle did not retain exactly the rows before its page, as the same cycle did before");
+  // The auxiliary state the cycle's commit wrote of exactly those rows.
+  const std::vector<uint8_t> auxiliary =
+      states.layout().target.auxiliaryBytes ? bytesOf(states.current(0).auxiliary) : std::vector<uint8_t>{};
+  // The lane's next cycle folds those rows: its cell is then the state at
+  // the page.
+  const ModelStepResult next = decodeOne(executor, 430, boundary, decodePages);
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  require(next.failure.empty(), "the cycle after a decode capture failed");
+  const model::GdnStateLayout layout = states.layout().target;
+  const std::vector<uint8_t> lane = bytesOf(states.current(0).stateBase);
+  executor.end(430);
+  std::vector<uint32_t> through = promptOf(prompt);
+  through.insert(through.end(), generated.begin(), generated.begin() + retained);
+  // A restore leaves its request a token to prefill.
+  std::vector<uint32_t> probe = through;
+  probe.push_back(chat[boundary % chat.size()]);
+  const StateBytes fromDecode = restoredBytes(executor, states, 432, 2, probe, boundary, captured.front());
+
+  const bool bfloat = layout.format == ops::GdnStateFormat::BFloat16;
+  const uint32_t rows = layout.recurrentGroups * layout.recurrentRows, columns = layout.recurrentColumns;
+  const uint64_t carried = uint64_t{layout.convolutionHistory} * layout.convolutionChannels * 2;
+  const auto values = [&](const std::vector<uint8_t> &cell, uint32_t layer) {
+    const uint8_t *at = cell.data() + layout.convolutionBytes() + uint64_t{layer} * layout.recurrentLayerBytes();
+    std::vector<float> result(uint64_t{rows} * columns);
+    for (uint64_t index = 0; index < result.size(); ++index) {
+      if (bfloat) {
+        uint16_t narrow = 0;
+        std::memcpy(&narrow, at + index * 2, 2);
+        result[index] = test::bf16ToFloat(narrow);
+      } else {
+        std::memcpy(&result[index], at + index * 4, 4);
+      }
+    }
+    return result;
+  };
+  uint64_t differing = 0;
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    const uint64_t rowsAt = uint64_t{layer} * layout.convolutionLayerBytes();
+    require(std::memcmp(fromDecode.cell.data() + rowsAt, lane.data() + rowsAt, carried) == 0,
+            "a decode capture's convolution rows are not the lane's at its page");
+    // A cached state in the running format (--cached-states exact) restores
+    // the lane's state bit for bit.
+    if (!layout.cachedCodes) {
+      const uint64_t stateAt = layout.convolutionBytes() + uint64_t{layer} * layout.recurrentLayerBytes();
+      differing += std::memcmp(fromDecode.cell.data() + stateAt, lane.data() + stateAt,
+                               uint64_t{rows} * columns * (bfloat ? 2 : 4)) != 0;
+      continue;
+    }
+    // The lane's state through the codec, as a restore of its codes gives it.
+    const std::vector<float> state = values(lane, layer), restored = values(fromDecode.cell, layer);
+    const std::vector<uint8_t> codes = test::stateCodesReference(state.data(), rows, columns);
+    for (uint64_t index = 0; index < state.size(); ++index) {
+      uint16_t scale = 0;
+      std::memcpy(&scale, codes.data() + state_codec_scales_offset(rows, columns) +
+                              index / SPLASH_STATE_CODEC_BLOCK * 2, 2);
+      float expected = static_cast<float>(static_cast<int8_t>(codes[index])) * test::bf16ToFloat(scale);
+      if (bfloat)
+        expected = test::bf16ToFloat(test::floatToBf16(expected));
+      differing += expected != restored[index];
+    }
+  }
+  require(differing == 0, "a decode capture restores " + std::to_string(differing) +
+                              " recurrent values other than the codes of the lane's state at its page");
+  const uint64_t auxiliaryAt = layout.convolutionBytes() + layout.recurrentBytes();
+  require(std::equal(auxiliary.begin(), auxiliary.end(),
+                     fromDecode.cell.begin() + static_cast<std::ptrdiff_t>(auxiliaryAt)),
+          "a decode capture's auxiliary state is not the lane's at its page");
+
+  // For the record: a prefill of the same tokens captured at the same page.
+  beginCold(executor, makeRequest(431, through, 1), 1);
+  executor.setDraftContextPlan(431, planDraftContext(0, boundary, {}));
+  requireOpen(prefillChunk(executor, 431, 0, std::span(through).first(prompt), prefillPages), "decode capture");
+  const std::array<uint32_t, 1> end{boundary};
+  ModelStepResult rest =
+      prefillChunk(executor, 431, prompt, std::span(through).subspan(prompt), prefillPages, {}, end);
+  require(rest.failure.empty() && rest.capturedStates.size() == 1, "the prefill capture at the page failed");
+  executor.end(431);
+  const StateBytes fromPrefill = restoredBytes(executor, states, 433, 2, probe, boundary, rest.capturedStates.front());
+  SimilarityAccumulator recurrent;
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    const std::vector<float> left = values(fromDecode.cell, layer), right = values(fromPrefill.cell, layer);
+    for (uint64_t index = 0; index < left.size(); ++index)
+      recurrent.add(left[index], right[index]);
+  }
+  const std::streamsize precision = std::cout.precision(9);
+  std::cout << "decode_capture prompt=" << prompt << " rows=" << retained << " lane_codes_equal=1"
+            << " auxiliary_bytes_equal=" << auxiliary.size() << " prefill_recurrent_cos=" << recurrent.result().cosine
+            << '\n';
+  std::cout.precision(precision);
+  std::cout << "decode_capture=PASS\n";
+}
+
+// `length` tokens of `chat`, repeated as far as they need.
+std::vector<uint32_t> repeatedChat(std::span<const uint32_t> chat, uint32_t length) {
+  std::vector<uint32_t> tokens(length);
+  for (uint32_t index = 0; index < length; ++index)
+    tokens[index] = chat[index % chat.size()];
+  return tokens;
+}
+
+// A request's first decode cycle (from a prompt prefilled in one chunk on
+// lane 0): the rows it retained, its output, whether it ended the request and
+// the state it captured at a page when given one. `limit` is its output
+// limit; `ignoreEnd` lets it pass the target's stop tokens. The caller ends
+// the request.
+struct FirstCycle final {
+  uint32_t retained = 0;
+  std::vector<uint32_t> output;
+  bool finished = false;
+  std::vector<std::shared_ptr<const CompositeState>> captured;
+};
+
+FirstCycle runFirstCycle(model::Runtime &executor, const model::QwenStateStorage &states, uint64_t id,
+                         std::span<const uint32_t> tokens, uint32_t limit, bool ignoreEnd,
+                         std::optional<uint32_t> boundary, const std::vector<uint32_t> &pages) {
+  const auto length = static_cast<uint32_t>(tokens.size());
+  EngineRequest request = makeRequest(id, {tokens.begin(), tokens.end()}, limit);
+  if (ignoreEnd)
+    request.flags = RequestIgnoreEndOfSequence;
+  beginCold(executor, request, 0);
+  executor.setDraftContextPlan(id, planDraftContext(0, length, {}));
+  const ModelStepResult prefilled = prefillChunk(executor, id, 0, tokens, pages);
+  require(prefilled.failure.empty() && prefilled.outputTokens.empty(),
+          "a first cycle's prompt ended right after prefill");
+  const BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+  ModelBatchItem item = withRevision({id, length, 0, pages});
+  if (boundary) {
+    metal::AllocationFailure refusal;
+    item.stateCaptures.push_back({*boundary, executor.reserveState(id, *boundary, refusal)});
+    require(item.stateCaptures.back().reservation != nullptr, "the buffers of a decode capture were refused");
+  }
+  std::vector<ModelStepResult> results = executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
+  require(results.size() == 1 && results[0].failure.empty(), "a first cycle failed");
+  return {static_cast<uint32_t>(states.metadata(0).lengths.targetTokens - length),
+          std::move(results[0].outputTokens), results[0].finished, std::move(results[0].capturedStates)};
+}
+
+// A prompt of 88 to 126 tokens whose first cycle, a draft's block of rows,
+// retains a path that crosses the next page with at least two rows before it:
+// the prompt's length and its page. The caller forces the cycles' rows.
+std::pair<uint32_t, uint32_t> promptCrossingAPage(model::Runtime &executor, const model::QwenStateStorage &states,
+                                                  std::span<const uint32_t> chat, uint64_t firstId,
+                                                  const std::vector<uint32_t> &pages) {
+  for (const uint32_t page : {96U, 128U})
+    for (uint32_t length = page - 2; length + 8 >= page; --length) {
+      const FirstCycle cycle =
+          runFirstCycle(executor, states, firstId + length, repeatedChat(chat, length), 64, true, std::nullopt, pages);
+      executor.end(firstId + length);
+      if (length + cycle.retained > page)
+        return {length, page};
+    }
+  return {0, 0};
+}
+
+// A decode capture at a page strictly inside the path its cycle retained
+// holds the bytes a capture at that page holds where the cycle retained
+// exactly the rows before it (its codes, or with --cached-states exact the
+// running format): the fold takes the path's first rows, whatever the path
+// holds past them. That cycle is the same prompt's under an output limit
+// that leaves it no more rows; requireDecodeCaptureMatchesTheLane holds such
+// a capture to the lane's own state at its page.
+void requireCaptureInsideItsPathMatchesExactRows(model::Runtime &executor, model::QwenStateStorage &states,
+                                                 std::span<const uint32_t> chat) {
+  if (!executor.capturesInDecode()) {
+    std::cout << "decode_capture_inside_path=SKIP (the target folds no state in decode)\n";
+    return;
+  }
+  const std::vector<uint32_t> pages = pageRange(100, 5);
+  model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::draftQueryRows);
+  const auto [length, page] = promptCrossingAPage(executor, states, chat, 2400, pages);
+  require(length != 0, "no prompt of 88 to 126 tokens had a first cycle that crossed a page");
+  const std::vector<uint32_t> tokens = repeatedChat(chat, length);
+  const FirstCycle crossing = runFirstCycle(executor, states, 2500, tokens, 64, true, page, pages);
+  executor.end(2500);
+  require(length + crossing.retained > page && crossing.captured.size() == 1,
+          "the cycle that crossed its page did so no longer, or sealed no capture");
+  // The output limit counts the first token prefill selected.
+  FirstCycle exact;
+  for (const uint32_t limit : {page - length + 1, page - length}) {
+    exact = runFirstCycle(executor, states, 2501, tokens, limit, true, page, pages);
+    executor.end(2501);
+    if (length + exact.retained == page)
+      break;
+  }
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  require(length + exact.retained == page && exact.captured.size() == 1,
+          "no output limit left the cycle exactly the rows before its page");
+  require(std::ranges::equal(std::span(crossing.output).first(exact.retained),
+                             std::span(exact.output).first(exact.retained)),
+          "the limited cycle kept another path than the one that crossed its page");
+  std::vector<uint32_t> probe = tokens;
+  probe.insert(probe.end(), crossing.output.begin(), crossing.output.begin() + (page - length));
+  probe.push_back(chat[page % chat.size()]);
+  const StateBytes inside = restoredBytes(executor, states, 2502, 2, probe, page, crossing.captured.front());
+  const StateBytes atEnd = restoredBytes(executor, states, 2503, 2, probe, page, exact.captured.front());
+  const auto differing = [](const std::vector<uint8_t> &left, const std::vector<uint8_t> &right) {
+    require(left.size() == right.size(), "two captures' restores differ in size");
+    uint64_t count = 0;
+    for (size_t index = 0; index < left.size(); ++index)
+      count += left[index] != right[index];
+    return count;
+  };
+  const uint64_t cell = differing(inside.cell, atEnd.cell), window = differing(inside.window, atEnd.window);
+  std::cout << "decode_capture_inside_path prompt=" << length << " page=" << page << " rows=" << page - length
+            << " retained=" << crossing.retained << " cell_bytes_differing=" << cell
+            << " window_bytes_differing=" << window << '\n';
+  require(cell == 0 && window == 0,
+          "a capture inside its cycle's path differs from one whose cycle retained exactly the rows before its page");
+  std::cout << "decode_capture_inside_path=PASS\n";
+}
+
+// A prompt of 961 tokens prefilled cold, and again from the state its
+// prefill captured at 960, restored from RAM and read back from the disk
+// tier: the last row's logits. A state read back from the disk restores what
+// the RAM copy restores, logit for logit. With --cached-states exact a hit
+// is the cold prefill's arithmetic, which splits there too, logit for logit;
+// through the codes (the default) its next token is the cold one's and its
+// distribution within `kBound` of the cold one's (KL divergence of the hit's
+// softmax from the cold one's). The bound is the p99 KL of the release
+// logits check's noise floor on Qwen3.8-27B GGUF (1.2e-3); measured on an M5
+// Max, the codes' hit left 3.2e-5 on Qwen3.8-27B MLX and 1.8e-6 on
+// Qwen3.6-35B-A3B GGUF, and a restore that left the lane's GDN state
+// unrestored 0.14 and 0.15.
+void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32_t> chat, uint32_t vocabulary,
+                                bool exact, uint32_t length = 961, uint32_t boundaryPosition = 960,
+                                std::shared_ptr<const model::AdapterExecutionView> adapter = {}) {
+  // One token past the state, so that the next token's distribution rests on the state rather than on rows
+  // prefilled after it.
+  const uint32_t kLength = length, kBoundary = boundaryPosition;
+  require(kBoundary && kBoundary < kLength && kBoundary % kv::kPageTokens == 0,
+          "cache check requires a page-aligned interior boundary");
+  constexpr double kBound = 1.2e-3;
+  const std::vector<uint32_t> prompt = repeatedChat(chat, kLength);
+  const std::span<const uint32_t> tokens(prompt);
+  const std::vector<uint32_t> coldPages = pageRange(0, kLength / kv::kPageTokens + 1);
+  const auto hitPages = [&](uint32_t first) {
+    std::vector<uint32_t> result(coldPages.begin(), coldPages.begin() + kBoundary / kv::kPageTokens);
+    for (uint32_t page = 0; page < 2; ++page)
+      result.push_back(first + page);
+    return result;
+  };
+  const auto lastLogits = [&] {
+    const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    require(logits.size() >= vocabulary, "the last row's logits are narrower than the vocabulary");
+    return std::vector<float>(logits.begin(), logits.begin() + vocabulary);
+  };
+  auto request = [&](uint64_t id) {
+    EngineRequest result = makeRequest(id, prompt, 1);
+    result.adapter = adapter;
+    return result;
+  };
+  beginCold(executor, request(2800), 0);
+  const std::array<uint32_t, 1> boundary{kBoundary};
+  executor.setDraftContextPlan(2800, planDraftContext(0, kLength, boundary));
+  ModelStepResult first = prefillChunk(executor, 2800, 0, tokens.first(kBoundary), coldPages, {}, boundary);
+  require(first.failure.empty() && first.capturedStates.size() == 1, "the cold prefill captured no state");
+  const std::shared_ptr<const CompositeState> state = first.capturedStates.front();
+  prefillChunk(executor, 2800, kBoundary, tokens.subspan(kBoundary), coldPages);
+  const std::vector<float> cold = lastLogits();
+  executor.end(2800);
+
+  beginCold(executor, request(2801), 1);
+  restoreActivePrefix(executor, 2801, kLength, kBoundary, state);
+  prefillChunk(executor, 2801, kBoundary, tokens.subspan(kBoundary), hitPages(40));
+  const std::vector<float> fromRam = lastLogits();
+  executor.end(2801);
+
+  std::unique_ptr<StateOffload> write = state->offload({});
+  require(write != nullptr, "the disk tier admitted no state");
+  while (!write->ready())
+    std::this_thread::yield();
+  require(write->finish(), "a state's write to the disk tier failed");
+  const std::shared_ptr<const CompositeState> disk = write->state();
+  write.reset();
+  beginCold(executor, request(2802), 2);
+  std::unique_ptr<StateRestore> read = executor.beginRestore(2802, kBoundary, disk, true, {});
+  require(read != nullptr, "a restore from the disk tier returned no read");
+  while (!read->ready())
+    std::this_thread::yield();
+  require(read->finish(), "a restore from the disk tier failed");
+  read.reset();
+  executor.setDraftContextPlan(2802, planDraftContext(kBoundary, kLength, {}));
+  prefillChunk(executor, 2802, kBoundary, tokens.subspan(kBoundary), hitPages(44));
+  const std::vector<float> fromDisk = lastLogits();
+  executor.end(2802);
+
+  const auto top = [](const std::vector<float> &logits) {
+    return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+  };
+  const auto logSoftmax = [](const std::vector<float> &logits) {
+    const double most = *std::max_element(logits.begin(), logits.end());
+    double sum = 0.0;
+    for (const float logit : logits)
+      sum += std::exp(logit - most);
+    std::vector<double> result(logits.size());
+    for (size_t index = 0; index < logits.size(); ++index)
+      result[index] = logits[index] - most - std::log(sum);
+    return result;
+  };
+  const std::vector<double> p = logSoftmax(cold), q = logSoftmax(fromRam);
+  // A token of no probability (a padded head's rows past its tokens, -inf)
+  // adds nothing.
+  double divergence = 0.0;
+  for (size_t index = 0; index < p.size(); ++index)
+    if (p[index] != -INFINITY) divergence += std::exp(p[index]) * (p[index] - q[index]);
+  std::cout << "cache_hit_cold cached_states=" << (exact ? "exact" : "codes") << " cold_top=" << top(cold)
+            << " hit_top=" << top(fromRam) << " kl=" << divergence
+            << " disk_equal=" << (fromDisk == fromRam) << " exact_equal=" << (fromRam == cold)
+            << " prompt_rows=" << kLength << " boundary=" << kBoundary << '\n';
+  require(top(fromRam) == top(cold) && divergence <= kBound,
+          "a cache hit's next token or distribution left the cold prefill's bound");
+  if (exact)
+    require(fromRam == cold, "an exact cached state's hit gave other logits than the cold prefill");
+  require(fromDisk == fromRam, "a state read back from the disk tier restored other logits than its RAM copy");
+  std::cout << "cache_hit_cold=PASS\n";
+}
+
+// A conversation's next turn whose prompt renders its reply back resumes
+// from the reply's state at its last page, which the reply's decode captured
+// (Engine::reserveReplyCapture reserves each page a cycle's retained rows may
+// reach, Runtime::encodeDecodeCaptures folds it): the next turn's next token
+// is a cold prefill's and its distribution within a bound of the cold one's
+// that follows how the resumed state was produced. The reply decodes 100
+// tokens past a chat prompt of 200 on lane 0, each cycle capturing the page
+// its rows may reach as the engine reserves it; the next prompt is the
+// prompt, the reply and 9 tokens of a next turn, prefilled whole (cold) and
+// from the last page the reply's cycles captured, restored, its rows after
+// prefilled (hit).
+// The bound: a state a prefill captured holds the prefill's own arithmetic,
+// and requireCacheHitMatchesCold bounds its hit by the release logits
+// check's noise floor (kBound); so is a state whose decode leaves no
+// recurrence in it held here, a target's without GDN layers: its rows are the
+// decode steps' projections rather than a prefill's, but none carries an error
+// into the next, as a recurrence would (Inkling-2-Mini's hits measure KL 1e-6
+// to 7e-6 against the bound). A GDN
+// target's decode runs the recurrence a row at a time over the reply's rows
+// where a prefill scans them in chunks, which leaves the state it captured a
+// little off a prefill's (requireDecodeCaptureMatchesTheLane), in its codes or
+// in the running format alike, and no other check bounds a hit of such a
+// state: kDecodedRecurrenceBound is twice the largest KL measured, on a
+// 16-core M5 Pro (11-23): Qwen3.6-35B-A3B UD-Q4_K_M, an fp32 state through
+// its codes 3.0e-3 (the 8-lane runtime's too), in the running format
+// (--cached-states exact) 6.4e-3, a bf16 state through its codes 5.8e-5;
+// Qwen3.8-27B UD-Q4_K_M through its codes 1.0e-5. The Qwen4 architecture's
+// decode drifts further from its prefill: its state is the lane's bit for bit
+// (requireDecodeCaptureMatchesTheLane checks its fold), and the next turn's
+// KL, the same in repeated runs, is that of its decode against its prefill.
+// kQwen4Bound is twice the largest KL measured on the architecture, on a
+// 16-core M5 Pro (12-05): Qwen4-35B-A3B MLX 4-bit, an fp32 state through its
+// codes 1.36e-2 (the 8-lane runtime's and the 32K spill run's too), in the
+// running format 2.85e-2, a bf16 state through its codes 6.0e-3; UD-Q4_K_M
+// 8.2e-3, 2.6e-3 and 1.5e-3; Qwen3.8-Flash-Next GSQ-RCO Q2_0 1.6e-3, 1.1e-3
+// and 5.8e-4; and Q8_0 on an M3 Ultra, Qwen3.8-Flash-Next 1.08e-2 and
+// Qwen4-35B-A3B 8.3e-3. Every other target keeps its bound.
+void requireReplyStateMatchesCold(model::Runtime &executor, const model::QwenStateStorage &states,
+                                  std::span<const uint32_t> chat, const model::ModelDescriptor &descriptor) {
+  if (!executor.capturesInDecode()) {
+    std::cout << "reply_state_cold=SKIP (the target folds no state in decode)\n";
+    return;
+  }
+  constexpr uint32_t kPrompt = 200, kReply = 100, kNextTurn = 9;
+  constexpr double kBound = 1.2e-3, kDecodedRecurrenceBound = 1.3e-2, kQwen4Bound = 5.7e-2;
+  const bool qwen4 = std::holds_alternative<model::Qwen4ExpLayout>(descriptor.target);
+  const double bound = !states.layout().target.layers ? kBound : qwen4 ? kQwen4Bound : kDecodedRecurrenceBound;
+  const uint32_t vocabulary = descriptor.capabilities.vocabularySize;
+  const std::vector<uint32_t> prompt = repeatedChat(chat, kPrompt);
+  // A cycle verifies up to a block past the tokens it holds, and the output
+  // limit leaves each cycle a block.
+  constexpr uint32_t kBlock = model::ExecutionLimits::targetVerifyRows;
+  const std::vector<uint32_t> replyPages = pageRange(0, (kPrompt + kReply + 2 * kBlock) / kv::kPageTokens + 1);
+  EngineRequest request = makeRequest(2900, prompt, kReply + 2 * kBlock);
+  request.flags = RequestIgnoreEndOfSequence;
+  beginCold(executor, request, 0);
+  executor.setDraftContextPlan(2900, planDraftContext(0, kPrompt, {}));
+  requireOpen(prefillChunk(executor, 2900, 0, prompt, replyPages), "reply state");
+  std::vector<uint32_t> reply;
+  std::shared_ptr<const CompositeState> state;
+  uint32_t page = 0, captures = 0;
+  while (reply.size() < kReply) {
+    const auto held = static_cast<uint32_t>(kPrompt + reply.size());
+    const uint32_t next = (held / kv::kPageTokens + 1) * kv::kPageTokens;
+    const BatchPlan plan{.kind = WorkKind::Decode, .items = {{2900, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item = withRevision({2900, held, 0, replyPages});
+    if (next - held <= kBlock) {
+      metal::AllocationFailure refusal;
+      item.stateCaptures.push_back({next, executor.reserveState(2900, next, refusal)});
+      require(item.stateCaptures.back().reservation != nullptr, "the buffers of a reply's state were refused");
+    }
+    std::vector<ModelStepResult> results = executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
+    require(results.size() == 1 && results[0].failure.empty() && !results[0].finished &&
+                !results[0].outputTokensWithoutKv,
+            "a reply's cycle failed or ended it");
+    reply.insert(reply.end(), results[0].outputTokens.begin(), results[0].outputTokens.end());
+    require(states.metadata(0).lengths.targetTokens == kPrompt + reply.size(),
+            "a reply's cycle holds other tokens than it emitted");
+    if (!results[0].capturedStates.empty()) {
+      state = results[0].capturedStates.front();
+      page = next;
+      ++captures;
+    }
+  }
+  executor.end(2900);
+  require(state != nullptr && page > kPrompt, "the reply's cycles captured no state past its prompt");
+  std::vector<uint32_t> turn = prompt;
+  turn.insert(turn.end(), reply.begin(), reply.end());
+  turn.insert(turn.end(), chat.begin(), chat.begin() + kNextTurn);
+  const auto length = static_cast<uint32_t>(turn.size());
+  const auto lastLogits = [&] {
+    const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    require(logits.size() >= vocabulary, "the last row's logits are narrower than the vocabulary");
+    return std::vector<float>(logits.begin(), logits.begin() + vocabulary);
+  };
+  // A one-token budget: each prefill selects its next token itself.
+  beginCold(executor, makeRequest(2901, turn, 1), 1);
+  executor.setDraftContextPlan(2901, planDraftContext(0, length, {}));
+  require(prefillChunk(executor, 2901, 0, turn, pageRange(20, length / kv::kPageTokens + 1)).failure.empty(),
+          "the next turn's cold prefill failed");
+  const std::vector<float> cold = lastLogits();
+  executor.end(2901);
+  // The hit's pages below the reply's page hold the reply's K/V.
+  std::vector<uint32_t> hitPages(replyPages.begin(), replyPages.begin() + page / kv::kPageTokens);
+  for (uint32_t first = 40; hitPages.size() * kv::kPageTokens < length + kv::kPageTokens; ++first)
+    hitPages.push_back(first);
+  beginCold(executor, makeRequest(2902, turn, 1), 2);
+  restoreActivePrefix(executor, 2902, length, page, state);
+  require(prefillChunk(executor, 2902, page, std::span(turn).subspan(page), hitPages).failure.empty(),
+          "the next turn's prefill from its reply's state failed");
+  const std::vector<float> hit = lastLogits();
+  executor.end(2902);
+  const auto top = [](const std::vector<float> &logits) {
+    return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+  };
+  const auto logSoftmax = [](const std::vector<float> &logits) {
+    const double most = *std::max_element(logits.begin(), logits.end());
+    double sum = 0.0;
+    for (const float logit : logits)
+      sum += std::exp(logit - most);
+    std::vector<double> result(logits.size());
+    for (size_t index = 0; index < logits.size(); ++index)
+      result[index] = logits[index] - most - std::log(sum);
+    return result;
+  };
+  const std::vector<double> p = logSoftmax(cold), q = logSoftmax(hit);
+  double divergence = 0.0;
+  for (size_t index = 0; index < p.size(); ++index)
+    if (p[index] != -INFINITY) divergence += std::exp(p[index]) * (p[index] - q[index]);
+  std::cout << "reply_state_cold prompt=" << kPrompt << " reply=" << reply.size() << " captures=" << captures
+            << " resumed_at=" << page << " next_prompt=" << length << " cold_top=" << top(cold)
+            << " hit_top=" << top(hit) << " kl=" << divergence << " bound=" << bound << '\n';
+  require(top(hit) == top(cold) && divergence <= bound,
+          "a next turn resumed from its reply's state left the cold prefill's next token or bound");
+  std::cout << "reply_state_cold=PASS\n";
+}
+
+// Fills every byte of a lane's GDN recurrent state, the half of the cell its
+// next transition reads, with 0xFF: NaN in either format, which the
+// recurrence carries into every row the lane computes. Non-finite KV would
+// not do for a GDN target: the paged-attention tile of some GPU families
+// gives non-finite keys and values zero weight. A target without GDN layers
+// keeps no state but its K/V: the values of its pages `pageTable` in every
+// layer (NaN as BF16 and as an INT8 page's scales), which every row after
+// them attends, and whose product with a probability the tile of the GPUs
+// this runs on carries, where its maximum of scores would pass over a NaN key.
+void poisonLane(const metal::MetalBackend &backend, const model::QwenStateStorage &states, kv::PageStorage &pages,
+                uint32_t lane, std::span<const uint32_t> pageTable) {
+  if (!states.layout().target.layers) {
+    for (const uint32_t page : pageTable)
+      for (uint32_t layer = 0; layer < pages.layers().size(); ++layer) {
+        const auto spans = pages.layerSpans(page, layer);
+        for (const uint32_t tensor : {SPLASH_KV_VALUES, SPLASH_KV_VALUE_SCALES})
+          std::memset(spans[tensor].data(), 0xFF, spans[tensor].size());
+      }
+    return;
+  }
+  const metal::MetalBuffer recurrent =
+      recurrentHalf(backend, states.current(lane), states.layout().target);
+  std::memset(recurrent.contents(), 0xFF, recurrent.sizeBytes());
+}
+
+
+// Whether a lane's draft rings hold a BF16 value that is not finite, or
+// hold nothing but zero bytes.
+bool ringsHoldNonFinite(const model::QwenStateStorage &states, uint32_t lane) {
+  for (const model::DFlashDraftRingLayer &layer : states.draft(lane))
+    for (const metal::MetalBuffer *tensor : {&layer.keys, &layer.values}) {
+      const auto *bits = static_cast<const uint16_t *>(tensor->contents());
+      for (uint64_t index = 0; index < tensor->sizeBytes() / sizeof(uint16_t); ++index)
+        if ((bits[index] & 0x7F80) == 0x7F80)
+          return true;
+    }
+  return false;
+}
+
+bool ringsAreClear(const model::QwenStateStorage &states, uint32_t lane) {
+  for (const model::DFlashDraftRingLayer &layer : states.draft(lane))
+    for (const metal::MetalBuffer *tensor : {&layer.keys, &layer.values}) {
+      const auto *bytes = static_cast<const std::byte *>(tensor->contents());
+      if (std::any_of(bytes, bytes + tensor->sizeBytes(),
+                      [](std::byte value) { return value != std::byte{0}; }))
+        return false;
+    }
+  return true;
+}
+
+// A request whose own state is non-finite fails its lane instead of throwing:
+// in a decode beside a healthy lane, which commits and keeps decoding, it
+// selects outside the vocabulary; in a prefill chunk, the end of its prompt
+// or not, and a constrained prompt's last chunk among them, its last row is
+// not finite. The failed lanes emit nothing and the backend stays healthy. The
+// GDN cells they return to the pool are cleared or overwritten before a lane
+// reads them again, and their draft rings, where the failed cycle left rows
+// that are not finite, come back cleared.
+void requireNonFiniteRowFailsOnlyItsLane(model::Runtime &executor,
+                                         kv::PageStorage &pages,
+                                         const model::QwenStateStorage &states,
+                                         const metal::MetalBackend &backend,
+                                         std::span<const uint32_t> chat,
+                                         std::span<const uint32_t> prompt) {
+  // The chat ends where the assistant starts reasoning, so a greedy lane does
+  // not select a stop token there and both decode lanes stay open after
+  // prefill. The prefill and constrained lanes fail whatever their tokens.
+  const std::vector<uint32_t> prompt40(chat.end() - 40, chat.end());
+  const std::vector<uint32_t> prompt80(prompt.begin(), prompt.begin() + 80);
+  const std::vector<uint32_t> pagesA{36, 37};
+  const std::vector<uint32_t> pagesB{38, 39};
+  const std::vector<uint32_t> pagesC{124, 125, 126};
+  const auto inVocabulary = [](const ModelStepResult &result) {
+    return std::all_of(result.outputTokens.begin(), result.outputTokens.end(),
+                       [](uint32_t token) { return token < targetTokens->vocabulary; });
+  };
+
+  beginCold(executor, makeRequest(201, prompt40, 16), 0);
+  beginCold(executor, makeRequest(202, prompt40, 16), 1);
+  requireOpen(prefillChunk(executor, 201, 0, prompt40, pagesA),
+              "non-finite decode fixture");
+  requireOpen(prefillChunk(executor, 202, 0, prompt40, pagesB),
+              "non-finite decode fixture");
+  poisonLane(backend, states, pages, 0, pagesA);
+  const BatchPlan plan{.kind = WorkKind::Decode,
+                       .items = {{201, 0}, {202, 0}},
+                       .decodeStage = DecodeStage::Regular};
+  const std::array items{
+      withRevision({.requestId = 201, .logicalPosition = 40, .pageTable = pagesA}),
+      withRevision({.requestId = 202, .logicalPosition = 40, .pageTable = pagesB})};
+  const std::vector<ModelStepResult> decoded = executor.decode(plan, items);
+  require(decoded.size() == 2 && !decoded[0].failure.empty() &&
+              decoded[0].outputTokens.empty(),
+          "a decode from a non-finite state did not fail its lane alone");
+  // The poisoned state leaves every token's logit NaN, and a padded head's
+  // rows past its tokens -inf, which the failure counts.
+  const uint32_t padding = targetPaddingRows;
+  require(decoded[0].failure == "target logits had no selectable token: " +
+                                    std::to_string(targetTokens->vocabulary - padding) + " NaN, 0 +inf and " +
+                                    std::to_string(padding) + " -inf of " +
+                                    std::to_string(targetTokens->vocabulary),
+          "the failed decode miscounted its logits: " + decoded[0].failure);
+  require(decoded[1].failure.empty() && !decoded[1].outputTokens.empty() &&
+              !decoded[1].finished && inVocabulary(decoded[1]),
+          "a non-finite lane disturbed its healthy neighbour");
+  require(ringsHoldNonFinite(states, 0),
+          "the failed decode left no row that is not finite in its draft rings");
+  executor.end(201);
+  // The next start takes the rings the failed lane returned last.
+  beginCold(executor, makeRequest(210, prompt40, 16), 0);
+  require(ringsAreClear(states, 0),
+          "the failed lane's draft rings came back with what it left in them");
+  executor.end(210);
+  const ModelStepResult continued =
+      decodeOne(executor, 202, 40 + decoded[1].outputTokens.size(), pagesB);
+  require(continued.failure.empty() && !continued.outputTokens.empty() &&
+              inVocabulary(continued),
+          "the healthy lane did not keep decoding after its neighbour failed");
+  executor.end(202);
+  pages.clearPages(pagesA);
+
+  beginCold(executor, makeRequest(203, prompt80, 16), 0);
+  prefillChunk(executor, 203, 0, std::span(prompt80).first(64), pagesC);
+  poisonLane(backend, states, pages, 0, pagesC);
+  const ModelStepResult prefilled = prefillChunk(
+      executor, 203, 64, std::span(prompt80).subspan(64), pagesC);
+  require(!prefilled.failure.empty() && prefilled.outputTokens.empty(),
+          "a prefill from a non-finite state did not fail its lane");
+  executor.end(203);
+  pages.clearPages(pagesC);
+
+  // A chunk inside the prompt computes no logits; its last row finds the
+  // state that is not finite all the same.
+  beginCold(executor, makeRequest(205, prompt80, 16), 0);
+  prefillChunk(executor, 205, 0, std::span(prompt80).first(32), pagesC);
+  poisonLane(backend, states, pages, 0, pagesC);
+  require(!prefillChunk(executor, 205, 32, std::span(prompt80).subspan(32, 32), pagesC)
+               .failure.empty(),
+          "a prefill chunk inside the prompt from a non-finite state did not fail its lane");
+  executor.end(205);
+  pages.clearPages(pagesC);
+
+  EngineRequest constrained = makeRequest(204, prompt80, 16);
+  constrained.constraint = ConstraintMode::TokenMask;
+  beginCold(executor, constrained, 0);
+  prefillChunk(executor, 204, 0, std::span(prompt80).first(64), pagesC);
+  poisonLane(backend, states, pages, 0, pagesC);
+  const ModelStepResult constrainedEnd =
+      prefillChunk(executor, 204, 64, std::span(prompt80).subspan(64), pagesC);
+  require(!constrainedEnd.failure.empty() &&
+              constrainedEnd.nextDecodeStage != DecodeStage::ApplyInitialMask,
+          "a constrained prompt's last chunk from a non-finite state asked for its first mask");
+  executor.end(204);
+  pages.clearPages(pagesC);
+  require(backend.healthy(), "a non-finite lane made the backend unhealthy");
+  std::cout << "non_finite_rows=PASS\n";
+}
+
+// Decodes the requests together from their prompts' ends until each has
+// generated `count` tokens or finished; each one's generated tokens, its
+// first, the prefill's selection, included, the decode cycle that returned
+// each, and each cycle's anchor, the first token it returned, by index, with
+// its drafted tokens and the tokens of the lookup chain it proposed.
+struct JointDecode final {
+  std::vector<uint32_t> tokens;
+  std::vector<uint32_t> cycles;
+  std::vector<std::pair<size_t, uint32_t>> drafts;
+  std::vector<uint32_t> lookups;
+};
+std::vector<JointDecode>
+decodeTogether(model::Runtime &executor, std::span<const uint64_t> ids,
+               uint32_t promptTokens,
+               std::span<const std::vector<uint32_t>> pageTables, uint32_t count) {
+  std::vector<JointDecode> generated(ids.size());
+  std::vector<bool> finished(ids.size(), false);
+  for (uint32_t cycle = 0;; ++cycle) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    std::vector<size_t> lanes;
+    for (size_t index = 0; index < ids.size(); ++index) {
+      if (finished[index] || generated[index].tokens.size() >= count)
+        continue;
+      plan.items.push_back({ids[index], 0});
+      items.push_back(withRevision({.requestId = ids[index],
+                                    .logicalPosition = promptTokens + generated[index].tokens.size(),
+                                    .pageTable = pageTables[index]}));
+      lanes.push_back(index);
+    }
+    if (items.empty())
+      return generated;
+    const std::vector<ModelStepResult> results = executor.decode(plan, items);
+    require(results.size() == items.size(), "a joint decode lost a lane");
+    for (size_t index = 0; index < results.size(); ++index) {
+      require(results[index].failure.empty(), "a joint decode failed a lane");
+      require(results[index].acceptedDraftTokens <= results[index].draftedTokens,
+              "a joint decode accepted more draft tokens than it drafted");
+      JointDecode &decoded = generated[lanes[index]];
+      decoded.drafts.emplace_back(decoded.tokens.size(), results[index].draftedTokens);
+      decoded.lookups.push_back(
+          static_cast<uint32_t>(model::RuntimeInstrumentation::lookupChain(executor, ids[lanes[index]]).size()));
+      decoded.tokens.insert(decoded.tokens.end(), results[index].outputTokens.begin(),
+                            results[index].outputTokens.end());
+      decoded.cycles.resize(decoded.tokens.size(), cycle);
+      finished[lanes[index]] = results[index].finished;
+    }
+  }
+}
+
+// A thinking budget ends thinking with its end tokens whatever the model's
+// logits: from the first generated token for a budget of 0, else from the
+// one after that many thinking tokens, greedy and sampled, while the draft
+// proposes beside it. Once no thinking token is left, the end's tokens
+// replace the draft's proposals, so a decode cycle returns as many of them as
+// it verifies, and those proposals are not counted as drafted. Lanes decoded
+// together end at their own budgets, and one without a budget thinks on.
+void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const std::array<std::vector<uint32_t>, 3> pageTables{
+      pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  const std::array<uint64_t, 3> ids{301, 302, 303};
+  uint32_t mostEndCycles = 0;
+  for (const std::vector<uint32_t> &end : targetTokens->thinkingEnds) {
+    const uint32_t length = static_cast<uint32_t>(end.size());
+    for (const float temperature : {0.0F, 0.7F}) {
+      for (const uint32_t budget : {0U, 1U, 5U, 12U}) {
+        const std::array<std::optional<uint32_t>, 3> budgets{budget, budget + 7,
+                                                             std::nullopt};
+        for (size_t lane = 0; lane < ids.size(); ++lane) {
+          EngineRequest request = makeRequest(ids[lane], prompt, 64);
+          request.sampling.temperature = temperature;
+          request.sampling.seed = 0x5eed + budget;
+          if (budgets[lane])
+            request.thinkingBudget = ThinkingBudget{*budgets[lane], end, targetTokens->thinkEnd};
+          beginCold(executor, request, static_cast<uint32_t>(lane));
+          requireOpen(prefillChunk(executor, ids[lane], 0, prompt, pageTables[lane]),
+                      "thinking budget fixture");
+        }
+        const auto generated = decodeTogether(executor, ids, static_cast<uint32_t>(prompt.size()),
+                                              pageTables, budget + 7 + length + 4);
+        for (size_t lane = 0; lane < ids.size(); ++lane) {
+          const std::vector<uint32_t> &tokens = generated[lane].tokens;
+          const auto close = std::find(tokens.begin(), tokens.end(), targetTokens->thinkEnd);
+          if (!budgets[lane]) {
+            require(close == tokens.end(), "a lane without a thinking budget closed its thinking");
+            continue;
+          }
+          const uint32_t first = *budgets[lane];
+          require(close != tokens.end() && close - tokens.begin() == first + length - 1 &&
+                      std::equal(end.begin(), end.end(), tokens.begin() + first) &&
+                      close + 1 != tokens.end(),
+                  "a thinking budget of " + std::to_string(first) +
+                      " did not end thinking with its end tokens, then go on");
+          // A cycle that cuts past its row 0 may return the end's first
+          // token alone; each cycle after it returns up to eight of them.
+          constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
+          const std::vector<uint32_t> &cycles = generated[lane].cycles;
+          const uint32_t endCycles = cycles[first + length - 1] - cycles[first] + 1;
+          require(endCycles <= 1 + (length - 1 + rows - 1) / rows,
+                  "a thinking budget's end took a decode cycle per token");
+          mostEndCycles = std::max(mostEndCycles, endCycles);
+          // A cycle that starts with no thinking token left, its anchor the
+          // budget's last thinking token or an end token before the close,
+          // proposes the end tokens left, a chain of its own, and none of the
+          // draft's: the draft's proposals past them guess at its own thinking
+          // path, not at the end, so its tree takes none. Every other cycle
+          // proposes the draft's, before the end as many as the thinking
+          // tokens left past its anchor, whose rows the end's cutoff leaves.
+          for (const auto &[anchor, drafted] : generated[lane].drafts) {
+            const uint32_t committed = static_cast<uint32_t>(anchor) + 1;
+            const bool ends = committed >= first && committed < first + length;
+            const uint32_t proposals = std::min(model::ExecutionLimits::draftProposalTokens,
+                                                committed < first ? first - committed : ~0U);
+            require(drafted == (ends ? 0 : proposals),
+                    "a cycle counted the end tokens it proposed as the draft's, or proposed past the thinking "
+                    "it had left: " + std::to_string(drafted) + " drafted at token " + std::to_string(committed));
+          }
+        }
+        for (const uint64_t id : ids)
+          executor.end(id);
+      }
+    }
+  }
+  std::cout << "thinking_budget=PASS most_end_cycles=" << mostEndCycles << "\n";
+}
+
+// A lane thinking under a budget proposes its lookup chain as a lane without
+// one does, and grows its tree, no deeper than the thinking tokens it has
+// left: the row at which the budget's end begins selects the end whatever a
+// row below it proposed. The thinking test's prompt, whose reasoning
+// repeats its own words, gives the lane without a budget lookup chains too,
+// which shows the prompt holds them; a lane of five thinking tokens left
+// verifies no more than six rows of a step of sixteen.
+void requireThinkingBudgetKeepsLookupChains(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const std::array<std::vector<uint32_t>, 2> pageTables{pageRange(108, 8), pageRange(116, 8)};
+  const std::array<uint64_t, 2> ids{311, 312};
+  constexpr uint32_t kBudget = 120;
+  for (size_t lane = 0; lane < ids.size(); ++lane) {
+    EngineRequest request = makeRequest(ids[lane], prompt, kBudget + 8);
+    if (!lane)
+      request.thinkingBudget = ThinkingBudget{kBudget, targetTokens->thinkingEnds[0], targetTokens->thinkEnd};
+    beginCold(executor, request, static_cast<uint32_t>(lane));
+    requireOpen(prefillChunk(executor, ids[lane], 0, prompt, pageTables[lane]), "lookup chain fixture");
+  }
+  const auto generated = decodeTogether(executor, ids, static_cast<uint32_t>(prompt.size()), pageTables, kBudget);
+  std::array<uint32_t, 2> chained{};
+  for (size_t lane = 0; lane < ids.size(); ++lane)
+    for (size_t cycle = 0; cycle < generated[lane].drafts.size(); ++cycle) {
+      const size_t anchor = generated[lane].drafts[cycle].first;
+      const uint32_t chain = generated[lane].lookups[cycle];
+      chained[lane] += chain != 0;
+      require(lane || anchor + chain < kBudget, "a lane thinking under a budget proposed a lookup chain past its end");
+    }
+  require(chained[1] != 0, "the lookup chain fixture's prompt gave a lane no lookup chain");
+  require(chained[0] != 0, "a lane thinking under a budget proposed no lookup chain");
+  for (const uint64_t id : ids)
+    executor.end(id);
+  EngineRequest request = makeRequest(313, prompt, 32);
+  request.thinkingBudget = ThinkingBudget{6, targetTokens->thinkingEnds[0], targetTokens->thinkEnd};
+  beginCold(executor, request, 0);
+  requireOpen(prefillChunk(executor, request.id, 0, prompt, pageTables[0]), "thinking tree fixture");
+  model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::targetVerifyRows);
+  const ModelStepResult cycle =
+      decodeOne(executor, request.id, static_cast<uint32_t>(prompt.size()), pageTables[0]);
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  const uint32_t verified = model::RuntimeInstrumentation::lastVerifyRows(executor, 0);
+  require(cycle.failure.empty() && verified > 1 && verified <= 6,
+          "a lane of five thinking tokens left verified " + std::to_string(verified) + " rows");
+  executor.end(request.id);
+  std::cout << "thinking_budget_lookup=PASS cycles_with_chains=" << chained[0] << "/" << chained[1] << "\n";
+}
+
+// Decodes constrained requests together as decodeTogether does, from the
+// selection of their first tokens on: lane l's mask at output position p,
+// whose first token is position 0, is maskAt(l, p).
+std::vector<JointDecode>
+decodeConstrainedTogether(model::Runtime &executor, std::span<const uint64_t> ids, uint32_t promptTokens,
+                          std::span<const std::vector<uint32_t>> pageTables, uint32_t count, const auto &maskAt) {
+  BatchPlan first{.kind = WorkKind::Decode, .decodeStage = DecodeStage::ApplyInitialMask};
+  std::vector<ModelBatchItem> firstItems;
+  for (size_t index = 0; index < ids.size(); ++index) {
+    provideMask(executor, ids[index], maskAt(index, 0));
+    first.items.push_back({ids[index], 0});
+    firstItems.push_back(
+        withRevision({.requestId = ids[index], .logicalPosition = promptTokens, .pageTable = pageTables[index]}));
+  }
+  for (const ModelStepResult &result : executor.decode(first, firstItems))
+    require(result.failure.empty() && result.outputTokens.empty() && result.nextDecodeStage == DecodeStage::Regular,
+            "a constrained joint decode failed or emitted a first token");
+  std::vector<JointDecode> generated(ids.size());
+  std::vector<bool> finished(ids.size(), false);
+  for (uint32_t cycle = 0;; ++cycle) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    std::vector<size_t> lanes;
+    for (size_t index = 0; index < ids.size(); ++index) {
+      if (finished[index] || generated[index].tokens.size() >= count)
+        continue;
+      plan.items.push_back({ids[index], 0});
+      items.push_back(withRevision({.requestId = ids[index],
+                                    .logicalPosition = promptTokens + generated[index].tokens.size(),
+                                    .pageTable = pageTables[index]}));
+      lanes.push_back(index);
+    }
+    if (items.empty())
+      return generated;
+    PendingMaskedDecode pending = beginMaskedDecode(executor, plan, items);
+    require(pending.maskRequests.size() == lanes.size(), "a constrained joint decode lost a mask request");
+    // The rows of a lane's mask: at its anchor's position, then after each
+    // simulated token, at the position past its depth in the lane's tree.
+    for (const ModelMaskRequest &request : pending.maskRequests) {
+      const size_t index = std::ranges::find(ids, request.requestId) - ids.begin();
+      const uint32_t anchor = static_cast<uint32_t>(generated[index].tokens.size());
+      std::vector<uint32_t> depths(request.simulationTokens.size(), 0);
+      for (size_t row = 1; row < depths.size(); ++row) depths[row] = depths.at(request.parents[row]) + 1;
+      std::vector<uint32_t> words;
+      std::ranges::copy(maskAt(index, anchor), std::back_inserter(words));
+      for (const uint32_t depth : depths) std::ranges::copy(maskAt(index, anchor + depth + 1), std::back_inserter(words));
+      provideMask(executor, request.requestId, words);
+    }
+    const std::vector<ModelStepResult> results = finishMaskedDecode(std::move(pending));
+    require(results.size() == items.size(), "a constrained joint decode lost a lane");
+    for (size_t index = 0; index < results.size(); ++index) {
+      require(results[index].failure.empty(), "a constrained joint decode failed a lane");
+      require(results[index].acceptedDraftTokens <= results[index].draftedTokens,
+              "a constrained joint decode accepted more draft tokens than it drafted");
+      JointDecode &decoded = generated[lanes[index]];
+      decoded.drafts.emplace_back(decoded.tokens.size(), results[index].draftedTokens);
+      decoded.tokens.insert(decoded.tokens.end(), results[index].outputTokens.begin(),
+                            results[index].outputTokens.end());
+      decoded.cycles.resize(decoded.tokens.size(), cycle);
+      finished[lanes[index]] = results[index].finished;
+    }
+  }
+}
+
+// A constrained request's grammar admits the end of thinking only where the
+// thinking text may end, between whole characters, so the end waits for a
+// mask that admits it. Here the masks give the bytes of U+20000 as the Qwen
+// tokenizer splits them, F0, A0 80 and 80, from the budget's last thinking
+// token on (from the first token for a budget of 0) and admit every token
+// elsewhere: each budgeted lane thinks past its budget until the character
+// is complete and then ends thinking with its end tokens, greedy and sampled,
+// lanes decoded together ending at their own budgets. Until its first token
+// is selected, the end replaces no draft proposals, as only the verify reads
+// the masks; its other tokens replace them as for any request.
+void requireConstrainedThinkingEndWaitsForItsMask(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  constexpr std::array<uint32_t, 3> kCharacter{172, 61084, 222};
+  const std::array<std::vector<uint32_t>, 3> pageTables{
+      pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  const std::array<uint64_t, 3> ids{311, 312, 313};
+  constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
+  constexpr uint32_t proposals = model::ExecutionLimits::draftProposalTokens;
+  for (const std::vector<uint32_t> &end : targetTokens->thinkingEnds) {
+    const uint32_t length = static_cast<uint32_t>(end.size());
+    for (const float temperature : {0.0F, 0.7F}) {
+      for (const uint32_t budget : {0U, 1U, 5U, 12U}) {
+        const std::array<std::optional<uint32_t>, 3> budgets{budget, budget + 7, std::nullopt};
+        // Where a lane's character begins.
+        const auto character = [&](size_t lane) { return *budgets[lane] ? *budgets[lane] - 1 : 0; };
+        for (size_t lane = 0; lane < ids.size(); ++lane) {
+          EngineRequest request = makeRequest(ids[lane], prompt, 64);
+          request.constraint = ConstraintMode::TokenMask;
+          request.sampling.temperature = temperature;
+          request.sampling.seed = 0x5eed + budget;
+          if (budgets[lane])
+            request.thinkingBudget = ThinkingBudget{*budgets[lane], end, targetTokens->thinkEnd};
+          beginCold(executor, request, static_cast<uint32_t>(lane));
+          require(prefillChunk(executor, ids[lane], 0, prompt, pageTables[lane]).nextDecodeStage ==
+                      DecodeStage::ApplyInitialMask,
+                  "a constrained thinking budget fixture skipped its first mask");
+        }
+        const auto maskAt = [&](size_t lane, uint32_t position) {
+          std::vector<uint32_t> words(targetTokens->maskWords(), ~0U);
+          if (budgets[lane] && position >= character(lane) && position < character(lane) + kCharacter.size())
+            words = singletonMasks(std::span(kCharacter).subspan(position - character(lane), 1));
+          return words;
+        };
+        const auto generated = decodeConstrainedTogether(
+            executor, ids, static_cast<uint32_t>(prompt.size()), pageTables, budget + 7 + length + 6, maskAt);
+        for (size_t lane = 0; lane < ids.size(); ++lane) {
+          const std::vector<uint32_t> &tokens = generated[lane].tokens;
+          const auto close = std::find(tokens.begin(), tokens.end(), targetTokens->thinkEnd);
+          if (!budgets[lane]) {
+            require(close == tokens.end(), "a constrained lane without a thinking budget closed its thinking");
+            continue;
+          }
+          // The end starts once the character is complete.
+          const uint32_t start = character(lane) + static_cast<uint32_t>(kCharacter.size());
+          require(tokens.size() > start + length &&
+                      std::ranges::equal(kCharacter, std::span(tokens).subspan(character(lane), kCharacter.size())) &&
+                      std::ranges::equal(end, std::span(tokens).subspan(start, length)) &&
+                      close - tokens.begin() == start + length - 1,
+                  "a constrained thinking budget of " + std::to_string(*budgets[lane]) +
+                      " did not wait for its mask to end thinking, then go on");
+          const std::vector<uint32_t> &cycles = generated[lane].cycles;
+          require(cycles[start + length - 1] - cycles[start] + 1 <= 1 + (length - 1 + rows - 1) / rows,
+                  "a constrained thinking budget's end took a decode cycle per token");
+          // Only a cycle whose anchor is the end's first token or one after
+          // it, before the close, proposes the end tokens left, and none of
+          // the draft's, whose proposals past them guess at its own thinking
+          // path, not at the end. Every other cycle proposes the draft's,
+          // before the budget runs out as many as the thinking tokens left
+          // past its anchor, whose rows the end's cutoff leaves.
+          const uint32_t budgeted = *budgets[lane];
+          for (const auto &[anchor, drafted] : generated[lane].drafts) {
+            const uint32_t committed = static_cast<uint32_t>(anchor) + 1;
+            const bool ends = committed > start && committed < start + length;
+            const uint32_t own = std::min(proposals, committed < budgeted ? budgeted - committed : ~0U);
+            require(drafted == (ends ? 0 : own),
+                    "a constrained cycle counted the end tokens it proposed as the draft's, or proposed past "
+                    "the thinking it had left: " + std::to_string(drafted) + " drafted at token " +
+                        std::to_string(committed));
+          }
+        }
+        for (const uint64_t id : ids)
+          executor.end(id);
+      }
+    }
+  }
+  std::cout << "constrained_thinking_budget=PASS\n";
+}
+
+// Under --verify-rows all a cycle's rows do not follow its output left, as
+// 1.6.2's did not: a lane of 2 to 9 tokens left (a block's rows and one)
+// verifies the draft's block a lane of 64 left does, and emits the start of
+// what that lane emits, so that an answer under a lower output limit starts
+// one under a higher: as many of the tokens that lane's cycle retains as it
+// has left, and, where they leave it one token, the anchor that lane goes on
+// from, its last token, which needs no cycle of its own (emitTerminalAnchor).
+// However many proposals the target accepts, one of the limits leaves that
+// one token. It counts as drafted, as 1.6.2 did, the proposals it could
+// retain, one fewer than its tokens left or a block's rows, the fewer.
+void requireCyclesVerifyTheirOutputLeft(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const std::vector<uint32_t> pages = pageRange(108, 4);
+  constexpr uint32_t block = model::StepCosts::kNarrowCap;
+  static_assert(block == 8, "the output limits run from 2 to a block's rows and one");
+  // The tokens the cycle of 64 left emits, then the anchor it goes on from.
+  std::vector<uint32_t> longer;
+  std::string counts;
+  for (const uint32_t left : {64U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U}) {
+    EngineRequest request = makeRequest(340 + left, prompt, left);
+    request.flags = RequestIgnoreEndOfSequence;
+    beginCold(executor, request, 0);
+    requireOpen(prefillChunk(executor, request.id, 0, prompt, pages), "an output limit's fixture");
+    const ModelStepResult cycle = decodeOne(executor, request.id, prompt.size(), pages);
+    const uint32_t rows = model::RuntimeInstrumentation::lastVerifyRows(executor, 0);
+    if (longer.empty())
+      longer = withAnchor(executor, request.id, cycle.outputTokens);
+    executor.end(request.id);
+    const size_t emitted = cycle.outputTokens.size();
+    require(rows == block && cycle.draftedTokens == std::min(block, left) - 1,
+            "a cycle of " + std::to_string(left) + " tokens left verified " + std::to_string(rows) +
+                " rows and drafted " + std::to_string(cycle.draftedTokens));
+    // All it has left where that is no more than the longer cycle's tokens
+    // and next anchor; else the longer cycle's tokens.
+    require(emitted == (left <= longer.size() ? left : longer.size() - 1) &&
+                std::ranges::equal(cycle.outputTokens, std::span(longer).first(emitted)),
+            "a cycle of " + std::to_string(left) + " tokens left emitted " + std::to_string(emitted) +
+                " tokens, not the start of a cycle's with more left and its next anchor");
+    counts += (counts.empty() ? "" : ",") + std::to_string(emitted);
+  }
+  std::cout << "output_left_rows=PASS emitted=" << counts << "\n";
+}
+
+// A constrained lane's first token at any batch lane: lanes of distinct
+// prompts, greedy, whose masks admit every token and which ignore the end of
+// sequence, so that no first token is a stop that ends its lane, select
+// their first tokens in one plan of two or three lanes
+// (DecodeStage::ApplyInitialMask), in either order, as each selects its own
+// alone, each lane's selection reading its own row, row = lane, of the
+// heads' final hidden (captureFinalHidden, submitInitialSelection).
+void requireConstrainedFirstTokensKeepTheirLanes(model::Runtime &executor) {
+  const std::vector<uint32_t> &base = targetTokens->thinkingPrompt;
+  // The prompt, its reverse, and its second half before its first.
+  std::array<std::vector<uint32_t>, 3> prompts{base, std::vector<uint32_t>(base.rbegin(), base.rend()), base};
+  std::ranges::rotate(prompts[2], prompts[2].begin() + static_cast<std::ptrdiff_t>(base.size() / 2));
+  const std::array<std::vector<uint32_t>, 3> pageTables{pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  const std::array<uint64_t, 3> ids{331, 332, 333};
+  const auto admitting = [](size_t, uint32_t) { return std::vector<uint32_t>(targetTokens->maskWords(), ~0U); };
+  const auto firstTokens = [&](std::span<const size_t> lanes) {
+    std::vector<uint64_t> laneIds;
+    std::vector<std::vector<uint32_t>> tables;
+    for (size_t index = 0; index < lanes.size(); ++index) {
+      EngineRequest request = makeRequest(ids[lanes[index]], prompts[lanes[index]], 4);
+      request.constraint = ConstraintMode::TokenMask;
+      request.flags = RequestIgnoreEndOfSequence;
+      request.sampling.temperature = 0.0F;
+      beginCold(executor, request, static_cast<uint32_t>(index));
+      require(prefillChunk(executor, request.id, 0, request.prompt, pageTables[lanes[index]]).nextDecodeStage ==
+                  DecodeStage::ApplyInitialMask,
+              "a constrained first token's fixture skipped its first mask");
+      laneIds.push_back(request.id);
+      tables.push_back(pageTables[lanes[index]]);
+    }
+    const auto generated = decodeConstrainedTogether(executor, laneIds, static_cast<uint32_t>(base.size()), tables,
+                                                     1, admitting);
+    std::vector<uint32_t> tokens;
+    for (size_t index = 0; index < lanes.size(); ++index) {
+      require(!generated[index].tokens.empty(), "a constrained lane selected no first token");
+      tokens.push_back(generated[index].tokens.front());
+      executor.end(laneIds[index]);
+    }
+    return tokens;
+  };
+  std::array<uint32_t, 3> alone{};
+  for (size_t lane = 0; lane < alone.size(); ++lane)
+    alone[lane] = firstTokens(std::array{lane}).front();
+  require(alone[0] != alone[1] || alone[1] != alone[2],
+          "the constrained first tokens' prompts all select one token alone, which tells no lane from another");
+  for (const std::vector<size_t> &lanes : {std::vector<size_t>{0, 1}, {1, 0}, {0, 1, 2}, {2, 0, 1}}) {
+    const std::vector<uint32_t> together = firstTokens(lanes);
+    for (size_t index = 0; index < lanes.size(); ++index)
+      require(together[index] == alone[lanes[index]],
+              "a constrained lane's first token at batch lane " + std::to_string(index) + " of " +
+                  std::to_string(lanes.size()) + " is not the one it selects alone");
+  }
+  std::cout << "constrained_first_tokens_keep_their_lanes=PASS\n";
+}
+
+// A thinking budget of 0 ends thinking from the first token: the first cycle
+// verifies the end's first token and every row after it, whose proposals the
+// end's tokens replace. Qwen3.8-Flash-Next's GPU hashes the PLE rows of a
+// verify's rows from their tokens and the ones before them, which must be the
+// rows the CPU hashes for a prompt of the same tokens (model::qwen4PleRows).
+void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::LoadedModel &model) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const std::vector<uint32_t> &end = targetTokens->thinkingEnds[1];
+  constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
+  const uint32_t length = static_cast<uint32_t>(prompt.size());
+  const std::vector<uint32_t> pages = pageRange(108, 4);
+  EngineRequest request = makeRequest(321, prompt, 64);
+  request.thinkingBudget = ThinkingBudget{0, end, targetTokens->thinkEnd};
+  beginCold(executor, request, 0);
+  requireOpen(prefillChunk(executor, 321, 0, prompt, pages), "thinking end fixture");
+  const ModelStepResult cycle = decodeOne(executor, 321, length, pages);
+  const std::vector<uint32_t> gathered = model::RuntimeInstrumentation::lastTableRows(executor, 0);
+  executor.end(321);
+  require(std::ranges::equal(cycle.outputTokens, std::span(end).first(rows)),
+          "a thinking end did not verify its tokens in every row of a cycle");
+  uint32_t heads = 0;
+  if (const auto *weights = std::get_if<model::Qwen4ExpWeights>(&model.target)) {
+    heads = weights->layout.pleHeads();
+    std::vector<uint32_t> hashed(uint64_t{rows} * heads);
+    model::qwen4PleRows(*weights, length, std::span(end).first(rows), prompt, hashed.data());
+    require(gathered == hashed, "a thinking end's verify gathered other PLE rows than a prompt of its tokens");
+  }
+  std::cout << "thinking_end_rows=PASS ple_heads=" << heads << '\n';
+}
+
+// A 64-token request with one image of the given span, its pixels a pattern.
+EngineRequest imageRequest(uint64_t id, ImageSpan span) {
+  std::vector<uint32_t> prompt(64);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  EngineRequest request = makeRequest(id, prompt, 1);
+  request.images = {span};
+  request.imagePixels.resize(span.pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 13 + id);
+  return request;
+}
+
+// Two requests with the same image share its rows from their start: both
+// admitted before either prefills, one ragged command encodes the image
+// once and both lanes inject it.
+void requireConcurrentRequestsShareOneEncode(model::Runtime &executor,
+                                             metal::MetalBackend &backend) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const EngineRequest first = imageRequest(110, {16, 16, 8, 8, 167, 449});
+  EngineRequest second = first;
+  second.id = 111;
+  const uint64_t reuses = executor.telemetry().imageEmbeddingReuses;
+  const StateAdmission firstAdmission = executor.begin(first.modelView());
+  const uint64_t oneImage = executor.telemetry().imageRowsBytes;
+  const StateAdmission secondAdmission = executor.begin(second.modelView());
+  require(firstAdmission.granted() && secondAdmission.granted() && oneImage &&
+              executor.telemetry().imageRowsBytes == oneImage &&
+              executor.telemetry().imageEmbeddingReuses == reuses + 1,
+          "a second request with the same image did not share its rows");
+  BatchPlan plan{.kind = WorkKind::Prefill,
+                 .decodeStage = DecodeStage::Regular};
+  std::array<ModelBatchItem, 2> items;
+  const std::array<std::vector<uint32_t>, 2> pages{pageRange(116, 4), pageRange(120, 4)};
+  for (uint32_t lane = 0; lane < 2; ++lane) {
+    const EngineRequest &request = lane ? second : first;
+    executor.setDraftContextPlan(
+        request.id, planDraftContext(0, static_cast<uint32_t>(request.prompt.size()), {}));
+    const auto tokens = static_cast<uint32_t>(request.prompt.size());
+    plan.items.push_back({request.id, tokens});
+    items[lane] =
+        withRevision({.requestId = request.id, .tokenCount = tokens, .pageTable = pages[lane]});
+    items[lane].inputTokens = request.prompt;
+  }
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  static_cast<void>(executor.prefill(plan, items));
+  require(executor.telemetry().imageEncodes == encodes + 1,
+          "two requests with the same image encoded it twice");
+  executor.end(first.id);
+  executor.end(second.id);
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "shared image rows leaked resources");
+  std::cout << "concurrent_image_requests_share_one_encode=PASS\n";
+}
+
+// A lane whose chunk is not finite commits nothing of the images its
+// command encoded for it: a request that shares the rows but was not in the
+// command encodes the image again. Rows a finite lane of the same command
+// injected stay encoded, and the next request with the image reuses them.
+void requireNonFiniteChunkLeavesItsImageToEncode(model::Runtime &executor,
+                                                 kv::PageStorage &pages,
+                                                 const model::QwenStateStorage &states,
+                                                 const metal::MetalBackend &backend) {
+  // Each part has an image of its own: the first leaves its image cached.
+  const ImageSpan span{16, 16, 8, 8, 167, 449};
+  const ImageSpan other{16, 16, 8, 8, 173, 457};
+  const std::vector<uint32_t> tableA = pageRange(116, 4);
+  const std::vector<uint32_t> tableB = pageRange(120, 4);
+  {
+    const EngineRequest failing = imageRequest(130, span);
+    EngineRequest sharing = failing;
+    sharing.id = 131;
+    const uint64_t encodes = executor.telemetry().imageEncodes;
+    beginCold(executor, failing, 0);
+    beginCold(executor, sharing, 1);
+    prefillChunk(executor, 130, 0, std::span(failing.prompt).first(16), tableA);
+    poisonLane(backend, states, pages, 0, tableA);
+    require(!prefillChunk(executor, 130, 16, std::span(failing.prompt).subspan(16), tableA)
+                 .failure.empty() &&
+                executor.telemetry().imageEncodes == encodes + 1,
+            "the chunk that encoded the image did not fail its lane");
+    executor.end(130);
+    pages.clearPages(tableA);
+    require(prefillChunk(executor, 131, 0, sharing.prompt, tableB).failure.empty() &&
+                executor.telemetry().imageEncodes == encodes + 2,
+            "a request sharing the image a failed chunk encoded did not encode it again");
+    executor.end(131);
+    pages.clearPages(tableB);
+  }
+  {
+    const EngineRequest failing = imageRequest(132, other);
+    EngineRequest finite = failing;
+    finite.id = 133;
+    EngineRequest next = failing;
+    next.id = 134;
+    beginCold(executor, failing, 0);
+    beginCold(executor, finite, 1);
+    prefillChunk(executor, 132, 0, std::span(failing.prompt).first(16), tableA);
+    prefillChunk(executor, 133, 0, std::span(finite.prompt).first(16), tableB);
+    poisonLane(backend, states, pages, 0, tableA);
+    BatchPlan plan{.kind = WorkKind::Prefill,
+                   .items = {{132, 48}, {133, 48}},
+                   .decodeStage = DecodeStage::Regular};
+    std::array items{
+        withRevision({.requestId = 132, .logicalPosition = 16, .tokenCount = 48,
+                      .pageTable = tableA}),
+        withRevision({.requestId = 133, .logicalPosition = 16, .tokenCount = 48,
+                      .pageTable = tableB})};
+    items[0].inputTokens = std::span(failing.prompt).subspan(16);
+    items[1].inputTokens = std::span(finite.prompt).subspan(16);
+    const uint64_t encodes = executor.telemetry().imageEncodes;
+    const std::vector<ModelStepResult> results = executor.prefill(plan, items);
+    require(results.size() == 2 && !results[0].failure.empty() && results[1].failure.empty() &&
+                executor.telemetry().imageEncodes == encodes + 1,
+            "one command did not encode the image once and fail the poisoned lane alone");
+    executor.end(132);
+    executor.end(133);
+    pages.clearPages(tableA);
+    pages.clearPages(tableB);
+    beginCold(executor, next, 0);
+    require(prefillChunk(executor, 134, 0, next.prompt, tableA).failure.empty() &&
+                executor.telemetry().imageEncodes == encodes + 1,
+            "the image a finite lane injected beside a failed one was encoded again");
+    executor.end(134);
+    pages.clearPages(tableA);
+  }
+  std::cout << "non_finite_chunk_leaves_its_image_to_encode=PASS\n";
+}
+
+// A lane suspended inside its image keeps the encoded rows for its resume:
+// the cache takes them, and the replay injects them without an encode.
+void requireSuspendedLaneKeepsItsRows(model::Runtime &executor,
+                                      metal::MetalBackend &backend) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const EngineRequest request = imageRequest(112, {16, 32, 8, 16, 173, 457});
+  const std::span<const uint32_t> prompt(request.prompt);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const StateAdmission admission = executor.begin(request.modelView());
+  require(admission.granted(), "suspended image request was not admitted");
+  executor.setDraftContextPlan(
+      request.id, planDraftContext(0, static_cast<uint32_t>(prompt.size()), {}));
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  prefillChunk(executor, request.id, 0, prompt.first(32), pages, ImageEncodes{backend, true});
+  executor.suspend(request.id);
+  const StateAdmission resumed = executor.resume(request.modelView());
+  require(resumed.granted(), "suspended image request did not resume");
+  executor.setDraftContextPlan(
+      request.id, planDraftContext(0, static_cast<uint32_t>(prompt.size()), {}));
+  prefillChunk(executor, request.id, 0, prompt, pages, ImageEncodes{backend, false});
+  require(executor.telemetry().imageEncodes == encodes + 1,
+          "a resumed lane encoded its image again");
+  executor.end(request.id);
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "a suspended image request leaked resources");
+  std::cout << "suspended_lane_keeps_its_rows=PASS\n";
+}
+
+// Once a request has injected its image's last row the cache owns the rows,
+// so reclaim frees them, and the idle encoder, while the request still holds
+// its lane.
+void requireInjectedRowsBecomeReclaimable(model::Runtime &executor,
+                                          metal::MetalBackend &backend) {
+  releaseIdle(executor);
+  const EngineRequest request = imageRequest(113, {16, 16, 8, 8, 179, 461});
+  const StateAdmission admission = executor.begin(request.modelView());
+  require(admission.granted(), "reclaimable image request was not admitted");
+  executor.setDraftContextPlan(
+      request.id, planDraftContext(0, static_cast<uint32_t>(request.prompt.size()), {}));
+  prefillChunk(executor, request.id, 0, request.prompt, pageRange(120, 4),
+               ImageEncodes{backend, true});
+  const model::ModelTelemetry injected = executor.telemetry();
+  require(injected.embeddingCacheBytes && injected.visionArenaBytes &&
+              injected.imageRowsBytes == injected.embeddingCacheBytes,
+          "injected rows did not pass to the embedding cache");
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  const uint64_t released = releaseIdle(executor);
+  require(released == injected.embeddingCacheBytes + injected.visionArenaBytes &&
+              before - backend.memoryStats().allocatedBytes == released &&
+              executor.telemetry().imageRowsBytes == 0,
+          "reclaim did not free the rows a running request has injected");
+  executor.end(request.id);
+  std::cout << "injected_rows_become_reclaimable=PASS\n";
+}
+
+// A start whose restored prefix covers its only image leaves the image out:
+// no pixels, embeddings or encoder, only the lane. A restore that stops
+// before that prefix would replay rows of an image never staged and is
+// refused; one at it continues past the image without encoding it.
+void requireCoveredImagesAreNotStaged(model::Runtime &executor,
+                                      metal::MetalBackend &backend,
+                                      const model::QwenStateStorage &states) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  EngineRequest request = makeRequest(114, prompt, 1);
+  request.images = {{40, 16, 8, 8, 181, 463}};
+  request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 5 + 1);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  // An earlier turn leaves states before the image and past it.
+  const StateAdmission producer = executor.begin(request.modelView());
+  require(producer.granted(), "covered image producer was not admitted");
+  const std::array<uint32_t, 2> checkpoints{32, 64};
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), checkpoints));
+  prefillChunk(executor, request.id, 0, std::span<const uint32_t>(prompt).first(32), pages);
+  std::shared_ptr<const CompositeState> beforeImage = executor.snapshot(request.id);
+  prefillChunk(executor, request.id, 32,
+               std::span<const uint32_t>(prompt).subspan(32, 32), pages, ImageEncodes{backend, true});
+  std::shared_ptr<const CompositeState> pastImage = executor.snapshot(request.id);
+  require(beforeImage && pastImage, "covered image states were not snapshotted");
+  executor.end(request.id);
+  releaseIdle(executor);
+
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  const uint64_t reuses = executor.telemetry().imageEmbeddingReuses;
+  for (const uint64_t id : {115U, 116U}) {
+    request.id = id;
+    ModelRequest covered = request.modelView();
+    covered.restoredTokens = 64;
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    const StateAdmission admission = executor.begin(covered);
+    const model::ModelTelemetry started = executor.telemetry();
+    require(admission.granted() && !started.imageRowsBytes && !started.visionArenaBytes &&
+                started.imageEmbeddingReuses == reuses &&
+                backend.memoryStats().allocatedBytes ==
+                    before + states.layout().laneBytes(),
+            "a start staged an image its restored prefix covers");
+    if (id == 115) {
+      rejects([&] { static_cast<void>(executor.beginRestore(id, 32, beforeImage, true, {})); },
+              "restore stops before images its activation left out",
+              "a restore before a left-out image was accepted");
+    } else {
+      restoreActivePrefix(executor, id, prompt.size(), 64, pastImage);
+      prefillChunk(executor, id, 64,
+                   std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
+      require(executor.telemetry().imageEncodes == encodes,
+              "a restore past an image encoded it");
+    }
+    executor.end(id);
+    releaseIdle(executor);
+  }
+  beforeImage.reset();
+  pastImage.reset();
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "covered image starts leaked resources");
+  std::cout << "covered_images_are_not_staged=PASS\n";
+}
+
+// A start refused memory holds what it matched while the engine reclaims
+// before its retry: the encoder its new image would use, and cached rows it
+// would share. Reclaim spares both, so the retry needs no more memory than
+// the refused attempt did.
+void requireRefusedStartKeepsItsRows(model::Runtime &executor,
+                                     metal::MetalBackend &backend,
+                                     const model::QwenStateStorage &states,
+                                     const model::LoadedModel &model,
+                                     AllocationFault &fault) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const uint64_t laneBytes = states.layout().laneBytes();
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  // The image straddles the first chunk, which encodes it: the encoder is
+  // idle and the rows stay with the request.
+  EngineRequest cached = makeRequest(117, prompt, 1);
+  cached.images = {{56, 16, 8, 8, 191, 467}};
+  cached.imagePixels.resize(cached.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < cached.imagePixels.size(); ++index)
+    cached.imagePixels[index] = static_cast<uint8_t>(index * 3 + 2);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const StateAdmission admitted = executor.begin(cached.modelView());
+  require(admitted.granted(), "refused-start fixture was not admitted");
+  executor.setDraftContextPlan(cached.id, planDraftContext(0, prompt.size(), {}));
+  prefillChunk(executor, cached.id, 0,
+               std::span<const uint32_t>(prompt).first(64), pages, ImageEncodes{backend, true});
+
+  // A new image's start, refused one byte short: it holds the idle encoder.
+  EngineRequest fresh = imageRequest(118, {16, 16, 8, 8, 193, 479});
+  const uint64_t arenaBytes = executor.telemetry().visionArenaBytes;
+  {
+    fault.remainingBytes = laneBytes + imageClaimBytes(model, fresh.images.front()) - 1;
+    const StateAdmission refused = executor.begin(fresh.modelView());
+    fault = {};
+    require(!refused.granted() && refused.held &&
+                releaseIdle(executor) == 0 &&
+                executor.telemetry().visionArenaBytes == arenaBytes,
+            "reclaim took the encoder a refused start holds");
+  }
+  const uint64_t freshBytes = imageAllocationBytes(backend, model, fresh.images.front());
+  const uint64_t beforeRetry = backend.memoryStats().allocatedBytes;
+  require(executor.begin(fresh.modelView()).granted() &&
+              backend.memoryStats().allocatedBytes == beforeRetry + laneBytes + freshBytes,
+          "the retry of a refused start built another encoder");
+  executor.end(fresh.id);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  require(releaseIdle(executor) == arenaBytes,
+          "the idle encoder was not the only cache left");
+  prefillChunk(executor, cached.id, 64,
+               std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
+  executor.end(cached.id);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+
+  // The same image's start, refused one byte short of its lane: it holds the
+  // cached rows, the only cache, and reclaim frees nothing of them.
+  EngineRequest repeat = cached;
+  repeat.id = 119;
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  {
+    fault.remainingBytes = laneBytes - 1;
+    const StateAdmission refused = executor.begin(repeat.modelView());
+    fault = {};
+    require(!refused.granted() && refused.held &&
+                releaseIdle(executor) == 0 &&
+                executor.telemetry().embeddingCacheBytes != 0,
+            "reclaim took the cached rows a refused start holds");
+  }
+  const uint64_t beforeRepeat = backend.memoryStats().allocatedBytes;
+  require(executor.begin(repeat.modelView()).granted() &&
+              backend.memoryStats().allocatedBytes == beforeRepeat + laneBytes &&
+              executor.telemetry().imageEncodes == encodes,
+          "the retry of a refused start did not find its cached rows");
+  executor.end(repeat.id);
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "refused image starts leaked resources");
+  std::cout << "refused_start_keeps_its_rows=PASS\n";
+}
+
+// A release of one unit frees one unit: with two cached images and an idle
+// encoder, the vision arena gives back the encoder, which neither image
+// needs again, and the image cache the older entry, then the newer, which
+// the telemetry counts as evictions; a release of the idle buffers frees
+// none of them.
+void requirePoolReleaseTakesOneUnit(model::Runtime &executor,
+                                    metal::MetalBackend &backend,
+                                    const model::LoadedModel &model) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const auto rowBytes = [&](const ImageSpan &span) { return embeddingAllocationBytes(backend, model, span); };
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  EngineRequest request = makeRequest(120, prompt, 1);
+  request.images = {{8, 16, 8, 8, 197, 487}, {32, 64, 16, 16, 199, 491}};
+  request.imagePixels.resize(request.images[0].pixelBytes(imagePatchPixels) +
+                             request.images[1].pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 9 + 4);
+  const StateAdmission admission = executor.begin(request.modelView());
+  require(admission.granted(), "two-image request was not admitted");
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), {}));
+  prefillChunk(executor, request.id, 0, prompt, pageRange(120, 4), ImageEncodes{backend, true});
+  executor.end(request.id);
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  const model::ModelTelemetry cached = executor.telemetry();
+  require(cached.embeddingCacheBytes ==
+                  rowBytes(request.images[0]) + rowBytes(request.images[1]) &&
+              cached.visionArenaBytes != 0,
+          "a release of the idle buffers freed a cache");
+  require(poolNamed(executor, "vision_arena").release(1) == cached.visionArenaBytes,
+          "a release of one unit did not free the idle encoder");
+  for (const uint64_t expected : {rowBytes(request.images[0]), rowBytes(request.images[1])})
+    require(poolNamed(executor, "embeddings").release(1) == expected,
+            "a release of one unit did not free the image cache's oldest entry");
+  require(releaseIdle(executor) == 0 &&
+              backend.memoryStats().allocatedBytes == originalBytes,
+          "cache units leaked resources");
+  require(executor.telemetry().imageEmbeddingEvictions == cached.imageEmbeddingEvictions + 2,
+          "the embedding cache did not count the two entries it let go of");
+  std::cout << "pool_release_takes_one_unit=PASS\n";
+}
+
+// A start's encoder covers the largest image it encodes, not the server's
+// cap. A start whose image the live encoder covers builds none; one with a
+// larger image builds a larger encoder, which replaces the smaller one and
+// encodes the images still waiting on it. A refused start holds the live
+// encoder only when it covers the start's image.
+void requireEncoderFitsItsImages(model::Runtime &executor,
+                                 metal::MetalBackend &backend,
+                                 const model::LoadedModel &model,
+                                 AllocationFault &fault) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const auto scratchBytes = [&](const EngineRequest &request) {
+    const ImageSpan &span = request.images.front();
+    return ops::ImageEncoder::scratchBytes(model.vision.tensors.layout,
+                                           span.gridHeight * span.gridWidth);
+  };
+  const EngineRequest small = imageRequest(123, {16, 16, 8, 8, 223, 503});
+  const EngineRequest smaller = imageRequest(124, {16, 4, 4, 4, 227, 509});
+  const EngineRequest large = imageRequest(125, {16, 32, 8, 16, 229, 521});
+  require(executor.begin(small.modelView()).granted() &&
+              executor.telemetry().visionArenaBytes == scratchBytes(small) &&
+              executor.begin(smaller.modelView()).granted() &&
+              executor.telemetry().visionArenaBytes == scratchBytes(small),
+          "an encoder was not sized for the largest image its start encodes");
+  require(executor.begin(large.modelView()).granted() &&
+              executor.telemetry().visionArenaBytes == scratchBytes(large),
+          "a larger image did not replace the smaller encoder");
+  const uint64_t encodes = executor.telemetry().imageEncodes;
+  for (const EngineRequest *request : {&small, &smaller, &large}) {
+    executor.setDraftContextPlan(
+        request->id, planDraftContext(0, static_cast<uint32_t>(request->prompt.size()), {}));
+    prefillChunk(executor, request->id, 0, request->prompt, pageRange(120, 4));
+    executor.end(request->id);
+  }
+  require(executor.telemetry().imageEncodes == encodes + 3,
+          "the larger encoder did not encode the images waiting on the smaller");
+
+  // The idle encoder does not cover a larger image, so that image's refused
+  // start holds none of it and reclaim frees the arena before the retry.
+  while (executor.releaseIdleBuffer(false)) {
+  }
+  const EngineRequest largest = imageRequest(126, {0, 64, 16, 16, 233, 523});
+  fault.remainingBytes = 0;
+  const StateAdmission refused = executor.begin(largest.modelView());
+  fault = {};
+  require(!refused.granted() && refused.held &&
+              poolNamed(executor, "vision_arena").release(UINT64_MAX) == scratchBytes(large),
+          "a refused start held an encoder too small for its image");
+  require(executor.begin(largest.modelView()).granted() &&
+              executor.telemetry().visionArenaBytes == scratchBytes(largest),
+          "the retry did not build an encoder for its image");
+  executor.end(largest.id);
+  releaseIdle(executor);
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "encoders sized for their images leaked resources");
+  std::cout << "encoder_fits_its_images=PASS\n";
+}
+
+// A turn that ends in an image leaves its replay point inside it. The state
+// in RAM holds the image's rows: reclaim spares them while the state lives,
+// the next turn restores there and injects the last rows without the
+// encoder, and the hold ends with the state, leaving the rows an ordinary
+// cache entry.
+void requireReplayPointKeepsItsImageRows(model::Runtime &executor,
+                                         metal::MetalBackend &backend) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  // The image ends 8 rows past the page boundary at 64.
+  EngineRequest request = makeRequest(121, prompt, 1);
+  request.images = {{56, 16, 8, 8, 211, 499}};
+  request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 17 + 6);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const StateAdmission first = executor.begin(request.modelView());
+  require(first.granted(), "replay point image request was not admitted");
+  const std::array<uint32_t, 1> boundary{64};
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), boundary));
+  prefillChunk(executor, request.id, 0,
+               std::span<const uint32_t>(prompt).first(64), pages, ImageEncodes{backend, true});
+  std::shared_ptr<const CompositeState> replayPoint = executor.snapshot(request.id);
+  require(replayPoint != nullptr, "replay point snapshot failed");
+  executor.end(request.id);
+  releaseIdle(executor);
+  const model::ModelTelemetry held = executor.telemetry();
+  require(held.stateHeldImageBytes && held.imageRowsBytes == held.stateHeldImageBytes &&
+              !held.visionArenaBytes,
+          "reclaim took the image rows a replay point in RAM holds");
+
+  const uint64_t encodes = held.imageEncodes;
+  request.id = 122;
+  ModelRequest resumed = request.modelView();
+  resumed.restoredTokens = 64;
+  const StateAdmission next = executor.begin(resumed);
+  require(next.granted(), "the next turn was not admitted");
+  restoreActivePrefix(executor, request.id, prompt.size(), 64, replayPoint);
+  prefillChunk(executor, request.id, 64,
+               std::span<const uint32_t>(prompt).subspan(64), pages, ImageEncodes{backend, false});
+  require(executor.telemetry().imageEncodes == encodes &&
+              !executor.telemetry().visionArenaBytes,
+          "resuming inside an image encoded it again");
+  executor.end(request.id);
+  replayPoint.reset();
+  require(!executor.telemetry().stateHeldImageBytes,
+          "the hold outlived the replay point");
+  releaseIdle(executor);
+  require(!executor.telemetry().imageRowsBytes &&
+              backend.memoryStats().allocatedBytes == originalBytes,
+          "the rows outlived the replay point that held them");
+  std::cout << "replay_point_keeps_its_image_rows=PASS\n";
+}
+
+// A state captured inside a command, less than a page before the end of an
+// image the same command finishes, holds the image's rows as a replay point
+// at a command's end does: the command takes its states before it gives the
+// rows of the images it finished to the cache. The next turn restores there
+// and injects the last rows without the encoder.
+void requireCapturedStateKeepsItsImageRows(model::Runtime &executor,
+                                       metal::MetalBackend &backend) {
+  releaseIdle(executor);
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t index = 0; index < prompt.size(); ++index)
+    prompt[index] = 1 + index;
+  // The image ends 8 rows past the page boundary at 64, inside the command.
+  EngineRequest request = makeRequest(406, prompt, 1);
+  request.images = {{56, 16, 8, 8, 241, 547}};
+  request.imagePixels.resize(request.images.front().pixelBytes(imagePatchPixels));
+  for (size_t index = 0; index < request.imagePixels.size(); ++index)
+    request.imagePixels[index] = static_cast<uint8_t>(index * 13 + 7);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  require(executor.begin(request.modelView()).granted(), "captured state image request was not admitted");
+  const std::array<uint32_t, 1> boundary{64};
+  executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), boundary));
+  std::shared_ptr<const CompositeState> captured =
+      prefillChunk(executor, request.id, 0, prompt, pages, ImageEncodes{backend, true}, boundary)
+          .capturedStates.front();
+  executor.end(request.id);
+  releaseIdle(executor);
+  const model::ModelTelemetry held = executor.telemetry();
+  require(held.stateHeldImageBytes && held.imageRowsBytes == held.stateHeldImageBytes &&
+              !held.visionArenaBytes,
+          "a state captured inside a command did not hold the image rows the command finished");
+
+  const uint64_t encodes = held.imageEncodes;
+  request.id = 407;
+  ModelRequest resumed = request.modelView();
+  resumed.restoredTokens = 64;
+  require(executor.begin(resumed).granted(), "the next turn was not admitted");
+  restoreActivePrefix(executor, request.id, prompt.size(), 64, captured);
+  prefillChunk(executor, request.id, 64, std::span<const uint32_t>(prompt).subspan(64), pages,
+               ImageEncodes{backend, false});
+  require(executor.telemetry().imageEncodes == encodes && !executor.telemetry().visionArenaBytes,
+          "resuming from a captured state inside an image encoded it again");
+  executor.end(request.id);
+  captured.reset();
+  require(!executor.telemetry().stateHeldImageBytes, "the hold outlived the captured state");
+  releaseIdle(executor);
+  require(!executor.telemetry().imageRowsBytes && backend.memoryStats().allocatedBytes == originalBytes,
+          "the rows outlived the captured state that held them");
+  std::cout << "captured_state_keeps_its_image_rows=PASS\n";
+}
+
+// The registry through which the placements of an image share its rows
+// keeps no entry of rows nothing holds once the next start with images adds
+// its own: starts of distinct images that end before their prefill, as
+// cancelled requests do, leave it as large as the first did, however many
+// come.
+void requireImageRegistryKeepsOnlyHeldRows(model::Runtime &executor) {
+  size_t entries = 0;
+  for (uint64_t index = 0; index < 3; ++index) {
+    const EngineRequest request = imageRequest(440 + index, {16, 16, 8, 8, 251 + index, 557 + index});
+    require(executor.begin(request.modelView()).granted(), "an image registry request was not admitted");
+    const size_t held = model::RuntimeInstrumentation::imageEntries(executor);
+    require(!index || held == entries, "the image registry kept the entries of rows nothing holds");
+    entries = held;
+    executor.end(request.id);
+  }
+  releaseIdle(executor);
+  std::cout << "image_registry_keeps_only_held_rows=PASS\n";
+}
+
+// A batch of distinct requests packs its lanes' rows lane by lane: each
+// request must decode the same tokens and commit the same state, bit for bit,
+// in whichever lane and state lane it sits, two cycles on, as every row
+// computes alike wherever it is packed and a step's rows take the same tiles
+// in any order (an expert's tile kind follows the routes the whole step makes
+// to it).
+void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::QwenStateStorage &states,
+                                       std::span<const uint32_t> seed) {
+  constexpr uint32_t kCycles = 2;
+  constexpr uint32_t kPromptTokens = 160;
+  // Request r's prompt, from its own offset into the seed, and its pages,
+  // wherever it sits.
+  const auto prompt = [&](uint32_t request) {
+    std::vector<uint32_t> tokens(kPromptTokens);
+    for (uint32_t index = 0; index < kPromptTokens; ++index)
+      tokens[index] = seed[(index + 11 * request) % seed.size()];
+    return tokens;
+  };
+  // Held for the check's lifetime: an item's page table is a view.
+  std::vector<std::vector<uint32_t>> pageTables;
+  for (uint32_t request = 0; request < executor.commandLimits().lanes; ++request)
+    pageTables.push_back(pageRange(40 + 6 * request, 6));
+  const auto pages = [&](uint32_t request) -> const std::vector<uint32_t> & { return pageTables[request]; };
+  // A batch's tokens per request and cycle, and each request's committed
+  // state.
+  struct Batch final {
+    std::vector<std::vector<std::vector<uint32_t>>> outputs;
+    std::vector<CommittedState> committed;
+  };
+  // Request r in lane r, or in lane width - 1 - r `reversed`, its state lane
+  // its lane.
+  const auto decodeBatch = [&](uint32_t width, bool reversed, const std::string &label) {
+    const auto laneOf = [&](uint32_t request) { return reversed ? width - 1 - request : request; };
+    for (uint32_t request = 0; request < width; ++request) {
+      EngineRequest engineRequest = makeRequest(700 + request, prompt(request), 64);
+      engineRequest.flags = RequestIgnoreEndOfSequence;
+      beginCold(executor, engineRequest, laneOf(request));
+      requireOpen(prefillChunk(executor, 700 + request, 0, engineRequest.prompt, pages(request)), "batched lanes");
+    }
+    Batch batch{std::vector<std::vector<std::vector<uint32_t>>>(width), {}};
+    std::vector<uint64_t> positions(width, kPromptTokens);
+    for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
+      BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> items(width);
+      for (uint32_t request = 0; request < width; ++request)
+        items[laneOf(request)] = withRevision({700 + request, positions[request], 0, pages(request)});
+      for (const ModelBatchItem &item : items) plan.items.push_back({item.requestId, 0});
+      const std::vector<ModelStepResult> results = executor.decode(plan, items);
+      require(results.size() == width, label + ": the batch lost a lane");
+      for (uint32_t request = 0; request < width; ++request) {
+        const ModelStepResult &result = results[laneOf(request)];
+        require(result.failure.empty() && !result.finished &&
+                    result.draftedTokens == model::ExecutionLimits::draftProposalTokens,
+                label + ": a lane did not verify the draft's block");
+        batch.outputs[request].push_back(result.outputTokens);
+        positions[request] += result.outputTokens.size() - result.outputTokensWithoutKv;
+      }
+    }
+    for (uint32_t request = 0; request < width; ++request)
+      batch.committed.push_back(committedState(executor, states, laneOf(request)));
+    for (uint32_t request = 0; request < width; ++request) executor.end(700 + request);
+    return batch;
+  };
+  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
+    const std::string label = "B" + std::to_string(width);
+    const Batch ordered = decodeBatch(width, false, label);
+    const Batch reversed = decodeBatch(width, true, label + " in reversed lanes");
+    for (uint32_t request = 0; request < width; ++request) {
+      const std::string which = label + ": request " + std::to_string(request);
+      require(ordered.outputs[request] == reversed.outputs[request], which + " decoded other tokens in another lane");
+      requireSameCommittedState(ordered.committed[request], reversed.committed[request], which + " in two lanes");
+    }
+  }
+  std::cout << "batched_lanes_reordered=PASS widths=2-" << executor.commandLimits().lanes << '\n';
+}
+
+// Lanes whose prompts end in one prefill command, as a batch's do when it
+// resumes from a cached prefix, share one LM head and one selection: each
+// lane selects its first token, and a score lane reads its logits, from its
+// own first row, which the head computes. Two, three and four lanes end one
+// prompt in a command: every lane selects lane 0's first token, and every
+// score lane reads lane 0's option logits, wherever it sits. Each width ends
+// a prompt of its own, so that no lane finds the logits of its prompt left
+// in a row by an earlier command.
+void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uint32_t> seed) {
+  constexpr uint32_t kPromptTokens = 40;
+  const std::vector<uint32_t> options{11, 220, 1683};
+  std::vector<std::vector<uint32_t>> pages;
+  for (uint32_t lane = 0; lane < executor.commandLimits().lanes; ++lane) pages.push_back(pageRange(80 + 2 * lane, 2));
+  uint64_t id = 780;
+  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
+    std::vector<uint32_t> prompt(kPromptTokens);
+    for (uint32_t index = 0; index < kPromptTokens; ++index) prompt[index] = seed[(index + 13 * width) % seed.size()];
+    for (const bool scoring : {false, true}) {
+      BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> items;
+      for (uint32_t lane = 0; lane < width; ++lane, ++id) {
+        EngineRequest request = makeRequest(id, prompt, scoring ? 0 : 1);
+        if (scoring) request.scoreTokens = options;
+        beginCold(executor, request, lane);
+        plan.items.push_back({id, kPromptTokens});
+        items.push_back(withRevision({.requestId = id, .tokenCount = kPromptTokens, .pageTable = pages[lane]}));
+        items.back().inputTokens = prompt;
+      }
+      const std::vector<ModelStepResult> results = executor.prefill(plan, items);
+      require(results.size() == width, "a prefill of lanes ending one prompt lost a lane");
+      const ModelStepResult &first = results[0];
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        const ModelStepResult &result = results[lane];
+        const std::string which = "lane " + std::to_string(lane) + " of " + std::to_string(width) +
+                                  " ending one prompt in one command";
+        require(result.failure.empty(), which + " failed: " + result.failure);
+        if (!scoring) {
+          require(result.outputTokens.size() == 1 && result.outputTokens == first.outputTokens,
+                  which + " selected another first token than lane 0");
+          continue;
+        }
+        require(result.scoreLogits.size() == options.size(), which + " returned no score logits");
+        for (size_t option = 0; option < options.size(); ++option)
+          require(std::fabs(result.scoreLogits[option] - first.scoreLogits[option]) <=
+                      1e-3F * std::max(1.0F, std::fabs(first.scoreLogits[option])),
+                  which + " read other score logits than lane 0");
+      }
+      for (const ModelBatchItem &item : items) executor.end(item.requestId);
+    }
+  }
+  std::cout << "prompt_ends_share_one_head=PASS widths=2-" << executor.commandLimits().lanes << '\n';
+}
+
+// The decoded index fixture (requireDecodedIndexMatchesPrefill): a prompt of
+// two chunks and 17 rows, 40 tokens or more decoded past it, and the pages
+// that hold them from page 0 on.
+constexpr uint32_t kDecodedIndexPrompt = 2 * model::ExecutionLimits::prefillTokenBudget + 17;
+constexpr uint32_t kDecodedIndexTokens = 40;
+constexpr uint32_t kDecodedIndexPages = (kDecodedIndexPrompt + 2 * kDecodedIndexTokens) / kv::kPageTokens + 1;
+
+// A block-sparse target's decode writes its block index
+// (ops::BlockIndexer::addCommit): in every attention layer, the pooled key
+// of each block its accepted paths complete, and the lane's pending keys of
+// the block they leave open; a prefill of the same tokens pools them from its
+// own rows. A greedy decode of 40 tokens or more past a prompt of two chunks
+// and 17 rows (1,028 complete blocks, past Qwen3.8-Flash-Next's budget of
+// 512, so that its rows select through the index it writes), over pages
+// whose index holds poison, then a fresh prefill of its tokens up to the
+// same length on the same pages and lane, its index poisoned again:
+// - each wrote every block of every layer its tokens complete and no other;
+// - the blocks both prefilled in the same chunks are the same bit for bit;
+// - every layer's blocks after them are the prefill's to within the decode's
+//   arithmetic, which differs from the prefill's, and so are the lane's PLE
+//   history and pending keys after them (a row of 128 values each): their
+//   mean cosine at least 0.99 and each one's at least 0.5. A sparse
+//   selection or an expert that one rounding chooses and the other does not
+//   moves a row's later layers: on Qwen3.8-Flash-Next Q2_0 (the 48G, 11-15)
+//   every decoded block kept a cosine above 0.995 but one of the first
+//   cycle's, 0.940 at the least in layers 6 to 11; the 168 blocks after the
+//   two chunks, the prompt's last among them, kept a mean of 0.997 and the
+//   auxiliary rows 0.9997 at the least, where another layer's block of the
+//   same tokens reaches 0.29.
+void requireDecodedIndexMatchesPrefill(model::Runtime &executor, const kv::PageStorage &pages,
+                                       const model::QwenStateStorage &states, std::span<const uint32_t> seed) {
+  const kv::Layout layout = pages.layout();
+  if (!layout.indexDimension) {
+    std::cout << "decoded_index=SKIP (the target keeps no block index)\n";
+    return;
+  }
+  constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget, blockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  constexpr uint16_t kPoison = 0x7FC1;
+  const std::vector<uint32_t> pageTable = pageRange(0, kDecodedIndexPages);
+  require(pages.pageCount() >= pageTable.size(), "the KV pool cannot hold the decoded index fixture");
+  std::vector<uint32_t> prompt(kDecodedIndexPrompt);
+  for (uint32_t index = 0; index < prompt.size(); ++index) prompt[index] = seed[index % seed.size()];
+  // A request's prefill of `tokens` in chunks from row 0.
+  const auto prefill = [&](uint64_t id, std::span<const uint32_t> tokens) {
+    ModelStepResult last;
+    for (uint32_t begin = 0; begin < tokens.size(); begin += chunk)
+      last = prefillChunk(executor, id, begin, tokens.subspan(begin, std::min<size_t>(chunk, tokens.size() - begin)),
+                          pageTable);
+    return last;
+  };
+  // Every layer's index of the fixture's pages: poisoned, or its bytes, page
+  // by page.
+  const auto poison = [&] {
+    for (const uint32_t page : pageTable)
+      for (const std::span<std::byte> layer : pages.indexSpans(page))
+        for (size_t at = 0; at < layer.size(); at += sizeof kPoison)
+          std::memcpy(layer.data() + at, &kPoison, sizeof kPoison);
+  };
+  const auto indexBytes = [&] {
+    std::vector<std::vector<uint8_t>> result(layout.attentionLayers);
+    for (const uint32_t page : pageTable) {
+      const std::vector<std::span<std::byte>> spans = pages.indexSpans(page);
+      for (uint32_t layer = 0; layer < spans.size(); ++layer) {
+        const auto *data = reinterpret_cast<const uint8_t *>(spans[layer].data());
+        result[layer].insert(result[layer].end(), data, data + spans[layer].size());
+      }
+    }
+    return result;
+  };
+  poison();
+  EngineRequest decoding = makeRequest(601, prompt, 2 * kDecodedIndexTokens);
+  decoding.flags = RequestIgnoreEndOfSequence;
+  beginCold(executor, decoding, 0);
+  requireOpen(prefill(601, prompt), "decoded index");
+  std::vector<uint32_t> tokens = prompt;
+  uint64_t position = prompt.size();
+  while (position < prompt.size() + kDecodedIndexTokens) {
+    const ModelStepResult result = decodeOne(executor, 601, position, pageTable);
+    require(result.failure.empty() && !result.finished && !result.outputTokens.empty(),
+            "decoded index: a decode cycle failed or finished");
+    tokens.insert(tokens.end(), result.outputTokens.begin(), result.outputTokens.end());
+    position += result.outputTokens.size() - result.outputTokensWithoutKv;
+  }
+  require(states.metadata(0).lengths.targetTokens == position, "decoded index: the lane's length is not its rows'");
+  const std::vector<std::vector<uint8_t>> decoded = indexBytes();
+  const std::vector<uint8_t> decodedAuxiliary = bytesOf(states.current(0).auxiliary);
+  executor.end(601);
+  const std::vector<uint32_t> history(tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(position));
+  poison();
+  beginCold(executor, makeRequest(602, history, 1), 0);
+  prefill(602, history);
+  const std::vector<std::vector<uint8_t>> prefilled = indexBytes();
+  const std::vector<uint8_t> prefilledAuxiliary = bytesOf(states.current(0).auxiliary);
+  executor.end(602);
+
+  const uint64_t keyBytes = uint64_t{layout.indexDimension} * sizeof(uint16_t);
+  // The blocks the tokens complete, and of them those the two prefills'
+  // first two chunks complete.
+  const uint64_t blocks = position / blockTokens, sameBlocks = 2 * chunk / blockTokens;
+  const auto key = [&](const std::vector<uint8_t> &bytes, uint64_t block) {
+    return std::vector<uint8_t>(bytes.begin() + static_cast<ptrdiff_t>(block * keyBytes),
+                                bytes.begin() + static_cast<ptrdiff_t>((block + 1) * keyBytes));
+  };
+  const auto poisoned = [&](const std::vector<uint8_t> &bytes, uint64_t block) {
+    const std::vector<uint8_t> values = key(bytes, block);
+    for (size_t at = 0; at < values.size(); at += sizeof kPoison)
+      if (std::memcmp(values.data() + at, &kPoison, sizeof kPoison) != 0) return false;
+    return true;
+  };
+  bool written = true, same = true;
+  // The mean cosine and the least of rows of 128 values.
+  struct Cosines final {
+    double sum = 0.0, least = 1.0;
+    uint64_t count = 0;
+    void add(double cosine) {
+      sum += cosine;
+      least = std::min(least, cosine);
+      ++count;
+    }
+    [[nodiscard]] double mean() const { return count ? sum / static_cast<double>(count) : 0.0; }
+  };
+  Cosines blockCosines, auxiliaryCosines;
+  for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
+    for (uint64_t block = 0; block * keyBytes < decoded[layer].size(); ++block)
+      written = written && poisoned(decoded[layer], block) == (block >= blocks) &&
+                poisoned(prefilled[layer], block) == (block >= blocks);
+    same = same && std::equal(decoded[layer].begin(),
+                              decoded[layer].begin() + static_cast<ptrdiff_t>(sameBlocks * keyBytes),
+                              prefilled[layer].begin());
+    for (uint64_t block = sameBlocks; block < blocks; ++block)
+      blockCosines.add(compareBfloatBytes(key(decoded[layer], block), key(prefilled[layer], block)).cosine);
+  }
+  for (uint64_t row = 0; row + keyBytes <= decodedAuxiliary.size(); row += keyBytes) {
+    const auto rowOf = [&](const std::vector<uint8_t> &bytes) {
+      return std::vector<uint8_t>(bytes.begin() + static_cast<ptrdiff_t>(row),
+                                  bytes.begin() + static_cast<ptrdiff_t>(row + keyBytes));
+    };
+    auxiliaryCosines.add(compareBfloatBytes(rowOf(decodedAuxiliary), rowOf(prefilledAuxiliary)).cosine);
+  }
+  require(written, "decoded index: a decode or prefill left a block its tokens complete unwritten, or wrote another");
+  require(same, "decoded index: the blocks both prefills' same chunks complete differ");
+  require(blockCosines.count && blockCosines.mean() >= 0.99 && blockCosines.least >= 0.5,
+          "decoded index: the blocks after the prompt's first two chunks are not the prefill's");
+  require(auxiliaryCosines.count && auxiliaryCosines.mean() >= 0.99 && auxiliaryCosines.least >= 0.5,
+          "decoded index: the PLE history or pending keys after the decode are not the prefill's");
+  std::cout << "decoded_index=PASS tokens=" << position << " blocks=" << blockCosines.count
+            << " least_cosine=" << blockCosines.least << " mean_cosine=" << blockCosines.mean()
+            << " least_auxiliary_cosine=" << auxiliaryCosines.least << '\n';
+}
+
+// A constrained lane decodes in one command beside an unconstrained one,
+// which asks for no mask: the command waits for the constrained lane's masks
+// alone, and its selection reads them for that lane's rows alone. Under masks
+// that admit every token but the stop tokens, both lanes decode the tokens and
+// commit the states, bit for bit, of twins decoded together unconstrained and
+// ignoring end-of-sequence, the constrained lane's first token forced to its
+// twin's: the greedy lane selects alike, and the sampled one makes the same
+// draws. A cycle whose masks then force the constrained lane's first verify
+// row to another token moves that lane alone: it retains its anchor and its
+// next cycle starts from the forced token, while the sampled lane's cycle
+// still matches its twin's, as no mask changes a row of the command's forward.
+void requireConstrainedLaneSharesDecode(model::Runtime &executor, const model::QwenStateStorage &states,
+                                        const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed) {
+  constexpr uint32_t kPromptTokens = 160;
+  constexpr uint32_t kRows = model::ExecutionLimits::draftQueryRows;
+  // Cycles whose masks admit every token, then the forced cycle and the one
+  // after it.
+  constexpr uint32_t kAdmitting = 3, kCycles = kAdmitting + 2;
+  const ops::StopTokens stops =
+      std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target);
+  std::vector<uint32_t> admitting(uint64_t{kRows + 1} * targetTokens->maskWords(), ~0U);
+  for (uint32_t row = 0; row <= kRows; ++row)
+    for (const uint32_t stop : stops.tokens())
+      admitting[uint64_t{row} * targetTokens->maskWords() + stop / 32] &= ~(1U << (stop % 32));
+  const std::array pages{pageRange(40, 8), pageRange(48, 8)};
+  // Request `id` in batch and state lane `slot`: slot 0 decodes greedily,
+  // slot 1 samples.
+  const auto begin = [&](uint64_t id, uint32_t slot, bool constrained) {
+    std::vector<uint32_t> prompt(kPromptTokens);
+    for (uint32_t index = 0; index < kPromptTokens; ++index)
+      prompt[index] = seed[(index + 13 * slot) % seed.size()];
+    EngineRequest request = makeRequest(id, std::move(prompt), 64);
+    if (constrained)
+      request.constraint = ConstraintMode::TokenMask;
+    else
+      request.flags = RequestIgnoreEndOfSequence;
+    if (slot)
+      request.sampling = {.temperature = 0.8F, .topP = 0.95F, .topK = 20, .seed = 977};
+    beginCold(executor, request, slot);
+    return prefillChunk(executor, id, 0, request.prompt, pages[slot]);
+  };
+  const auto items = [&](const std::array<uint64_t, 2> &ids, const std::array<uint64_t, 2> &positions) {
+    return std::array{withRevision({ids[0], positions[0], 0, pages[0]}),
+                      withRevision({ids[1], positions[1], 0, pages[1]})};
+  };
+  const auto plan = [](const std::array<uint64_t, 2> &ids) {
+    return BatchPlan{.kind = WorkKind::Decode, .items = {{ids[0], 0}, {ids[1], 0}},
+                     .decodeStage = DecodeStage::Regular};
+  };
+  const auto advance = [](std::array<uint64_t, 2> &positions, std::span<const ModelStepResult> results) {
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+      require(results[slot].failure.empty() && !results[slot].finished,
+              "a lane beside a constrained one failed or finished");
+      positions[slot] += results[slot].outputTokens.size() - results[slot].outputTokensWithoutKv;
+    }
+  };
+
+  // The twins: both unconstrained, in one command each cycle.
+  constexpr std::array<uint64_t, 2> twins{920, 921};
+  std::array<std::vector<ModelStepResult>, 2> reference;
+  std::array<CommittedState, 2> admitted;
+  CommittedState forcedSampled;
+  const ModelStepResult greedyPrompt = begin(twins[0], 0, false);
+  require(greedyPrompt.firstToken.has_value(), "the greedy twin's prompt left no first token");
+  static_cast<void>(begin(twins[1], 1, false));
+  std::array<uint64_t, 2> positions{kPromptTokens, kPromptTokens};
+  for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
+    const std::vector<ModelStepResult> results = executor.decode(plan(twins), items(twins, positions));
+    advance(positions, results);
+    for (uint32_t slot = 0; slot < 2; ++slot)
+      reference[slot].push_back(results[slot]);
+    if (cycle + 1 == kAdmitting)
+      admitted = {committedState(executor, states, 0), committedState(executor, states, 1)};
+    if (cycle == kAdmitting)
+      forcedSampled = committedState(executor, states, 1);
+  }
+  for (const uint64_t id : twins)
+    executor.end(id);
+
+  // The greedy lane constrained, its first token its twin's.
+  constexpr std::array<uint64_t, 2> mixed{930, 931};
+  require(begin(mixed[0], 0, true).nextDecodeStage == DecodeStage::ApplyInitialMask,
+          "the constrained lane's prompt did not ask for its first mask");
+  static_cast<void>(begin(mixed[1], 1, false));
+  provideMask(executor, mixed[0], singletonMasks(std::array{*greedyPrompt.firstToken}));
+  static_cast<void>(decodeOne(executor, mixed[0], kPromptTokens, pages[0], DecodeStage::ApplyInitialMask));
+  positions = {kPromptTokens, kPromptTokens};
+  uint32_t forced = 0;
+  for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
+    const std::string label = "cycle " + std::to_string(cycle) + " beside a constrained lane";
+    PendingMaskedDecode pending = beginMaskedDecode(executor, plan(mixed), items(mixed, positions));
+    require(pending.maskRequests.size() == 1 && pending.maskRequests[0].requestId == mixed[0] &&
+                pending.ticket->ownsMaskWait(mixed[0]) && !pending.ticket->ownsMaskWait(mixed[1]),
+            label + ": the command did not wait for the constrained lane's mask alone");
+    const std::vector<uint32_t> &simulated = pending.maskRequests[0].simulationTokens;
+    if (cycle == kAdmitting) {
+      // Another token than the proposal and the twin's selection at the
+      // first verify row: its cycle's second token, or else its next anchor.
+      const std::vector<uint32_t> &twin = reference[0][cycle].outputTokens;
+      const uint32_t selected = twin.size() > 1 ? twin[1] : reference[0][cycle + 1].outputTokens.front();
+      for (forced = 100; forced == selected || forced == simulated[1];)
+        ++forced;
+      std::array<uint32_t, kRows + 1> rows;
+      rows.fill(forced);
+      rows[0] = simulated[0];
+      provideMask(executor, mixed[0], singletonMasks(rows));
+    } else {
+      provideMask(executor, mixed[0], admitting);
+    }
+    const std::vector<ModelStepResult> results = finishMaskedDecode(std::move(pending));
+    advance(positions, results);
+    const ModelStepResult &greedy = results[0], &sampled = results[1];
+    const ModelStepResult &twin = reference[0][cycle], &sampledTwin = reference[1][cycle];
+    if (cycle < kAdmitting) {
+      require(greedy.outputTokens == twin.outputTokens && greedy.draftedTokens == twin.draftedTokens &&
+                  greedy.acceptedDraftTokens == twin.acceptedDraftTokens,
+              label + ": the constrained lane decoded other tokens than its unconstrained twin");
+    } else if (cycle == kAdmitting) {
+      require(greedy.outputTokens == std::vector<uint32_t>{twin.outputTokens.front()} &&
+                  greedy.acceptedDraftTokens == 0,
+              label + ": the constrained lane did not select the token its mask forced");
+    } else {
+      require(greedy.outputTokens.front() == forced,
+              label + ": the constrained lane's next cycle did not start from the forced token");
+    }
+    require(cycle > kAdmitting || (sampled.outputTokens == sampledTwin.outputTokens &&
+                                   sampled.draftedTokens == sampledTwin.draftedTokens &&
+                                   sampled.acceptedDraftTokens == sampledTwin.acceptedDraftTokens),
+            label + ": the unconstrained lane decoded other tokens than beside an unconstrained lane");
+    if (cycle + 1 == kAdmitting)
+      for (uint32_t slot = 0; slot < 2; ++slot)
+        requireSameCommittedState(committedState(executor, states, slot), admitted[slot],
+                                  label + ": lane " + std::to_string(slot));
+    if (cycle == kAdmitting)
+      requireSameCommittedState(committedState(executor, states, 1), forcedSampled,
+                                label + ": the unconstrained lane");
+  }
+  for (const uint64_t id : mixed)
+    executor.end(id);
+  std::cout << "constrained_lane_shares_decode=PASS\n";
+}
+
+// A constrained lane's mask request simulates its rows' tokens alone, fewer
+// than a verify block's: the runtime takes the masks the server answers it
+// with, one at its anchor and one after each simulated token, and the lane
+// decodes to its budget. Under --verify-rows all its rows do not follow its
+// output left (requireCyclesVerifyTheirOutputLeft): a lane whose output
+// budget leaves it fewer tokens than a draft block's rows still verifies a
+// draft's block. Its masks admit every token but the stop tokens.
+void requireConstrainedLaneTakesTheMasksItAskedFor(model::Runtime &executor,
+                                                   const model::ModelDescriptor &descriptor,
+                                                   std::span<const uint32_t> seed) {
+  constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
+  constexpr uint32_t kPromptTokens = 64, kBudget = 5;
+  const uint32_t maskWords = targetTokens->maskWords();
+  const ops::StopTokens stops =
+      std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target);
+  const auto admitting = [&](size_t rows) {
+    std::vector<uint32_t> words(rows * maskWords, ~0U);
+    for (size_t row = 0; row < rows; ++row)
+      for (const uint32_t stop : stops.tokens())
+        words[row * maskWords + stop / 32] &= ~(1U << (stop % 32));
+    return words;
+  };
+  std::vector<uint32_t> prompt(kPromptTokens);
+  for (uint32_t index = 0; index < kPromptTokens; ++index)
+    prompt[index] = seed[(index + 29) % seed.size()];
+  EngineRequest request = makeRequest(940, prompt, kBudget);
+  request.constraint = ConstraintMode::TokenMask;
+  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  beginCold(executor, request, 0);
+  require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
+          "a constrained lane's prompt did not ask for its first mask");
+  provideMask(executor, request.id, admitting(1));
+  static_cast<void>(decodeOne(executor, request.id, kPromptTokens, pages, DecodeStage::ApplyInitialMask));
+  std::vector<uint32_t> tokens;
+  uint32_t fewest = kRows;
+  for (bool finished = false; !finished && tokens.size() < kBudget;) {
+    PendingMaskedDecode pending = beginMaskedDecodeOne(executor, request.id, kPromptTokens + tokens.size(), pages);
+    require(pending.maskRequests.size() == 1, "a constrained cycle did not ask for its lane's mask");
+    // Its rows, its anchor's among them, are a draft's block, whatever its
+    // output budget leaves.
+    const ModelMaskRequest &asked = pending.maskRequests[0];
+    const size_t simulated = asked.simulationTokens.size();
+    require(simulated == model::StepCosts::kNarrowCap,
+            "a constrained cycle simulated " + std::to_string(simulated) + " rows, not a draft's block");
+    fewest = std::min(fewest, static_cast<uint32_t>(simulated));
+    provideMask(executor, request.id, admitting(simulated + 1));
+    const std::vector<ModelStepResult> results = finishMaskedDecode(std::move(pending));
+    require(results.size() == 1 && results[0].failure.empty(), "a constrained cycle near its budget failed");
+    tokens.insert(tokens.end(), results[0].outputTokens.begin(), results[0].outputTokens.end());
+    finished = results[0].finished;
+  }
+  require(fewest < kRows && tokens.size() == kBudget,
+          "the constrained lane did not decode to its budget on fewer rows than a block's");
+  executor.end(request.id);
+  std::cout << "constrained_lane_masks_asked_for=PASS fewest_rows=" << fewest << "\n";
+}
+
+// A constrained lane's grammar run, the tokens its grammar forced after the
+// path the lane retained (model::forcedAfter), is its next cycle's proposals
+// alone, as a thinking end is: beside a forced token the draft's rows are
+// dead, so the lane grows no tree beside the run, and in a step of a verify
+// block's rows it verifies its anchor and the run, which its mask request
+// simulates as a chain.
+void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelDescriptor &descriptor,
+                                   std::span<const uint32_t> seed) {
+  constexpr uint32_t kPromptTokens = 64, kBudget = 16;
+  const uint32_t maskWords = targetTokens->maskWords();
+  const ops::StopTokens stops =
+      std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target);
+  const auto admitting = [&](size_t rows) {
+    std::vector<uint32_t> words(rows * maskWords, ~0U);
+    for (size_t row = 0; row < rows; ++row)
+      for (const uint32_t stop : stops.tokens())
+        words[row * maskWords + stop / 32] &= ~(1U << (stop % 32));
+    return words;
+  };
+  std::vector<uint32_t> prompt(kPromptTokens), run;
+  for (uint32_t index = 0; index < kPromptTokens; ++index)
+    prompt[index] = seed[(index + 31) % seed.size()];
+  for (const uint32_t token : seed)
+    if (run.size() < 4 && !stops.contains(token))
+      run.push_back(token);
+  EngineRequest request = makeRequest(941, prompt, kBudget);
+  request.constraint = ConstraintMode::TokenMask;
+  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  beginCold(executor, request, 0);
+  require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
+          "a forced run's prompt did not ask for its first mask");
+  provideMask(executor, request.id, admitting(1));
+  static_cast<void>(decodeOne(executor, request.id, kPromptTokens, pages, DecodeStage::ApplyInitialMask));
+  // A cycle of the anchor alone, after which the grammar forces the run: its
+  // selection the run's first token, the run past it the next cycle's chain.
+  model::RuntimeInstrumentation::forceStepRows(executor, 1);
+  PendingMaskedDecode first = beginMaskedDecodeOne(executor, request.id, kPromptTokens, pages);
+  require(first.maskRequests.size() == 1 && first.maskRequests[0].simulationTokens.size() == 1,
+          "a one-row step's mask request simulated other than its anchor");
+  std::vector<uint32_t> words = admitting(2), forced;
+  std::fill_n(words.begin() + maskWords, maskWords, 0U);
+  words[maskWords + run[0] / 32] = 1U << (run[0] % 32);
+  for (const uint32_t token : run) {
+    forced.push_back(1);
+    forced.push_back(token);
+  }
+  const std::optional<std::string> rejected = executor.provideMask(request.id, words, forced);
+  require(!rejected, "the runtime rejected a grammar's forced run: " + rejected.value_or(""));
+  const std::vector<ModelStepResult> taken = finishMaskedDecode(std::move(first));
+  require(taken.size() == 1 && taken[0].failure.empty() && !taken[0].finished, "a forced run's first cycle failed");
+  model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::targetVerifyRows);
+  PendingMaskedDecode next = beginMaskedDecodeOne(executor, request.id, kPromptTokens + 1, pages);
+  const ModelMaskRequest asked = next.maskRequests.at(0);
+  bool chain = asked.simulationTokens == run;
+  for (size_t row = 1; row < asked.parents.size(); ++row) chain = chain && asked.parents[row] == row - 1;
+  require(chain, "a lane's forced run grew a tree beside it: its mask request simulated " +
+                     std::to_string(asked.simulationTokens.size()) + " rows");
+  // Its masks admit the run alone, as its grammar's do, and after it every
+  // token but the stop tokens.
+  std::vector<uint32_t> runWords = admitting(asked.simulationTokens.size() + 1);
+  for (size_t at = 1; at < run.size(); ++at) {
+    std::fill_n(runWords.begin() + static_cast<std::ptrdiff_t>(at * maskWords), maskWords, 0U);
+    runWords[at * maskWords + run[at] / 32] = 1U << (run[at] % 32);
+  }
+  provideMask(executor, request.id, runWords);
+  const std::vector<ModelStepResult> done = finishMaskedDecode(std::move(next));
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  require(done.size() == 1 && done[0].failure.empty() && done[0].outputTokens.size() == run.size(),
+          "a lane did not retain its forced run");
+  executor.end(request.id);
+  std::cout << "forced_chain_grows_no_tree=PASS rows=" << asked.simulationTokens.size() << "\n";
+}
+
+// The tokens a grammar forces, which the server sends with a mask as pairs of
+// a mask row and a token (Runtime::provideMask), are a constrained lane's next
+// host chain where the selection after that row's path begins them: its next
+// cycle's mask request starts with them, a chain from its anchor (parents 0,
+// 1, ...), and the cycle retains them where its masks select them. The lane's
+// first mask, of one row, admits a alone and forces a, then f1 to f3; its
+// first cycle walks a to f3, selects b after f3, and its masks force b, then
+// g1 and g2, after the path's last row (its mask row 4, the row after the
+// deepest retained row); the next cycle starts with b, g1 and g2 and retains
+// them. The tokens occur nowhere in the prompt, which no lookup chain could
+// then propose.
+void requireGrammarChainsAreVerified(model::Runtime &executor, const model::ModelDescriptor &descriptor,
+                                     std::span<const uint32_t> seed) {
+  constexpr uint32_t kPromptTokens = 64, kBudget = 16;
+  const ops::StopTokens stops =
+      std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target);
+  std::vector<uint32_t> prompt(kPromptTokens);
+  for (uint32_t index = 0; index < kPromptTokens; ++index) prompt[index] = seed[(index + 31) % seed.size()];
+  // Tokens a, f1 to f3, b, g1, g2, a cycle's last selection and the
+  // selection after every row off a walked path.
+  std::vector<uint32_t> fresh;
+  for (uint32_t token = 1000; fresh.size() < 9; ++token)
+    if (!stops.contains(token) && std::ranges::find(prompt, token) == prompt.end()) fresh.push_back(token);
+  const uint32_t a = fresh[0], b = fresh[4], last = fresh[7], other = fresh[8];
+  const std::vector<uint32_t> first{a, fresh[1], fresh[2], fresh[3]}, second{b, fresh[5], fresh[6]};
+  // Pairs of mask row `row` and each of `tokens`.
+  const auto forcedAt = [](uint32_t row, std::span<const uint32_t> tokens) {
+    std::vector<uint32_t> pairs;
+    for (const uint32_t token : tokens) pairs.insert(pairs.end(), {row, token});
+    return pairs;
+  };
+  const auto answer = [&](uint64_t id, std::span<const uint32_t> words, std::span<const uint32_t> forced) {
+    const std::optional<std::string> rejected = executor.provideMask(id, words, forced);
+    require(!rejected, "grammar chains: the runtime rejected a mask and its forced tokens: " + rejected.value_or(""));
+  };
+  EngineRequest request = makeRequest(945, prompt, kBudget);
+  request.constraint = ConstraintMode::TokenMask;
+  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  beginCold(executor, request, 0);
+  require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
+          "grammar chains: a constrained lane's prompt did not ask for its first mask");
+  answer(request.id, singletonMasks(std::array{a}), forcedAt(0, first));
+  static_cast<void>(decodeOne(executor, request.id, kPromptTokens, pages, DecodeStage::ApplyInitialMask));
+  require(model::RuntimeInstrumentation::pendingToken(executor, request.id) == a,
+          "grammar chains: the first token is not the one its mask admits");
+  // A cycle whose request must start with `chain`, its masks walking it and
+  // selecting `after` past it, with `forced` after its last row; it commits
+  // the chain.
+  uint64_t position = kPromptTokens;
+  const auto cycle = [&](std::span<const uint32_t> chain, uint32_t after, std::span<const uint32_t> forced,
+                         const std::string &label) {
+    PendingMaskedDecode pending = beginMaskedDecodeOne(executor, request.id, position, pages);
+    require(pending.maskRequests.size() == 1, label + ": the constrained cycle did not ask for its lane's mask");
+    const ModelMaskRequest &asked = pending.maskRequests[0];
+    bool starts = asked.simulationTokens.size() >= chain.size();
+    for (uint32_t row = 0; row < chain.size() && starts; ++row)
+      starts = asked.simulationTokens[row] == chain[row] && (!row || asked.parents.at(row) == row - 1);
+    require(starts, label + ": the mask request does not start with the grammar's forced tokens as a chain");
+    // Singleton masks that walk the chain: before the anchor its token,
+    // after each chain row the next one's, after the last `after`, which
+    // none of that row's children is, so the walk ends there, and `other`
+    // after every row off the chain.
+    const auto lastRow = static_cast<uint32_t>(chain.size() - 1);
+    for (uint32_t row = 1; row < asked.simulationTokens.size(); ++row)
+      require(asked.parents.at(row) != lastRow || asked.simulationTokens[row] != after,
+              label + ": a child of the chain's last row is the token selected after it");
+    std::vector<uint32_t> selected(asked.simulationTokens.size() + 1, other);
+    std::ranges::copy(chain, selected.begin());
+    selected[chain.size()] = after;
+    answer(request.id, singletonMasks(selected), forcedAt(lastRow + 1, forced));
+    const std::vector<ModelStepResult> results = finishMaskedDecode(std::move(pending));
+    require(results.size() == 1 && results[0].failure.empty() && !results[0].finished &&
+                std::ranges::equal(results[0].outputTokens, chain),
+            label + ": the cycle did not retain the forced chain");
+    position += chain.size();
+  };
+  // b begins the tokens forced after the first cycle's path, g1 and g2 the
+  // next cycle's chain.
+  cycle(first, b, second, "grammar chains, the first mask's");
+  cycle(second, last, {}, "grammar chains, a verify mask's");
+  executor.end(request.id);
+  std::cout << "grammar_chains_verified=PASS\n";
+}
+
+// Every attention layer's K/V in the slot of `position` of a lane's pages, as
+// stored: of each KV head its keys, values, and with INT8 pages the key and
+// value scales of its row, layer by layer.
+std::vector<uint8_t> slotBytes(const kv::PageStorage &pages, std::span<const uint32_t> pageTable, uint64_t position) {
+  const kv::Layout layout = pages.layout();
+  require(position / kv::kPageTokens < pageTable.size(), "a K/V slot past its lane's pages");
+  const auto token = static_cast<uint32_t>(position % kv::kPageTokens);
+  const uint32_t dimension = layout.headDimension;
+  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : sizeof(uint16_t);
+  std::vector<uint8_t> bytes;
+  for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
+    const std::array<std::span<std::byte>, 4> spans =
+        pages.layerSpans(pageOfLayer(layout, pageTable[position / kv::kPageTokens], layer), layer);
+    const auto append = [&](uint32_t tensor, uint64_t at, uint64_t count) {
+      const auto *data = reinterpret_cast<const uint8_t *>(spans[tensor].data()) + at;
+      bytes.insert(bytes.end(), data, data + count);
+    };
+    for (uint32_t head = 0; head < layout.kvHeads; ++head) {
+      append(SPLASH_KV_KEYS, splash_kv_key_element(head, token, 0, dimension) * element, dimension * element);
+      for (uint32_t at = 0; at < dimension; ++at)
+        append(SPLASH_KV_VALUES,
+               (layout.valuesTokenMajor ? splash_kv_key_element(head, token, at, dimension)
+                                        : splash_kv_value_element(head, token, at, dimension)) *
+                   element,
+               element);
+      if (layout.format == kv::Format::Int8)
+        for (const uint32_t scales : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
+          append(scales, splash_kv_scale_element(head, token) * sizeof(float), sizeof(float));
+    }
+  }
+  return bytes;
+}
+
+// A token that one path of a step's rounding selects lies within kNearTieGap
+// logits below the best of the row another path computes for it, among the
+// tokens a lane that ignores end-of-sequence admits (gapBelowBest): a greedy
+// chain's tokens below the one-row decode's best (requireNearTies), a branched
+// lane's selections below its chain's (requireBranchedPathsMatchChains).
+// Measured (make test-real's first run, 11-17), the chains' largest gaps were
+// 0.0015 on Qwen3.8-27B MLX 4-bit and 0.040 on its UD-Q4_K_M (36 GB M5 Max),
+// 0.20 on Flint mixed-3-4bit and 0.35-0.56 on Flint UD-Q4_K_XL (64 GB M5 Pro),
+// whose gaps reached 0.80 in other runs, and the mixed-3-4bit's 1.50 with
+// bf16 K/V: its routed experts' tiles and its attention carry a step's
+// rounding further than the Qwen models'. Errors lie far past it: a step's
+// K/V committed along no accepted path put a token 9.2 below the best on
+// Qwen3.8-27B MLX 4-bit and 29.5 on Flint UD-Q4_K_XL, a lane's tokens emitted
+// out of order 17.5 and 28.8 (10.8 and 11.0 on Qwen3.6-35B-A3B). It does not
+// guard precision (dev/benchmarks/logit_compare.py does).
+constexpr float kNearTieGap = 2.0F;
+
+// The best of `logits` among the tokens a lane that ignores end-of-sequence
+// admits (no stop token, no unselectable logit), and how far `token` lies
+// below it.
+uint32_t bestAdmitted(std::span<const float> logits, const ops::StopTokens &stops) {
+  uint32_t best = 0;
+  float most = -std::numeric_limits<float>::infinity();
+  for (uint32_t id = 0; id < logits.size(); ++id)
+    if (!stops.contains(id) && !test::unselectableLogit(logits[id]) && logits[id] > most) {
+      most = logits[id];
+      best = id;
+    }
+  return best;
+}
+float gapBelowBest(std::span<const float> logits, uint32_t token, const ops::StopTokens &stops) {
+  return logits[bestAdmitted(logits, stops)] - logits[token];
+}
+
+// The constrained greedy lanes of the branched checks
+// (requireBranchedPathsMatchChains, requirePathsIgnoreTheirSiblings): each
+// lane's prompt is the seed's tokens from an offset of its own, ending two
+// tokens before the page boundary `boundary`, where a lane's cycle captures
+// its state where the target captures in decode (Runtime::capturesInDecode).
+class BranchedLanes final {
+public:
+  struct Lane final {
+    uint64_t id = 0;
+    uint32_t index = 0;
+    std::vector<uint32_t> pages;
+    uint64_t position = 0;
+    std::vector<uint32_t> tokens;
+    std::shared_ptr<const CompositeState> capture;
+  };
+  // A path of a lane's tree that branches and the masks that force the
+  // lane's selections down it (branch); its rows also as a row mask
+  // (metal/abi/VerifyTree.h).
+  struct Path final {
+    std::vector<uint32_t> rows;
+    std::vector<uint32_t> masks;
+    uint32_t mask = 0;
+  };
+
+  BranchedLanes(model::Runtime &executor, const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed,
+                uint32_t boundary, std::string name)
+      : executor_(executor), seed_(seed), boundary_(boundary), name_(std::move(name)),
+        maskWords_(targetTokens->maskWords()), captures_(executor.capturesInDecode()),
+        stops_(std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target)) {}
+
+  [[nodiscard]] uint32_t boundary() const noexcept { return boundary_; }
+  [[nodiscard]] uint32_t promptTokens() const noexcept { return boundary_ - 2; }
+  [[nodiscard]] bool captures() const noexcept { return captures_; }
+  [[nodiscard]] const ops::StopTokens &stops() const noexcept { return stops_; }
+
+  // Rows' masks admitting every token but the stop tokens; row `row`'s
+  // admitting `token` alone (force) or every token it admitted but `token`
+  // (exclude).
+  [[nodiscard]] std::vector<uint32_t> admitting(size_t rows) const {
+    std::vector<uint32_t> words(rows * maskWords_, ~0U);
+    for (size_t row = 0; row < rows; ++row)
+      for (const uint32_t stop : stops_.tokens())
+        exclude(words, row, stop);
+    return words;
+  }
+  void force(std::vector<uint32_t> &words, size_t row, uint32_t token) const {
+    std::fill_n(words.begin() + static_cast<std::ptrdiff_t>(row * maskWords_), maskWords_, 0U);
+    words[row * maskWords_ + token / 32] = 1U << (token % 32);
+  }
+  void exclude(std::vector<uint32_t> &words, size_t row, uint32_t token) const {
+    words[row * maskWords_ + token / 32] &= ~(1U << (token % 32));
+  }
+  // A lane's prompt: the seed's tokens from an offset of its own, the last
+  // page's 30; a prompt longer than a page leads with tokens of the seed in
+  // an order of the lane's own, which repeats nothing a draft could follow
+  // with certainty, so that the last 30 tokens decide its tree as on a page.
+  [[nodiscard]] std::vector<uint32_t> prompt(uint32_t lane) const {
+    constexpr uint32_t kTail = kv::kPageTokens - 2;
+    const uint32_t lead = promptTokens() - kTail;
+    std::vector<uint32_t> tokens(promptTokens());
+    std::mt19937 order(lane);
+    for (uint32_t index = 0; index < lead; ++index) tokens[index] = seed_[order() % seed_.size()];
+    for (uint32_t index = 0; index < kTail; ++index) tokens[lead + index] = seed_[(index + 13 * lane) % seed_.size()];
+    return tokens;
+  }
+
+  // A lane of prompt `index` in state lane `stateLane` to its first token,
+  // admitted, its prompt prefilled in chunks of the prefill budget; with
+  // `replay`, restored from `capture` at the boundary and its replayed rows
+  // prefilled after it; with `run`, its first token run's first, the grammar
+  // forcing the rest after it: the lane's next cycle's rows, a chain.
+  Lane start(uint64_t id, uint32_t index, uint32_t stateLane, std::vector<uint32_t> pages,
+             std::span<const uint32_t> replay = {}, std::shared_ptr<const CompositeState> capture = {},
+             std::span<const uint32_t> run = {}) {
+    Lane lane;
+    lane.id = id;
+    lane.index = index;
+    lane.pages = std::move(pages);
+    std::vector<uint32_t> tokens = prompt(index);
+    tokens.insert(tokens.end(), replay.begin(), replay.end());
+    EngineRequest request = makeRequest(id, tokens, kBudget);
+    request.constraint = ConstraintMode::TokenMask;
+    beginCold(executor_, request, stateLane);
+    const uint32_t first = capture ? boundary_ : 0;
+    if (capture) restoreActivePrefix(executor_, id, static_cast<uint32_t>(tokens.size()), boundary_, capture);
+    constexpr uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+    DecodeStage stage = DecodeStage::Regular;
+    for (uint32_t from = first; from < tokens.size(); from += chunk)
+      stage = prefillChunk(executor_, id, from, std::span(tokens).subspan(from, std::min<size_t>(chunk, tokens.size() - from)),
+                           lane.pages)
+                  .nextDecodeStage;
+    require(stage == DecodeStage::ApplyInitialMask, name_ + ": a constrained lane's prompt did not ask for its first mask");
+    if (run.empty()) {
+      provideMask(executor_, id, admitting(1));
+    } else {
+      std::vector<uint32_t> forced;
+      for (const uint32_t token : run) forced.insert(forced.end(), {0U, token});
+      const std::optional<std::string> rejected = executor_.provideMask(id, singletonMasks(run.first(1)), forced);
+      require(!rejected, name_ + ": the runtime rejected a twin's forced run: " + rejected.value_or(""));
+    }
+    static_cast<void>(decodeOne(executor_, id, tokens.size(), lane.pages, DecodeStage::ApplyInitialMask));
+    lane.position = tokens.size();
+    return lane;
+  }
+
+  // A cycle of the lanes, each item capturing at the boundary while its lane
+  // has not where `capture`; `masks` answers each lane's mask request.
+  void cycle(std::vector<Lane> &lanes, bool capture,
+             const std::function<std::vector<uint32_t>(const Lane &, const ModelMaskRequest &)> &masks) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (const Lane &lane : lanes) {
+      plan.items.push_back({lane.id, 0});
+      ModelBatchItem item = withRevision({lane.id, lane.position, 0, lane.pages});
+      if (capture && captures_ && !lane.capture) {
+        metal::AllocationFailure refusal;
+        item.stateCaptures.push_back({boundary_, executor_.reserveState(lane.id, boundary_, refusal)});
+        require(item.stateCaptures.back().reservation != nullptr, name_ + ": a capture's buffers were refused");
+      }
+      items.push_back(std::move(item));
+    }
+    PendingMaskedDecode pending = beginMaskedDecode(executor_, plan, items);
+    items.clear();
+    require(pending.maskRequests.size() == lanes.size(), name_ + ": a lane asked for no mask");
+    for (const ModelMaskRequest &request : pending.maskRequests)
+      provideMask(executor_, request.requestId,
+                  masks(*std::ranges::find(lanes, request.requestId, &Lane::id), request));
+    const std::vector<ModelStepResult> results = finishMaskedDecode(std::move(pending));
+    require(results.size() == lanes.size(), name_ + ": a cycle lost a lane");
+    for (uint32_t index = 0; index < lanes.size(); ++index) {
+      Lane &lane = lanes[index];
+      const ModelStepResult &result = results[index];
+      require(result.failure.empty() && !result.finished,
+              name_ + ": a cycle failed or ended a lane: " + result.failure +
+                  (result.finished ? " (finished at " + std::to_string(lane.tokens.size()) + " tokens)" : ""));
+      lane.tokens.insert(lane.tokens.end(), result.outputTokens.begin(), result.outputTokens.end());
+      lane.position += result.outputTokens.size() - result.outputTokensWithoutKv;
+      if (!result.capturedStates.empty()) lane.capture = result.capturedStates.front();
+    }
+  }
+
+  // Each lane's raw logits of its anchor's row, in a cycle of a row a lane
+  // that admits every token.
+  std::vector<std::vector<float>> nextLogits(std::vector<Lane> &lanes) {
+    model::RuntimeInstrumentation::forceStepRows(executor_, static_cast<uint32_t>(lanes.size()));
+    model::RuntimeInstrumentation::captureTargetLogits(executor_, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor_));
+    cycle(lanes, false, [&](const Lane &, const ModelMaskRequest &request) {
+      return admitting(request.simulationTokens.size() + 1);
+    });
+    model::RuntimeInstrumentation::captureTargetLogits(executor_, false);
+    model::RuntimeInstrumentation::forceStepRows(executor_, std::nullopt);
+    return model::RuntimeInstrumentation::takeTargetLogits(executor_);
+  }
+
+  // The logits of a request's first selection after a restore from a lane's
+  // capture, which replays the lane's token at the boundary.
+  std::vector<float> restoredLogits(const Lane &lane, uint64_t id) {
+    model::RuntimeInstrumentation::captureTargetLogits(executor_, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor_));
+    const Lane restored = start(id, lane.index, 0, lane.pages,
+                                std::span(lane.tokens).first(boundary_ + 1 - promptTokens()), lane.capture);
+    model::RuntimeInstrumentation::captureTargetLogits(executor_, false);
+    executor_.end(restored.id);
+    std::vector<std::vector<float>> logits = model::RuntimeInstrumentation::takeTargetLogits(executor_);
+    require(logits.size() == 1, name_ + ": a restored request's selection copied no logits");
+    return std::move(logits.front());
+  }
+
+  // The path of the tree of `request` that branches: its rows from the
+  // anchor's to the first branch with a later child of no stop token, then
+  // that child's descendants down their first children, short of a stop
+  // token, since a path forced through a stop token would end its lane. Its
+  // masks make each path row select the next one's token and the last none
+  // of its children's, so that the path ends where it was forced (on
+  // Qwen3.6-35B-A3B a row whose first child is a stop token selected its
+  // later child's).
+  [[nodiscard]] Path branch(const ModelMaskRequest &request, const std::string &label) const {
+    const std::vector<uint32_t> &parents = request.parents;
+    const auto rows = static_cast<uint32_t>(request.simulationTokens.size());
+    std::vector<std::vector<uint32_t>> children(rows);
+    for (uint32_t row = 1; row < rows; ++row) children.at(parents[row]).push_back(row);
+    const auto stop = [&](uint32_t row) { return row && stops_.contains(request.simulationTokens[row]); };
+    Path path;
+    for (uint32_t branch = 0; branch < rows && path.rows.empty(); ++branch) {
+      std::vector<uint32_t> up;
+      for (uint32_t row = branch;; row = parents[row]) {
+        up.insert(up.begin(), row);
+        if (!row) break;
+      }
+      if (std::ranges::any_of(up, stop))
+        continue;
+      for (size_t child = 1; child < children[branch].size() && path.rows.empty(); ++child) {
+        if (stop(children[branch][child]))
+          continue;
+        path.rows = up;
+        for (uint32_t row = children[branch][child];; row = children[row].front()) {
+          path.rows.push_back(row);
+          if (children[row].empty() || stop(children[row].front())) break;
+        }
+      }
+    }
+    require(!path.rows.empty(),
+            label + ": a lane's tree of " + std::to_string(rows) + " rows does not branch short of a stop token");
+    path.masks = admitting(rows + 1);
+    for (size_t at = 0; at + 1 < path.rows.size(); ++at)
+      force(path.masks, 1 + path.rows[at], request.simulationTokens[path.rows[at + 1]]);
+    for (const uint32_t child : children[path.rows.back()])
+      exclude(path.masks, 1 + path.rows.back(), request.simulationTokens[child]);
+    for (const uint32_t row : path.rows) path.mask |= 1U << row;
+    return path;
+  }
+
+private:
+  static constexpr uint32_t kBudget = 32;
+  model::Runtime &executor_;
+  std::span<const uint32_t> seed_;
+  uint32_t boundary_;
+  std::string name_;
+  uint32_t maskWords_;
+  bool captures_;
+  ops::StopTokens stops_;
+};
+
+// A lane whose retained path branches commits what its step stored for the
+// path's rows and what decoding its tokens one row a cycle, a chain, commits.
+// Two up to the runtime's lanes of constrained greedy lanes end their prompts
+// two tokens before a page boundary and decode a step of sixteen rows a lane:
+// each lane's masks force its selections down its tree's path through a
+// row's second child, as deep as the tree goes, so the path branches and the
+// path commit moves its rows' K/V across the boundary; each lane captures its
+// state at the boundary where the target captures in decode
+// (Runtime::capturesInDecode).
+// The K/V, bit for bit: the path commit copies a path's rows with their int8
+// scales as stored, so the slot of each depth of the path holds what the
+// step's verify stored for the path's row there. A reference step before
+// each, the same lanes from the same cold starts, retains each lane's anchor
+// alone, which leaves every row the verify stored in its own slot; the two
+// steps' trees must be one tree. A commit skipped, one that moves the wrong
+// rows or a row's codes without its scales differs there by a whole row, which
+// a bound on logits cannot see: a skipped commit put Qwen3.8-27B MLX 4-bit's
+// next logits at 2.72 times a branch-free twin's distance from the chain's,
+// inside the 0.22 to 2.78 times of legitimate runs (11-17), and moves no
+// row's best token there.
+// The fold of the path, bit for bit, for what the pages do not hold: after
+// the branched step, the same lanes from the same cold starts decode each
+// lane's tokens again in a step of the same rows, a twin a lane: its path's
+// tokens a chain from its anchor, which the grammar forces after its first
+// token (filled to the lane's rows), and the token its path selected after
+// them; a twin's commit moves nothing. The first layer the target computes
+// reads its rows' tokens alone, before any attention across the step's rows,
+// tree transform or expert route can round the two steps apart, so after
+// their next steps fold their paths the branched lane and its twin hold it
+// bit for bit: a target with GDN layers (its first layer is one) in the
+// lane's cell, convolution rows and recurrent state, and in the capture each
+// makes at the boundary; a target without, its first attention layer's K/V
+// in the path's slots. A GDN decode that folds and convolves a branched
+// path's rows as the chain of its depth fails it: its first layer folds
+// other tokens.
+// The selections: each lane's tokens are decoded again alone, one row a
+// cycle, each selection forced to the same token, capturing at the boundary
+// too. A cycle of a row a lane more, and the first selection of a request
+// restored from each capture, select the chain's token or one within the
+// near-tie gap (kNearTieGap) of its best: a tree row that attends off its
+// path, or a fold or capture wrong past the first layer, selects from another
+// context. The logits' cosines to the chain's, the branched lanes' and the
+// twins', are printed, not bounded: a step's rows and a chain's one row round
+// apart (their tiles sum in different orders, which int8 K/V at one scale a
+// row and head carries to every code near a half step), and where the
+// chain's row puts all its mass on one token, or a routed target's expert
+// routes flip at near ties, no twin bounds how far. Qwen3.8-27B UD-IQ3_XXS's
+// lane 0, restored at its boundary, puts 1 - 1e-9 on a stop token there, and
+// the chain's own row moved 1-cos 8.1e-2 between int8 and bf16 K/V at KL
+// 6e-8; a lane of Flint UD-Q4_K_XL, restored, sat 3.5e-3 from its chain at KL
+// 1.9 with the same best token, where its twin sat at 4e-4 (a 12-core M6 and
+// a 64 GB M5 Pro, 11-20).
+// A lane's selections are printed, not bounded, where its chain's selection
+// or a twin's, two computations of its context that no branch reaches, lies
+// past the gap below the other's best at some width: the target's own rounding
+// then moves the lane's selections that far, and a branched lane's away from
+// the chain's tells nothing of its context. On Qwen4-35B-A3B UD-Q4_K_M, the
+// computations of lane 0's next row, the same tokens at every width, select
+// tokens that a prefill's row puts 6.66 apart: its chain's best lay 6.54 below
+// its twin's best at B2, and its branched lane's 2.62 below the chain's; with
+// a bf16 GDN state the chain selected the prefill's token, and its B2 twin and
+// B3 branched lane the token the chain had selected before, 4.77 below it,
+// where B3's twin lay within the gap of the chain's best (0.98); on the MLX
+// 4-bit, B3 lane 0's branched lane and twin selected a token 4.31 below its
+// chain's best. Qwen4-35B-A3B's other lanes selected at most 0.17 below their
+// chains' best (a 48 GB M5 Pro, 12-04). The split is at most 0.12 on
+// Qwen3.6-35B-A3B MLX 4-bit, 0 on Qwen3.8-Flash-Next Q2_0 and 1.35 on
+// Qwen4-35B-A3B MLX 4-bit with a bf16 GDN state, whose selections stay
+// bounded.
+void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageStorage &pages,
+                                     const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed,
+                                     const model::QwenStateStorage &states) {
+  constexpr uint32_t kBoundary = kv::kPageTokens, kPrompt = kBoundary - 2;
+  BranchedLanes paths(executor, descriptor, seed, kBoundary, "branched paths");
+  using Lane = BranchedLanes::Lane;
+  const bool captures = paths.captures();
+  const ops::StopTokens &stops = paths.stops();
+  const auto cosine = [](std::span<const float> left, std::span<const float> right) {
+    require(left.size() == right.size() && !left.empty(), "branched paths: logits of two shapes");
+    SimilarityAccumulator accumulator;
+    for (size_t index = 0; index < left.size(); ++index) accumulator.add(left[index], right[index]);
+    return accumulator.result().cosine;
+  };
+  // The first layer the target computes, as a lane holds it after its next
+  // step folds its path of `depth` rows: a target with GDN layers, its first
+  // one's convolution rows and recurrent state in the lane's cell `cell`; a
+  // target without, its first attention layer's K/V in the path's slots of
+  // `lanePages`.
+  const model::GdnStateLayout gdn = states.layout().target;
+  const auto firstLayer = [&](const std::vector<uint8_t> &cell, std::span<const uint32_t> lanePages, uint32_t depth) {
+    std::vector<uint8_t> bytes;
+    if (gdn.layers) {
+      const auto carried = static_cast<std::ptrdiff_t>(uint64_t{gdn.convolutionHistory} * gdn.convolutionChannels * 2);
+      const auto recurrent = static_cast<std::ptrdiff_t>(uint64_t{gdn.recurrentGroups} * gdn.recurrentRows *
+                                                         gdn.recurrentColumns * ops::elementBytes(gdn.format));
+      const auto state = cell.begin() + static_cast<std::ptrdiff_t>(gdn.convolutionBytes());
+      bytes.assign(cell.begin(), cell.begin() + carried);
+      bytes.insert(bytes.end(), state, state + recurrent);
+      return bytes;
+    }
+    for (uint32_t at = 0; at < depth; ++at) {
+      const std::vector<uint8_t> slot = slotBytes(pages, lanePages, kPrompt + at);
+      bytes.insert(bytes.end(), slot.begin(),
+                   slot.begin() + static_cast<std::ptrdiff_t>(slot.size() / pages.layout().attentionLayers));
+    }
+    return bytes;
+  };
+  // Lane `lane`'s branched selection in its row `branchedRow`: how far below
+  // the best of the chain's row `chainRow` it lies, bounded once every width
+  // ran unless the lane's chain and twin (`twinRow`) split one of its rows past
+  // the near-tie gap.
+  std::vector<std::tuple<uint32_t, std::string, float>> selections;
+  std::vector<float> splits(executor.commandLimits().lanes);
+  const auto selects = [&](uint32_t lane, std::span<const float> branchedRow, std::span<const float> chainRow,
+                           std::span<const float> twinRow, std::string row) {
+    const auto below = [&](std::span<const float> of, std::span<const float> in) {
+      return gapBelowBest(in, bestAdmitted(of, stops), stops);
+    };
+    splits[lane] = std::max({splits[lane], below(chainRow, twinRow), below(twinRow, chainRow)});
+    selections.emplace_back(lane, std::move(row), below(branchedRow, chainRow));
+  };
+  double nextLeast = 1.0, nextTwinLeast = 1.0, restoredLeast = 1.0, restoredTwinLeast = 1.0;
+  uint64_t comparedRows = 0, movedRows = 0;
+  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
+    const std::string label = "branched paths B" + std::to_string(width);
+    // Each lane's tree as its mask request gave it: its rows' tokens and
+    // parents.
+    using Tree = std::pair<std::vector<uint32_t>, std::vector<uint32_t>>;
+    std::vector<Tree> trees(width), referenceTrees(width);
+    // The reference step: the same lanes from the same cold starts in the same
+    // step, each lane's row 0 selecting none of its children's tokens, so that
+    // its path is its anchor alone, the commit moves nothing and slot kPrompt
+    // + r keeps the K/V the verify stored for row r. A verify's rows depend on
+    // the lane's state and tree alone; masks act on the selection after it.
+    std::vector<std::vector<std::vector<uint8_t>>> stored(width);
+    {
+      std::vector<Lane> reference;
+      for (uint32_t index = 0; index < width; ++index)
+        reference.push_back(paths.start(1000 + index, index, index, pageRange(100 + 4 * index, 2)));
+      model::RuntimeInstrumentation::forceStepRows(executor, width * model::ExecutionLimits::targetVerifyRows);
+      paths.cycle(reference, false, [&](const Lane &lane, const ModelMaskRequest &request) {
+        referenceTrees[lane.index] = {request.simulationTokens, request.parents};
+        std::vector<uint32_t> words = paths.admitting(request.simulationTokens.size() + 1);
+        for (uint32_t row = 1; row < request.parents.size(); ++row)
+          if (request.parents[row] == 0) paths.exclude(words, 1, request.simulationTokens[row]);
+        return words;
+      });
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        require(model::RuntimeInstrumentation::lastRetainedRows(executor, lane) == 1,
+                label + ": lane " + std::to_string(lane) + " of the reference step retained more than its anchor");
+        for (uint32_t row = 0; row < referenceTrees[lane].first.size(); ++row)
+          stored[lane].push_back(slotBytes(pages, reference[lane].pages, kPrompt + row));
+        executor.end(reference[lane].id);
+      }
+    }
+    std::vector<Lane> branched;
+    for (uint32_t index = 0; index < width; ++index)
+      branched.push_back(paths.start(1000 + index, index, index, pageRange(100 + 4 * index, 2)));
+    std::vector<uint32_t> forcedPaths(width);
+    model::RuntimeInstrumentation::forceStepRows(executor, width * model::ExecutionLimits::targetVerifyRows);
+    paths.cycle(branched, true, [&](const Lane &lane, const ModelMaskRequest &request) {
+      trees[lane.index] = {request.simulationTokens, request.parents};
+      BranchedLanes::Path path = paths.branch(request, label);
+      forcedPaths[lane.index] = path.mask;
+      return std::move(path.masks);
+    });
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const uint32_t retained = model::RuntimeInstrumentation::lastRetainedRows(executor, lane);
+      require(retained == forcedPaths[lane] && retained != test::chainPath(std::popcount(retained)),
+              label + ": lane " + std::to_string(lane) + " retained rows " + std::to_string(retained) +
+                  ", not its forced path's " + std::to_string(forcedPaths[lane]));
+      require(branched[lane].position >= kBoundary && (branched[lane].capture || !captures),
+              label + ": lane " + std::to_string(lane) + " ended at " + std::to_string(branched[lane].position) +
+                  (branched[lane].capture ? "" : " without a capture") + ", short of the boundary at " +
+                  std::to_string(kBoundary) + " or of its capture there");
+      // The commit copies stored rows as they are: the slot of each depth of
+      // the path holds the K/V the verify stored for the path's row there,
+      // byte for byte, codes and scales of every layer and KV head.
+      require(trees[lane] == referenceTrees[lane],
+              label + ": lane " + std::to_string(lane) + "'s tree is not the reference step's: not the same step");
+      uint32_t depth = 0;
+      for (uint32_t path = forcedPaths[lane]; path; path &= path - 1, ++depth) {
+        const auto row = static_cast<uint32_t>(std::countr_zero(path));
+        require(slotBytes(pages, branched[lane].pages, kPrompt + depth) == stored[lane].at(row),
+                label + ": lane " + std::to_string(lane) + "'s K/V at depth " + std::to_string(depth) +
+                    " is not its path's row " + std::to_string(row) + " as the step stored it");
+        ++comparedRows;
+        movedRows += row != depth;
+      }
+    }
+    const std::vector<std::vector<float>> branchedNext = paths.nextLogits(branched);
+    std::vector<std::vector<uint8_t>> branchedFirst(width);
+    for (const Lane &lane : branched)
+      branchedFirst[lane.index] = firstLayer(bytesOf(states.current(lane.index).stateBase), lane.pages,
+                                             static_cast<uint32_t>(std::popcount(forcedPaths[lane.index])));
+    for (const Lane &lane : branched) executor.end(lane.id);
+    // The twins, on pages of their own: each lane's tokens again in a step of
+    // the same lanes and rows, its path's tokens a chain from its anchor,
+    // which the grammar forces after its first token, filled to its rows with
+    // a token other than the one its path selected after it, which the twin
+    // selects too.
+    std::vector<Lane> twins;
+    for (const Lane &original : branched) {
+      const auto depth = static_cast<uint32_t>(std::popcount(forcedPaths[original.index]));
+      const uint32_t after = original.tokens.at(depth);
+      std::vector<uint32_t> run(original.tokens.begin(), original.tokens.begin() + depth);
+      run.resize(model::ExecutionLimits::targetVerifyRows,
+                 *std::ranges::find_if(seed, [&](uint32_t token) { return token != after && !stops.contains(token); }));
+      twins.push_back(paths.start(1030 + original.index, original.index, original.index,
+                            pageRange(102 + 4 * original.index, 2), {}, {}, run));
+    }
+    model::RuntimeInstrumentation::forceStepRows(executor, width * model::ExecutionLimits::targetVerifyRows);
+    paths.cycle(twins, true, [&](const Lane &lane, const ModelMaskRequest &request) {
+      const auto depth = static_cast<uint32_t>(std::popcount(forcedPaths[lane.index]));
+      std::vector<uint32_t> words = paths.admitting(request.simulationTokens.size() + 1);
+      for (uint32_t row = 0; row < depth; ++row) paths.force(words, 1 + row, branched[lane.index].tokens.at(row + 1));
+      return words;
+    });
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const auto depth = static_cast<uint32_t>(std::popcount(forcedPaths[lane]));
+      require(model::RuntimeInstrumentation::lastRetainedRows(executor, lane) == test::chainPath(depth) &&
+                  std::ranges::equal(twins[lane].tokens, std::span(branched[lane].tokens).first(depth)) &&
+                  (twins[lane].capture || !captures),
+              label + ": lane " + std::to_string(lane) + "'s twin did not retain its path's tokens as a chain" +
+                  (twins[lane].capture || !captures ? "" : " or did not capture at the boundary"));
+    }
+    const std::vector<std::vector<float>> twinNext = paths.nextLogits(twins);
+    // The fold: each lane's first layer after its next step is its twin's, bit
+    // for bit, and so is its capture's at the boundary.
+    for (const Lane &lane : twins)
+      require(firstLayer(bytesOf(states.current(lane.index).stateBase), lane.pages,
+                         static_cast<uint32_t>(std::popcount(forcedPaths[lane.index]))) == branchedFirst[lane.index],
+              label + ": lane " + std::to_string(lane.index) + "'s first layer after its path is not its twin's");
+    for (const Lane &lane : twins) executor.end(lane.id);
+    if (captures && gdn.layers)
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        std::vector<uint32_t> through = paths.prompt(lane);
+        through.insert(through.end(), branched[lane].tokens.begin(),
+                       branched[lane].tokens.begin() + (kBoundary + 1 - kPrompt));
+        const StateBytes own = restoredBytes(executor, states, 1023, 0, through, kBoundary, branched[lane].capture),
+                         twin = restoredBytes(executor, states, 1024, 0, through, kBoundary, twins[lane].capture);
+        require(firstLayer(own.cell, {}, 0) == firstLayer(twin.cell, {}, 0),
+                label + ": lane " + std::to_string(lane) + "'s capture at the boundary is not its twin's in its first layer");
+      }
+    // Each lane's tokens again as a chain, alone, a row a cycle, each
+    // selection forced to the branched lane's next token, on pages past every
+    // lane's, whose K/V the restores read.
+    for (const Lane &original : branched) {
+      std::vector<Lane> chained{paths.start(1010 + original.index, original.index, 0,
+                                            pageRange(100 + 4 * executor.commandLimits().lanes, 2))};
+      model::RuntimeInstrumentation::forceStepRows(executor, 1);
+      while (chained.front().position + 1 < original.position)
+        paths.cycle(chained, true, [&](const Lane &lane, const ModelMaskRequest &request) {
+          std::vector<uint32_t> words = paths.admitting(request.simulationTokens.size() + 1);
+          paths.force(words, 1, original.tokens.at(lane.tokens.size() + 1));
+          return words;
+        });
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+      const Lane &chain = chained.front();
+      require(chain.tokens == std::vector<uint32_t>(original.tokens.begin(),
+                                                    original.tokens.begin() +
+                                                        static_cast<std::ptrdiff_t>(chain.tokens.size())) &&
+                  chain.position + 1 == original.position && (chain.capture || !captures),
+              label + ": the chain did not decode the branched lane's tokens");
+      // The chain's anchor is the branched lane's last token: one cycle more
+      // reaches the branched lane's next row.
+      const std::vector<std::vector<float>> chainNext = paths.nextLogits(chained);
+      executor.end(chain.id);
+      const std::string who = label + ": lane " + std::to_string(original.index);
+      selects(original.index, branchedNext.at(original.index), chainNext.at(0), twinNext.at(original.index),
+              who + "'s next row");
+      nextLeast = std::min(nextLeast, cosine(branchedNext.at(original.index), chainNext.at(0)));
+      nextTwinLeast = std::min(nextTwinLeast, cosine(twinNext.at(original.index), chainNext.at(0)));
+      if (captures) {
+        const std::vector<float> chainRestored = paths.restoredLogits(chain, 1021);
+        const std::vector<float> branchedRestored = paths.restoredLogits(original, 1020);
+        const std::vector<float> twinRestored = paths.restoredLogits(twins.at(original.index), 1022);
+        selects(original.index, branchedRestored, chainRestored, twinRestored, who + "'s restored row");
+        restoredLeast = std::min(restoredLeast, cosine(branchedRestored, chainRestored));
+        restoredTwinLeast = std::min(restoredTwinLeast, cosine(twinRestored, chainRestored));
+      }
+    }
+  }
+  float largestGap = 0.0F;
+  for (const auto &[lane, row, gap] : selections) {
+    largestGap = std::max(largestGap, gap);
+    require(splits[lane] > kNearTieGap || gap <= kNearTieGap,
+            row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
+                std::to_string(kNearTieGap));
+  }
+  std::cout << "branched_paths_match_chains=PASS widths=2-" << executor.commandLimits().lanes << (captures ? "" : " (no decode captures)")
+            << " kv_rows=" << comparedRows << " kv_moved=" << movedRows << " first_layer=" << (gdn.layers ? "gdn" : "attention")
+            << " largest_gap=" << largestGap << " split=" << std::ranges::max(splits);
+  for (uint32_t lane = 0; lane < splits.size(); ++lane)
+    if (splits[lane] > kNearTieGap) std::cout << " (lane " << lane << " not bounded)";
+  std::cout << " next_least_cosine=" << nextLeast << '/' << nextTwinLeast;
+  if (captures) std::cout << " restored_least_cosine=" << restoredLeast << '/' << restoredTwinLeast;
+  std::cout << '\n';
+}
+
+
+// The prompts on which a target with a block index runs its sibling check
+// again (requirePathsIgnoreTheirSiblings): 2078 tokens (BranchedLanes::prompt),
+// past Qwen3.8-Flash-Next's budget of 512 blocks of 4, each lane on pages of
+// its own from page 0, within the decoded index fixture's (kDecodedIndexPages).
+constexpr uint32_t kSiblingSparseBoundary = 65 * kv::kPageTokens;
+
+// A path's rows compute what they compute whatever the other rows of their
+// lane's tree hold. The same lanes from the same cold starts decode a step
+// of the branched-paths check (requireBranchedPathsMatchChains) twice, each
+// lane's selections forced down a path through a row's second child: the
+// second time every row of each lane's tree off its path holds another token,
+// none of the tree's or of the lane's selections
+// (RuntimeInstrumentation::replaceTreeTokens). The two agree bit for bit at
+// every layer: each path row's logits in the step, the path's slots' K/V of
+// every attention layer and KV head, its GDN tape rows of every layer
+// (RuntimeInstrumentation::pendingGdnRows), the lane's cell and draft window
+// once its next cycle folds its path and that cycle's logits, and the
+// capture at the boundary, its cell and the logits of a request restored from
+// it. A row computes from its path alone: attention masks a row's block off
+// its path to exact zeros, a sibling that moves a tile's running maximum
+// leaves the row's own rescale at 1.0, GDN and PLE rows read their path's
+// rows, and every projection, norm and the LM head computes a row from its
+// own inputs at the plans the step's rows fix. On a routed target the expert
+// passes run every tile on the staged tile (the oracle's --siblings-only,
+// metal/BackendInstrumentation.hpp: stageExpertTiles), where a row's output
+// depends on its own row alone; on the column tile it depends on how many
+// rows its step routes to its expert. A tree row that attends off its path
+// (a mask, the anchor or the trees flag wrong), a GDN or PLE row that
+// convolves its packed predecessors, or a QSA row that pools or selects
+// blocks off its path reads its siblings' tokens and fails it. A target
+// with a block index attends through sparse_attention.metal at every history,
+// whose tree mask the page prompts hold, its lists every block. Past the
+// index's budget (kSiblingSparseBoundary) two lanes select their blocks
+// along their paths (ops::BlockIndexer::addTreeSelect) and attend through
+// lists of them, a tile's list the union of its rows' blocks: a sibling's
+// selection moves a path row's blocks to other steps and splits of the list,
+// whose fp32 sums then run in another order (q8_flash_attention_metal_test's
+// treeAgainstChains reads the same at 4094 tokens). There the two steps agree
+// bit for bit on what precedes the first sparse attention: each path row's
+// selection in the first indexer layer, its bitmap of blocks and its row mask
+// (metal/BackendInstrumentation.hpp: snapshotAfter, of
+// block_indexer_select_tree), a row mask of the row's own path rows alone, and
+// the path's slots' K/V of the first attention layer. The logits past them,
+// each path row's and the next cycle's, are printed and not bounded: later
+// layers' expert routes and block selections flip at near ties on sums in
+// another order, and the next cycle's row selected a token 8.51 logits
+// below the first step's best on Qwen3.8-Flash-Next Q2_0 (48 GB M5 Pro), so
+// the largest gap of a row's best below the other step's best and the least
+// cosine are printed. A select that masks a row by another row's path fails
+// it there.
+void requirePathsIgnoreTheirSiblings(model::Runtime &executor, metal::MetalBackend &backend,
+                                     const kv::PageStorage &pages, const model::ModelDescriptor &descriptor,
+                                     std::span<const uint32_t> seed, const model::QwenStateStorage &states) {
+  const bool sparse = pages.layout().indexDimension != 0;
+  const uint32_t width = states.layout().draft.contextWidth;
+  uint64_t pathRows = 0, replacedRows = 0, selectedRows = 0;
+  float largestGap = 0.0F;
+  double rowsLeast = 1.0, nextLeast = 1.0;
+  // What a step of the lanes leaves, lane by lane: with `selections`, each
+  // path row's bitmap words and row mask of the first indexer layer.
+  struct Seen final {
+    std::vector<std::vector<uint32_t>> tokens, parents, outputs, selections;
+    std::vector<std::vector<float>> rows, next, restored;
+    std::vector<std::vector<uint8_t>> kv, gdn, cell, window, captured;
+  };
+  for (const uint32_t boundary : sparse ? std::vector<uint32_t>{kv::kPageTokens, kSiblingSparseBoundary}
+                                        : std::vector<uint32_t>{kv::kPageTokens}) {
+    BranchedLanes lanes(executor, descriptor, seed, boundary, "sibling paths");
+    const bool selects = boundary != kv::kPageTokens;
+    const uint32_t lanePages = (boundary + model::ExecutionLimits::targetVerifyRows) / kv::kPageTokens + 1;
+    const uint32_t firstPage = boundary == kv::kPageTokens ? 100 : 0;
+    const uint32_t mostLanes = boundary == kv::kPageTokens ? executor.commandLimits().lanes : 2;
+    for (uint32_t lanesWide = 2; lanesWide <= mostLanes; ++lanesWide) {
+      const std::string label = "sibling paths B" + std::to_string(lanesWide) +
+                                (boundary == kv::kPageTokens ? "" : " at " + std::to_string(lanes.promptTokens()) + " tokens");
+      require(firstPage + lanePages * lanesWide <= pages.pageCount(), label + ": the KV pool cannot hold the lanes");
+      std::vector<BranchedLanes::Path> paths(lanesWide);
+      std::vector<std::vector<std::pair<uint32_t, uint32_t>>> replaced(lanesWide);
+      // One step of the lanes, their trees' other rows replaced where
+      // `replace`, and what it leaves.
+      const auto step = [&](bool replace) {
+        Seen seen;
+        std::vector<BranchedLanes::Lane> run;
+        for (uint32_t index = 0; index < lanesWide; ++index) {
+          run.push_back(lanes.start(1100 + index, index, index, pageRange(firstPage + lanePages * index, lanePages)));
+          if (replace) model::RuntimeInstrumentation::replaceTreeTokens(executor, run.back().id, replaced[index]);
+        }
+        seen.tokens.resize(lanesWide);
+        seen.parents.resize(lanesWide);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        model::RuntimeInstrumentation::forceStepRows(executor, lanesWide * model::ExecutionLimits::targetVerifyRows);
+        if (selects) BackendInstrumentation::snapshotAfter(backend, "block_indexer_select_tree", {3, 4});
+        lanes.cycle(run, true, [&](const BranchedLanes::Lane &lane, const ModelMaskRequest &request) {
+          seen.tokens[lane.index] = request.simulationTokens;
+          seen.parents[lane.index] = request.parents;
+          if (!replace) paths[lane.index] = lanes.branch(request, label);
+          return paths[lane.index].masks;
+        });
+        model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        const std::vector<std::vector<float>> logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        require(logits.size() == lanesWide, label + ": the step copied no logits of a lane");
+        if (selects) {
+          // The first indexer layer's bitmaps and row masks of the step's
+          // packed rows, the lanes' rows in lane order.
+          const std::vector<std::vector<uint8_t>> snapshot = BackendInstrumentation::takeSnapshot(backend);
+          require(snapshot.size() == 2, label + ": the step selected no blocks: its lanes did not attend sparsely");
+          const auto *bitmaps = reinterpret_cast<const uint32_t *>(snapshot[0].data());
+          const auto *rowMasks = reinterpret_cast<const uint32_t *>(snapshot[1].data());
+          const uint64_t stepRows = snapshot[1].size() / sizeof(uint32_t), words = snapshot[0].size() / 4 / stepRows;
+          uint64_t first = 0;
+          for (uint32_t lane = 0; lane < lanesWide; ++lane) {
+            const BranchedLanes::Path &path = paths[lane];
+            std::vector<uint32_t> selected;
+            for (uint32_t depth = 0; depth < path.rows.size(); ++depth) {
+              const uint64_t row = first + path.rows[depth];
+              require(row < stepRows, label + ": a path row past the step's selections");
+              // A row mask names rows of the row's own path, its rows up to
+              // its depth.
+              require((rowMasks[row] & ~(path.mask & ((2U << path.rows[depth]) - 1U))) == 0,
+                      label + ": lane " + std::to_string(lane) + "'s path row " + std::to_string(path.rows[depth]) +
+                          " attends rows off its path: row mask " + std::to_string(rowMasks[row]));
+              selected.insert(selected.end(), bitmaps + row * words, bitmaps + (row + 1) * words);
+              selected.push_back(rowMasks[row]);
+            }
+            seen.selections.push_back(std::move(selected));
+            first += seen.tokens[lane].size();
+          }
+        }
+        for (const BranchedLanes::Lane &lane : run) {
+          const BranchedLanes::Path &path = paths[lane.index];
+          const uint32_t retained = model::RuntimeInstrumentation::lastRetainedRows(executor, lane.index);
+          require(retained == path.mask && retained != test::chainPath(std::popcount(retained)),
+                  label + ": lane " + std::to_string(lane.index) + " retained rows " + std::to_string(retained) +
+                      ", not its forced path's " + std::to_string(path.mask));
+          require(lane.position >= boundary && (lane.capture || !lanes.captures()),
+                  label + ": lane " + std::to_string(lane.index) + " ended at " + std::to_string(lane.position) +
+                      " short of the boundary at " + std::to_string(boundary) + " or of its capture there");
+          const uint64_t vocabulary = logits[lane.index].size() / seen.tokens[lane.index].size();
+          std::vector<float> rows;
+          std::vector<uint8_t> kv;
+          for (uint32_t depth = 0; depth < path.rows.size(); ++depth) {
+            const auto row = logits[lane.index].begin() + static_cast<std::ptrdiff_t>(path.rows[depth] * vocabulary);
+            rows.insert(rows.end(), row, row + static_cast<std::ptrdiff_t>(vocabulary));
+            const std::vector<uint8_t> slot = slotBytes(pages, lane.pages, lanes.promptTokens() + depth);
+            kv.insert(kv.end(), slot.begin(), slot.end());
+          }
+          seen.rows.push_back(std::move(rows));
+          seen.kv.push_back(std::move(kv));
+          seen.gdn.push_back(model::RuntimeInstrumentation::pendingGdnRows(executor, lane.id));
+          seen.outputs.push_back(lane.tokens);
+        }
+        seen.next = lanes.nextLogits(run);
+        for (const BranchedLanes::Lane &lane : run) {
+          seen.cell.push_back(bytesOf(states.current(lane.index).stateBase));
+          seen.window.push_back(windowRows(bytesOf(states.window(lane.index)), width, lane.position));
+          executor.end(lane.id);
+        }
+        if (lanes.captures())
+          for (const BranchedLanes::Lane &lane : run) {
+            seen.restored.push_back(lanes.restoredLogits(lane, 1120 + lane.index));
+            if (!states.layout().target.layers) continue;
+            std::vector<uint32_t> through = lanes.prompt(lane.index);
+            through.insert(through.end(), lane.tokens.begin(),
+                           lane.tokens.begin() + (boundary + 1 - lanes.promptTokens()));
+            seen.captured.push_back(
+                restoredBytes(executor, states, 1130 + lane.index, 0, through, boundary, lane.capture).cell);
+          }
+        return seen;
+      };
+      const Seen original = step(false);
+      // Every row off a lane's path takes a token of the seed that is no
+      // stop token and none of the lane's tree or selections, each its own.
+      for (uint32_t lane = 0; lane < lanesWide; ++lane) {
+        std::vector<uint32_t> taken = original.tokens[lane];
+        taken.insert(taken.end(), original.outputs[lane].begin(), original.outputs[lane].end());
+        auto candidate = seed.begin();
+        for (uint32_t row = 1; row < original.tokens[lane].size(); ++row) {
+          if ((paths[lane].mask >> row) & 1U) continue;
+          candidate = std::find_if(candidate, seed.end(), [&](uint32_t token) {
+            return !lanes.stops().contains(token) && std::ranges::find(taken, token) == taken.end();
+          });
+          require(candidate != seed.end(), label + ": the seed holds too few tokens to replace a tree's other rows");
+          replaced[lane].push_back({row, *candidate});
+          taken.push_back(*candidate);
+        }
+        pathRows += paths[lane].rows.size();
+        replacedRows += replaced[lane].size();
+      }
+      const Seen siblings = step(true);
+      for (uint32_t lane = 0; lane < lanesWide; ++lane) {
+        const std::string who = label + ": lane " + std::to_string(lane);
+        std::vector<uint32_t> tree = original.tokens[lane];
+        for (const auto &[row, token] : replaced[lane]) tree[row] = token;
+        require(siblings.tokens[lane] == tree && siblings.parents[lane] == original.parents[lane],
+                who + "'s tree with its other rows replaced is not the first step's with them replaced");
+        const auto same = [&](const auto &seenOf, const char *what) {
+          require(seenOf(siblings) == seenOf(original),
+                  who + "'s " + what + " differ with the other rows of its tree replaced: its path reads its siblings");
+        };
+        if (selects) {
+          same([&](const Seen &seen) { return seen.selections[lane]; }, "path rows' first block selections");
+          // The first attention layer's K/V of each path slot.
+          same([&](const Seen &seen) {
+            const size_t slot = seen.kv[lane].size() / paths[lane].rows.size();
+            const size_t layer = slot / pages.layout().attentionLayers;
+            std::vector<uint8_t> first;
+            for (size_t at = 0; at < seen.kv[lane].size(); at += slot)
+              first.insert(first.end(), seen.kv[lane].begin() + static_cast<std::ptrdiff_t>(at),
+                           seen.kv[lane].begin() + static_cast<std::ptrdiff_t>(at + layer));
+            return first;
+          }, "path slots' K/V of the first attention layer");
+          // The largest gap of each of `rows` logits rows' best below the
+          // first step's best, and the rows' cosine to the first step's.
+          const auto rounding = [&](std::span<const float> got, std::span<const float> want, size_t rows,
+                                    const std::string &what) {
+            require(got.size() == want.size() && rows && want.size() % rows == 0, who + "'s " + what + " of two shapes");
+            const size_t vocabulary = want.size() / rows;
+            for (size_t at = 0; at < want.size(); at += vocabulary)
+              largestGap = std::max(largestGap, gapBelowBest(want.subspan(at, vocabulary),
+                                                             bestAdmitted(got.subspan(at, vocabulary), lanes.stops()),
+                                                             lanes.stops()));
+            SimilarityAccumulator accumulator;
+            for (size_t index = 0; index < want.size(); ++index) accumulator.add(got[index], want[index]);
+            return accumulator.result().cosine;
+          };
+          rowsLeast = std::min(rowsLeast, rounding(siblings.rows[lane], original.rows[lane], paths[lane].rows.size(),
+                                                   "path rows' logits"));
+          if (siblings.outputs[lane] == original.outputs[lane])
+            nextLeast = std::min(nextLeast, rounding(siblings.next[lane], original.next[lane], 1, "next cycle's logits"));
+          else
+            require(std::equal(original.outputs[lane].begin(), original.outputs[lane].end() - 1,
+                               siblings.outputs[lane].begin()),
+                    who + " selected other tokens on its forced path with its other rows replaced");
+          selectedRows += paths[lane].rows.size();
+          continue;
+        }
+        same([&](const Seen &seen) { return seen.rows[lane]; }, "path rows' logits in the step");
+        same([&](const Seen &seen) { return seen.kv[lane]; }, "path slots' K/V");
+        same([&](const Seen &seen) { return seen.gdn[lane]; }, "path's GDN tape rows");
+        same([&](const Seen &seen) { return seen.outputs[lane]; }, "selections");
+        same([&](const Seen &seen) { return seen.next[lane]; }, "next cycle's logits");
+        same([&](const Seen &seen) { return seen.cell[lane]; }, "state cell after its next cycle");
+        same([&](const Seen &seen) { return seen.window[lane]; }, "draft window after its next cycle");
+        if (lanes.captures()) {
+          same([&](const Seen &seen) { return seen.restored[lane]; }, "restored request's logits");
+          if (!original.captured.empty()) same([&](const Seen &seen) { return seen.captured[lane]; }, "capture's cell");
+        }
+      }
+    }
+  }
+  std::cout << "paths_ignore_siblings=PASS widths=2-" << executor.commandLimits().lanes
+            << (executor.capturesInDecode() ? "" : " (no decode captures)") << " path_rows=" << pathRows
+            << " replaced_rows=" << replacedRows;
+  if (sparse)
+    std::cout << " sparse_widths=2 selected_rows=" << selectedRows << " largest_gap=" << largestGap
+              << " rows_least_cosine=" << rowsLeast << " next_least_cosine=" << nextLeast;
+  std::cout << '\n';
+}
+
+// A step whose lanes take different rows at the lane cap of 16 computes each
+// lane's rows as the same step of its lanes in the reverse order does, and
+// as a step of that lane alone does. Four greedy lanes of their own prompts
+// are teacher-forced: a thinking budget of no tokens whose end is the lane's
+// continuation, as many words of the model's thinking end as its output
+// budget, makes each row select the next forced token and replaces the
+// draft's proposals with them, so a lane's rows are its forced chain, and it
+// retains every one. With budgets of 16, 5, 9 and 12 tokens a step of their
+// 42 rows, at the cap of 16, gives each lane its budget's rows; then the
+// lanes run again in the reverse order, each at another place among the
+// step's rows and in another state lane, and each alone in a step of its
+// rows. Each row's raw logits in the reversed step are the step's in order
+// (a cosine of 1 within 1e-6: the same rows, routed alike); alone, within
+// `aloneBound` (cosine), which takes the rounding of a step of other rows,
+// of its projections' tiles. A routed (sparse MoE) target has no such bound:
+// a lane alone fills its experts' tiles with its rows alone, whose tile kinds
+// sum a row in other orders (moe_expert_slab.h), and expert routes at near
+// ties multiply that rounding, so its lanes alone sit 0.953 to 0.998 from
+// their rows in the step (least cosine of 8 prompts a cell, 48 GB M5 Pro,
+// 11-19: Qwen3.8-Flash-Next MLX 4-bit 0.9533-0.9916, Q2_0 GGUF 0.9788-0.9966,
+// Qwen3.6-35B-A3B MLX 0.9951-0.9983), by the prompt; the first layer's values
+// differ by 1.2e-3 to 3.2e-3 relative, rounding alone. The check prints
+// them, and the largest gap of a lane alone's best token below the step's
+// best, in logits. A routed target's lanes are held apart exactly elsewhere:
+// by the reversed step here, by gguf-moe's lanes (each lane's row of the MoE
+// block bitwise the all-rows step's where its routes run the same tile
+// kinds) and by the dense targets' lanes alone, which share every other
+// operator and the lanes' wiring. Nothing holds a dependence of a lane's rows
+// on the set of the other lanes' rows that is symmetric (the reversed step
+// leaves it alike), lies outside the MoE block and arises on routed targets
+// alone. The step is one command in two
+// parts, its draft's and its target's (Runtime::decodeAsync), which gives
+// every row the bits the command built whole and then submitted gives, in
+// one command buffer more.
+void requireMixedStepMatchesLanesAlone(model::Runtime &executor, metal::MetalBackend &backend,
+                                       std::span<const uint32_t> seed, uint32_t vocabulary,
+                                       std::optional<double> aloneBound) {
+  constexpr std::array<uint32_t, 4> kRows{16, 5, 9, 12}, kFirstForced{0, 3, 4, 1};
+  constexpr uint32_t kStepRows = 16 + 5 + 9 + 12;
+  // The thinking end's words, before the token that closes thinking. A
+  // lane's own end is the words of its rows, the last of which ends its
+  // thinking and so appears in it once: the third lane's words start at the
+  // fifth, as from the sixth its ninth word would repeat its fifth.
+  const std::vector<uint32_t> &words = targetTokens->thinkingEnds[1];
+  struct Lane final {
+    EngineRequest request;
+    std::vector<uint32_t> forced;
+    std::vector<uint32_t> pages;
+  };
+  std::array<Lane, kRows.size()> lanes;
+  for (uint32_t index = 0; index < lanes.size(); ++index) {
+    Lane &lane = lanes[index];
+    std::vector<uint32_t> prompt(40 + 9 * index);
+    for (uint32_t at = 0; at < prompt.size(); ++at) prompt[at] = seed[(at + 7 * index) % seed.size()];
+    require(kFirstForced[index] + kRows[index] < words.size(), "mixed step: the thinking end is too short");
+    lane.forced.assign(words.begin() + kFirstForced[index], words.begin() + kFirstForced[index] + kRows[index]);
+    lane.request = makeRequest(0, std::move(prompt), kRows[index]);
+    lane.request.thinkingBudget = ThinkingBudget{0, lane.forced, targetTokens->thinkEnd};
+    require(!lane.request.thinkingBudget->unusable(), "mixed step: a lane's thinking end ends it before its last word");
+    lane.pages = pageRange(100 + 4 * index, 4);
+  }
+  // `order`'s lanes in one step of `rows` rows, each request an id of its
+  // own from `firstId`: their raw logits by lane, each its rows' in order,
+  // and the command buffers the step's command took.
+  uint64_t commandBuffers = 0;
+  const auto decode = [&](std::span<const uint32_t> order, uint64_t firstId, uint32_t rows) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (uint32_t index = 0; index < order.size(); ++index) {
+      Lane &lane = lanes[order[index]];
+      lane.request.id = firstId + index;
+      beginCold(executor, lane.request, index);
+      requireOpen(prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages), "mixed step");
+      plan.items.push_back({lane.request.id, 0});
+      items.push_back(withRevision({lane.request.id, lane.request.prompt.size(), 0, lane.pages}));
+    }
+    model::RuntimeInstrumentation::forceStepRows(executor, rows);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+    const std::vector<ModelStepResult> results = executor.decode(plan, items);
+    commandBuffers = BackendInstrumentation::lastCommandBuffers(backend);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    require(results.size() == order.size(), "mixed step: a step lost a lane");
+    for (uint32_t index = 0; index < order.size(); ++index) {
+      const Lane &lane = lanes[order[index]];
+      const uint32_t verified = model::RuntimeInstrumentation::lastVerifyRows(executor, index);
+      require(results[index].failure.empty() && results[index].outputTokens == lane.forced &&
+                  verified == lane.forced.size(),
+              "mixed step: lane " + std::to_string(index) + " of a step of " + std::to_string(rows) +
+                  " rows verified " + std::to_string(verified) + " rows and retained " +
+                  std::to_string(results[index].outputTokens.size()) + " tokens, not its " +
+                  std::to_string(lane.forced.size()) + " forced ones");
+      executor.end(lane.request.id);
+    }
+    std::vector<std::vector<float>> logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(logits.size() == order.size(), "mixed step: a step copied no logits");
+    std::vector<std::vector<float>> byLane(lanes.size());
+    for (uint32_t index = 0; index < order.size(); ++index) {
+      require(logits[index].size() == uint64_t{kRows[order[index]]} * vocabulary,
+              "mixed step: a lane's logits are not its rows'");
+      byLane[order[index]] = std::move(logits[index]);
+    }
+    return byLane;
+  };
+  // The least cosine of a lane's rows' logits in two steps.
+  const auto leastCosine = [&](const std::vector<float> &left, const std::vector<float> &right, uint32_t rows) {
+    double least = 1.0;
+    for (uint32_t row = 0; row < rows; ++row) {
+      SimilarityAccumulator accumulator;
+      for (uint64_t at = uint64_t{row} * vocabulary; at < uint64_t{row + 1} * vocabulary; ++at)
+        accumulator.add(left[at], right[at]);
+      least = std::min(least, accumulator.result().cosine);
+    }
+    return least;
+  };
+  constexpr std::array<uint32_t, 4> kInOrder{0, 1, 2, 3}, kReversed{3, 2, 1, 0};
+  const std::vector<std::vector<float>> mixed = decode(kInOrder, 1100, kStepRows);
+  const uint64_t partsBuffers = commandBuffers;
+  BackendInstrumentation::submitPartsWhole(backend, true);
+  const std::vector<std::vector<float>> whole = decode(kInOrder, 1130, kStepRows);
+  BackendInstrumentation::submitPartsWhole(backend, false);
+  require(whole == mixed && partsBuffers == commandBuffers + 1,
+          "mixed step: the step in two parts, of " + std::to_string(partsBuffers) +
+              " command buffers, does not give the bits of its command submitted whole, of " +
+              std::to_string(commandBuffers));
+  const std::vector<std::vector<float>> reversed = decode(kReversed, 1110, kStepRows);
+  // The largest gap of a row alone's best token below the step's row's best.
+  const auto largestGap = [&](const std::vector<float> &step, const std::vector<float> &alone, uint32_t rows) {
+    float largest = 0.0F;
+    for (uint64_t row = 0; row < rows; ++row) {
+      const std::span<const float> left(step.data() + row * vocabulary, vocabulary),
+          right(alone.data() + row * vocabulary, vocabulary);
+      const auto best = std::ranges::max_element(left), aloneBest = std::ranges::max_element(right);
+      largest = std::max(largest, *best - left[static_cast<size_t>(aloneBest - right.begin())]);
+    }
+    return largest;
+  };
+  double reversedLeast = 1.0, aloneLeast = 1.0;
+  float gap = 0.0F;
+  std::string byLane;
+  for (uint32_t index = 0; index < lanes.size(); ++index) {
+    reversedLeast = std::min(reversedLeast, leastCosine(mixed[index], reversed[index], kRows[index]));
+    const std::array<uint32_t, 1> alone{index};
+    const std::vector<float> aloneLogits = decode(alone, 1120 + index, kRows[index])[index];
+    const double least = leastCosine(mixed[index], aloneLogits, kRows[index]);
+    gap = std::max(gap, largestGap(mixed[index], aloneLogits, kRows[index]));
+    aloneLeast = std::min(aloneLeast, least);
+    byLane += (index ? "," : "") + std::to_string(least);
+  }
+  std::cout << "mixed_step rows=16,5,9,12 command_buffers=" << partsBuffers << " reversed_least_cosine="
+            << reversedLeast << " alone_least_cosine=" << byLane << " alone_largest_gap=" << gap
+            << " alone_bound=" << (aloneBound ? std::to_string(*aloneBound) : "none (routed)") << '\n';
+  require(reversedLeast > 1.0 - 1e-6,
+          "mixed step: a lane's logits are at cosine " + std::to_string(reversedLeast) +
+              " of its in the step of its lanes reversed");
+  require(!aloneBound || aloneLeast > *aloneBound,
+          "mixed step: a lane's logits are at cosine " + std::to_string(aloneLeast) + " of its alone");
+  std::cout << "mixed_step_matches_lanes_alone=PASS\n";
+}
+
+// A step whose lanes' trees hold fewer rows than it leaves its rows past
+// theirs to no lane, which no kernel reads: three sampled lanes at a low
+// temperature, whose draft rows each draw one child (the others' weights
+// underflow), and output budgets of 6 tokens, which hold a tree to 6 rows
+// under --verify-rows auto (under all a tree is a draft's block whatever the
+// output left), in a forced step of 8 rows a lane; and steps at a floor
+// (VerifyRowsParams), whose lanes hold their trees' rows estimated at least
+// the floor and leave the others to no lane: of greedy lanes with output
+// budgets of 12 tokens, whose trees fill a draft's block with rows of four
+// children each (children's estimates sum to at most their parent's, so no
+// floor passes a whole tree), at floors of 0.1, 0.25, 0.5 and 0.75, one at
+// least of which leaves out some of the trees' rows past their anchors and
+// not all, and at a floor over every estimate, which leaves each lane its
+// anchor alone.
+// No kernel reads the rows of no lane, bit for bit: each step runs twice from
+// the same states, once after a step of every lane's whole tree from the
+// lanes' prompts and once after one from other prompts, which leave other
+// contents in the step's packed rows past the lanes' and in the lanes' K/V
+// slots past their rows; each lane holds the same rows and its rows' raw
+// logits are the same both times. The two steps before differ in every row
+// they hold, or the second run would prove nothing. A step of exactly the
+// lanes' rows rounds differently, as its projections' tiles hold other rows
+// (Qwen3.8-27B MLX 4-bit's logits at a cosine of 0.998346 on the 20-core M5
+// Pro), so its logits are not compared; it checks the rows alone: each lane
+// holds the rows its tree grew, as a step of exactly the lanes' rows lays
+// them out from the same states, and commits a well formed cycle.
+void requireRowsOfNoLane(model::Runtime &executor, std::span<const uint32_t> seed) {
+  constexpr uint32_t kLanes = 3, kOutput = 6, kGreedyOutput = 12, kStepRows = 8 * kLanes;
+  struct Lane final {
+    EngineRequest request;
+    // The lane's prompt, and the other prompt of the step before a run.
+    std::array<std::vector<uint32_t>, 2> prompts;
+    std::vector<uint32_t> pages;
+  };
+  std::array<Lane, kLanes> lanes;
+  for (uint32_t index = 0; index < kLanes; ++index) {
+    Lane &lane = lanes[index];
+    for (uint32_t set = 0; set < 2; ++set) {
+      lane.prompts[set].resize(36 + 11 * index);
+      for (uint32_t at = 0; at < lane.prompts[set].size(); ++at)
+        lane.prompts[set][at] = seed[(at + 5 * index + 17 * set) % seed.size()];
+    }
+    lane.request = makeRequest(0, lane.prompts[0], kOutput);
+    lane.request.flags = RequestIgnoreEndOfSequence;
+    lane.request.sampling = {.temperature = 0.05F, .topP = 1.0F, .topK = 0, .seed = 5303 + index};
+    lane.pages = pageRange(100 + 4 * index, 4);
+  }
+  // The lanes in one forced step of `rows` rows at `floor`, each request an
+  // id of its own from `firstId`, sampled as above or `greedy` with the
+  // longer budget, from prompts `set`: each lane's rows and their raw logits.
+  struct Step final {
+    std::array<uint32_t, kLanes> rows{};
+    std::vector<std::vector<float>> logits;
+  };
+  const auto decode = [&](uint64_t firstId, uint32_t rows, float floor = 0.0F, bool greedy = false,
+                          uint32_t set = 0) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    const uint32_t budget = greedy ? kGreedyOutput : kOutput;
+    for (uint32_t index = 0; index < kLanes; ++index) {
+      Lane &lane = lanes[index];
+      lane.request.id = firstId + index;
+      lane.request.prompt = lane.prompts[set];
+      lane.request.maxNewTokens = budget;
+      lane.request.sampling.temperature = greedy ? 0.0F : 0.05F;
+      beginCold(executor, lane.request, index);
+      requireOpen(prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages), "rows of no lane");
+      plan.items.push_back({lane.request.id, 0});
+      items.push_back(withRevision({lane.request.id, lane.request.prompt.size(), 0, lane.pages}));
+    }
+    model::RuntimeInstrumentation::forceStepRows(executor, rows, floor);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+    const std::vector<ModelStepResult> results = executor.decode(plan, items);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    require(results.size() == kLanes, "rows of no lane: a step lost a lane");
+    // The most rows a lane's tree holds: its output budget's where that
+    // sizes it, else a draft's block.
+    const uint32_t most = executor.telemetry().verifyBudget ? budget : model::StepCosts::kNarrowCap;
+    Step step;
+    for (uint32_t index = 0; index < kLanes; ++index) {
+      const ModelStepResult &result = results[index];
+      step.rows[index] = model::RuntimeInstrumentation::lastVerifyRows(executor, index);
+      require(result.failure.empty() && !result.outputTokens.empty() && result.outputTokens.size() <= budget &&
+                  step.rows[index] <= most,
+              "rows of no lane: lane " + std::to_string(index) + " of a step of " + std::to_string(rows) +
+                  " rows held " + std::to_string(step.rows[index]) + " and committed " +
+                  std::to_string(result.outputTokens.size()) + " tokens");
+      executor.end(lanes[index].request.id);
+    }
+    step.logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(step.logits.size() == kLanes, "rows of no lane: a step copied no logits");
+    return step;
+  };
+  // The steps before a run: every lane's whole tree, from either set of
+  // prompts; they differ in every row they hold.
+  const auto before = [&](uint32_t set) { return decode(1290, kStepRows, 0.0F, true, set); };
+  {
+    const Step first = before(0), second = before(1);
+    for (uint32_t index = 0; index < kLanes; ++index)
+      for (uint32_t row = 0; row < std::min(first.rows[index], second.rows[index]); ++row)
+        require(!std::equal(first.logits[index].begin() + uint64_t{row} * (first.logits[index].size() / first.rows[index]),
+                            first.logits[index].begin() + uint64_t{row + 1} * (first.logits[index].size() / first.rows[index]),
+                            second.logits[index].begin() + uint64_t{row} * (second.logits[index].size() / second.rows[index])),
+                "rows of no lane: the steps before the runs left lane " + std::to_string(index) + "'s row " +
+                    std::to_string(row) + " alike, so the runs would see the same rows of no lane");
+  }
+  // A step run after either step before: the same rows and logits both times.
+  const auto twice = [&](uint64_t firstId, uint32_t rows, float floor, bool greedy, const std::string &label) {
+    static_cast<void>(before(0));
+    const Step first = decode(firstId, rows, floor, greedy);
+    static_cast<void>(before(1));
+    const Step second = decode(firstId, rows, floor, greedy);
+    require(first.rows == second.rows, "rows of no lane: " + label + ": a lane held other rows after other contents "
+                                       "of the rows of no lane");
+    for (uint32_t index = 0; index < kLanes; ++index)
+      require(first.logits[index] == second.logits[index],
+              "rows of no lane: " + label + ": lane " + std::to_string(index) +
+                  "'s logits changed with the contents of the rows of no lane");
+    return first;
+  };
+  // Each lane holds in `step` the rows it holds in a step of exactly them.
+  const auto sameRows = [&](const Step &step, const Step &exact, const std::string &label) {
+    require(exact.rows == step.rows, "rows of no lane: " + label + ": a lane held other rows in a step of its rows");
+  };
+  const Step wide = twice(1200, kStepRows, 0.0F, false, "the sampled step");
+  const uint32_t held = std::accumulate(wide.rows.begin(), wide.rows.end(), 0U);
+  sameRows(wide, decode(1210, held), "the sampled step");
+  std::cout << "rows_of_no_lane held=" << held << " of " << kStepRows << " logits_equal=1\n";
+  const Step full = decode(1220, kStepRows, 0.0F, true);
+  const uint32_t filled = std::accumulate(full.rows.begin(), full.rows.end(), 0U);
+  std::string floors;
+  bool some = false;
+  uint64_t firstId = 1230;
+  for (const float floor : {0.1F, 0.25F, 0.5F, 0.75F, 1.5F}) {
+    const std::string label = "at a floor of " + std::to_string(floor);
+    const Step floored = twice(firstId, kStepRows, floor, true, label);
+    const uint32_t taken = std::accumulate(floored.rows.begin(), floored.rows.end(), 0U);
+    for (uint32_t index = 0; index < kLanes; ++index)
+      require(floored.rows[index] <= full.rows[index], "rows of no lane: a floor gave a lane rows");
+    sameRows(floored, decode(firstId + 10, taken, 0.0F, true), label);
+    floors += (floors.empty() ? "" : ",") + std::to_string(taken);
+    some = some || (taken > kLanes && taken < filled);
+    require(floor < 1.0F || taken == kLanes, "rows of no lane: a floor over every estimate left the lanes " +
+                                                 std::to_string(taken) + " rows, not their anchors alone");
+    firstId += 20;
+  }
+  std::cout << "rows_of_no_lane floors=0.1,0.25,0.5,0.75,1.5 held=" << floors << " of " << filled
+            << " logits_equal=1\n";
+  require(some, "rows of no lane: no floor of 0.1 to 0.75 left out some of the trees' " + std::to_string(filled) +
+                    " rows past their anchors and not all (the lanes held " + floors + ")");
+  std::cout << "rows_of_no_lane=PASS\n";
+}
+
+// What requireArgmaxChain compared: the tokens, those the target ranked
+// first, and each token's gap below the one-row path's best logit; and the
+// rows whose gap passed kNearTieGap, computed again (Row).
+struct ArgmaxChain final {
+  // A row whose token lay `gap` below the one-row path's best, past
+  // kNearTieGap, as each of the target's computations of it took it
+  // (`computations`: the token's gap below the computation's best, and that
+  // best). Two computations are linked where the best of either lies within
+  // kNearTieGap below the other's best, in the other. `link` names the
+  // computations that link the one-row row to one that puts the token within
+  // kNearTieGap of its best, each linked to the one before it; none where no
+  // such chain does, and the row is not the target's own near tie
+  // (requireNearTies). `split`, the largest gap of one computation's best
+  // below another's.
+  struct Row final {
+    float gap = 0.0F;
+    std::string computations;
+    std::string link;
+    float split = 0.0F;
+  };
+  uint32_t tokens = 0;
+  uint32_t first = 0;
+  std::vector<float> gaps;
+  std::vector<Row> rows;
+};
+
+// A greedy lane's `tokens`, which it emitted after `request`'s prompt, are
+// the target's argmax chain within the rounding of its paths. The request
+// again, in state lane `stateLane` on `pages`, decodes one row a cycle (a
+// forced step of one row: the target's own decode, which verifies its anchor
+// alone and so takes none of the draft's trees, the step costs' rows and lane
+// caps, the layout's packing or the acceptance's walk), teacher-forced along
+// the tokens by a thinking budget of no tokens whose end they are (an end's
+// rows select it whatever their logits); each token's gap below the largest
+// of the raw logits of the row that selected it
+// (RuntimeInstrumentation::captureTargetLogits), among the tokens a lane that
+// ignores end-of-sequence admits, is its chain's (gaps), which the caller
+// bounds (requireNearTies). The end closes with a token the lane did not
+// emit, the only one that ends its thinking (ThinkingBudget::unusable), so
+// that the tokens may hold </think> anywhere; the decode ends before the
+// close. Each row whose gap passes kNearTieGap is computed again, cold, by
+// computations of other shapes (rows): a prefill of the prompt and the
+// tokens before the row, and the tokens decoded 4, 8 and 16 rows a cycle,
+// forced steps teacher-forced as the one-row decode is by an end that closes
+// after the row's token, each cycle before the row's verifying and retaining
+// its rows whole. No row is computed again past the first that is not the
+// target's own near tie, which fails.
+ArgmaxChain requireArgmaxChain(model::Runtime &executor, const ops::StopTokens &stops, EngineRequest request,
+                               uint32_t stateLane, const std::vector<uint32_t> &pages,
+                               std::span<const uint32_t> checked) {
+  require(!checked.empty(), "a greedy lane emitted no token to check");
+  uint32_t close = 0;
+  while (std::ranges::find(checked, close) != checked.end() || stops.contains(close)) ++close;
+  std::vector<uint32_t> end(checked.begin(), checked.end());
+  end.push_back(close);
+  request.thinkingBudget = ThinkingBudget{0, end, close};
+  ArgmaxChain chain;
+  // The rows whose gap passed kNearTieGap: the token each selected and its
+  // logits.
+  std::vector<std::pair<uint32_t, std::vector<float>>> wide;
+  // Row `at`'s logits, which selected checked[at].
+  const auto check = [&](uint32_t at, std::optional<uint32_t> selected) {
+    std::vector<std::vector<float>> rows = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(rows.size() == 1 && !rows.front().empty() && selected == checked[at],
+            "the target's direct decode did not select the greedy lane's token " + std::to_string(at) +
+                " as its thinking end forced it");
+    std::vector<float> &logits = rows.front();
+    const uint32_t token = checked[at];
+    const float gap = gapBelowBest(logits, token, stops);
+    require(!stops.contains(token) && !test::unselectableLogit(logits[token]),
+            "a greedy lane's token " + std::to_string(at) + " (" + std::to_string(token) +
+                ") is a stop token or one no lane may select");
+    ++chain.tokens;
+    chain.first += gap <= 0.0F;
+    chain.gaps.push_back(gap);
+    if (gap > kNearTieGap)
+      wide.emplace_back(at, std::move(logits));
+  };
+  model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+  model::RuntimeInstrumentation::forceStepRows(executor, 1);
+  beginCold(executor, request, stateLane);
+  const ModelStepResult prefilled = prefillChunk(executor, request.id, 0, request.prompt, pages);
+  require(prefilled.failure.empty() && prefilled.outputTokens.empty(),
+          "the target's direct decode of a greedy lane's prompt failed or emitted its first token");
+  check(0, prefilled.firstToken);
+  for (uint32_t at = 1; at < checked.size(); ++at) {
+    const ModelStepResult decoded = decodeOne(executor, request.id, request.prompt.size() + at - 1, pages);
+    require(decoded.failure.empty() && decoded.outputTokens == std::vector<uint32_t>{checked[at - 1]},
+            "the target's direct decode did not emit the greedy lane's token " + std::to_string(at - 1));
+    check(at, model::RuntimeInstrumentation::pendingToken(executor, request.id));
+  }
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+  executor.end(request.id);
+  // The row that selects checked[at] computed again cold: by a prefill of the
+  // prompt and the tokens before it (`rows` 0), or by the tokens decoded
+  // `rows` rows a cycle, each cycle's row r selecting the token r + 1 past
+  // the cycle's first.
+  const auto again = [&](uint32_t at, uint32_t rows) {
+    EngineRequest cold = request;
+    if (rows) {
+      std::vector<uint32_t> upTo(checked.begin(), checked.begin() + at + 1);
+      upTo.push_back(close);
+      cold.thinkingBudget = ThinkingBudget{0, std::move(upTo), close};
+    } else {
+      cold.prompt.insert(cold.prompt.end(), checked.begin(), checked.begin() + at);
+      cold.thinkingBudget.reset();
+    }
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    beginCold(executor, cold, stateLane);
+    const ModelStepResult prefilled = prefillChunk(executor, cold.id, 0, cold.prompt, pages);
+    std::vector<std::vector<float>> logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    require(prefilled.failure.empty() && (!rows || prefilled.outputTokens.empty()) && logits.size() == 1,
+            "a prefill of a greedy lane's tokens failed, emitted its first token or copied no logits");
+    std::vector<float> row = rows && at ? std::vector<float>{} : std::move(logits.front());
+    if (row.empty())
+      model::RuntimeInstrumentation::forceStepRows(executor, rows);
+    for (uint32_t emitted = 0; row.empty();) {
+      const ModelStepResult decoded = decodeOne(executor, cold.id, request.prompt.size() + emitted, pages);
+      logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+      const uint32_t verified = model::RuntimeInstrumentation::lastVerifyRows(executor, 0);
+      const bool reaches = emitted + verified >= at;
+      const size_t forced = std::min<size_t>(decoded.outputTokens.size(), at + 1 - emitted);
+      require(decoded.failure.empty() && logits.size() == 1 && !decoded.outputTokens.empty() &&
+                  (reaches || (verified == rows && decoded.outputTokens.size() == rows)) &&
+                  std::ranges::equal(std::span(decoded.outputTokens).first(forced), checked.subspan(emitted, forced)),
+              "a decode of a greedy lane's tokens " + std::to_string(rows) +
+                  " rows a cycle did not verify and retain them as its thinking end forced it");
+      if (reaches) {
+        const std::span<const float> step(logits.front());
+        const size_t vocabulary = step.size() / verified;
+        const std::span<const float> selecting = step.subspan((at - 1 - emitted) * vocabulary, vocabulary);
+        row.assign(selecting.begin(), selecting.end());
+      }
+      emitted += static_cast<uint32_t>(decoded.outputTokens.size());
+    }
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    executor.end(cold.id);
+    return row;
+  };
+  for (auto &[at, oneRow] : wide) {
+    const uint32_t token = checked[at];
+    std::vector<std::pair<std::string, std::vector<float>>> computed;
+    computed.emplace_back("one_row", std::move(oneRow));
+    computed.emplace_back("prefill", again(at, 0));
+    for (const uint32_t rows : {4U, 8U, 16U})
+      computed.emplace_back("rows" + std::to_string(rows), again(at, rows));
+    ArgmaxChain::Row &row = chain.rows.emplace_back();
+    row.gap = chain.gaps[at];
+    std::vector<uint32_t> bests;
+    std::ostringstream text;
+    text << "lane " << stateLane << "'s token " << at << " (" << token << "):";
+    for (const auto &[name, logits] : computed) {
+      bests.push_back(bestAdmitted(logits, stops));
+      text << ' ' << name << '=' << gapBelowBest(logits, token, stops) << " (" << bests.back() << ')';
+    }
+    row.computations = text.str();
+    // How far computation a's best lies below computation b's best.
+    const auto below = [&](size_t a, size_t b) { return gapBelowBest(computed[b].second, bests[a], stops); };
+    for (size_t a = 0; a < computed.size(); ++a)
+      for (size_t b = 0; b < computed.size(); ++b)
+        row.split = std::max(row.split, below(a, b));
+    // The computations linked to the one-row row, each reached from `from`,
+    // until one puts the token within kNearTieGap of its best.
+    std::vector<std::optional<size_t>> from(computed.size());
+    from[0] = 0;
+    std::vector<size_t> reached{0};
+    for (size_t next = 0; next < reached.size() && row.link.empty(); ++next) {
+      if (gapBelowBest(computed[reached[next]].second, token, stops) <= kNearTieGap)
+        for (size_t c = reached[next];; c = *from[c]) {
+          row.link = computed[c].first + (row.link.empty() ? "" : ">" + row.link);
+          if (!c)
+            break;
+        }
+      for (size_t c = 0; c < computed.size(); ++c)
+        if (!from[c] && std::min(below(reached[next], c), below(c, reached[next])) <= kNearTieGap) {
+          from[c] = reached[next];
+          reached.push_back(c);
+        }
+    }
+    if (row.link.empty())
+      break;
+  }
+  return chain;
+}
+
+// A greedy chain's tokens lie within the rounding of the target's paths
+// below the one-row path's best: each gap at most kNearTieGap, but in a row
+// that is the target's own near tie (ArgmaxChain::Row), whose gaps are
+// printed, not bounded: one whose computations link the one-row row, each
+// within kNearTieGap of the next, to one that puts the token within
+// kNearTieGap of its best. On Qwen4-35B-A3B MLX 4-bit, the lanes' verify row
+// selected lane 0's token 41 (318, the row at position 104) 5.17 below the
+// best of the one-row row (18, at 19.69); a prefill of the 105 tokens put it
+// 3.39 below its best (220), and the tokens decoded 4, 8 and 16 rows a cycle
+// 2.09 below 220, 1.09 below 1076 and at their best; 1076 lies 1.99 below 18
+// in the one-row row, which links it to the 8-row chain. Where a process ran
+// the row alone, the chains put it 1.55, 0.02 and 0 below their best, and
+// the six rows lay at cosine 0.939-0.968 of one another, none apart. The
+// paths agree to rounding until the experts' router takes another of its top
+// 8 at a margin of 1e-5 to 4e-4, where its scores' rounding reaches
+// 0.003-0.018, and the change carries on through the later layers.
+// Qwen4-35B-A3B's routes change about twice as often as Qwen3.6-35B-A3B's
+// and move a row about five times as far (a 36 GB M5 Max, 12-05).
+// kNearTieGap alone failed 1 of 18 runs of Qwen4-35B-A3B MLX 4-bit, at 2.74;
+// with changes that moved its rounding, this row in every run, and
+// UD-Q4_K_M once at 3.98.
+// A fault confined to some of the paths that moves their rows past
+// kNearTieGap of the others' both ways links none of the computations that
+// take it to one that does not. Where it reaches the one-row decode or the
+// lanes' path and not the other, as a fault in the one-row path does, or in
+// the lanes' path, or in every path of more than one row (the lanes' verify,
+// the chains and the prefill) or every decode of more than one row, nothing
+// links the one-row row to the lanes' token, and the row fails. Not caught:
+// a fault that moves rows no further than the target's rounding moves them
+// (on Qwen4-35B-A3B, 5.17 at token 41), which links across it; one that
+// raises a token the sound rows already hold within kNearTieGap of their
+// best; one that the one-row decode and the lanes' path share, which no gap
+// shows; or one in every path (the prompt's prefill).
+void requireNearTies(const ArgmaxChain &chains) {
+  require(!chains.gaps.empty(), "the greedy chains checked no token");
+  float split = 0.0F;
+  for (const ArgmaxChain::Row &row : chains.rows) {
+    require(!row.link.empty(), "a greedy lane's token lies " + std::to_string(row.gap) +
+                                   " below the target's best logit, past " + std::to_string(kNearTieGap) +
+                                   ", as every computation of its row linked to the one-row row puts it: " +
+                                   row.computations + " split=" + std::to_string(row.split));
+    std::cout << "budgeted_greedy_chain near_tie " << row.computations << " link=" << row.link
+              << " split=" << row.split << '\n';
+    split = std::max(split, row.split);
+  }
+  const auto largest = std::ranges::max_element(chains.gaps);
+  require(std::ranges::count_if(chains.gaps, [](float gap) { return gap > kNearTieGap; }) ==
+              static_cast<std::ptrdiff_t>(chains.rows.size()),
+          "a greedy lane's token lies " + std::to_string(*largest) + " below the target's best logit, past " +
+              std::to_string(kNearTieGap) + ", in a row not computed again");
+  std::cout << "budgeted_greedy_chain=PASS tokens=" << chains.tokens << " target_first=" << chains.first
+            << " largest_gap=" << *largest << " bound=" << kNearTieGap;
+  if (!chains.rows.empty())
+    std::cout << " split=" << split << " (" << chains.rows.size() << " of " << chains.tokens << " rows not bounded)";
+  std::cout << '\n';
+}
+
+// Under --verify-rows auto a decode cycle's rows follow the step costs the
+// start measured on this machine and the acceptance the verify budget
+// learns from the cycles before them, so that runs need not repeat one
+// another, nor two machines' runs verify alike. Each cycle of lanes decoded
+// together must be well formed all the same: no lane fails; each verifies
+// its anchor and at most a verify block's rows; drafts the proposals past
+// its anchor that it verified, accepts no more of them, and commits the rows
+// it retained, no more than it verified and its output budget leaves. After
+// the start's decode warmups, which measure each lane count's step costs on
+// this machine (Runtime::warmupDecodeBatch: the first cycle of four lanes
+// weighs a measured cost), greedy and sampled lanes decode for more cycles
+// than the budget's refit period, one of them ending at its output budget
+// within its first cycles, the greedy ones' first 256 tokens the target's
+// argmax chain (requireArgmaxChain); one lane takes steps of every row count to a
+// verify block's, forced, past eight rows a lane too; a dip does not stick:
+// after a step of one row, and after a cycle whose rows were a thinking
+// end's (none the draft's), a lane's next step has chances to size it by
+// (its tree grows past its step's rows, and a tree of no draft row leaves its
+// chances as they were), whatever step its measured costs then choose;
+// then constrained lanes, which take the same costs. A target whose experts
+// stream takes each cycle's rows at its cost line's floor instead, the floor
+// of a line of the cycles that ran before it, its constrained cycles a line
+// of their own (model::CostLine), and some cycle's lanes take fewer rows than
+// its step.
+void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::QwenStateStorage &states,
+                                        const model::ModelDescriptor &descriptor, std::span<const uint32_t> seed,
+                                        bool streamed) {
+  constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
+  constexpr uint32_t kCycles = model::VerifyBudget::kRefitCycles + 1;
+  const auto warmupsStarted = std::chrono::steady_clock::now();
+  for (uint32_t width = 1; width <= executor.commandLimits().lanes; ++width) {
+    static_cast<void>(executor.warmupDecodeBatch(width));
+    // A warmup forces a draft's block a lane, which past four lanes is more
+    // than a streamed store's round: it verifies no more than the round, as
+    // every step --verify-rows auto chooses for a target whose experts
+    // stream.
+    uint32_t verified = 0;
+    for (uint32_t lane = 0; lane < width; ++lane)
+      verified += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
+    require(!streamed || verified <= model::ExpertStore::cycleRows(),
+            "a decode warmup of " + std::to_string(width) + " lanes verified " + std::to_string(verified) +
+                " rows, past its expert store's round");
+  }
+  const double warmupSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmupsStarted).count();
+  struct Lane final {
+    EngineRequest request;
+    uint32_t stateLane = 0;
+    std::vector<uint32_t> pages;
+    std::vector<uint32_t> tokens;
+    bool finished = false;
+    // Its thinking end, under a budget of no thinking tokens: the proposals
+    // of a cycle whose anchor is one of its tokens are the end's after it,
+    // which are no draft's (ModelStepResult::draftedTokens).
+    std::vector<uint32_t> end;
+  };
+  uint64_t laneCycles = 0, verifiedRows = 0, wideLanes = 0;
+  const auto decode = [&](std::vector<Lane> &lanes, uint32_t cycles) {
+    for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+      const bool constrained = lanes.front().request.constraint == ConstraintMode::TokenMask;
+      BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> items;
+      std::vector<Lane *> active;
+      for (Lane &lane : lanes) {
+        if (lane.finished || lane.tokens.size() == lane.request.maxNewTokens)
+          continue;
+        plan.items.push_back({lane.request.id, 0});
+        items.push_back(withRevision({.requestId = lane.request.id,
+                                      .logicalPosition = lane.request.prompt.size() + lane.tokens.size(),
+                                      .pageTable = lane.pages}));
+        active.push_back(&lane);
+      }
+      if (active.empty())
+        return;
+      std::vector<ModelStepResult> results;
+      if (constrained) {
+        PendingMaskedDecode pending = beginMaskedDecode(executor, plan, items);
+        for (const ModelMaskRequest &request : pending.maskRequests)
+          provideMask(executor, request.requestId,
+                      std::vector<uint32_t>((request.simulationTokens.size() + 1) * targetTokens->maskWords(), ~0U));
+        results = finishMaskedDecode(std::move(pending));
+      } else {
+        results = executor.decode(plan, items);
+      }
+      require(results.size() == active.size(), "a budgeted cycle lost a lane");
+      for (uint32_t index = 0; index < active.size(); ++index) {
+        Lane &lane = *active[index];
+        const ModelStepResult &result = results[index];
+        const uint32_t remaining = lane.request.maxNewTokens - static_cast<uint32_t>(lane.tokens.size());
+        const uint32_t rows = model::RuntimeInstrumentation::lastVerifyRows(executor, index);
+        const size_t retained = result.outputTokens.size() - result.outputTokensWithoutKv;
+        require(result.failure.empty(), "a budgeted cycle failed a lane: " + result.failure);
+        require(rows >= 1 && rows <= kRows, "a budgeted cycle verified more rows than a verify block's");
+        const bool ending = lane.tokens.size() < lane.end.size() &&
+                            std::equal(lane.tokens.begin(), lane.tokens.end(), lane.end.begin());
+        const auto endDrafts = static_cast<uint32_t>(
+            ending ? std::min<size_t>(lane.end.size() - lane.tokens.size() - 1, SPLASH_TREE_CHAIN_TOKENS) : 0);
+        require(result.draftedTokens == rows - 1 - std::min(rows - 1, endDrafts) &&
+                    result.acceptedDraftTokens <= result.draftedTokens &&
+                    retained >= 1 && retained <= std::min(rows, remaining) &&
+                    result.outputTokens.size() <= remaining &&
+                    states.metadata(lane.stateLane).lengths.targetTokens == items[index].logicalPosition + retained,
+                "a budgeted cycle's counts do not follow the rows it verified");
+        lane.tokens.insert(lane.tokens.end(), result.outputTokens.begin(), result.outputTokens.end());
+        lane.finished = result.finished;
+        ++laneCycles;
+        verifiedRows += rows;
+        wideLanes += rows > model::ExecutionLimits::draftQueryRows;
+      }
+    }
+  };
+  // A lane's pages: those of its prompt and output budget and of a verify
+  // block's rows past them, as the engine reserves a decode lane's
+  // (Engine::nextCommandPages).
+  const auto pagesFor = [](size_t tokens) {
+    return static_cast<uint32_t>((tokens + kRows + kv::kPageTokens - 1) / kv::kPageTokens);
+  };
+  const auto begin = [&](Lane &lane) {
+    beginCold(executor, lane.request, lane.stateLane);
+    const ModelStepResult prefilled = prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages);
+    require(prefilled.outputTokens.empty() &&
+                prefilled.nextDecodeStage == (lane.request.constraint == ConstraintMode::TokenMask
+                                                  ? DecodeStage::ApplyInitialMask
+                                                  : DecodeStage::Regular),
+            "a budgeted lane's prompt did not leave it a first cycle");
+  };
+
+  // Lanes 0-2 outlast the cycles whatever they accept; lane 3 ends at its
+  // budget of 12 tokens. Each lane's pages follow the one's before it.
+  std::vector<Lane> lanes(4);
+  for (uint32_t index = 0, firstPage = 0; index < lanes.size(); ++index) {
+    Lane &lane = lanes[index];
+    const uint32_t budget = index < 3 ? kCycles * kRows + 1 : 12;
+    std::vector<uint32_t> prompt(64);
+    for (uint32_t token = 0; token < prompt.size(); ++token)
+      prompt[token] = seed[(token + 11 * index) % seed.size()];
+    lane.request = makeRequest(800 + index, std::move(prompt), budget);
+    lane.request.flags = RequestIgnoreEndOfSequence;
+    lane.request.sampling = {.temperature = index % 2 ? 0.8F : 0.0F, .topP = 0.95F, .topK = 20, .seed = 911 + index};
+    lane.stateLane = index;
+    lane.pages = pageRange(firstPage, pagesFor(64 + budget));
+    firstPage += static_cast<uint32_t>(lane.pages.size());
+    begin(lane);
+  }
+  // The choices of the cycles since the last take, `constrained` or not. A
+  // target whose experts stream measures no table: each of its cycles' steps
+  // lies within a draft's block a lane at the narrow cap, weighs no cost, and
+  // takes its rows at the floor of a cost line fed, as `line` is here, every
+  // cycle before it that committed: the rows its lanes verified, the tokens
+  // they retained and the time the runtime's line took it at, constrained
+  // cycles a line of their own (model::CostLine). Another target's cycles
+  // have no floor.
+  const std::array<uint32_t, 1> anyClasses{1};
+  model::CostLine line(anyClasses);
+  uint32_t floored = 0, short_ = 0;
+  const auto choicesOf = [&](bool constrained) {
+    std::vector<model::RuntimeInstrumentation::StepChoice> choices =
+        model::RuntimeInstrumentation::takeStepChoices(executor);
+    for (const model::RuntimeInstrumentation::StepChoice &choice : choices) {
+      if (!streamed) {
+        require(choice.floor == 0.0 && choice.sampleMilliseconds == 0.0,
+                "a target whose experts do not stream took a cycle's rows at a floor");
+        continue;
+      }
+      require(choice.laneCap == model::StepCosts::kNarrowCap && choice.rows >= choice.lanes &&
+                  choice.rows <= choice.lanes * model::StepCosts::kNarrowCap && choice.cost == 0.0 &&
+                  choice.verified <= choice.rows,
+              "a streamed-expert target's step left a draft's block a lane at the narrow cap, or weighed a cost");
+      require(choice.floor == static_cast<float>(line.floor(choice.lanes, constrained)),
+              "a streamed-expert target's cycle took its rows at a floor of " + std::to_string(choice.floor) +
+                  ", not the " + std::to_string(line.floor(choice.lanes, constrained)) +
+                  " of a line of the cycles that ran before it");
+      floored += choice.floor > 0.0;
+      short_ += choice.verified < choice.rows;
+      if (choice.sampleMilliseconds > 0.0)
+        line.observe(choice.lanes, constrained, choice.verified, choice.retained, choice.sampleMilliseconds);
+    }
+    return choices;
+  };
+  static_cast<void>(choicesOf(false));
+  decode(lanes, 1);
+  const std::vector<model::RuntimeInstrumentation::StepChoice> firstCycle = choicesOf(false);
+  // A streamed-expert target's line has no sample before its first cycle,
+  // which takes its rows at the seed's floor (the decode warmups teach it
+  // nothing) within the step of the lanes' first chances, every row's 1: a
+  // draft's block a lane.
+  require(firstCycle.size() == 1 && firstCycle[0].lanes == 4 &&
+              (streamed ? firstCycle[0].floor > 0.0 && firstCycle[0].sampleMilliseconds > 0.0 &&
+                              firstCycle[0].rows == 4 * model::StepCosts::kNarrowCap
+                        : firstCycle[0].cost > 0.0),
+          streamed ? "a streamed-expert target's first cycle, before its line's samples, had no floor, was not "
+                     "planned a draft's block a lane, or gave its line no sample"
+                   : "the first budgeted cycle after the decode warmups weighed no measured cost: the warmups "
+                     "measured no step of four lanes");
+  decode(lanes, kCycles - 1);
+  static_cast<void>(choicesOf(false));
+  require(lanes[3].tokens.size() == 12, "the budgeted lanes did not reach the cycles the check needs");
+  for (const Lane &lane : lanes)
+    executor.end(lane.request.id);
+  // The greedy lanes' first 256 tokens, over their wide and narrow cycles,
+  // are the target's argmax chain.
+  const ops::StopTokens stops = std::visit([](const auto &layout) { return layout.stopTokens; }, descriptor.target);
+  ArgmaxChain chains;
+  for (const uint32_t index : {0U, 2U}) {
+    const Lane &lane = lanes[index];
+    EngineRequest direct = lane.request;
+    direct.id = 820 + index;
+    ArgmaxChain chain = requireArgmaxChain(executor, stops, direct, lane.stateLane, lane.pages,
+                                           std::span(lane.tokens).first(std::min<size_t>(lane.tokens.size(), 256)));
+    chains.tokens += chain.tokens;
+    chains.first += chain.first;
+    chains.gaps.insert(chains.gaps.end(), chain.gaps.begin(), chain.gaps.end());
+    std::ranges::move(chain.rows, std::back_inserter(chains.rows));
+  }
+  requireNearTies(chains);
+
+  // One lane's steps of every row count from 1 to a verify block's, those
+  // of 9 to 15 rows at the cap of 16.
+  std::vector<Lane> alone(1, lanes.front());
+  alone.front().tokens.clear();
+  alone.front().finished = false;
+  begin(alone.front());
+  for (uint32_t rows = 1; rows <= kRows; ++rows) {
+    model::RuntimeInstrumentation::forceStepRows(executor, rows);
+    decode(alone, 1);
+  }
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  // A lane's free cycle after its `dip`, the step it sizes.
+  const auto afterDip = [&](std::vector<Lane> &dipping, const auto &dip, const std::string &what) {
+    dip();
+    static_cast<void>(choicesOf(false));
+    decode(dipping, 1);
+    const std::vector<model::RuntimeInstrumentation::StepChoice> next = choicesOf(false);
+    require(next.size() == 1 && next[0].chances > 0,
+            "after " + what + " a lane's next step had no chances to size it by");
+  };
+  afterDip(
+      alone,
+      [&] {
+        model::RuntimeInstrumentation::forceStepRows(executor, 1);
+        decode(alone, 1);
+        model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+      },
+      "a step of one row");
+  executor.end(alone.front().request.id);
+  // A lane whose thinking budget of no tokens ends its thinking at its first
+  // row: its first cycle retains the end whole, a chain each of whose rows
+  // the target selects, which a step of the end's rows pays for at any
+  // measured costs, where a cycle has a cost of its own (a step fit whose
+  // constant fell below zero took one row of Qwen3.8-Flash-Next's end a
+  // cycle); its next cycle follows.
+  std::vector<Lane> thinking(1, lanes.front());
+  Lane &thinker = thinking.front();
+  thinker.tokens.clear();
+  thinker.finished = false;
+  thinker.request.id = 805;
+  thinker.end.assign(targetTokens->thinkingEnds[1].begin(), targetTokens->thinkingEnds[1].begin() + 4);
+  thinker.end.push_back(targetTokens->thinkEnd);
+  thinker.request.thinkingBudget = ThinkingBudget{0, thinker.end, targetTokens->thinkEnd};
+  begin(thinker);
+  afterDip(
+      thinking,
+      [&] {
+        decode(thinking, 1);
+        std::string step;
+        for (const model::RuntimeInstrumentation::StepChoice &choice : choicesOf(false)) {
+          step += " step of " + std::to_string(choice.rows) + " rows at a floor of " + std::to_string(choice.floor) +
+                  ", verified " + std::to_string(choice.verified);
+        }
+        require(thinker.tokens == thinker.end, "a thinking end's cycle retained " +
+                                                   std::to_string(thinker.tokens.size()) + " of its " +
+                                                   std::to_string(thinker.end.size()) + " tokens:" + step);
+      },
+      "a thinking end's cycle");
+  executor.end(thinker.request.id);
+
+  // Constrained lanes through a prompt they think on past their budgets, each
+  // mask admitting every token.
+  std::vector<Lane> constrained(2);
+  for (uint32_t index = 0; index < constrained.size(); ++index) {
+    Lane &lane = constrained[index];
+    lane.request = makeRequest(810 + index, targetTokens->thinkingPrompt, 24);
+    lane.request.constraint = ConstraintMode::TokenMask;
+    lane.request.sampling = {.temperature = index ? 0.7F : 0.0F, .topP = 0.95F, .topK = 20, .seed = 919 + index};
+    lane.stateLane = index;
+    const uint32_t pages = pagesFor(lane.request.prompt.size() + lane.request.maxNewTokens);
+    lane.pages = pageRange(80 + pages * index, pages);
+    begin(lane);
+    provideMask(executor, lane.request.id, std::vector<uint32_t>(targetTokens->maskWords(), ~0U));
+  }
+  BatchPlan first{.kind = WorkKind::Decode, .decodeStage = DecodeStage::ApplyInitialMask};
+  std::vector<ModelBatchItem> firstItems;
+  for (const Lane &lane : constrained) {
+    first.items.push_back({lane.request.id, 0});
+    firstItems.push_back(withRevision({.requestId = lane.request.id,
+                                       .logicalPosition = lane.request.prompt.size(),
+                                       .pageTable = lane.pages}));
+  }
+  for (const ModelStepResult &result : executor.decode(first, firstItems))
+    require(result.failure.empty() && result.outputTokens.empty(),
+            "a budgeted constrained lane's first token failed or was emitted");
+  decode(constrained, 24);
+  static_cast<void>(choicesOf(true));
+  for (const Lane &lane : constrained) {
+    require(lane.finished || lane.tokens.size() == lane.request.maxNewTokens,
+            "a budgeted constrained lane did not finish");
+    executor.end(lane.request.id);
+  }
+  // A streamed-expert target's cycles took their rows at floors, and the
+  // lanes of some took fewer rows than their step: rows of no lane, through
+  // the routes, the attention, the selection and the commit of serving.
+  require(!streamed || (floored > 0 && short_ > 0),
+          "a streamed-expert target's cycles had a floor in " + std::to_string(floored) +
+              " cycles and fewer rows than their step in " + std::to_string(short_));
+  std::cout << "budgeted_cycles=PASS decode_warmups_seconds=" << warmupSeconds << " lane_cycles=" << laneCycles
+            << " mean_verify_rows=" << double(verifiedRows) / double(laneCycles) << " wide_lanes=" << wideLanes
+            << " floored_cycles=" << floored << " short_cycles=" << short_ << '\n';
+}
+
+// The cost of passes over history (model::StepCosts' k) follows the cycles a
+// runtime serves, on a runtime whose step costs are measured and whose k is
+// none. Two lanes, at histories of half the seed's tokens and of all of
+// them, take their first cycle, whose results are taken late: by the
+// runtime's clock, a cycle's plan to its results, a stall, which counts at
+// twice its price, so that where the lanes' rows filled the step k is that
+// price over the lanes' passes over their own histories, and where they did
+// not the cycle is no sample. A forced cycle of the lanes and a constrained
+// lane's cycle, which that k prices too, leave it as it was: the lanes' next
+// cycle weighs it still.
+void requireServedCyclesTeachHistoryCost(model::Runtime &executor, std::span<const uint32_t> seed) {
+  constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
+  struct Lane final {
+    EngineRequest request;
+    std::vector<uint32_t> pages;
+    uint64_t position = 0;
+  };
+  // The two lanes, which ignore the stop tokens, and the constrained one,
+  // whose output budgets outlast their cycles; a lane's pages are those of
+  // its prompt and budget and of a verify block's rows past them.
+  constexpr uint32_t kBudget = 4 * kRows;
+  std::vector<Lane> lanes(3);
+  for (uint32_t index = 0, firstPage = 0; index < lanes.size(); ++index) {
+    Lane &lane = lanes[index];
+    const std::span<const uint32_t> prompt = seed.first(index ? seed.size() : seed.size() / 2);
+    lane.request = makeRequest(820 + index, std::vector<uint32_t>(prompt.begin(), prompt.end()), kBudget);
+    if (index == 2)
+      lane.request.constraint = ConstraintMode::TokenMask;
+    else
+      lane.request.flags = RequestIgnoreEndOfSequence;
+    lane.position = prompt.size();
+    lane.pages = pageRange(firstPage, static_cast<uint32_t>((prompt.size() + kBudget + kRows + kv::kPageTokens - 1) /
+                                                           kv::kPageTokens));
+    firstPage += static_cast<uint32_t>(lane.pages.size());
+    beginCold(executor, lane.request, index);
+    const ModelStepResult prefilled = prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages);
+    require(prefilled.outputTokens.empty() &&
+                prefilled.nextDecodeStage == (index == 2 ? DecodeStage::ApplyInitialMask : DecodeStage::Regular),
+            "a history-cost lane's prompt did not leave it a first cycle");
+  }
+  // The constrained lane's first token, one its mask names, which is no stop
+  // token.
+  Lane &masked = lanes[2];
+  provideMask(executor, masked.request.id, singletonMasks(std::array<uint32_t, 1>{100}));
+  const ModelStepResult selected =
+      decodeOne(executor, masked.request.id, masked.position, masked.pages, DecodeStage::ApplyInitialMask);
+  require(selected.failure.empty() && selected.outputTokens.empty(),
+          "a history-cost constrained lane's first token failed or was emitted");
+  // A cycle of the two lanes, its results taken `late` after its submission.
+  const auto cycle = [&](std::chrono::duration<double, std::milli> late) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    for (const Lane &lane : std::span(lanes).first(2)) {
+      plan.items.push_back({lane.request.id, 0});
+      items.push_back(withRevision(
+          {.requestId = lane.request.id, .logicalPosition = lane.position, .pageTable = lane.pages}));
+    }
+    const std::unique_ptr<ModelBatchTicket> ticket = executor.submit(plan, items, [] {});
+    std::this_thread::sleep_for(late);
+    const std::vector<ModelStepResult> results = ticket->wait();
+    require(results.size() == 2 && results[0].failure.empty() && results[1].failure.empty(),
+            "a history-cost cycle lost or failed a lane");
+    for (uint32_t index = 0; index < 2; ++index)
+      lanes[index].position += results[index].outputTokens.size() - results[index].outputTokensWithoutKv;
+  };
+  // Later than twice any step of two lanes costs: a step's price is at most
+  // its class's point and what the wide cap adds, each at most the dearest.
+  double dearest = 0.0;
+  for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, 2))
+    dearest = std::max(dearest, point.milliseconds);
+  const std::chrono::duration<double, std::milli> stall(5.0 * dearest);
+  const std::array<uint64_t, 2> histories{lanes[0].position, lanes[1].position};
+  static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
+  cycle(stall);
+  const std::vector<model::RuntimeInstrumentation::StepChoice> first =
+      model::RuntimeInstrumentation::takeStepChoices(executor);
+  require(first.size() == 1 && first[0].lanes == 2 && first[0].cost > 0.0 && first[0].contextCost == 0.0 &&
+              stall.count() > 2.0 * first[0].cost,
+          "a runtime's first served cycle weighed no measured cost, weighed a cost of history no cycle taught, or "
+          "was no stall");
+  double passes = 0.0;
+  for (uint32_t index = 0; index < 2; ++index)
+    passes += (model::RuntimeInstrumentation::lastVerifyRows(executor, index) + model::StepCosts::kNarrowCap - 1) /
+              model::StepCosts::kNarrowCap * (double(histories[index]) / 1000.0);
+  const double k = first[0].verified == first[0].rows ? first[0].cost / passes : 0.0;
+  model::RuntimeInstrumentation::forceStepRows(executor, 2);
+  cycle({});
+  model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+  PendingMaskedDecode pending = beginMaskedDecodeOne(executor, masked.request.id, masked.position, masked.pages);
+  for (const ModelMaskRequest &request : pending.maskRequests)
+    provideMask(executor, request.requestId,
+                std::vector<uint32_t>((request.simulationTokens.size() + 1) * targetTokens->maskWords(), ~0U));
+  const std::vector<ModelStepResult> maskedResults = finishMaskedDecode(std::move(pending));
+  require(maskedResults.size() == 1 && maskedResults[0].failure.empty(), "a history-cost constrained cycle failed");
+  cycle({});
+  // The constrained cycle's choice and the lanes' next one: the forced cycle
+  // made none.
+  const std::vector<model::RuntimeInstrumentation::StepChoice> later =
+      model::RuntimeInstrumentation::takeStepChoices(executor);
+  const auto weighed = [&](size_t choice) {
+    return choice < later.size() && std::fabs(later[choice].contextCost - k) <= 1e-9 * k;
+  };
+  require(later.size() == 2 && weighed(0) && weighed(1),
+          "a stalled cycle of " + std::to_string(first[0].verified) + " of its step's " +
+              std::to_string(first[0].rows) + " rows, priced " + std::to_string(first[0].cost) + " ms over " +
+              std::to_string(passes) + " passes over history, should leave a cost of history of " +
+              std::to_string(k) + "; after a forced cycle a constrained cycle weighed " +
+              (later.empty() ? std::string("nothing") : std::to_string(later.front().contextCost)) + " and the lanes' next " +
+              (later.size() < 2 ? std::string("nothing") : std::to_string(later[1].contextCost)));
+  for (const Lane &lane : lanes)
+    executor.end(lane.request.id);
+  std::cout << "history_cost=PASS k=" << k << " passes=" << passes << " step_rows=" << first[0].rows
+            << " verified=" << first[0].verified << '\n';
+}
+
+// The K/V of a block-sparse target whose committed pages hold only their
+// index (kv::PageForm::Index), their K/V in SSD cache tier copies, reaches
+// the attention through the command's reads of spilled K/V
+// (model::SpilledKvReads): a prefill's history streamed into staging
+// (model::KvHistoryStream), a decode's selected blocks through the hot block
+// cache (model::KvBlockCache). A spill run's options: each prompt's tokens
+// (by default those requireSpilledKvMatchesResident describes), the newest
+// full pages a request keeps whole (the cache's window,
+// engine::CacheSpillPolicy; by default 1, its minimum) and the history's
+// staging buffers.
+struct SpillOptions final {
+  std::optional<uint32_t> tokens;
+  uint32_t windowPages = 1;
+  uint32_t buffers = 1;
+};
+
+// The pages a request of a block-sparse target keeps whole before those it
+// may spill: its dense history (engine::CacheSpillPolicy::densePages).
+uint32_t densePagesOf(const model::SparseKvShape &shape) {
+  return (shape.denseHistoryTokens + kv::kPageTokens - 1) / kv::kPageTokens;
+}
+
+// FNV-1a of the values' bytes: logits compared bit for bit.
+uint64_t digestOf(std::span<const float> values) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (const std::byte byte : std::as_bytes(values))
+    hash = (hash ^ std::to_integer<uint64_t>(byte)) * 1099511628211ULL;
+  return hash;
+}
+
+// A request of a spill run: its prompt and lane, its pages, where each
+// reads its K/V and the copy of each it spilled (whose reads a check may
+// fail), and the tokens it committed.
+struct SpillRequest final {
+  uint64_t id = 0;
+  uint32_t stateLane = 0;
+  bool spills = false;
+  std::vector<uint32_t> prompt;
+  std::vector<uint32_t> pages;
+  std::vector<model::KvPageSource> sources;
+  std::vector<std::shared_ptr<test::TestKvCopy>> copies;
+  uint32_t committed = 0;
+
+  [[nodiscard]] bool holdsIndexPages() const {
+    return std::ranges::any_of(sources, [](const model::KvPageSource &source) { return source.indexed(); });
+  }
+};
+
+// What a command gave one lane, as a spill run compares it: its tokens and
+// the digest of the logits it computed (none for a prefill command inside
+// the prompt).
+struct SpillStep final {
+  std::vector<uint32_t> outputTokens;
+  std::optional<uint32_t> firstToken;
+  std::optional<uint64_t> logits;
+
+  bool operator==(const SpillStep &) const = default;
+};
+
+// A runtime whose reads of spilled K/V are built, over a pool of its own:
+// requests' pages from the pool (engine::KvPool), each new one zeroed, as
+// engine::Cache::ensureTokens gives them, and a spilling request's committed
+// pages past the dense history and the window moved to the index form once
+// a command committed them, as engine::Cache::spillWritten moves them: each
+// page's bytes copied to a tier copy in memory first (kv::SlotFormat::
+// transferSpans), its K/V overwritten once it moved, so that only its copy
+// holds them.
+class SpillRuntime final {
+public:
+  SpillRuntime(metal::MetalBackend &backend, const model::LoadedModel &model, const ops::ExecutionPlans &operators,
+               const metal::AllocationAdmission &admission, kv::Format format, ops::GdnStateFormat stateFormat,
+               const SpillOptions &options, uint32_t lanePages)
+      : backend_(backend), layout_(model.targetKvLayout(format)), shape_(*model.descriptor.capabilities.sparseKv),
+        vocabulary_(model.descriptor.capabilities.vocabularySize), format_(layout_),
+        windowPages_(options.windowPages), densePages_(densePagesOf(shape_)),
+        extentPages_(layout_.minimumExtentPages()),
+        kv_(backend, admission, layout_, poolPages(lanePages, extentPages_), extentPages_), pool_(kv_, extentPages_),
+        states_(backend, admission, model.stateLayout(stateFormat, !exactCachedStates), nullptr),
+        readers_(std::make_shared<model::SsdReaders>(model::kSsdReaders)),
+        cache_(backend, admission, layout_, extentPages_,
+               {.shape = shape_, .targetBytes = 0, .readers = readers_,
+                .format = format_}),
+        stream_(backend, admission, layout_, extentPages_, readers_, format_, options.buffers),
+        tables_{backend.allocateBuffer(lanePages * sizeof(SplashKvPage), metal::BufferStorage::Shared,
+                                       "oracle-spill-pages"),
+                backend.allocateBuffer(lanePages * sizeof(SplashKvPage), metal::BufferStorage::Shared,
+                                       "oracle-spill-index")} {
+    const model::ModelMemoryPlan plan = model::plannedRuntimeMemory(model, operators, format, stateFormat,
+                                                                    model::StreamedParts::loaded(model, true));
+    const uint64_t arenaBytes = plan.sharedPrefillPlannedAllocatedBytes + plan.sharedDecodePlannedAllocatedBytes;
+    // Every row verified: the two runs of one schedule that
+    // requireSpilledKvMatchesResident compares must verify the same rows.
+    const metal::AllocationResult arenas = admission(arenaBytes, [&] {
+      runtime_.emplace(model::RuntimeContext{backend, model, kv_, states_, operators, nullptr, &cache_, &stream_,
+                                             model::VerifyRows::All});
+    });
+    require(static_cast<bool>(arenas),
+            "the spill runtime's arenas exceed the oracle Metal budget" + refused(arenas.failure));
+  }
+
+  [[nodiscard]] model::Runtime &runtime() { return *runtime_; }
+  [[nodiscard]] const model::QwenStateStorage &states() const { return states_; }
+  [[nodiscard]] const model::KvBlockCache &blockCache() const { return cache_; }
+  [[nodiscard]] const model::KvHistoryStream &historyStream() const { return stream_; }
+  [[nodiscard]] uint32_t densePages() const noexcept { return densePages_; }
+
+  // The most four requests of `tokens`-token prompts that decode
+  // `decodeTokens` more, two of them spilling, allocate beside what the
+  // runtime holds now: the lanes' states; the Full extents of the four
+  // lanes' pages past those the pool holds, which it keeps from run to run;
+  // the Index extents of the spilling lanes' pages; a prompt's history
+  // staging; and the hot block cache's floor for the two spilling lanes,
+  // required(2) slots in whole extents, which it keeps beside the next
+  // run's staging.
+  [[nodiscard]] uint64_t peakBytes(uint32_t tokens, uint32_t decodeTokens) const {
+    const uint64_t lanePages = pagesFor(uint64_t{tokens} + decodeTokens);
+    const auto extents = [&](uint64_t pages) { return (pages + extentPages_ - 1) / extentPages_; };
+    const uint64_t extentSlots = uint64_t{extentPages_} << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
+    return 4 * states_.layout().laneBytes() +
+           (extents(4 * lanePages) - pool_.allocatedExtents(kv::PageForm::Full)) * kv_.extentBytes() +
+           extents(2 * lanePages) * kv_.extentBytes(kv::PageForm::Index) + stream_.shortfallBytes(pagesFor(tokens)) +
+           (shape_.requiredSlots(2) + extentSlots - 1) / extentSlots * cache_.extentBytes();
+  }
+
+  void begin(SpillRequest &request) {
+    EngineRequest engineRequest = makeRequest(request.id, request.prompt, 4096);
+    engineRequest.flags = RequestIgnoreEndOfSequence;
+    beginCold(*runtime_, engineRequest, request.stateLane);
+  }
+
+  // The request's prompt from what it committed to token `end`, one
+  // command, in `passes` passes over the target's layers (BatchPlan::passes),
+  // each its own command; `afterPass`, if any, runs after each pass but the
+  // last.
+  SpillStep prefill(SpillRequest &request, uint32_t end, uint32_t passes = 1,
+                    const std::function<void()> &afterPass = {}) {
+    const uint32_t position = request.committed;
+    ensure(request, end);
+    if (request.holdsIndexPages()) {
+      const model::ModelMemoryAdmission staging =
+          runtime_->reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = pagesFor(end)});
+      require(staging.granted(),
+              "the staging of a spilled history was refused" + refused(staging.allocationFailure));
+    }
+    const std::span<const uint32_t> input = std::span(request.prompt).subspan(position, end - position);
+    const std::array items{item(request, position, end - position, input)};
+    std::vector<ModelStepResult> results;
+    BatchPlan plan{.kind = WorkKind::Prefill,
+                   .items = {{request.id, end - position}},
+                   .decodeStage = DecodeStage::Regular,
+                   .passes = passes};
+    for (; plan.pass < passes; plan = followingPass(plan, runtime_->commandLimits().layers)) {
+      const uint32_t pass = plan.pass;
+      results = runtime_->submit(plan, items, {})->wait();
+      if (pass + 1 == passes) break;
+      require(results.size() == 1 && !results[0].consumedPromptTokens && results[0].unreadableKvBlocks.empty(),
+              "a pass before a spill run's last committed rows or failed them");
+      if (afterPass) afterPass();
+    }
+    require(results.size() == 1 && results[0].consumedPromptTokens == end - position,
+            "a spill run's prefill result mismatch");
+    lastResults_ = results;
+    if (!results[0].unreadableKvBlocks.empty()) return {};
+    require(results[0].failure.empty(), "a spill run's prefill failed: " + results[0].failure);
+    request.committed = end;
+    requireTablesWritten(request);
+    spill(request);
+    return {results[0].outputTokens, results[0].firstToken,
+            end == request.prompt.size()
+                ? std::optional(digestOf(model::RuntimeInstrumentation::lastLogits(*runtime_, 0).first(vocabulary_)))
+                : std::nullopt};
+  }
+
+  // A decode cycle of the requests together, in lanes in their order;
+  // `during`, if any, runs while its command is in flight. The hot block
+  // cache's host steps work during it once a lane holds Index pages and
+  // not otherwise, and its sample carries the bytes its misses read.
+  std::vector<SpillStep> decode(std::span<SpillRequest *const> requests, const std::function<void()> &during = {}) {
+    BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+    std::vector<ModelBatchItem> items;
+    bool indexed = false;
+    for (SpillRequest *request : requests) {
+      ensure(*request, request->committed + model::ExecutionLimits::targetVerifyRows);
+      if (request->holdsIndexPages()) {
+        const model::ModelMemoryAdmission floor =
+            runtime_->reserveSpilledReads(request->id, {.kind = WorkKind::Decode});
+        require(floor.granted(),
+                "a lane's floor of the hot block cache was refused" + refused(floor.allocationFailure));
+      }
+      indexed = indexed || request->holdsIndexPages();
+      plan.items.push_back({request->id, 0});
+      items.push_back(item(*request, request->committed, 0, {}));
+    }
+    const double resolving = cache_.stats().work.totalMilliseconds;
+    const uint64_t reading = cache_.stats().reads.readBytes;
+    const std::unique_ptr<ModelBatchTicket> ticket = runtime_->submit(plan, items, {});
+    if (during) during();
+    std::vector<ModelStepResult> results = ticket->wait();
+    const uint64_t read = cache_.stats().reads.readBytes - reading;
+    require(ticket->sample().work.spilledKvReadBytes == read,
+            "a decode's sample carried " + std::to_string(ticket->sample().work.spilledKvReadBytes) +
+                " bytes of spilled K/V, not the " + std::to_string(read) + " its misses read");
+    const double resolved = cache_.stats().work.totalMilliseconds - resolving;
+    require((resolved > 0.0) == indexed, "a decode's hot-block resolves worked " + std::to_string(resolved) +
+                                             " ms " + (indexed ? "over Index pages" : "over none"));
+    require(results.size() == requests.size(), "a spill run's decode lost a lane");
+    lastResults_ = results;
+    std::vector<SpillStep> steps;
+    for (size_t lane = 0; lane < requests.size(); ++lane) {
+      const ModelStepResult &result = results[lane];
+      SpillRequest &request = *requests[lane];
+      if (!result.unreadableKvBlocks.empty()) {
+        steps.emplace_back();
+        continue;
+      }
+      require(result.failure.empty() && !result.outputTokens.empty(), "a spill run's decode failed a lane");
+      request.committed += static_cast<uint32_t>(result.outputTokens.size() - result.outputTokensWithoutKv);
+      requireTablesWritten(request);
+      steps.push_back({result.outputTokens, std::nullopt,
+                       digestOf(model::RuntimeInstrumentation::lastLogits(*runtime_, static_cast<uint32_t>(lane)))});
+    }
+    for (SpillRequest *request : requests) spill(*request);
+    return steps;
+  }
+
+  // The results of the last command, which a check that fails reads may read.
+  [[nodiscard]] const std::vector<ModelStepResult> &lastResults() const noexcept { return lastResults_; }
+
+  // The Neural Engine's rerun of a prefill command (Runtime::prefillAsync)
+  // ends the command's reads of spilled K/V and encodes the command again
+  // through them: the request's history up to token `end` streamed twice by
+  // one model::SpilledKvReads, each attention layer staged with the
+  // command's pages and handed off, the copy of its last spilled page
+  // unreadable in the first run alone. The reads stream it again once they
+  // ended, and keep what the first run could not read.
+  void requireReadsRunAgain(SpillRequest &request, uint32_t end) {
+    ensure(request, end);
+    const model::ModelMemoryAdmission staging =
+        runtime_->reserveSpilledReads(request.id, {.kind = WorkKind::Prefill, .pages = pagesFor(end)});
+    require(staging.granted(), "the staging of a spilled history was refused" + refused(staging.allocationFailure));
+    size_t unreadable = request.pages.size() - 1;
+    while (!request.copies[unreadable]) --unreadable;
+    const uint32_t firstPage = request.committed / kv::kPageTokens, endPage = pagesFor(end);
+    kv_.writeEntries(request.pages, 0, tables_[0]);
+    model::SpilledKvReads reads(stream_, 0, pageSources(request), endPage, tables_[0], kv_.layers(),
+                                {0, layout_.attentionLayers});
+    const uint64_t commands = stream_.stats().commands;
+    request.copies[unreadable]->failAll = true;
+    for (uint32_t run = 0; run < 2; ++run) {
+      metal::CommandGraph graph;
+      for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
+        static_cast<void>(
+            reads.prefill(graph, layer, 0, firstPage, endPage - firstPage, {tables_[0], kv_.layers()[layer]}));
+        reads.layerEnd(graph, layer);
+      }
+      static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
+      reads.end();
+      request.copies[unreadable]->failAll = false;
+      require(reads.failures().size() == 1 && reads.failures().front().lane == 0 &&
+                  reads.failures().front().block == request.sources[unreadable].block,
+              "a prefill's reads streamed again did not keep what they could not read");
+    }
+    require(stream_.stats().commands == commands + 2, "a prefill's reads did not stream its history again");
+  }
+
+  // Moves the request's pages [first, last) that still hold their K/V to the
+  // index form.
+  void spillPages(SpillRequest &request, uint32_t first, uint32_t last) {
+    std::vector<uint32_t> places, moving;
+    std::vector<std::shared_ptr<test::TestKvCopy>> copies;
+    for (uint32_t place = first; place < last; ++place) {
+      if (request.sources[place].indexed()) continue;
+      std::vector<std::byte> bytes;
+      // A spilling layout has no window: the block is its one page.
+      for (const auto &span : format_.transferSpans(kv_, std::array<uint32_t, 1>{request.pages[place]}))
+        bytes.insert(bytes.end(), span.begin(), span.end());
+      places.push_back(place);
+      moving.push_back(request.pages[place]);
+      copies.push_back(std::make_shared<test::TestKvCopy>(std::move(bytes)));
+    }
+    if (moving.empty()) return;
+    const engine::KvPageMoveResult moved = pool_.movePages(moving, kv::PageForm::Index);
+    require(moved.granted(), "a spill run's pages did not move to the index form" + refused(moved.failure));
+    for (size_t index = 0; index < places.size(); ++index) {
+      for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+        for (const std::span<std::byte> tensor : kv_.layerSpans(moving[index], layer))
+          std::ranges::fill(tensor, std::byte{0x7f});
+      request.pages[places[index]] = moved.moves.follow(moving[index]);
+      request.sources[places[index]] = {++blocks_, copies[index]};
+      request.copies[places[index]] = copies[index];
+    }
+  }
+
+  // A Resident turn that holds the request's spilled pages alone: moves each
+  // back to a Full page and restores it whole from its copy, as the cache
+  // and its tier do (engine::Cache::restoreRequest, KvPageTier's whole
+  // restore), the K/V the move left overwritten first; the request spills no
+  // more.
+  void unspill(SpillRequest &request) {
+    request.spills = false;
+    std::vector<uint32_t> places, moving;
+    for (uint32_t place = 0; place < request.sources.size(); ++place)
+      if (request.sources[place].indexed()) {
+        places.push_back(place);
+        moving.push_back(request.pages[place]);
+      }
+    if (moving.empty()) return;
+    const engine::KvPageMoveResult moved = pool_.movePages(moving, kv::PageForm::Full);
+    require(moved.granted(), "a spill run's pages did not move back to the full form" + refused(moved.failure));
+    model::KvReadBuffer buffer;
+    for (size_t index = 0; index < places.size(); ++index) {
+      const uint32_t page = moved.moves.follow(moving[index]);
+      for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+        for (const std::span<std::byte> tensor : kv_.layerSpans(page, layer))
+          std::ranges::fill(tensor, std::byte{0x7f});
+      const std::optional<std::span<const std::byte>> bytes =
+          model::readKvCopy(*request.copies[places[index]], {0, format_.payloadBytes()}, buffer);
+      require(bytes.has_value(), "a spilled page's copy could not be read whole");
+      format_.scatterPage(*bytes, kv_, std::array<uint32_t, 1>{page});
+      request.pages[places[index]] = page;
+      request.sources[places[index]] = {};
+      request.copies[places[index]].reset();
+    }
+    unspilledPages_ += places.size();
+  }
+  [[nodiscard]] uint64_t unspilledPages() const noexcept { return unspilledPages_; }
+
+  void end(SpillRequest &request) {
+    runtime_->end(request.id);
+    for (const uint32_t page : request.pages) pool_.releasePage(page, false);
+    request.pages.clear();
+    request.sources.clear();
+    request.copies.clear();
+  }
+
+private:
+  // Pool pages for four lanes of `lanePages` Full pages and two of Index
+  // pages, the runway and an extent of each form's slack.
+  static uint32_t poolPages(uint32_t lanePages, uint32_t extentPages) {
+    const auto extents = [&](uint32_t pages) { return (pages + extentPages - 1) / extentPages + 1; };
+    return (extents(4 * lanePages) + extents(2 * lanePages) + 1) * extentPages;
+  }
+
+  [[nodiscard]] static uint32_t pagesFor(uint64_t tokens) {
+    return static_cast<uint32_t>((tokens + kv::kPageTokens - 1) / kv::kPageTokens);
+  }
+
+  void ensure(SpillRequest &request, uint64_t tokens) {
+    const uint32_t needed = pagesFor(tokens);
+    if (needed <= request.pages.size()) return;
+    const engine::KvPageAcquisition acquired =
+        pool_.acquirePages(needed - static_cast<uint32_t>(request.pages.size()));
+    require(acquired.granted(), "a spill run's pages were refused" + refused(acquired.failure));
+    for (const uint32_t page : acquired.pages) {
+      pool_.clearPage(page);
+      request.pages.push_back(page);
+      request.sources.emplace_back();
+      request.copies.emplace_back();
+    }
+  }
+
+  // The request's item.
+  ModelBatchItem item(const SpillRequest &request, uint64_t position, uint32_t tokens,
+                      std::span<const uint32_t> input) const {
+    ModelBatchItem result = withRevision({request.id, position, tokens, request.pages});
+    result.inputTokens = input;
+    result.pageSources = pageSources(request);
+    return result;
+  }
+
+  // Where the request's pages read their K/V, cut as the cache cuts them
+  // (KvPageSources' chunks); none while no page holds only its index.
+  static std::shared_ptr<const model::KvPageSources> pageSources(const SpillRequest &request) {
+    if (!request.holdsIndexPages()) return nullptr;
+    constexpr uint32_t chunkPages = model::KvPageSources::kChunkPages;
+    std::vector<std::shared_ptr<const model::KvPageSources::Chunk>> chunks;
+    for (size_t first = 0; first < request.sources.size(); first += chunkPages) {
+      auto chunk = std::make_shared<model::KvPageSources::Chunk>();
+      for (size_t page = first; page < std::min<size_t>(first + chunkPages, request.sources.size()); ++page) {
+        chunk->pages[page - first] = request.sources[page];
+        chunk->indexPages += request.sources[page].indexed();
+      }
+      chunks.push_back(std::move(chunk));
+    }
+    return std::make_shared<const model::KvPageSources>(std::move(chunks),
+                                                        static_cast<uint32_t>(request.sources.size()));
+  }
+
+  // A spilling request's committed pages past the dense history and the
+  // window.
+  void spill(SpillRequest &request) {
+    const uint32_t full = request.committed / kv::kPageTokens;
+    if (request.spills && full > densePages_ + windowPages_)
+      spillPages(request, densePages_, full - windowPages_);
+  }
+
+  // The lane's GPU tables after its command: what its pages' entries are
+  // written as, every page's (kv::PageStorage::writeEntries,
+  // writeIndexEntries), from the runtime's rewrites since its last full one;
+  // a page's index entry names the same page as its K/V entry, unless the
+  // page holds only its index, whose K/V entry is absent.
+  void requireTablesWritten(const SpillRequest &request) {
+    const model::RuntimeInstrumentation::LaneTables lane =
+        model::RuntimeInstrumentation::laneTables(*runtime_, request.id);
+    const size_t count = request.pages.size();
+    kv_.writeEntries(request.pages, 0, tables_[0]);
+    kv_.writeIndexEntries(request.pages, 0, tables_[1]);
+    const std::span<const SplashKvPage> pages(static_cast<const SplashKvPage *>(tables_[0].contents()), count);
+    const std::span<const SplashKvPage> index(static_cast<const SplashKvPage *>(tables_[1].contents()), count);
+    require(std::ranges::equal(lane.pages.first(count), pages) && std::ranges::equal(lane.index.first(count), index),
+            "a lane's page or index table is not what its pages' entries are");
+    for (size_t page = 0; page < count; ++page)
+      require(request.sources[page].indexed()
+                  ? pages[page] == SPLASH_KV_PAGE_ABSENT
+                  : (pages[page] & SPLASH_KV_PAGE_INDEX_MASK) == (index[page] & SPLASH_KV_PAGE_INDEX_MASK),
+              "a lane's index entry names another page than its page entry");
+  }
+
+  metal::MetalBackend &backend_;
+  const kv::Layout layout_;
+  const model::SparseKvShape shape_;
+  const uint32_t vocabulary_;
+  const kv::SlotFormat format_;
+  const uint32_t windowPages_;
+  const uint32_t densePages_;
+  const uint32_t extentPages_;
+  kv::PageStorage kv_;
+  engine::KvPool pool_;
+  model::QwenStateStorage states_;
+  std::shared_ptr<model::SsdReaders> readers_;
+  model::KvBlockCache cache_;
+  model::KvHistoryStream stream_;
+  const std::array<metal::MetalBuffer, 2> tables_;
+  std::optional<model::Runtime> runtime_;
+  std::vector<ModelStepResult> lastResults_;
+  uint64_t blocks_ = 0;
+  uint64_t unspilledPages_ = 0;
+};
+
+// What a spill run's requests gave, each command's step per request, in
+// the order the run issued them, and the command buffers each command took
+// (BackendInstrumentation::lastCommandBuffers).
+struct SpillRecord final {
+  std::vector<std::vector<SpillStep>> steps;
+  std::vector<uint64_t> commandBuffers;
+};
+
+// A block-sparse target's outputs are bitwise the same whether its K/V
+// spills or stays, for the same schedule: four requests, each
+// prefilled in commands of the runtime's prefill group, the first of which
+// ends past the dense history and a fourth of a chunk, then decoded one
+// alone, four together and two in ragged steps of 16-row lanes, one again,
+// and the one last once more as a
+// Resident turn that holds the pages it spilled alone, which it moves back
+// to Full pages and restores whole from their copies (an un-spill); first
+// with every page Full, then with the first and the third spilling between
+// commands, the others not,
+// so that their later commands stream their history and every decode but
+// the first mixes lanes that resolve blocks with lanes that read their page
+// table. The first two requests' first command ends kIntoPage tokens into a
+// page and the last two's on a page boundary, so that a streamed command
+// starts inside a page that holds history as well as on a boundary; by
+// default each prompt ends kLastChunkRows tokens past the first chunk of
+// its second command, which streams in two chunks, the first request's
+// second ending in the page its first ends in, whose staging the second
+// still attends after the first. The tables the lanes read are what their
+// pages' entries are; the reads read history and blocks, hit and miss, and
+// add at most two command buffers an attention layer to a command, whatever
+// its history (of the queue's 512, which the backend checks for every
+// command); the first decoding lane's floor of the hot block cache takes
+// the place of the staging the last prompt left; and an idle reclaim gives
+// their memory back one unit at a time, each extent of the hot block cache
+// above its lanes' floors. Then a
+// command's reads streamed again, as a Neural Engine rerun streams them,
+// keep what they could not read; a copy that cannot be read fails the
+// prefill command that streams it, which commits nothing and gives the same
+// step on a retry, while the staging stays the prompt's until it ends; a
+// decode lane that resolves blocks of copies that cannot be read fails
+// alone, its tokens and target state kept, and its request run again gives
+// the same steps; a request that ends with its streamed prompt, or is
+// suspended once its next command reserved the staging, gives the staging
+// back, and one that leaves while another lane's command runs gives it back
+// before the next command; a command in passes keeps its staging until its
+// last pass, whatever another prompt reserved between them; and a verify
+// over Index pages without block lists, of rows that read their page table,
+// is refused.
+void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::LoadedModel &model,
+                                      const std::filesystem::path &modelRoot, const ops::ExecutionPlans &operators,
+                                      const metal::AllocationAdmission &admission, const MemoryGovernor &governor,
+                                      kv::Format format, ops::GdnStateFormat stateFormat, const SpillOptions &options) {
+  constexpr uint32_t kCycles = 4;
+  constexpr uint32_t kDecodeTokens = (1 + 4 * kCycles) * model::ExecutionLimits::targetVerifyRows;
+  constexpr uint32_t kIntoPage = 13, kLastChunkRows = 10;
+  static_assert(kIntoPage + kLastChunkRows < kv::kPageTokens);
+  const uint32_t denseTokens = densePagesOf(*model.descriptor.capabilities.sparseKv) * kv::kPageTokens;
+  const uint32_t firstEnd = denseTokens + model::ExecutionLimits::prefillTokenBudget / 2;
+  const uint32_t tokens =
+      options.tokens.value_or(firstEnd + kIntoPage + model::ExecutionLimits::prefillTokenBudget + kLastChunkRows);
+  const uint32_t lanePages = (tokens + kDecodeTokens) / kv::kPageTokens + 2;
+  SpillRuntime spill(backend, model, operators, admission, format, stateFormat, options, lanePages);
+  model::Runtime &runtime = spill.runtime();
+  // Each prompt's commands for prompts of `count` tokens: the first, then
+  // the runtime's groups; and whether at least one of each prompt's is past
+  // pages that spilled.
+  const auto commandsOf = [&](uint32_t count) {
+    std::array<std::vector<uint32_t>, 4> result;
+    for (uint32_t index = 0; index < result.size(); ++index) {
+      std::vector<uint32_t> &commands = result[index];
+      commands = {std::min(count, firstEnd + (index < 2 ? kIntoPage : 0))};
+      while (commands.back() < count)
+        commands.push_back(std::min(count, commands.back() + runtime.commandLimits().commandRows));
+    }
+    return result;
+  };
+  const auto streams = [&](const std::array<std::vector<uint32_t>, 4> &lists) {
+    return std::ranges::all_of(lists, [&](const std::vector<uint32_t> &commands) {
+      return commands.size() > 1 &&
+             commands[commands.size() - 2] / kv::kPageTokens > spill.densePages() + options.windowPages;
+    });
+  };
+  const std::array<std::vector<uint32_t>, 4> ends = commandsOf(tokens);
+  require(streams(ends), "--spill-tokens leaves no prefill command whose history spilled");
+  // The check can neither wait for memory nor yield it, so it stops before
+  // its first prompt where its peak exceeds the room the governor's limit
+  // leaves, naming what fits: the routed experts' store smaller by what the
+  // room lacks, in whole MiB, where that store still loads (no smaller than
+  // the smallest store, model::StreamableWeights::expertMinimumBytes), or
+  // the longest prompts of whole prefill chunks whose peak it holds and whose
+  // commands still stream.
+  const uint64_t room = governor.snapshot().headroomBytes;
+  if (const uint64_t need = spill.peakBytes(tokens, kDecodeTokens); need > room) {
+    std::string fits;
+    if (const model::ExpertStore *store = model.expertStore()) {
+      const uint64_t live = store->stats().liveBytes;
+      const uint64_t size = live > need - room ? (live - (need - room)) >> 20 << 20 : 0;
+      if (size >= model::streamableWeights(modelRoot, model.descriptor, {.streamExperts = true}).expertMinimumBytes)
+        fits = "--expert-memory " + std::to_string(size >> 20) + "M";
+    }
+    constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+    uint32_t fitting = tokens / kChunk * kChunk;
+    while (fitting && spill.peakBytes(fitting, kDecodeTokens) > room) fitting -= kChunk;
+    if (fitting && streams(commandsOf(fitting)))
+      fits += (fits.empty() ? "--spill-tokens " : " or --spill-tokens ") + std::to_string(fitting);
+    fail("the spill check needs " + mebibytes(need) + " beside what the oracle holds, and the memory plan's limit "
+         "leaves " + mebibytes(room) + (fits.empty() ? std::string() : "; it fits with " + fits));
+  }
+  std::array<std::vector<uint32_t>, 4> prompts;
+  for (uint32_t index = 0; index < prompts.size(); ++index) {
+    std::mt19937 random(1000 + index);
+    std::uniform_int_distribution<uint32_t> distribution(1000, 150000);
+    prompts[index].resize(tokens);
+    for (uint32_t &token : prompts[index]) token = distribution(random);
+  }
+  const auto run = [&](uint64_t firstId, std::array<bool, 4> spills, uint32_t passes) {
+    std::array<SpillRequest, 4> requests;
+    SpillRecord record;
+    const auto took = [&] { record.commandBuffers.push_back(BackendInstrumentation::lastCommandBuffers(backend)); };
+    for (uint32_t index = 0; index < requests.size(); ++index) {
+      requests[index] = {.id = firstId + index, .stateLane = index, .spills = spills[index], .prompt = prompts[index]};
+      spill.begin(requests[index]);
+      std::vector<SpillStep> steps;
+      for (const uint32_t end : ends[index]) {
+        steps.push_back(spill.prefill(requests[index], end, passes));
+        took();
+      }
+      record.steps.push_back(std::move(steps));
+    }
+    const auto cycles = [&](std::vector<SpillRequest *> lanes, uint32_t count) {
+      for (uint32_t cycle = 0; cycle < count; ++cycle) {
+        record.steps.push_back(spill.decode(lanes));
+        took();
+      }
+    };
+    const uint64_t staging = spill.historyStream().stats().stagingBytes;
+    cycles({&requests[0]}, 1);
+    require(!requests[0].holdsIndexPages() || (staging && !spill.historyStream().stats().stagingBytes),
+            "a decoding lane's floor of the hot block cache did not take the place of the idle staging");
+    // Steps of the wide lane cap, ragged: 42 rows over four lanes and 21 over
+    // two, which their trees' estimates share out, more than 8 rows to some
+    // lane, whose two 8-row tiles take two of the step's block lists.
+    model::RuntimeInstrumentation::forceStepRows(runtime, 42);
+    cycles({&requests[0], &requests[1], &requests[2], &requests[3]}, kCycles);
+    spill.end(requests[1]);
+    spill.end(requests[3]);
+    model::RuntimeInstrumentation::forceStepRows(runtime, 21);
+    cycles({&requests[0], &requests[2]}, kCycles);
+    model::RuntimeInstrumentation::forceStepRows(runtime, std::nullopt);
+    spill.end(requests[2]);
+    cycles({&requests[0]}, kCycles);
+    spill.unspill(requests[0]);
+    cycles({&requests[0]}, kCycles);
+    spill.end(requests[0]);
+    return record;
+  };
+  const SpillRecord resident = run(4001, {false, false, false, false}, 1);
+  const model::KvBlockCacheStats residentReads = spill.blockCache().stats();
+  require(!residentReads.reads.resolves && !spill.historyStream().stats().commands,
+          "a run whose pages all hold their K/V read spilled K/V");
+  const SpillRecord spilled = run(4011, {true, false, true, false}, 1);
+  require(spill.unspilledPages(), "the spilled run's last turn un-spilled nothing");
+  for (size_t step = 0; step < resident.steps.size(); ++step)
+    require(spilled.steps[step] == resident.steps[step], "a run whose K/V spilled gave other tokens or logits than one "
+                                                         "whose K/V stayed, at step " + std::to_string(step));
+  // Prompts whose commands run in passes over the target's layers, each pass
+  // a command that streams the spilled history of its attention layers
+  // (KvHistoryStream), give what they give whole: in three passes and in the
+  // most (CommandLimits::maximumPasses).
+  const uint64_t streamedCommands = spill.historyStream().stats().commands;
+  const uint32_t mostPasses = runtime.commandLimits().maximumPasses;
+  for (const uint32_t passes : {3u, mostPasses}) {
+    const SpillRecord passed = run(passes == 3 ? 4031 : 4041, {true, false, true, false}, passes);
+    for (size_t step = 0; step < resident.steps.size(); ++step)
+      require(passed.steps[step] == resident.steps[step],
+              "a run whose spilled prompts ran in " + std::to_string(passes) +
+                  " passes gave other tokens or logits than one whose K/V stayed, at step " + std::to_string(step));
+  }
+  require(spill.historyStream().stats().commands > streamedCommands, "prompts in passes streamed no history");
+  const model::KvBlockCacheStats reads = spill.blockCache().stats();
+  const model::KvHistoryStreamStats history = spill.historyStream().stats();
+  require(reads.reads.resolves && reads.reads.hits && reads.reads.misses && reads.reads.paged < reads.reads.entries &&
+              history.commands && history.pages,
+          "a run whose K/V spilled did not read it back");
+  // A decode's reads add a resolve an attention layer, a prefill's a
+  // stream's start and hand-off: steps of a command buffer, two when the
+  // GPU stays awake.
+  const uint64_t readBuffers = 2ull * model.targetKvLayout(format).attentionLayers;
+  for (size_t command = 0; command < resident.commandBuffers.size(); ++command)
+    require(spilled.commandBuffers[command] <= resident.commandBuffers[command] + readBuffers,
+            "a command's reads of spilled K/V took more than two command buffers an attention layer");
+  std::cout << "spilled_kv_matches_resident=PASS tokens=" << tokens << " window_pages=" << options.windowPages
+            << " buffers=" << options.buffers << " streamed_commands=" << history.commands
+            << " streamed_pages=" << history.pages << " resolves=" << reads.reads.resolves
+            << " hits=" << reads.reads.hits << " misses=" << reads.reads.misses
+            << " unspilled_pages=" << spill.unspilledPages()
+            << " command_buffers=" << std::ranges::max(spilled.commandBuffers) << '\n';
+
+  // With every request ended, the hot block cache gives back what is above
+  // its floors, an extent at a time (the decoding lanes' floors took the
+  // staging's place).
+  require(!history.stagingBytes && reads.bytes > reads.floorBytes,
+          "the staging stayed beside the decoding lanes' floors of the hot block cache");
+  model::ElasticPool &hotBlocks = poolNamed(runtime, "hot_kv");
+  const uint64_t extent = hotBlocks.release(1);
+  uint64_t released = extent;
+  while (const uint64_t bytes = hotBlocks.release(1)) {
+    require(bytes == extent, "an idle reclaim gave back more than an extent of the hot block cache");
+    released += bytes;
+  }
+  require(released == reads.bytes - reads.floorBytes,
+          "an idle reclaim did not give back the hot block cache above its floors");
+
+  // A copy that cannot be read fails the command that reads it, for its lane
+  // alone and as no failure of the model, and the lane commits none of its
+  // tokens or target state: a prefill command retried gives the step it gives
+  // without the failure.
+  SpillRequest streamed{.id = 4021, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+  SpillRequest healthy{.id = 4022, .stateLane = 1, .spills = false, .prompt = prompts[1]};
+  spill.begin(streamed);
+  spill.begin(healthy);
+  require(spill.prefill(streamed, ends[0][0]) == resident.steps[0][0], "a spilled prompt's first command changed");
+  for (size_t command = 1; command < ends[0].size(); ++command) {
+    if (streamed.holdsIndexPages()) {
+      spill.requireReadsRunAgain(streamed, ends[0][command]);
+      // The history's last spilled page.
+      size_t unreadable = streamed.pages.size() - 1;
+      while (!streamed.copies[unreadable]) --unreadable;
+      streamed.copies[unreadable]->failAll = true;
+      static_cast<void>(spill.prefill(streamed, ends[0][command]));
+      const ModelStepResult &failed = spill.lastResults().front();
+      require(failed.failure.empty() && failed.outputTokens.empty() && !failed.firstToken &&
+                  failed.unreadableKvBlocks == std::vector<uint64_t>{streamed.sources[unreadable].block} &&
+                  streamed.committed == ends[0][command - 1],
+              "a prefill command whose history could not be read did not fail its lane alone, committing nothing");
+      streamed.copies[unreadable]->failAll = false;
+      // A copy a pass before the last cannot read fails the command at its
+      // last pass, which reads it, committing nothing.
+      streamed.copies[unreadable]->failAll = true;
+      static_cast<void>(spill.prefill(streamed, ends[0][command], 2,
+                                      [&] { streamed.copies[unreadable]->failAll = false; }));
+      const ModelStepResult &failedFirst = spill.lastResults().front();
+      require(failedFirst.failure.empty() && failedFirst.outputTokens.empty() &&
+                  failedFirst.unreadableKvBlocks == std::vector<uint64_t>{streamed.sources[unreadable].block} &&
+                  streamed.committed == ends[0][command - 1],
+              "a prefill command in passes whose history a pass before the last could not read did not fail its "
+              "lane, committing nothing");
+      // The staging is the prompt's while it goes on: an idle reclaim, as
+      // one that funds the staging's growth, leaves it.
+      const uint64_t staging = spill.historyStream().stats().stagingBytes;
+      releaseIdle(runtime);
+      require(staging && spill.historyStream().stats().stagingBytes == staging,
+              "an idle reclaim took the staging of a prompt that streams");
+    }
+    require(spill.prefill(streamed, ends[0][command]) == resident.steps[0][command],
+            "a prefill command retried after its history could not be read gave another step");
+  }
+  // Once the prompt ended, its staging is idle and goes whole.
+  const uint64_t staging = spill.historyStream().stats().stagingBytes;
+  require(staging && poolNamed(runtime, "kv_staging").release(1) == staging,
+          "an idle reclaim kept the staging of a prompt that ended");
+  for (const uint32_t end : ends[1]) static_cast<void>(spill.prefill(healthy, end));
+  for (const auto &copy : streamed.copies)
+    if (copy) copy->failAll = true;
+  const model::QwenLaneMetadata before = spill.states().metadata(streamed.stateLane);
+  const std::vector<SpillStep> mixed = spill.decode(std::array{&streamed, &healthy});
+  const std::vector<ModelStepResult> &decoded = spill.lastResults();
+  const model::QwenLaneMetadata &after = spill.states().metadata(streamed.stateLane);
+  require(!decoded[0].unreadableKvBlocks.empty() && decoded[0].failure.empty() && decoded[0].outputTokens.empty() &&
+              after.lengths == before.lengths && after.activeParity == before.activeParity &&
+              decoded[1].unreadableKvBlocks.empty() && decoded[1].failure.empty() && !mixed[1].outputTokens.empty(),
+          "a decode lane whose blocks could not be read did not fail alone, keeping its state");
+  // The lane does not go on. Its cycle's command also committed the draft's
+  // context: the rows the cycle retained went into the lane's draft rings,
+  // and in rings its tokens outgrew, each after the first took the place of
+  // a row that the window of the lane's next cycle reads. The engine ends
+  // the request (engine::LaneOutcome::KvUnreadable), and the request run
+  // again gives the steps it gives without the failure.
+  spill.end(streamed);
+  SpillRequest again{.id = 4020, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+  spill.begin(again);
+  for (size_t command = 0; command < ends[0].size(); ++command)
+    require(spill.prefill(again, ends[0][command]) == resident.steps[0][command],
+            "a request run again after its decode's blocks could not be read gave another prompt step");
+  require(spill.decode(std::array{&again}) == resident.steps[prompts.size()],
+          "a request run again after its decode's blocks could not be read gave another step");
+  spill.end(again);
+  spill.end(healthy);
+  require(backend.healthy(), "reads of spilled K/V that failed made the backend unhealthy");
+
+  // The staging goes with the request it was reserved for when no decode
+  // takes its place: one that ends as its streamed prompt does (scored, or
+  // stopped at its first token), and one suspended once its next command
+  // reserved it.
+  for (const bool suspends : {false, true}) {
+    SpillRequest leaving{.id = 4023u + suspends, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+    spill.begin(leaving);
+    for (size_t command = 0; command < ends[0].size() - suspends; ++command)
+      static_cast<void>(spill.prefill(leaving, ends[0][command]));
+    if (suspends) {
+      const model::ModelMemoryAdmission reserved = runtime.reserveSpilledReads(
+          leaving.id, {.kind = WorkKind::Prefill, .pages = (tokens + kv::kPageTokens - 1) / kv::kPageTokens});
+      require(reserved.granted(), "the staging of a spilled history was refused" + refused(reserved.allocationFailure));
+    }
+    require(leaving.holdsIndexPages() && spill.historyStream().stats().stagingBytes,
+            "a prompt that streams its history held no staging");
+    if (suspends) runtime.suspend(leaving.id);
+    else spill.end(leaving);
+    require(!spill.historyStream().stats().stagingBytes,
+            suspends ? "a suspended prompt kept its staging" : "a request that ended with its prompt kept its staging");
+    if (suspends) spill.end(leaving);
+  }
+  // A request that leaves while another lane's command runs keeps the
+  // staging, as no extent goes while a command is in flight, and the next
+  // command gives it back before it runs.
+  SpillRequest leaving{.id = 4025, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+  SpillRequest beside{.id = 4026, .stateLane = 1, .spills = false,
+                      .prompt = std::vector(prompts[1].begin(), prompts[1].begin() + denseTokens / 2)};
+  spill.begin(leaving);
+  spill.begin(beside);
+  static_cast<void>(spill.prefill(beside, static_cast<uint32_t>(beside.prompt.size())));
+  for (size_t command = 0; command + 1 < ends[0].size(); ++command)
+    static_cast<void>(spill.prefill(leaving, ends[0][command]));
+  const model::ModelMemoryAdmission reserved = runtime.reserveSpilledReads(
+      leaving.id, {.kind = WorkKind::Prefill, .pages = (tokens + kv::kPageTokens - 1) / kv::kPageTokens});
+  require(reserved.granted(), "the staging of a spilled history was refused" + refused(reserved.allocationFailure));
+  const uint64_t leftStaging = spill.historyStream().stats().stagingBytes;
+  static_cast<void>(spill.decode(std::array{&beside}, [&] { spill.end(leaving); }));
+  require(leftStaging && spill.historyStream().stats().stagingBytes == leftStaging,
+          "the staging of a request that left while a command ran went before the command ended");
+  static_cast<void>(spill.decode(std::array{&beside}));
+  require(!spill.historyStream().stats().stagingBytes,
+          "the next command kept the staging of a request that left while a command ran");
+  spill.end(beside);
+
+  // A command in passes streams its history through the staging it reserved
+  // before its first pass, whatever another prompt reserved between its
+  // passes: one that reserved it and then was suspended, or ended, leaves
+  // it, and the command gives what it gives in one pass. The staging goes
+  // once both left.
+  for (const bool suspends : {true, false}) {
+    SpillRequest streaming{.id = 4027u + 2 * suspends, .stateLane = 0, .spills = true, .prompt = prompts[0]};
+    SpillRequest other{.id = 4028u + 2 * suspends, .stateLane = 1, .spills = false, .prompt = prompts[1]};
+    spill.begin(streaming);
+    spill.begin(other);
+    size_t command = 0;
+    while (!streaming.holdsIndexPages()) static_cast<void>(spill.prefill(streaming, ends[0][command++]));
+    const SpillStep step = spill.prefill(streaming, ends[0][command], 2, [&] {
+      require(runtime.reserveSpilledReads(other.id, {.kind = WorkKind::Prefill, .pages = 1}).granted(),
+              "a prompt's staging was refused");
+      if (suspends) runtime.suspend(other.id);
+      else spill.end(other);
+    });
+    require(step == resident.steps[0][command],
+            std::string("a command in passes whose staging another prompt reserved between them and ") +
+                (suspends ? "was suspended" : "ended") + " gave another step than one whose K/V stayed");
+    spill.end(streaming);
+    if (suspends) spill.end(other);
+    require(!spill.historyStream().stats().stagingBytes,
+            "the staging stayed once every request it was reserved for left");
+  }
+
+  // Rows that read their page table read only Full pages
+  // (SparseKvShape::denseHistoryTokens), so a verify over Index pages
+  // without block lists is a broken invariant.
+  SpillRequest dense{.id = 4031, .stateLane = 0, .spills = false,
+                     .prompt = std::vector(prompts[0].begin(), prompts[0].begin() + denseTokens / 2)};
+  spill.begin(dense);
+  static_cast<void>(spill.prefill(dense, static_cast<uint32_t>(dense.prompt.size())));
+  spill.spillPages(dense, 1, 2);
+  rejects([&] { static_cast<void>(spill.decode(std::array{&dense})); }, "attends without block lists",
+          "a verify over Index pages attended without block lists");
+  spill.end(dense);
+  std::cout << "spilled_kv_failures=PASS\n";
+}
+
+void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
+  uint32_t prefillStop = 0;
+  uint32_t decodeStop = 0;
+  {
+    model::Runtime baseline(context);
+    const auto prefill = baseline.warmupPrefill(1);
+    const auto decoded = baseline.warmupDecodeBatch(1);
+    require(prefill.lanes[0].pendingToken.has_value() &&
+                decoded.lanes[0].pendingToken.has_value(),
+            "warmup EOS fixture has no deterministic token");
+    prefillStop = *prefill.lanes[0].pendingToken;
+    // The target's selection at the cycle's first verify row: its second
+    // token, or else its next anchor. A selection after accepted drafts can
+    // be the anchor again, which the decode warmup skips as a stop.
+    const std::vector<uint32_t> &output = decoded.lanes[0].step.outputTokens;
+    decodeStop = output.size() > 1 ? output[1] : *decoded.lanes[0].pendingToken;
+    require(decodeStop != output.front() && !decoded.lanes[0].step.finished,
+            "warmup EOS fixture needs a non-terminal baseline continuation");
+  }
+  const auto originalTarget = model.descriptor.target;
+  const auto setStops = [&](uint32_t stop) {
+    std::visit([&](auto &weights) {
+      weights.layout.stopTokens = {stop};
+      model.descriptor.target = weights.layout;
+    }, model.target);
+  };
+  setStops(prefillStop);
+  {
+    model::Runtime executor(context);
+    const auto prefill = executor.warmupPrefill(1);
+    require(prefill.lanes[0].step.finished &&
+                prefill.lanes[0].step.outputTokensWithoutKv == 1,
+            "EOS fixture did not terminate synthetic prefill");
+    for (uint32_t width = 1; width <= executor.commandLimits().lanes; ++width) {
+      const auto result = executor.warmupDecodeBatch(width);
+      require(result.lanes.size() == width,
+              "prefill EOS skipped the actual decode warmup");
+    }
+    require(executor.warmupCompositeStateRestore().wallSeconds > 0.0,
+            "prefill EOS broke the restore warmup");
+  }
+  setStops(decodeStop);
+  {
+    model::Runtime executor(context);
+    const auto result = executor.warmupDecodeBatch(1);
+    const auto &lane = result.lanes[0];
+    require(lane.step.finished &&
+                lane.step.outputTokensWithoutKv == 1 &&
+                lane.pendingToken == decodeStop && lane.committedTokens > 1 &&
+                lane.committedTokens == lane.step.outputTokens.size(),
+            "decode EOS was not distinguished from committed KV rows");
+  }
+  std::visit([&](auto &weights) {
+    using Layout = std::decay_t<decltype(weights.layout)>;
+    weights.layout = std::get<Layout>(originalTarget);
+  }, model.target);
+  model.descriptor.target = originalTarget;
+  model::QwenStateStorage &states = context.stateStorage;
+  for (uint32_t lane = 0; lane < 4; ++lane)
+    require(!states.metadata(lane).assigned(),
+            "EOS warmup left an active state lane");
+  std::cout << "warmup_eos=PASS prefill_stop=" << prefillStop
+            << " decode_stop=" << decodeStop << '\n';
+}
+
+// Exercise actual cached 27B state and cache identity under different last
+// aLoRA invocation positions. The cache's test allocator names pages in the
+// oracle's already allocated KV storage; the state and model work are real.
+void requireALoRACacheMatchesCold(model::Runtime &executor, const model::LoadedModel &base,
+                                  metal::MetalBackend &backend,
+                                  const model::QwenTargetDimensions &dimensions,
+                                  const std::string &binding,
+                                  const std::filesystem::path &sourceDirectory,
+                                  const std::vector<uint32_t> &fixture) {
+  require(oracleBlocks.blockPages == 1, "aLoRA cache fixture needs non-windowed KV");
+  uint32_t first = 0;
+  while (std::ranges::find(fixture, first) != fixture.end()) ++first;
+  uint32_t second = first + 1;
+  while (std::ranges::find(fixture, second) != fixture.end()) ++second;
+  require(second < dimensions.vocabularySize, "cannot choose invocation tokens");
+  const auto directory = std::filesystem::path("build/engine-tests") /
+                         ("alora-cache-package-" + std::to_string(getpid()));
+  require(!std::filesystem::exists(directory), "aLoRA fixture directory already exists");
+  std::filesystem::create_directories(directory);
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code e; std::filesystem::remove_all(path, e); } } cleanup{directory};
+  for (const auto &entry : std::filesystem::directory_iterator(sourceDirectory)) {
+    if (!entry.is_regular_file()) continue;
+    const auto destination = directory / entry.path().filename();
+    if (entry.path().extension() == ".safetensors")
+      std::filesystem::create_hard_link(entry.path(), destination);
+    else std::filesystem::copy_file(entry.path(), destination);
+  }
+  const auto config = directory / "adapter_config.json";
+  std::ifstream input(config);
+  std::string json{std::istreambuf_iterator<char>(input), {}};
+  const std::string from = "\"alora_invocation_tokens\": null";
+  const size_t at = json.find(from);
+  require(at != std::string::npos, "Swe config does not contain a null aLoRA invocation");
+  json.replace(at, from.size(), "\"alora_invocation_tokens\": [" + std::to_string(first) + "," + std::to_string(second) + "]");
+  { std::ofstream out(config, std::ios::trunc); out << json; require(bool(out), "cannot write aLoRA config"); }
+  auto source = std::make_shared<model::PeftAdapter>(directory, dimensions, binding);
+  auto adapter = std::make_shared<model::AdapterExecutionView>(backend, source, &base);
+  bool realV = false;
+  for (uint32_t layer = 0; layer < dimensions.layers; ++layer)
+    realV |= adapter->find({layer, model::PeftProjection::AttentionV, 0}) != nullptr;
+  require(realV, "real Swe adapter has no attention v_proj factors");
+  const auto logits = [&] {
+    const auto values = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    require(values.size() >= dimensions.vocabularySize, "aLoRA logits are too narrow");
+    return std::vector<float>(values.begin(), values.begin() + dimensions.vocabularySize);
+  };
+  uint64_t nextId = 96000;
+  for (const bool samePage : {true, false}) {
+    std::vector<uint32_t> a = fixture, b;
+    const uint32_t early = samePage ? 40 : 8, late = samePage ? 63 : 32;
+    a[early] = first; a[early + 1] = second;
+    a[late] = first;
+    if (a[late + 1] == second) a[late + 1] = first;
+    b = a; b[late + 1] = second;
+    require(model::aloraActivation(a, adapter->invocationTokens()) == early &&
+            model::aloraActivation(b, adapter->invocationTokens()) == late,
+            "aLoRA activation fixture has an unintended invocation");
+    test::TestKvStorage storage(16, 1, 1);
+    KvPool pool(storage, 16);
+    Cache cache(pool, nullptr, nullptr);
+    const PromptIdentity ia{{}, {}, adapter->versionId(), early};
+    const PromptIdentity ib{{}, {}, adapter->versionId(), late};
+    const uint64_t producer = nextId++;
+    cache.beginRequest(producer);
+    require(cache.ensureTokens(producer, a.size()).granted(), "aLoRA producer KV admission failed");
+    const auto pageSpan = cache.pageTable(producer).pages;
+    const std::vector<uint32_t> producerPages(pageSpan.begin(), pageSpan.end());
+    EngineRequest request = makeRequest(producer, a, 1); request.adapter = adapter;
+    beginCold(executor, request, 0);
+    const std::array<uint32_t, 2> boundaries{32, 64};
+    executor.setDraftContextPlan(producer, planDraftContext(0, a.size(), boundaries));
+    for (uint32_t boundary : boundaries) {
+      const std::array<uint32_t, 1> capture{boundary};
+      const uint32_t begin = boundary - 32;
+      if (begin < early && early < boundary)
+        require(prefillChunk(executor, producer, begin, std::span(a).subspan(begin, early - begin),
+                             producerPages).failure.empty(), "aLoRA producer activation prefix failed");
+      const uint32_t start = begin < early && early < boundary ? early : begin;
+      const auto result = prefillChunk(executor, producer, start,
+          std::span(a).subspan(start, boundary - start), producerPages, {}, capture);
+      require(result.failure.empty() && result.capturedStates.size() == 1, "aLoRA producer state capture failed");
+      cache.publishCommittedBlocks(producer, a, boundary, ia);
+      cache.publishCompositeState(cache.blockAt(producer, boundary), result.capturedStates.front(), false);
+    }
+    executor.end(producer);
+    cache.endRequest(producer);
+    auto hit = cache.lookup(b, ib);
+    const uint32_t expected = samePage ? 32 : 0;
+    require(hit.resumeBoundary() == expected && hit.kvBoundary <= expected,
+            "aLoRA cache reused an incompatible activation page");
+    const auto runCold = [&](bool adapted, uint32_t pageStart) {
+      const uint64_t id = nextId++;
+      EngineRequest req = makeRequest(id, b, 1); if (adapted) req.adapter = adapter;
+      beginCold(executor, req, 0);
+      executor.setDraftContextPlan(id, planDraftContext(0, b.size(),
+          expected ? std::span<const uint32_t>(boundaries).first(1) : std::span<const uint32_t>{}));
+      const auto pages = pageRange(pageStart, 4);
+      for (uint32_t begin = 0; begin < b.size();) {
+        uint32_t end = std::min<uint32_t>(begin + 32, b.size());
+        if (adapted && begin < late && late < end) end = late;
+        require(prefillChunk(executor, id, begin, std::span(b).subspan(begin, end - begin), pages).failure.empty(),
+                "aLoRA cold prefill failed");
+        begin = end;
+      }
+      auto values = logits(); executor.end(id); return values;
+    };
+    const auto cold = runCold(true, 40);
+    const auto plain = runCold(false, 48);
+    require(cold != plain, "real Swe factors produced no adapted output change");
+    const uint64_t consumer = nextId++;
+    cache.beginRequest(consumer);
+    require(cache.restoreRequest(consumer, hit).granted(), "aLoRA cache restore failed");
+    require(cache.ensureTokens(consumer, b.size()).granted(), "aLoRA consumer KV admission failed");
+    const auto consumerSpan = cache.pageTable(consumer).pages;
+    const std::vector<uint32_t> consumerPages(consumerSpan.begin(), consumerSpan.end());
+    EngineRequest warm = makeRequest(consumer, b, 1); warm.adapter = adapter;
+    beginCold(executor, warm, 0);
+    if (expected) restoreActivePrefix(executor, consumer, b.size(), expected, hit.state->state());
+    else executor.setDraftContextPlan(consumer, planDraftContext(0, b.size(), {}));
+    for (uint32_t begin = expected; begin < b.size();) {
+      uint32_t end = std::min<uint32_t>(begin + 32, b.size());
+      if (begin < late && late < end) end = late;
+      require(prefillChunk(executor, consumer, begin, std::span(b).subspan(begin, end - begin), consumerPages).failure.empty(),
+              "aLoRA cache-hit prefill failed");
+      begin = end;
+    }
+    const auto warmLogits = logits(); executor.end(consumer); cache.endRequest(consumer);
+    require(warmLogits == cold, "aLoRA matched-layout cache hit differs from cold logits");
+    std::cout << "alora_cache activation=" << early << "/" << late << " reuse=" << expected
+              << " adapted_differs=1 exact_logits=1\n";
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    bool imagesOnly = false, warmupEosOnly = false, prefillGroupsOnly = false, spillOnly = false, siblingsOnly = false, loraDecodeOnly = false;
+    bool loraMixedOnly = false;
+    bool aneRetryOnly = false, aneLoraOnly = false, aneLoraCoordinateOnly = false;
+    bool aneLoraSplitReference = false;
+    bool aneLoraZeroBOnly = false, aneLoraZeroContrastOnly = false, aneLoraFirstFfnOnly = false, aneMixerReplay = false;
+    std::optional<float> aneLayerReplayWeight;
+    bool cachePartitionOnly = false, aloraCacheOnly = false;
+    std::array<std::filesystem::path, 3> cachePartitionFiles;
+    std::filesystem::path expertWitnessOutput;
+    bool expertWitnessOnly = false;
+    SpillOptions spill;
+    kv::Format format = kv::Format::Int8;
+    ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
+    std::optional<double> givenAneFfnShare;
+    // --max-context TOKENS: the model served for that context, as splash
+    // serve's option serves it: with YaRN past the native window
+    // (model::servedFor).
+    uint32_t maxContext = 0;
+    // --lanes N: the runtime's lanes, as splash serve's
+    // --max-concurrent-requests sets them, four to eight: its lane checks run
+    // every width up to them, and its other checks place requests in four
+    // state lanes.
+    uint32_t lanes = model::ExecutionLimits::defaultLanes;
+    // The evaluation of the split's program that fails, counted from 1 as
+    // ane::ProgramInstrumentation counts them; 0 for none.
+    uint64_t aneFfnFault = 0;
+    // --ple-memory SIZE and --expert-memory SIZE stream a Qwen3.8-Flash-Next
+    // target's PLE table and a MoE target's routed experts
+    // (tools/LoadOptions.hpp); a streamed table's TOKENS line equals the
+    // resident table's, and where both stream a warm-up's and a decode's
+    // weight reads are the store's alone (requireWeightReadsAreTheStoresAlone).
+    // --prefill-groups-only: those, a prefill group
+    // against its chunks' commands (requirePrefillGroupMatchesItsChunks),
+    // and a command in passes against it whole
+    // (requirePrefillPassesMatchWhole), then stop. A block-sparse target's K/V that spilled reads what its
+    // pages held (requireSpilledKvMatchesResident), first, on a runtime of
+    // its own: --spill-tokens N prompts (by default two commands, the
+    // second of two chunks), --spill-window PAGES (1), --spill-buffers 1|2
+    // (1); --spill-only stops after it. --siblings-only: a branched lane's
+    // path against the same step with its tree's other rows replaced
+    // (requirePathsIgnoreTheirSiblings), every expert tile on the staged tile
+    // (BackendInstrumentation::stageExpertTiles), then stop: production's
+    // expert tiles stay every other check's.
+    model::ModelLoadOptions loadOptions;
+    if (argc < 3)
+      fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16] [--state-format fp32|bf16] "
+           "[--cached-states int8|exact] "
+           "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
+           "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
+           "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
+           "--siblings-only | --lora-decode-only | --lora-mixed-only | --ane-lora-first-ffn-only | "
+           "--ane-lora-only | --ane-lora-split-reference]");
+    for (int i = 3; i < argc; ++i) {
+      const std::string_view option(argv[i]);
+      if (option == "--images-only") imagesOnly = true;
+      else if (option == "--warmup-eos-only") warmupEosOnly = true;
+      else if (option == "--ane-retry-only") aneRetryOnly = true;
+      else if (option == "--ane-lora-only") aneLoraOnly = true;
+      else if (option == "--ane-lora-split-reference") aneLoraOnly = aneLoraSplitReference = true;
+      else if (option == "--ane-lora-coordinate-only") aneLoraCoordinateOnly = true;
+      else if (option == "--ane-lora-zero-b-only") aneLoraZeroBOnly = true;
+      else if (option == "--ane-lora-zero-contrast-only") aneLoraZeroContrastOnly = true;
+      else if (option == "--ane-lora-first-ffn-only") aneLoraFirstFfnOnly = true;
+      else if (option == "--ane-lora-mixer-replay") aneMixerReplay = true;
+      else if (option == "--ane-lora-layer-replay" && i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const float parsed = std::strtof(value, &end);
+        require(end != value && !*end && std::isfinite(parsed), "layer replay requires the installed down weight");
+        aneLayerReplayWeight = parsed;
+      }
+      else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
+      else if (option == "--spill-only") spillOnly = true;
+      else if (option == "--siblings-only") siblingsOnly = true;
+      else if (option == "--lora-decode-only") loraDecodeOnly = true;
+      else if (option == "--lora-mixed-only") loraMixedOnly = true;
+      else if (option == "--expert-witness-only" && i + 3 < argc) {
+        expertWitnessOnly = true;
+        cachePartitionFiles[0] = argv[++i];
+        cachePartitionFiles[2] = argv[++i];
+        expertWitnessOutput = argv[++i];
+      }
+      else if (option == "--cache-partition-only" && i + 3 < argc) {
+        cachePartitionOnly = true;
+        for (auto &path : cachePartitionFiles) path = argv[++i];
+      }
+      else if (option == "--alora-cache-only" && i + 2 < argc) {
+        aloraCacheOnly = true;
+        cachePartitionFiles[0] = argv[++i];
+        cachePartitionFiles[2] = argv[++i];
+      }
+      else if ((option == "--spill-tokens" || option == "--spill-window" || option == "--spill-buffers") &&
+               i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end || !parsed || parsed > kv::kMaximumLogicalTokens ||
+            (option == "--spill-buffers" && parsed > 2))
+          fail("invalid " + std::string(option));
+        if (option == "--spill-tokens") spill.tokens = static_cast<uint32_t>(parsed);
+        else if (option == "--spill-window") spill.windowPages = static_cast<uint32_t>(parsed);
+        else spill.buffers = static_cast<uint32_t>(parsed);
+      }
+      else if (option == "--kv-format" && i + 1 < argc) {
+        const std::string_view value(argv[++i]);
+        if (value != "int8" && value != "bf16") fail("invalid KV format");
+        format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      } else if (option == "--state-format" && i + 1 < argc) {
+        const std::string_view value(argv[++i]);
+        if (value != "fp32" && value != "bf16") fail("invalid state format");
+        stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+      } else if (option == "--cached-states" && i + 1 < argc) {
+        const std::string_view value(argv[++i]);
+        if (value != "int8" && value != "exact") fail("invalid cached states");
+        exactCachedStates = value == "exact";
+      } else if (option == "--ane-ffn-share" && i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        givenAneFfnShare = std::strtod(value, &end);
+        if (end == value || *end || !(*givenAneFfnShare >= 0.0 && *givenAneFfnShare < 1.0))
+          fail("--ane-ffn-share takes a share in [0, 1)");
+      } else if (option == "--ane-ffn-fault" && i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        aneFfnFault = std::strtoull(value, &end, 10);
+        if (end == value || *end || !aneFfnFault) fail("--ane-ffn-fault takes an evaluation from 1");
+      } else if (i + 1 < argc && tools::takeLoadOption(option, argv[i + 1], loadOptions)) {
+        ++i;
+      } else if (option == "--max-context" && i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end || !parsed || parsed > kv::kMaximumLogicalTokens)
+          fail("--max-context takes a token count");
+        maxContext = static_cast<uint32_t>(parsed);
+      } else if (option == "--lanes" && i + 1 < argc) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end || parsed < model::ExecutionLimits::defaultLanes ||
+            parsed > model::ExecutionLimits::maximumBatchWidth)
+          fail("--lanes takes " + std::to_string(model::ExecutionLimits::defaultLanes) + " to " +
+               std::to_string(model::ExecutionLimits::maximumBatchWidth));
+        lanes = static_cast<uint32_t>(parsed);
+      } else fail("unknown model-runtime-oracle option");
+    }
+    if (cachePartitionOnly || aloraCacheOnly)
+      require(exactCachedStates && !(imagesOnly || warmupEosOnly || prefillGroupsOnly || spillOnly ||
+                  siblingsOnly || loraDecodeOnly || loraMixedOnly || aneRetryOnly || aneLoraOnly ||
+                  aneLoraCoordinateOnly || aneLoraZeroBOnly || aneLoraZeroContrastOnly ||
+                  aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay ||
+                  (cachePartitionOnly && aloraCacheOnly)),
+              "cache oracle requires --cached-states exact and no other scope");
+    if (aneLoraCoordinateOnly)
+      require(!(imagesOnly || warmupEosOnly || prefillGroupsOnly || spillOnly || siblingsOnly ||
+                loraDecodeOnly || loraMixedOnly || aneRetryOnly || aneLoraOnly ||
+                cachePartitionOnly || aloraCacheOnly || expertWitnessOnly || aneLayerReplayWeight || aneMixerReplay ||
+                aneLoraZeroContrastOnly),
+              "coordinate oracle cannot be combined with another scope");
+    if (aneLoraZeroBOnly || aneLoraZeroContrastOnly || aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay)
+      require(!(imagesOnly || warmupEosOnly || prefillGroupsOnly || spillOnly || siblingsOnly ||
+                loraDecodeOnly || loraMixedOnly || aneRetryOnly || aneLoraOnly || aneLoraCoordinateOnly ||
+                cachePartitionOnly || aloraCacheOnly || expertWitnessOnly || aneFfnFault ||
+                (aneLoraZeroContrastOnly && (aneLoraZeroBOnly || aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay)) ||
+                (aneLayerReplayWeight && (aneLoraZeroBOnly || aneLoraFirstFfnOnly)) ||
+                (aneMixerReplay && (aneLoraZeroBOnly || aneLoraFirstFfnOnly || aneLayerReplayWeight))),
+              "ANE diagnostic requires no other scope or injected fault");
+    metal::MetalBackend backend(argv[1]);
+    if (siblingsOnly) BackendInstrumentation::stageExpertTiles(backend);
+    const auto &device = backend.capabilities();
+    if (const auto error = device.validationError())
+      fail(*error);
+    const uint64_t hostReserveBytes =
+        EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
+    const std::filesystem::path modelRoot(argv[2]);
+    const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    targetTokens = &oracleTokens(descriptor);
+    imagePatchPixels = descriptor.capabilities.imagePatchPixels;
+    targetPaddingRows =
+        std::visit([](const auto &layout) { return layout.vocabularySize - layout.tokens(); }, descriptor.target);
+    // Production's weight byte count with a different bound. Production checks
+    // it only against the Metal hard budget, then guards host headroom at every
+    // Metal operation while loading. This oracle has no such guard, so the
+    // weights must fit in reclaimable memory above the macOS reserve before
+    // any is loaded; it can refuse a model production starts. As a start
+    // retries a refusal of host memory, the oracle waits for that memory,
+    // measuring every kStartupMemoryRecoveryPoll for up to
+    // supervision::kStartRetryWindow: macOS can return the memory of a process
+    // that has just exited a moment later, so a run that starts as a server
+    // stops can find it still held.
+    const uint64_t weightBytes = tools::weightBytes(modelRoot, descriptor, loadOptions);
+    const auto memoryDeadline = AwakeClock::now() + supervision::kStartRetryWindow;
+    bool reportedMemoryWait = false;
+    while (true) {
+      const std::optional<HostMemory> host = queryHostMemory();
+      require(host.has_value(), "cannot measure available host memory before loading the oracle model");
+      if (host->available > hostReserveBytes && weightBytes <= host->available - hostReserveBytes)
+        break;
+      if (AwakeClock::now() >= memoryDeadline)
+        stopForHostMemory("the weights need " + mebibytes(weightBytes) + ", and macOS has " +
+                          mebibytes(host->available) + " available and keeps " + mebibytes(hostReserveBytes) +
+                          "; close other programs and retry");
+      if (!reportedMemoryWait) {
+        std::cerr << "model_runtime_oracle_test: waiting for the memory the weights need\n";
+        reportedMemoryWait = true;
+      }
+      std::this_thread::sleep_for(kStartupMemoryRecoveryPoll);
+    }
+    // Streamed weights read on a pool of SSD readers, as the engine's do.
+    loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+    model::LoadedModel model =
+        model::loadModel(backend, modelRoot, descriptor, loadOptions);
+    if (loadOptions.streamedTableBytes)
+      std::cout << "ple_memory=" << (model.streamedTable() ? "streamed" : "ignored") << '\n';
+    ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
+    model::ModelMemoryPlan executorPlan = model::plannedRuntimeMemory(model, operators, format, stateFormat,
+                                                                      model::StreamedParts::loaded(model), lanes);
+    // The memory plan with `aneFfnBytes` set aside for the prefill FFN's
+    // Neural Engine split.
+    const auto planMemory = [&](uint64_t aneFfnBytes) {
+      ModelMemoryFootprint footprint{
+          model.targetActualAllocatedBytes(),
+          model.draft.actualAllocatedBytes,
+          model.vision.actualAllocatedBytes,
+          executorPlan, 0, aneFfnBytes,
+          model.streamedTable() ? model.streamedTable()->committedBytes() : 0};
+      ModelMemoryProfile profile{
+          model.name(), model.maximumContextTokens(),
+          model.targetKvLayout(format), footprint, stateFormat};
+      return evaluateEngineMemoryPlan(backend.capabilities(), profile, 0);
+    };
+
+    // The plan's governor, as a start builds it before it sets up the split,
+    // which only moves bytes from KV to fixed memory: the same with the split
+    // or without. The checks can neither wait for memory nor yield it, so the
+    // governor admits all the oracle allocates, its runtime's arenas and the
+    // lanes, KV and cached states of the requests it runs together, under one
+    // Floor claim, as a start's: only the plan's limit and macOS's critical
+    // pressure refuse it. Production grants that only to its start; a request
+    // in service passes the host's margins only once nothing in place meets
+    // it, and a start beside a resident request, and the cache, are held to
+    // them and to macOS's warning (MemoryGovernor::free).
+    const EngineMemoryPlanResult gpuAlone = planMemory(0);
+    require(gpuAlone.plan.has_value(), "the oracle model has no memory plan: " + gpuAlone.status.describe());
+    MemoryGovernor governor(backend, gpuAlone.plan->breakdown(), queryHostMemory);
+    const ClaimId oracleClaim = governor.ledger().open({.cls = ClaimClass::Floor});
+    const MemoryGovernor::Scope oracleScope(governor, oracleClaim);
+    const metal::AllocationAdmission governed = governedFor(governor, "an allocation");
+    // A block-sparse target's spill check runs before the split is set up, on
+    // a pool and a runtime of its own that the context the oracle asks the
+    // split to leave does not count.
+    if (model.descriptor.capabilities.sparseKv &&
+        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly)))
+      requireSpilledKvMatchesResident(backend, model, modelRoot, operators, governed, governor, format, stateFormat,
+                                      spill);
+    if (spillOnly) {
+      require(model.descriptor.capabilities.sparseKv.has_value(), "--spill-only needs a block-sparse target");
+      std::cout << "PASS model-runtime-oracle scope=spill-only model=" << model.name()
+                << " (K/V that spilled reads what its pages held)\n";
+      return 0;
+    }
+
+    // A pool of 64 pages and 16 a lane, 128 at the default's four, or the
+    // smallest extent if larger, and, where the
+    // target's experts stream, the prefill group fixture's pages, and with a
+    // block index the decoded index fixture's, in whole extents of the size
+    // the memory plan would pick for it.
+    const kv::Layout kvLayout = model.targetKvLayout(format);
+    const uint32_t budgetPages = std::max({64 + 16 * lanes, kvLayout.minimumExtentPages(),
+                                           model.expertStore() ? kGroupFixtureRows / kv::kPageTokens : 0U,
+                                           kvLayout.indexDimension ? kDecodedIndexPages : 0U});
+    // A windowed target's blocks take their window units' pages past those.
+    oracleBlocks = {kvLayout.blockPages(), budgetPages};
+    const uint32_t extentPages = kvLayout.extentPagesFor(budgetPages * kvLayout.blockPages());
+    const uint32_t pageCount =
+        (budgetPages * kvLayout.blockPages() + extentPages - 1) / extentPages * extentPages;
+    // What the checks on this pool hold at once beside the plan's fixed
+    // memory: its pages, every lane's state and six cached states, as the
+    // captured-state check holds four lanes beside its five states and the
+    // prompt snapshot main keeps. No check holds more GDN cells, draft rings
+    // or context windows, the pool's idle ones included: the prefill-group
+    // check's nine states beside one lane hold fewer cells and rings and as
+    // many windows, and the image checks hold a few small images beside two
+    // cached states at most. A plan holds these bytes where it holds the
+    // context of one request whose lane's state and KV take them.
+    constexpr uint64_t kMostCachedStates = 6;
+    const model::CompositeStateLayout stateLayout = model.stateLayout(stateFormat, !exactCachedStates);
+    const uint64_t pageBytes = kvLayout.bytesPerModelPage();
+    const uint64_t checksBytes = uint64_t{lanes} * stateLayout.laneBytes() +
+                                 kMostCachedStates * stateLayout.cachedBytes() + uint64_t{pageCount} * pageBytes;
+    const auto checksContext = static_cast<uint32_t>(
+        (checksBytes - stateLayout.laneBytes() + pageBytes - 1) / pageBytes * kv::kPageTokens);
+    // A dense target's prefill FFN splits with the Neural Engine as a start
+    // splits it (engine::startAneFfn, engine::finishAneFfn, once the runtime
+    // has prefilled a full chunk on the GPU alone), calibrated by the build's
+    // first run and remembered for the runs after it unless a share is given,
+    // within a plan
+    // that holds what the checks hold: the oracle asks the split to leave
+    // their context, as a start asks it to leave --max-context, so that no
+    // split takes memory a check needs. The split is allocated beside the
+    // weights, outside the governor's admissions, and its own category of the
+    // plan bounds it, as the memory audit requires. A split that fails fails
+    // the oracle, and so does a given share the plan cannot hold beside the
+    // checks; given share 0 runs the GPU alone, as does a start whose least
+    // split the plan cannot hold beside them. A fault is armed for the first
+    // program constructed, the split's with a share given, whose evaluations
+    // count from verify's.
+    const engine::AneFfnSetting aneFfnSetting = engine::AneFfnSetting::fromGiven(givenAneFfnShare, std::nullopt);
+    if (aneFfnFault && !aneRetryOnly) {
+      require(aneFfnSetting.given.has_value(), "--ane-ffn-fault takes a share given by --ane-ffn-share");
+      ane::ProgramInstrumentation::arm({.failingEvaluation = aneFfnFault});
+    }
+    const engine::AneFfnModel aneFfnModel =
+        engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, {});
+    engine::AneFfnStart aneFfnStart =
+        engine::startAneFfn(aneFfnModel, aneFfnSetting, {.tokens = checksContext}, planMemory, {});
+    std::cout << "ane_ffn_outcome=" << engine::aneFfnOutcomeName(aneFfnStart.outcome.kind) << ' '
+              << aneFfnStart.outcome.reason << '\n';
+    require(aneFfnStart.outcome.kind != engine::AneFfnOutcome::Kind::Unavailable,
+            "the Neural Engine split is unavailable: " + aneFfnStart.outcome.reason);
+    require(!aneFfnSetting.given || aneFfnStart.outcome.kind != engine::AneFfnOutcome::Kind::Refused,
+            "the plan cannot hold the checks' context of " + std::to_string(checksContext) +
+                " tokens beside the given share");
+    // The automatic context is what the plan holds with the split the start
+    // runs: a given share's, the largest split's where the start sets it up
+    // after the runtime's prefill, and without the split otherwise; a refused
+    // split names the most a split leaves instead (ane_ffn_startup_test).
+    const auto contextOf = [&](uint64_t aneFfnBytes) {
+      const EngineMemoryPlanResult result = planMemory(aneFfnBytes);
+      return result.plan ? result.plan->maximumContextTokens() : 0u;
+    };
+    const auto mostShare = [](const ops::AneFfn &split) {
+      return std::max(split.share(ops::AneFfn::Steps::One), split.share(ops::AneFfn::Steps::Two));
+    };
+    const bool pending = aneFfnStart.outcome.kind == engine::AneFfnOutcome::Kind::Pending;
+    const uint32_t automaticContext =
+        pending ? contextOf(aneFfnModel.plannedBytes(aneFfnStart.maxAneUnits))
+        : aneFfnStart.split
+            ? contextOf(aneFfnModel.plannedBytes(
+                  static_cast<uint32_t>(std::lround(mostShare(*aneFfnStart.split) * aneFfnModel.units))))
+            : contextOf(0);
+    std::cout << "ane_ffn_context=" << aneFfnStart.outcome.context
+              << " no_ane_context=" << aneFfnStart.outcome.contextWithout << " checks_context=" << checksContext
+              << '\n';
+    require((aneFfnStart.outcome.kind == engine::AneFfnOutcome::Kind::Refused ||
+             aneFfnStart.outcome.context == automaticContext) &&
+                aneFfnStart.outcome.contextWithout == contextOf(0),
+            "the automatic context is not the plan's with the split the start runs");
+    std::unique_ptr<ops::AneFfn> aneFfn = std::move(aneFfnStart.split);
+    require(!aneFfn || aneFfn->allocatedBytes() <= aneFfnStart.plan->breakdown().aneFfnBytes,
+            "the Neural Engine split allocated more than its plan");
+    AllocationFault allocationFault;
+    const metal::AllocationAdmission admission =
+        [admit = governed, &allocationFault, &backend](
+            uint64_t bytes, const std::function<void()> &allocate)
+            -> metal::AllocationResult {
+          if (bytes > allocationFault.remainingBytes)
+            return metal::AllocationFailure::EngineBudget;
+          if (allocationFault.remaining == 0) {
+            if (allocationFault.throwAfterAllocation) {
+              require(static_cast<bool>(admit(bytes, allocate)),
+                      "test allocation unexpectedly exceeded real budget");
+              throw std::runtime_error("injected image allocation");
+            }
+            return metal::AllocationFailure::EngineBudget;
+          }
+          if (allocationFault.remaining > 0)
+            --allocationFault.remaining;
+          // An admission spends what it allocates.
+          const uint64_t before = backend.memoryStats().allocatedBytes;
+          if (const metal::AllocationResult result = admit(bytes, allocate); !result)
+            return result;
+          allocationFault.remainingBytes -=
+              backend.memoryStats().allocatedBytes - before;
+          return {};
+        };
+    kv::PageStorage pages(backend, governed, kvLayout, pageCount, extentPages);
+    // The oracle's requests address pages directly, without a pool, so every
+    // extent is allocated up front.
+    for (uint32_t extent = 0; extent < pageCount / extentPages; ++extent)
+      require(static_cast<bool>(pages.allocateExtent(extent)),
+              "oracle KV extent is unavailable");
+    // A disk tier of two states' slots, which a state read back from the
+    // disk restores through (requireCacheHitMatchesCold).
+    const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateLayout.cachedBytes());
+    model::QwenStateStorage states(
+        backend, admission, model.stateLayout(stateFormat, !exactCachedStates),
+        std::make_shared<model::SlotFile>(stateSlotBytes, std::make_shared<model::DiskBudget>(2 * stateSlotBytes)));
+    model::RuntimeContext context{backend, model, pages, states, operators, aneFfn.get()};
+    context.lanes = lanes;
+    // The checks compare runs of one schedule bit for bit, which a draft's
+    // block a lane (--verify-rows all) keeps comparable on a MoE target: the
+    // rows --verify-rows auto chooses follow the costs the start measured and
+    // the acceptance of the cycles before them, and a MoE row's result the
+    // rows that share its expert tiles. Its cycles are checked on a runtime of
+    // their own (requireBudgetedCyclesAreWellFormed).
+    context.verifyRows = model::VerifyRows::All;
+    require(executorPlan.sharedDecodePlannedAllocatedBytes <=
+                std::numeric_limits<uint64_t>::max() -
+                    executorPlan.sharedPrefillPlannedAllocatedBytes,
+            "oracle runtime arena reservation overflows");
+    const uint64_t arenaBytes = executorPlan.sharedPrefillPlannedAllocatedBytes +
+                                executorPlan.sharedDecodePlannedAllocatedBytes;
+    std::optional<model::Runtime> runtime;
+    const metal::AllocationResult arenas =
+        governedFor(governor, "the runtime arenas")(arenaBytes, [&] { runtime.emplace(context); });
+    require(static_cast<bool>(arenas),
+            "oracle runtime arenas exceed the oracle Metal budget");
+    if (warmupEosOnly) {
+      // The fixture builds its own runtimes one at a time in the admitted
+      // runtime's place, outside the admission, so its failures are its own.
+      runtime.reset();
+      warmupEos(context, model);
+      return 0;
+    }
+    {
+      const uint32_t vocabulary = std::visit(
+          [](const auto &layout) { return layout.vocabularySize + 1; }, model.descriptor.target);
+      const uint64_t bytes = runtime->additionalVocabularyBytes(vocabulary);
+      const uint64_t before = runtime->actualRuntimeMemory().sharedDecodeActualAllocatedBytes;
+      auto prepare = runtime->prepareVocabulary(vocabulary);
+      require(bytes && static_cast<bool>(prepare), "expanded vocabulary has no preparation");
+      auto workerBackend = backend.makePreparationBackend();
+      workerBackend->setPreparationLimit(bytes);
+      std::unique_ptr<model::PreparedVocabulary> prepared;
+      std::exception_ptr error;
+      std::thread worker([&] {
+        try { prepared = prepare(*workerBackend); }
+        catch (...) { error = std::current_exception(); }
+      });
+      worker.join();
+      if (error) std::rethrow_exception(error);
+      require(prepared && runtime->actualRuntimeMemory().sharedDecodeActualAllocatedBytes == before,
+              "vocabulary preparation changed active runtime memory");
+      require(workerBackend->preparationAccounting().preparationBytes == bytes,
+              "expanded vocabulary preparation was not accounted");
+      runtime->commitVocabulary(vocabulary, std::move(prepared));
+      workerBackend.reset();
+      require(runtime->actualRuntimeMemory().sharedDecodeActualAllocatedBytes == before + bytes &&
+                  !runtime->additionalVocabularyBytes(vocabulary),
+              "expanded vocabulary was not published");
+      require(runtime->releaseVocabulary(vocabulary) == bytes &&
+                  runtime->actualRuntimeMemory().sharedDecodeActualAllocatedBytes == before,
+              "published vocabulary was not released");
+    }
+    // A pending split is set up as a start sets it up: once the runtime has
+    // prefilled a full chunk on the GPU alone, whose GPU time gives the
+    // mixer, on the runtime's own prefill buffers, which then takes it.
+    if (pending) {
+      const double before = runtime->telemetry().totalPrefillGpuSeconds;
+      static_cast<void>(runtime->warmupPrefill(ops::AneFfn::kMaximumRows));
+      const double prefillMilliseconds = 1000.0 * (runtime->telemetry().totalPrefillGpuSeconds - before);
+      engine::AneFfnTiming timing;
+      timing.buffers = [&](const engine::AneFfnTiming::Use &use) { runtime->withPrefillFfn(use); };
+      engine::AneFfnFinished finished = engine::finishAneFfn(
+          engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, timing),
+          aneFfnStart, prefillMilliseconds, {});
+      std::cout << "ane_ffn_finished=" << engine::aneFfnOutcomeName(finished.outcome.kind) << ' '
+                << finished.outcome.reason << '\n';
+      require(finished.outcome.kind != engine::AneFfnOutcome::Kind::Unavailable,
+              "the Neural Engine split is unavailable: " + finished.outcome.reason);
+      require(finished.outcome.context == aneFfnStart.outcome.context,
+              "setting the split up changed the context the start's plan holds");
+      aneFfn = std::move(finished.split);
+      require(!aneFfn || aneFfn->allocatedBytes() <= aneFfnStart.plan->breakdown().aneFfnBytes,
+              "the Neural Engine split allocated more than its plan");
+      runtime->setAneFfn(aneFfn.get());
+    }
+    std::cout << "ane_ffn_share=" << (aneFfn ? mostShare(*aneFfn) : 0.0)
+              << " ane_ffn_minimum_rows=" << (aneFfn ? aneFfn->minimumRows() : 0) << '\n';
+    model::Runtime &executor = *runtime;
+    if (cachePartitionOnly || aloraCacheOnly || expertWitnessOnly) {
+      std::ifstream input(cachePartitionFiles[2]);
+      require(bool(input), "cannot read cache-partition prompt fixture");
+      const std::string json{std::istreambuf_iterator<char>(input), {}};
+      const size_t key = json.find("\"prompt_token_ids\"");
+      require(key != std::string::npos, "cache-partition fixture has no prompt_token_ids");
+      const size_t begin = json.find('[', key), end = json.find(']', begin);
+      require(begin != std::string::npos && end != std::string::npos, "invalid prompt_token_ids array");
+      std::vector<uint32_t> prompt;
+      const char *p = json.c_str() + begin + 1, *limit = json.c_str() + end;
+      while (p < limit) {
+        while (p < limit && (*p == ',' || std::isspace(static_cast<unsigned char>(*p)))) ++p;
+        if (p == limit) break;
+        char *next = nullptr;
+        const unsigned long value = std::strtoul(p, &next, 10);
+        require(next != p && next <= limit && value < model.descriptor.capabilities.vocabularySize,
+                "invalid token in cache-partition fixture");
+        prompt.push_back(static_cast<uint32_t>(value));
+        p = next;
+      }
+      require(prompt.size() == 98, "cache-partition fixture must have 98 prompt tokens");
+      const auto dimensions = std::visit(
+          [](const auto &layout) -> model::QwenTargetDimensions { return layout; }, model.descriptor.target);
+      const std::string binding = model.targetManifestFingerprint();
+      if (expertWitnessOnly) {
+        require(exactCachedStates && !aneFfn && !expertWitnessOutput.empty(),
+                "expert witness requires exact cached states, GPU-only execution and an output directory");
+        require(std::filesystem::is_directory(expertWitnessOutput), "expert witness output directory must exist");
+        const auto source = std::make_shared<model::PeftAdapter>(cachePartitionFiles[0], dimensions, binding);
+        const auto adapter = std::make_shared<model::AdapterExecutionView>(backend, source, &model);
+        const bool streamed = model.expertStore() != nullptr;
+        const auto arm = expertWitnessOutput / "armed";
+        require(!std::filesystem::exists(arm) && !std::filesystem::exists(expertWitnessOutput / "expert-read.json"),
+                "expert witness output is not fresh");
+        constexpr uint64_t id = 82300;
+        const auto pages = pageRange(0, 8);
+        EngineRequest request = makeRequest(id, prompt, 16);
+        request.adapter = adapter;
+        request.flags = RequestIgnoreEndOfSequence;
+        beginCold(executor, request, 0);
+        for (uint32_t begin = 0; begin < prompt.size();) {
+          const uint32_t end = std::min<uint32_t>(begin + 32, prompt.size());
+          require(prefillChunk(executor, id, begin, std::span(prompt).subspan(begin, end - begin), pages).failure.empty(),
+                  "expert witness prefill failed");
+          begin = end;
+        }
+        const auto anchor = model::RuntimeInstrumentation::pendingToken(executor, id);
+        require(anchor.has_value(), "expert witness prefill has no pending token");
+        model::RuntimeInstrumentation::forceStepRows(executor, 1);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        if (streamed) {
+          const char *dir = std::getenv("SPLASH_TEST_EXPERT_WITNESS_DIR");
+          require(dir && std::filesystem::equivalent(dir, expertWitnessOutput),
+                  "expert witness environment must name its output directory");
+          std::ofstream armed(arm);
+          require(bool(armed), "cannot arm expert witness");
+        }
+        const auto decoded = decodeOne(executor, id, prompt.size(), pages);
+        auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+        require(decoded.failure.empty() && logits.size() == 1 &&
+                    logits[0].size() == dimensions.vocabularySize &&
+                    model::RuntimeInstrumentation::lastVerifyRows(executor, 0) == 1,
+                "expert witness needs one successful decoded logits row");
+        if (streamed)
+          require(!std::filesystem::exists(arm) && std::filesystem::exists(expertWitnessOutput / "expert-read.json"),
+                  "decode had no qualifying loaded expert file read");
+        executor.end(id);
+        std::ofstream row(expertWitnessOutput / "logits.f32", std::ios::binary | std::ios::trunc);
+        row.write(reinterpret_cast<const char *>(logits[0].data()), logits[0].size() * sizeof(float));
+        require(bool(row), "cannot write expert witness logits");
+        std::ofstream meta(expertWitnessOutput / "row.json", std::ios::trunc);
+        meta << "{\"streamed\":" << (streamed ? "true" : "false")
+             << ",\"adapter_version\":\"" << adapter->versionId() << "\",\"anchor\":" << *anchor
+             << ",\"prompt_tokens\":[";
+        for (size_t i = 0; i < prompt.size(); ++i) meta << (i ? "," : "") << prompt[i];
+        meta << "],\"output_tokens\":[";
+        for (size_t i = 0; i < decoded.outputTokens.size(); ++i) meta << (i ? "," : "") << decoded.outputTokens[i];
+        meta << "],\"vocabulary\":" << logits[0].size() << "}\n";
+        require(bool(meta), "cannot write expert witness metadata");
+        std::cout << "PASS model-runtime-oracle scope=expert-witness-only\n";
+        return 0;
+      }
+      if (aloraCacheOnly) {
+        std::cout << "alora_cache_oracle prompt_rows=" << prompt.size()
+                  << " cold_chunks=32+32+32+2" << std::endl;
+        requireALoRACacheMatchesCold(executor, model, backend, dimensions, binding,
+                                    cachePartitionFiles[0], prompt);
+        std::cout << "PASS model-runtime-oracle scope=alora-cache-only\n";
+        return 0;
+      }
+      std::array<std::shared_ptr<const model::AdapterExecutionView>, 2> adapters;
+      for (size_t i = 0; i < adapters.size(); ++i) {
+        auto source = std::make_shared<model::PeftAdapter>(cachePartitionFiles[i], dimensions, binding);
+        adapters[i] = std::make_shared<model::AdapterExecutionView>(backend, source, &model);
+      }
+      require(adapters[0]->versionId() != adapters[1]->versionId(), "cache fixture versions must differ");
+      for (size_t i = 0; i < 3; ++i) {
+        const auto adapter = i ? adapters[i - 1] : nullptr;
+        std::cout << "cache_partition_owner=" << (i == 0 ? "base" : i == 1 ? "swe" : "cute")
+                  << " version=" << (adapter ? adapter->versionId() : "base") << std::endl;
+        requireCacheHitMatchesCold(executor, prompt, model.descriptor.capabilities.vocabularySize,
+                                   true, 98, 96, adapter);
+      }
+      std::cout << "PASS model-runtime-oracle scope=cache-partition-only\n";
+      return 0;
+    }
+    if (aneLoraOnly || aneLoraCoordinateOnly || aneLoraZeroBOnly || aneLoraZeroContrastOnly ||
+        aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay) {
+      require(static_cast<bool>(aneFfn), "adapted ANE fixture requires --ane-ffn-share");
+      const auto dimensions = std::visit(
+          [](const auto &layout) -> model::QwenTargetDimensions { return layout; }, model.descriptor.target);
+      const auto layers = model::aneFfnLayers(model);
+      require(layers.size() == dimensions.layers && !ops::AneFfn::unsupported(layers),
+              "adapted ANE fixture requires an eligible dense target");
+      const auto shares = aneFfn->shares();
+      const auto functionRows = aneFfn->rows();
+      if (aneLoraSplitReference)
+        require(layers.size() == 64 && givenAneFfnShare == 0.26 &&
+                    BackendInstrumentation::hasFunction(backend, "sparse_ane_down"),
+                "27B split reference requires the 0.26 share and ane-sparse-reference.metallib");
+      auto program = std::make_shared<ops::AneFfn>(backend, operators.linear(), layers, shares, functionRows,
+                                                   nullptr, std::nullopt, 32);
+      const std::string binding(64, 'f');
+      const test::TemporaryDirectory directoryA("splash-ane-lora-a"), directoryB("splash-ane-lora-b");
+      const auto createAdapter = [&](const std::filesystem::path &directory, float factor) {
+        test::writeFile(directory / "splash_base_binding.json", "{\"target_model_sha256\":\"" + binding + "\"}");
+        test::writeFile(directory / "adapter_config.json",
+                        R"({"peft_type":"LORA","target_modules":["gate_proj","up_proj","down_proj"],"r":32,"lora_alpha":32})");
+        std::string header = "{";
+        uint64_t offset = 0;
+        std::vector<uint64_t> nonzero;
+        for (uint32_t layer = 0; layer < dimensions.layers; ++layer) {
+          for (uint32_t projection = 0; projection < 3; ++projection) {
+            const std::string name = projection == 0 ? "gate_proj" : projection == 1 ? "up_proj" : "down_proj";
+            const std::string prefix = "base_model.model.model.language_model.layers." + std::to_string(layer) +
+                                       ".mlp." + name + ".";
+            const uint32_t input = projection == 2 ? dimensions.intermediateSize : dimensions.hiddenSize;
+            const uint32_t output = projection == 2 ? dimensions.hiddenSize : dimensions.intermediateSize;
+            for (uint32_t part = 0; part < 2; ++part) {
+              if (offset) header += ",";
+              const uint64_t bytes = uint64_t{32} * (part ? output : input) * sizeof(uint16_t);
+              header += "\"" + prefix + (part ? "lora_B.weight" : "lora_A.weight") +
+                  "\":{\"dtype\":\"BF16\",\"shape\":[" +
+                  std::to_string(part ? output : 32) + "," + std::to_string(part ? 32 : input) +
+                  "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
+              nonzero.push_back(offset);
+              offset += bytes;
+            }
+          }
+        }
+        header += "}";
+        const uint64_t headerBytes = header.size();
+        std::ofstream out(directory / "adapter_model.safetensors", std::ios::binary | std::ios::trunc);
+        require(bool(out), "cannot create ANE LoRA fixture");
+        out.write(reinterpret_cast<const char *>(&headerBytes), sizeof(headerBytes));
+        out.write(header.data(), header.size());
+        if (aneLoraCoordinateOnly) {
+          require(dimensions.intermediateSize >= 512, "coordinate fixture needs a 512-channel down block");
+          const uint16_t a = test::floatToBf16(1.0F / 16.0F);
+          const uint16_t positive = test::floatToBf16(1.0F), negative = test::floatToBf16(-1.0F);
+          const uint64_t start = sizeof(headerBytes) + headerBytes;
+          out.seekp(static_cast<std::streamoff>(start + nonzero[4] +
+                                                uint64_t{dimensions.intermediateSize - 512} * sizeof(uint16_t)));
+          for (uint32_t i = 0; i < 512; ++i) out.write(reinterpret_cast<const char *>(&a), sizeof(a));
+          out.seekp(static_cast<std::streamoff>(start + nonzero[5]));
+          out.write(reinterpret_cast<const char *>(&positive), sizeof(positive));
+          out.seekp(static_cast<std::streamoff>(start + nonzero[5] + 32 * sizeof(uint16_t)));
+          out.write(reinterpret_cast<const char *>(&negative), sizeof(negative));
+        } else {
+        const uint16_t a = test::floatToBf16(0.25F), b = test::floatToBf16(factor);
+        for (size_t i = 0; i < nonzero.size(); ++i) {
+          const uint16_t value = i % 2 ? b : a;
+          out.seekp(static_cast<std::streamoff>(sizeof(headerBytes) + headerBytes + nonzero[i]));
+          out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+        }
+        // Keep the historical path-local diagnostics on their original fixture.
+        // Endpoint rank 1 uses distinct input/output coordinates on the trailing
+        // side; rank 0 remains the original leading-side component.
+        if (!(aneLoraZeroContrastOnly || aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay)) {
+          require(dimensions.hiddenSize > 1 && dimensions.intermediateSize > 1,
+                  "ANE endpoint fixture needs distinct coordinates");
+          const auto put = [&](uint64_t tensor, uint64_t element, uint16_t value) {
+            out.seekp(static_cast<std::streamoff>(sizeof(headerBytes) + headerBytes +
+                                                  nonzero[tensor] + element * sizeof(uint16_t)));
+            out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+          };
+          for (uint32_t layer = 0; layer < dimensions.layers; ++layer) {
+            for (uint32_t projection = 0; projection < 3; ++projection) {
+              const uint64_t tensor = uint64_t{layer} * 6 + projection * 2;
+              const uint32_t input = projection == 2 ? dimensions.intermediateSize : dimensions.hiddenSize;
+              const uint32_t inputCoordinate = projection == 2 ? input - 1 : 1;
+              const uint32_t outputCoordinate = projection == 2 ? 1 : dimensions.intermediateSize - 1;
+              put(tensor, uint64_t{input} + inputCoordinate, a);
+              put(tensor + 1, uint64_t{outputCoordinate} * 32 + 1, b);
+            }
+          }
+        }
+        }
+        out.seekp(static_cast<std::streamoff>(sizeof(headerBytes) + headerBytes + offset - 1));
+        out.put(0);
+        out.close();
+        require(bool(out), "cannot write ANE LoRA fixture");
+        auto source = std::make_shared<model::PeftAdapter>(directory, dimensions, binding);
+        auto view = std::make_shared<model::AdapterExecutionView>(backend, source, &model);
+        constexpr std::array projections{model::PeftProjection::DenseGate, model::PeftProjection::DenseUp,
+                                          model::PeftProjection::DenseDown};
+        std::vector<ops::AneFfn::LoraLayer> factors(layers.size());
+        for (uint32_t layer = 0; layer < layers.size(); ++layer)
+          for (uint32_t projection = 0; projection < 3; ++projection) {
+            const auto *factor = view->find({layer, projections[projection], 0});
+            require(factor && factor->rank == 32 && factor->aType == 1 && factor->bType == 1,
+                    "ANE fixture factor not prepared as BF16 rank 32");
+            factors[layer][projection] = *factor;
+          }
+        view->attachAneLoraFactors(ops::AneFfn::prepareLora(backend, layers, shares, factors));
+        return view;
+      };
+      const auto adapterA = createAdapter(directoryA.path(), 0.125F);
+      const bool onlyA = aneLoraCoordinateOnly || aneLoraZeroContrastOnly || aneLoraFirstFfnOnly || aneLayerReplayWeight || aneMixerReplay;
+      const auto adapterB = onlyA ? adapterA : createAdapter(directoryB.path(), -0.125F);
+      if (!onlyA)
+        require(adapterA->versionId() != adapterB->versionId(), "ANE adapters have identical versions");
+      uint32_t providerCalls = 0;
+      executor.setAdaptedAneFfnProvider([&](const model::AdapterExecutionView &view) {
+        require(view.aneLoraFactors() && (&view == adapterA.get() || &view == adapterB.get()),
+                "ANE provider received an unexpected version");
+        ++providerCalls;
+        return program;
+      });
+      constexpr uint32_t promptRows = 256;
+      require(program->splits(promptRows), "ANE fixture prompt is below split threshold");
+      constexpr uint32_t matchedFirstRows = promptRows / 2;
+      if (aneLoraOnly)
+        require(program->firstStepRows(promptRows) == matchedFirstRows &&
+                    aneFfn->firstStepRows(promptRows) == matchedFirstRows,
+                "27B endpoint needs the two 128-row ANE chunks");
+      std::vector<uint32_t> prompt(promptRows);
+      for (uint32_t row = 0; row < promptRows; ++row)
+        prompt[row] = targetTokens->samplingSeed[row % targetTokens->samplingSeed.size()];
+      const auto table = pageRange(0, promptRows / kv::kPageTokens);
+      if (aneLayerReplayWeight) {
+        require(givenAneFfnShare == 0.26 && layers.size() > 9, "layer 9 replay requires the original split and model");
+        const test::TemporaryDirectory directoryZ("splash-ane-lora-layer-replay-zero-b");
+        const auto adapterZ = createAdapter(directoryZ.path(), 0.0F);
+        require(adapterA->versionId() != adapterZ->versionId(), "layer replay requires distinct pinned A/Z");
+        const uint64_t bytes = uint64_t{promptRows + 128} * dimensions.hiddenSize * sizeof(uint16_t);
+        first_ffn::ReplayOperands operands{
+            backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "layer 9 normalized tile"),
+            backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "layer 9 incoming residual"), {}, promptRows};
+        executor.setAdaptedAneFfnProvider([&](const model::AdapterExecutionView &view) {
+          require(&view == adapterZ.get(), "layer replay source prefill changed version");
+          ++providerCalls;
+          return program;
+        });
+        const auto before = program->served();
+        const auto reruns = executor.telemetry().aneFfnReruns;
+        EngineRequest request = makeRequest(83030, prompt, 2);
+        request.adapter = adapterZ;
+        beginCold(executor, request, 0);
+        first_ffn::replayOperands = &operands;
+        const auto result = prefillChunk(executor, request.id, 0, prompt, table);
+        first_ffn::replayOperands = nullptr;
+        executor.end(request.id);
+        executor.setAdaptedAneFfnProvider({});
+        require(result.failure.empty() && providerCalls == 1 && program->served().commands == before.commands + 1 &&
+                    program->served().evaluations > before.evaluations && executor.telemetry().aneFfnReruns == reruns,
+                "layer replay source did not prefill on ANE without retry");
+        const std::array layerFactors{adapterA->aneLoraFactors()->layers.at(9), adapterZ->aneLoraFactors()->layers.at(9)};
+        replayLayer9(backend, operators.linear(), layers[9], *program, operands, layerFactors, *aneLayerReplayWeight);
+        return 0;
+      }
+      if (aneLoraFirstFfnOnly || aneMixerReplay) {
+        const test::TemporaryDirectory directoryZ("splash-ane-lora-diagnostic-zero-b");
+        const auto adapterZ = createAdapter(directoryZ.path(), 0.0F);
+        require(adapterA->versionId() != adapterZ->versionId() && givenAneFfnShare == 0.26,
+                "ANE diagnostic requires distinct pinned A/Z and share 0.26");
+        std::array<first_ffn::Trace, 4> traces;
+        std::array<model::mixer_replay::Trace, 4> mixerTraces;
+        first_ffn::lastTokenPosition = promptRows - 1;
+        for (size_t i = 0; i < traces.size(); ++i) {
+          const bool split = i >= 2;
+          const auto &adapter = i % 2 ? adapterZ : adapterA;
+          executor.setAneFfn(split ? aneFfn.get() : nullptr);
+          executor.setAdaptedAneFfnProvider(split ? model::RuntimeModel::AdaptedAneFfnProvider(
+              [&](const model::AdapterExecutionView &view) {
+                require(&view == adapter.get(), "ANE diagnostic request changed pinned adapter");
+                ++providerCalls;
+                return program;
+              }) : model::RuntimeModel::AdaptedAneFfnProvider{});
+          const auto before = program->served();
+          const auto beforeProvider = providerCalls;
+          const auto beforeReruns = executor.telemetry().aneFfnReruns;
+          EngineRequest request = makeRequest(83020 + i, prompt, 2);
+          request.adapter = adapter;
+          beginCold(executor, request, 0);
+          if (aneMixerReplay) {
+            auto &trace = mixerTraces[i];
+            trace.expectedAdapter = adapter.get();
+            if (split) trace.gpu = &mixerTraces[i - 2].natural;
+            model::mixer_replay::active = &trace;
+          } else {
+            first_ffn::trace = &traces[i];
+          }
+          const auto result = prefillChunk(executor, request.id, 0, prompt, table);
+          model::mixer_replay::active = nullptr;
+          first_ffn::trace = nullptr;
+          require(!first_ffn::pendingSplitJoin, "split FFN did not capture the final join");
+          executor.end(request.id);
+          const auto after = program->served();
+          std::cout << (aneMixerReplay ? "mixer_replay" : "first_ffn") << " case=" << i
+                    << " version=" << adapter->versionId() << " commands=" << after.commands - before.commands
+                    << " evaluations=" << after.evaluations - before.evaluations << std::endl;
+          require(result.failure.empty() && executor.telemetry().aneFfnReruns == beforeReruns &&
+                      providerCalls - beforeProvider == uint32_t{split} &&
+                      after.commands - before.commands == uint32_t{split} &&
+                      (split ? after.evaluations > before.evaluations : after.evaluations == before.evaluations),
+                  "ANE diagnostic did not serve the selected path without retry");
+        }
+        executor.setAdaptedAneFfnProvider({});
+        if (aneMixerReplay) {
+          test::mixer_replay::compare(mixerTraces, promptRows, dimensions.hiddenSize, program->firstStepRows(promptRows));
+        } else {
+          compareFirstFfn(traces, promptRows, dimensions.hiddenSize);
+          summarizeLastFfnJoins(traces, dimensions.layers, dimensions.hiddenSize, promptRows - 1);
+        }
+        return 0;
+      }
+      const auto run = [&](uint64_t id, const auto &adapter, bool adaptedAne) {
+        const auto priorBase = aneFfn->served(), priorAdapted = program->served();
+        const auto priorRetries = executor.telemetry().aneFfnReruns;
+        const auto priorProviders = providerCalls;
+        executor.setAneFfn(adaptedAne ? aneFfn.get() : nullptr);
+        executor.setAdaptedAneFfnProvider(adaptedAne ? model::RuntimeModel::AdaptedAneFfnProvider(
+            [&](const model::AdapterExecutionView &view) {
+              require(&view == adapter.get(), "ANE request changed pinned adapter");
+              ++providerCalls;
+              return program;
+            }) : model::RuntimeModel::AdaptedAneFfnProvider{});
+        EngineRequest request = makeRequest(id, prompt, 2);
+        request.adapter = adapter;
+        beginCold(executor, request, 0);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        if (aneLoraCoordinateOnly) ops::ane_coordinate::reset();
+        if (aneLoraOnly && !adaptedAne)
+          model::RuntimeInstrumentation::splitNextGpuPrefill(executor, matchedFirstRows);
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = prefillChunk(executor, id, 0, prompt, table);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        const auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(result.failure.empty() && logits.size() == 1 && !logits.front().empty(), "ANE fixture prefill failed");
+        if (aneLoraOnly) {
+          const auto attempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+          const std::string version = adapter ? adapter->versionId() : "";
+          const std::vector<model::RuntimeInstrumentation::PrefillPart> expected{
+              {0, 0, 0, matchedFirstRows, 0, version},
+              {1, 0, 0, promptRows - matchedFirstRows, matchedFirstRows, version}};
+          require(result.consumedPromptTokens == promptRows && attempts.size() == 1 && attempts.front() == expected,
+                  "27B endpoint arm did not execute one prefill with the two matched chunks");
+          // Each 128-row step leaves the compact last layer on the GPU.
+          const auto checkWork = [&](const auto &split, const auto &prior, bool expectedSplit) {
+            const auto &served = split->served();
+            const uint64_t jobs = expectedSplit ? 2 * (layers.size() - 1) : 0;
+            require(served.commands - prior.commands == uint64_t(expectedSplit) &&
+                        served.evaluations - prior.evaluations == jobs &&
+                        served.eligibleRows - prior.eligibleRows == jobs * matchedFirstRows,
+                    "27B endpoint did not serve the planned split in arm " + std::to_string(id));
+          };
+          checkWork(aneFfn, priorBase, adaptedAne && !adapter);
+          checkWork(program, priorAdapted, adaptedAne && adapter);
+          require(executor.telemetry().aneFfnReruns == priorRetries &&
+                      providerCalls - priorProviders == uint32_t(adaptedAne && adapter),
+                  "27B endpoint retried or changed provider in arm " + std::to_string(id));
+          std::cout << "arm=" << id << " prefill_ms=" << std::chrono::duration<double, std::milli>(elapsed).count()
+                    << " evaluations=" << (program->served().evaluations - priorAdapted.evaluations +
+                                            aneFfn->served().evaluations - priorBase.evaluations) << '\n';
+        }
+        if (!aneLoraOnly && adaptedAne && adapter)
+          require(program->served().commands > priorAdapted.commands &&
+                      program->served().evaluations > priorAdapted.evaluations &&
+                      program->served().eligibleRows > priorAdapted.eligibleRows,
+                  "adapted ANE program did not serve its pinned version");
+        const auto &layout = states.layout().target;
+        const std::array state{bytesOf(convolutionHalf(backend, states.current(0), layout)),
+                               bytesOf(recurrentHalf(backend, states.current(0), layout))};
+        const auto lengths = states.metadata(0).lengths;
+        executor.end(id);
+        return std::tuple{logits.front(), state, lengths};
+      };
+      const auto effectDistance = [](const auto &left, const auto &leftBase,
+                                     const auto &right, const auto &rightBase) {
+        require(left.size() == leftBase.size() && left.size() == right.size() &&
+                    left.size() == rightBase.size(), "ANE effect logits shape changed");
+        double squared = 0;
+        size_t count = 0;
+        for (size_t i = 0; i < left.size(); ++i) {
+          const bool finite = std::isfinite(left[i]);
+          require(std::isfinite(leftBase[i]) == finite && std::isfinite(right[i]) == finite &&
+                      std::isfinite(rightBase[i]) == finite, "ANE effect finite logits differ");
+          if (!finite) continue;
+          const double difference = (double(left[i]) - leftBase[i]) - (double(right[i]) - rightBase[i]);
+          squared += difference * difference;
+          ++count;
+        }
+        require(count != 0, "ANE effect comparison has no finite logits");
+        return std::sqrt(squared / count);
+      };
+      if (aneLoraZeroContrastOnly) {
+        require(givenAneFfnShare == 0.26, "zero contrast requires share 0.26");
+        const test::TemporaryDirectory directoryZ("splash-ane-lora-zero-contrast");
+        const auto adapterZ = createAdapter(directoryZ.path(), 0.0F);
+        require(adapterZ->versionId() != adapterA->versionId(), "zero contrast requires a distinct pinned Z");
+        const std::shared_ptr<const model::AdapterExecutionView> base;
+        const auto reruns = executor.telemetry().aneFfnReruns;
+        const auto baseBefore = aneFfn->served();
+        const auto adaptedBefore = program->served();
+        const auto callsBefore = providerCalls;
+        const auto gpuBase = run(83006, base, false);
+        require(aneFfn->served().commands == baseBefore.commands &&
+                    aneFfn->served().evaluations == baseBefore.evaluations &&
+                    program->served().commands == adaptedBefore.commands &&
+                    program->served().evaluations == adaptedBefore.evaluations && providerCalls == callsBefore &&
+                    executor.telemetry().aneFfnReruns == reruns, "GPU base unexpectedly used ANE or retried");
+        model::testDenseFfnEligibilityCalls = 0;
+        const auto aneBase = run(83007, base, true);
+        const auto baseAfter = aneFfn->served();
+        require(model::testDenseFfnEligibilityCalls == 0 && baseAfter.commands == baseBefore.commands + 1 &&
+                    baseAfter.evaluations > baseBefore.evaluations && providerCalls == callsBefore &&
+                    program->served().commands == adaptedBefore.commands &&
+                    program->served().evaluations == adaptedBefore.evaluations &&
+                    executor.telemetry().aneFfnReruns == reruns, "base ANE contrast did not dispatch without retry");
+        const auto gpuZ = run(83008, adapterZ, false);
+        require(aneFfn->served().commands == baseAfter.commands && aneFfn->served().evaluations == baseAfter.evaluations &&
+                    program->served().commands == adaptedBefore.commands &&
+                    program->served().evaluations == adaptedBefore.evaluations && providerCalls == callsBefore &&
+                    executor.telemetry().aneFfnReruns == reruns, "GPU Z unexpectedly used ANE or retried");
+        const auto aneZ = run(83009, adapterZ, true);
+        const auto adaptedAfter = program->served();
+        executor.setAdaptedAneFfnProvider({});
+        require(providerCalls == callsBefore + 1 && adaptedAfter.commands == adaptedBefore.commands + 1 &&
+                    adaptedAfter.evaluations > adaptedBefore.evaluations &&
+                    executor.telemetry().aneFfnReruns == reruns, "split Z did not dispatch without retry");
+        const double score = effectDistance(std::get<0>(aneZ), std::get<0>(aneBase),
+                                            std::get<0>(gpuZ), std::get<0>(gpuBase));
+        constexpr double bound = 2 * 0.0210384;
+        const bool pass = std::isfinite(score) && score < bound;
+        std::cout << std::setprecision(10) << "ane_zero_contrast rms=" << score << " bound=" << bound
+                  << " status=" << (pass ? "PASS" : "FAIL")
+                  << "; prerequisite only, not an endpoint pass\n";
+        return pass ? 0 : 1;
+      }
+      if (aneLoraCoordinateOnly) {
+        require(!aneFfnFault && givenAneFfnShare && *givenAneFfnShare == 0.26,
+                "coordinate oracle requires share 0.26 and no injected fault");
+        const uint64_t before = program->served().commands;
+        static_cast<void>(run(83001, adapterA, true));
+        const auto &c = ops::ane_coordinate::capture();
+        require(providerCalls == 1 && program->served().commands == before + 1 && c.complete &&
+                    c.commands == 1 && c.evaluations >= 2 && c.rows > 0,
+                "coordinate oracle did not capture the adapted command");
+        require(c.intermediate == dimensions.intermediateSize && c.ane >= 512 &&
+                    c.gpu + c.ane == c.intermediate && c.gpu <= c.intermediate - 512,
+                "coordinate oracle does not own the trailing logical block");
+        const auto half = [](uint16_t bits) { return float(std::bit_cast<_Float16>(bits)); };
+        const auto halfBits = [](float value) { return std::bit_cast<uint16_t>(_Float16(value)); };
+        const auto bitsError = [&](const char *stage, uint32_t row, uint32_t column,
+                                   uint32_t expected, uint32_t actual) {
+          if (expected != actual) {
+            std::ostringstream message;
+            message << "coordinate " << stage << " logical=" << (c.intermediate - 512)
+                    << " physical=0 row=" << row << " column=" << column
+                    << " expected=0x" << std::hex << expected << " actual=0x" << actual;
+            fail(message.str());
+          }
+        };
+        std::mt19937 generator(20260930);
+        const float sign = (generator() & 1) ? -1.0F : 1.0F;
+        require(c.sign0 == sign, "coordinate rotation sign differs");
+        const float coefficient = sign * (32.0F / std::sqrt(512.0F));
+        const float peak = std::fabs(coefficient);
+        const int exponent = -int(std::floor(std::log2(peak))) - 1;
+        const float scale = std::ldexp(1.0F, exponent);
+        const float undo = std::ldexp(1.0F, -exponent);
+        const uint16_t rowScale = test::floatToBf16(peak * scale / 127.0F * 128.0F);
+        const int8_t code = static_cast<int8_t>(std::clamp(
+            std::rint(coefficient * scale * (128.0F / test::bf16ToFloat(rowScale))), -127.0F, 127.0F));
+        bitsError("undo scale", 0, 0, std::bit_cast<uint32_t>(undo), std::bit_cast<uint32_t>(c.undoScale));
+        bitsError("row scale", 0, 0, rowScale, c.rowScale);
+        bitsError("staged scale", 0, 0, halfBits(test::bf16ToFloat(rowScale)), c.stagedScale);
+        require(c.codes.size() == c.ane && c.stagedCodes.size() == c.ane && c.leading.size() == c.gpu,
+                "coordinate oracle staged row shape changed");
+        for (uint32_t i = 0; i < c.ane; ++i)
+          bitsError("packed code", 0, i, uint8_t(i ? 0 : code), uint8_t(c.codes[i]));
+        for (uint32_t i = 0; i < c.ane; ++i)
+          bitsError("staged code", 0, i, uint8_t(i ? 0 : code), uint8_t(c.stagedCodes[i]));
+        for (uint32_t i = 0; i < c.gpu; ++i)
+          bitsError("GPU leading", 0, i, 0, c.leading[i]);
+        bitsError("probe code", 0, 0, 1, uint8_t(c.probeCode));
+        bitsError("probe scale", 0, 0, halfBits(128.0F), c.probeScale);
+        require(c.partial.size() == size_t(c.rows) * 6 && c.preJoin.size() == size_t(c.rows) * 3 &&
+                    c.joined.size() == size_t(c.rows) * 3 && c.tokenScale.size() == c.rows &&
+                    c.rank.size() == c.rows, "coordinate capture shape changed");
+        bool found = false;
+        for (uint32_t row = 0; row < c.rows && !found; ++row) {
+          const float probe = half(c.partial[4 * c.rows + row]);
+          const float decoded = probe * 128.0F;
+          if (!std::isfinite(decoded) || decoded != std::rint(decoded) || decoded < -128 || decoded > 127)
+            fail("coordinate activation probe is not an exact signed INT8 code");
+          const int q = int(decoded);
+          bitsError("activation probe", row, 0, halfBits(float(q) / 128.0F), c.partial[4 * c.rows + row]);
+          if (!q) continue;
+          const float product = half(halfBits(float(q * code) / 16384.0F));
+          const uint16_t expectedPartial = halfBits(product * half(c.stagedScale));
+          const float intermediate = half(c.partial[5 * c.rows + row]);
+          const float token = half(c.tokenScale[row]);
+          const float rankValue = half(expectedPartial) * intermediate * token * undo;
+          const float t = rankValue;
+          std::array<uint16_t, 3> predicted{}, omitted{}, wrong{};
+          bool stable = std::isfinite(rankValue) && t != 0.0F;
+          for (uint32_t channel = 0; channel < 3; ++channel) {
+            const float base = test::bf16ToFloat(c.preJoin[row * 3 + channel]);
+            const float partial = half(c.partial[channel * c.rows + row]);
+            const float multiplier = intermediate * token;
+            const float correction = channel == 0 ? t : channel == 1 ? -t : 0.0F;
+            const float sum = base + partial * multiplier;
+            predicted[channel] = test::floatToBf16(sum + correction);
+            omitted[channel] = test::floatToBf16(sum);
+            wrong[channel] = test::floatToBf16(sum - correction);
+            stable &= std::isfinite(sum) &&
+                predicted[channel] == test::floatToBf16(std::fma(partial, multiplier, base) + correction) &&
+                predicted[channel] == test::floatToBf16(std::fma(partial, multiplier, base + correction));
+          }
+          if (!stable || predicted[0] == omitted[0] || predicted[0] == wrong[0] ||
+              predicted[1] == omitted[1] || predicted[1] == wrong[1]) continue;
+          bitsError("ANE partial", row, 0, expectedPartial, c.partial[3 * c.rows + row]);
+          bitsError("rank reconstruction", row, 0, std::bit_cast<uint32_t>(rankValue),
+                    std::bit_cast<uint32_t>(c.rank[row]));
+          for (uint32_t channel = 0; channel < 3; ++channel)
+            bitsError("join", row, channel, predicted[channel], c.joined[row * 3 + channel]);
+          found = true;
+          std::cout << "ane_lora_coordinate row=" << row << " q=" << q
+                    << " logical=" << c.intermediate - 512 << " physical=0 PASS\n";
+        }
+        require(found, "coordinate oracle found no qualifying row; diagnostic is inconclusive");
+        std::cout << "PASS model-runtime-oracle scope=ane-lora-coordinate-only; endpoint remains unresolved\n";
+        return 0;
+      }
+      const uint64_t rerunsBeforeComparison = executor.telemetry().aneFfnReruns;
+      const auto gpuA = run(83001, adapterA, false);
+      const auto gpuB = run(83002, adapterB, false);
+      require(std::get<0>(gpuA) != std::get<0>(gpuB), "ANE fixture versions did not affect GPU logits");
+      const auto aneA = run(83003, adapterA, true);
+      const auto aneB = run(83004, adapterB, true);
+      const auto aneAgain = run(83005, adapterA, true);
+      require(providerCalls == 3, "adapted ANE program did not serve all pinned versions");
+      const auto compare = [&](const auto &actual, const auto &reference) {
+        const auto &a = std::get<0>(actual), &b = std::get<0>(reference);
+        require(a.size() == b.size() && std::get<2>(actual) == std::get<2>(reference),
+                "ANE and GPU adapter outputs have different shape or state lengths");
+        SimilarityAccumulator scores;
+        for (size_t i = 0; i < a.size(); ++i)
+          if (std::isfinite(a[i]) && std::isfinite(b[i])) scores.add(a[i], b[i]);
+        require(scores.result().cosine >= 0.99, "adapted ANE logits disagree with GPU reference");
+        for (size_t cell = 0; cell < 2; ++cell) {
+          const auto &left = std::get<1>(actual)[cell], &right = std::get<1>(reference)[cell];
+          require(left.size() == right.size(), "adapted ANE state shape changed");
+          const bool bfloat = cell == 0 || states.layout().target.format == ops::GdnStateFormat::BFloat16;
+          SimilarityAccumulator values;
+          if (bfloat) {
+            for (size_t offset = 0; offset < left.size(); offset += sizeof(uint16_t)) {
+              uint16_t a = 0, b = 0;
+              std::memcpy(&a, left.data() + offset, sizeof(a));
+              std::memcpy(&b, right.data() + offset, sizeof(b));
+              values.add(test::bf16ToFloat(a), test::bf16ToFloat(b));
+            }
+          } else {
+            for (size_t offset = 0; offset < left.size(); offset += sizeof(float)) {
+              float a = 0, b = 0;
+              std::memcpy(&a, left.data() + offset, sizeof(a));
+              std::memcpy(&b, right.data() + offset, sizeof(b));
+              values.add(a, b);
+            }
+          }
+          require(values.result().cosine >= 0.99, "adapted ANE state disagrees with GPU reference");
+        }
+      };
+      const std::shared_ptr<const model::AdapterExecutionView> base;
+      const auto gpuBase = run(83006, base, false);
+      require(aneFfn->splits(promptRows), "base ANE fixture prompt is below split threshold");
+      const uint64_t baseCommands = aneFfn->served().commands;
+      model::testDenseFfnEligibilityCalls = 0;
+      const auto aneBase = run(83007, base, true);
+      require(model::testDenseFfnEligibilityCalls == 0,
+              "adapter-free ANE prefill scanned adapter eligibility");
+      require(aneFfn->served().commands == baseCommands + 1,
+              "adapter-free prefill did not use the base ANE dispatch");
+      compare(aneBase, gpuBase);
+      // Compare the adapter effect, not the much larger shared base logits.
+      // A quarter of the smaller GPU control separation is a strict tolerance:
+      // neither omitting the adapter nor applying the other version can pass.
+      const auto &baseLogits = std::get<0>(gpuBase);
+      const auto &gpuALogits = std::get<0>(gpuA);
+      const auto &gpuBLogits = std::get<0>(gpuB);
+      const double omitted = effectDistance(gpuALogits, baseLogits, baseLogits, baseLogits);
+      const double omittedB = effectDistance(gpuBLogits, baseLogits, baseLogits, baseLogits);
+      const double wrong = effectDistance(gpuALogits, baseLogits, gpuBLogits, baseLogits);
+      const double tolerance = std::min(omitted, wrong) * 0.25;
+      const double toleranceB = std::min(omittedB, wrong) * 0.25;
+      const auto &aneBaseLogits = std::get<0>(aneBase);
+      const auto &aneALogits = std::get<0>(aneA);
+      const auto &aneBLogits = std::get<0>(aneB);
+      const double error = effectDistance(aneALogits, aneBaseLogits, gpuALogits, baseLogits);
+      const double errorB = effectDistance(aneBLogits, aneBaseLogits, gpuBLogits, baseLogits);
+      const double wrongAccelerated = effectDistance(aneBLogits, aneBaseLogits, gpuALogits, baseLogits);
+      const double wrongAcceleratedB = effectDistance(aneALogits, aneBaseLogits, gpuBLogits, baseLogits);
+      const double aneAEffect = effectDistance(aneALogits, aneBaseLogits, aneBaseLogits, aneBaseLogits);
+      const double aneBEffect = effectDistance(aneBLogits, aneBaseLogits, aneBaseLogits, aneBaseLogits);
+      std::cout << "ane_adapter_effect error=" << error << " omitted=" << omitted
+                << " wrong_gpu=" << wrong << " wrong_ane=" << wrongAccelerated
+                << " tolerance=" << tolerance << " ane_a=" << aneAEffect
+                << " ane_b=" << aneBEffect << std::endl;
+      std::cout << "ane_adapter_effect_b error=" << errorB << " omitted=" << omittedB
+                << " wrong_ane=" << wrongAcceleratedB << " tolerance=" << toleranceB << std::endl;
+      require(std::isfinite(tolerance) && tolerance > 0 && std::isfinite(toleranceB) && toleranceB > 0,
+              "ANE fixture does not separate both adapters from both controls");
+      const bool originalPass = error < tolerance && omitted > tolerance && wrong > tolerance &&
+                                wrongAccelerated > tolerance && errorB < toleranceB &&
+                                omittedB > toleranceB && wrong > toleranceB && wrongAcceleratedB > toleranceB;
+      bool gpuEffectPass = false;
+      {
+        const test::TemporaryDirectory directoryZ("splash-ane-lora-zero-b");
+        const auto adapterZ = createAdapter(directoryZ.path(), 0.0F);
+        require(adapterZ->versionId() != adapterA->versionId() &&
+                    adapterZ->versionId() != adapterB->versionId(),
+                "zero-B control must have its own pinned version");
+        const auto beforeZ = program->served();
+        const uint32_t beforeProviderZ = providerCalls;
+        const auto gpuZ = run(83008, adapterZ, false);
+        require(program->served().commands == beforeZ.commands &&
+                    program->served().evaluations == beforeZ.evaluations && providerCalls == beforeProviderZ,
+                "GPU zero-B control unexpectedly used ANE");
+        const auto aneZ = run(83009, adapterZ, true);
+        const auto afterZ = program->served();
+        executor.setAdaptedAneFfnProvider({});
+        std::cout << "ane_zero_b version=" << adapterZ->versionId()
+                  << " provider_calls=" << (providerCalls - beforeProviderZ)
+                  << " commands=" << (afterZ.commands - beforeZ.commands)
+                  << " evaluations=" << (afterZ.evaluations - beforeZ.evaluations)
+                  << " reruns=" << (executor.telemetry().aneFfnReruns - rerunsBeforeComparison) << std::endl;
+        require(providerCalls == beforeProviderZ + 1 && afterZ.commands == beforeZ.commands + 1 &&
+                    afterZ.evaluations > beforeZ.evaluations &&
+                    executor.telemetry().aneFfnReruns == rerunsBeforeComparison,
+                "zero-B comparison did not run through the same adapted ANE program without retry");
+        const auto &gpuZLogits = std::get<0>(gpuZ);
+        const auto &aneZLogits = std::get<0>(aneZ);
+        const double sameError = effectDistance(aneALogits, aneZLogits, gpuALogits, gpuZLogits);
+        const double sameOmitted = effectDistance(gpuALogits, gpuZLogits, gpuZLogits, gpuZLogits);
+        const double sameWrongAne = effectDistance(aneBLogits, aneZLogits, gpuALogits, gpuZLogits);
+        const double sameErrorB = effectDistance(aneBLogits, aneZLogits, gpuBLogits, gpuZLogits);
+        const double sameOmittedB = effectDistance(gpuBLogits, gpuZLogits, gpuZLogits, gpuZLogits);
+        const double sameWrongAneB = effectDistance(aneALogits, aneZLogits, gpuBLogits, gpuZLogits);
+        const double sameWrong = effectDistance(gpuALogits, gpuZLogits, gpuBLogits, gpuZLogits);
+        const double sameTolerance = std::min(tolerance, std::min(sameOmitted, sameWrong) * 0.25);
+        const double sameToleranceB = std::min(toleranceB, std::min(sameOmittedB, sameWrong) * 0.25);
+        // effectDistance requires identical finite masks. A zero adapter
+        // must reproduce every valid score on the same backend exactly.
+        const double zeroAne = effectDistance(aneZLogits, aneBaseLogits, aneBaseLogits, aneBaseLogits);
+        const double zeroGpu = effectDistance(gpuZLogits, baseLogits, baseLogits, baseLogits);
+        const double baselineResidual = effectDistance(aneZLogits, aneBaseLogits, gpuZLogits, baseLogits);
+        const bool samePass = std::isfinite(sameTolerance) && sameTolerance > 0 &&
+                              std::isfinite(sameToleranceB) && sameToleranceB > 0 &&
+                              sameError < sameTolerance && sameWrongAne > sameTolerance &&
+                              sameErrorB < sameToleranceB && sameWrongAneB > sameToleranceB &&
+                              zeroGpu == 0.0 && zeroAne == 0.0;
+        if (aneLoraOnly)
+          std::cout << "27B endpoint: one 256-token prefill per arm, aligned at token 128\n";
+        std::cout << "ane_same_program_effect error=" << sameError << " omitted=" << sameOmitted
+                  << " wrong_gpu=" << wrong << " wrong_ane=" << sameWrongAne
+                  << " tolerance=" << tolerance << " zero_vs_base_ane=" << zeroAne
+                  << " zero_vs_base_gpu=" << zeroGpu << " baseline_residual=" << baselineResidual << '\n'
+                  << "ordinary-base endpoint=" << (originalPass ? "PASS" : "FAIL")
+                  << "; same-program effect=" << (samePass ? "PASS" : "FAIL") << std::endl;
+        std::cout << "ane_same_program_effect_b error=" << sameErrorB << " omitted=" << sameOmittedB
+                  << " wrong_ane=" << sameWrongAneB << " tolerance=" << sameToleranceB << std::endl;
+        if (aneLoraZeroBOnly) return originalPass && samePass ? 0 : 1;
+        gpuEffectPass = originalPass && samePass;
+        if (aneLoraSplitReference) {
+          require(zeroGpu == 0 && zeroAne == 0, "zero-B changed the base endpoint");
+          // Ground the reference in the saved BF16 fixture, independently of
+          // the execution view's signs, factor preparation and PEFT scale.
+          const auto reference = [&](uint64_t id, const auto &adapter, float b) {
+            constexpr float a = 0.25F, scale = 32.0F / 32.0F;
+            constexpr std::array projections{model::PeftProjection::DenseGate, model::PeftProjection::DenseUp,
+                                              model::PeftProjection::DenseDown};
+            const auto read = [](const auto &buffer, uint64_t index) {
+              return test::bf16ToFloat(static_cast<const uint16_t *>(buffer.contents())[index]);
+            };
+            for (uint32_t layer = 0; layer < layers.size(); ++layer) {
+              for (const auto projection : projections) {
+                const bool down = projection == model::PeftProjection::DenseDown;
+                const auto *factor = adapter->find({layer, projection, 0});
+                require(factor && factor->scale == scale && read(factor->a, 0) == a &&
+                            read(factor->b, 0) == b &&
+                            read(factor->a, factor->input + (down ? factor->input - 1 : 1)) == a &&
+                            read(factor->b, (down ? 1 : factor->output - 1) * 32 + 1) == b,
+                        "sparse reference requires identical logical impulses across layers");
+              }
+            }
+            ops::ane_sparse::Reference sparse(backend, dimensions.hiddenSize, dimensions.intermediateSize,
+                                               shares.twoSteps * 512, a, b, scale);
+            auto scores = std::get<0>(run(id, adapter, true));
+            require(sparse.projections == 126, "sparse reference bypassed a split projection");
+            return scores;
+          };
+          const auto z = reference(83010, adapterZ, 0.0F);
+          require(z == aneBaseLogits, "sparse reference zero-B changed the native split base");
+          const auto a = reference(83011, adapterA, 0.125F);
+          const auto b = reference(83012, adapterB, -0.125F);
+          const double swapped = effectDistance(a, z, b, z);
+          const auto check = [&](const char *name, const auto &actual, const auto &expected,
+                                 const auto &other, double gpuLimit) {
+            const double missing = effectDistance(expected, z, z, z);
+            const double limit = std::min(gpuLimit, 0.25 * std::min(missing, swapped));
+            const double rms = effectDistance(actual, aneZLogits, expected, z);
+            const double wrongSign = effectDistance(actual, aneZLogits, other, z);
+            std::cout << "native_split " << name << " rms=" << rms << " limit=" << limit
+                      << " omitted=" << missing << " swapped=" << wrongSign << std::endl;
+            return limit > 0 && rms < limit && wrongSign > limit;
+          };
+          const bool passA = check("A", aneALogits, a, b, sameTolerance);
+          const bool passB = check("B", aneBLogits, b, a, sameToleranceB);
+          require(passA && passB, "adapted ANE effect disagrees with the native sparse reference");
+          std::cout << "PASS native sparse A/B/Z, 126 evaluations per split arm, no retry" << std::endl;
+        }
+      }
+      compare(aneA, gpuA);
+      compare(aneB, gpuB);
+      require(std::get<0>(aneA) == std::get<0>(aneAgain) && std::get<1>(aneA) == std::get<1>(aneAgain),
+              "A/B/A adapted ANE changed the first version");
+      const auto mixed = [&](bool allowAne) {
+        executor.setAneFfn(allowAne ? aneFfn.get() : nullptr);
+        executor.setAdaptedAneFfnProvider(allowAne ? model::RuntimeModel::AdaptedAneFfnProvider(
+            [&](const model::AdapterExecutionView &) { ++providerCalls; return program; }) :
+            model::RuntimeModel::AdaptedAneFfnProvider{});
+        const std::span<const uint32_t> half(prompt.data(), promptRows / 2);
+        const uint32_t pagesPerLane = static_cast<uint32_t>(half.size()) / kv::kPageTokens;
+        const std::array<std::vector<uint32_t>, 2> pagesByLane{pageRange(0, pagesPerLane),
+                                                               pageRange(pagesPerLane, pagesPerLane)};
+        const std::array adapters{adapterA, adapterB};
+        BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+        std::array<ModelBatchItem, 2> items;
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+          EngineRequest request = makeRequest(83100 + lane, {half.begin(), half.end()}, 2);
+          request.adapter = adapters[lane];
+          beginCold(executor, request, lane);
+          plan.items.push_back({request.id, static_cast<uint32_t>(half.size())});
+          items[lane] = withRevision({request.id, 0, static_cast<uint32_t>(half.size()), pagesByLane[lane]});
+          items[lane].inputTokens = half;
+        }
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        const auto result = executor.submit(plan, items, {})->wait();
+        const auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(result.size() == 2 && result[0].failure.empty() && result[1].failure.empty() && logits.size() == 2,
+                "mixed ANE adapters prefill failed");
+        const std::array state{bytesOf(states.current(0).stateBase), bytesOf(states.current(1).stateBase)};
+        executor.end(83100);
+        executor.end(83101);
+        return std::pair{logits, state};
+      };
+      const auto mixedGpu = mixed(false);
+      const uint64_t adaptedBefore = program->served().commands, baseBefore = aneFfn->served().commands;
+      const uint32_t callsBefore = providerCalls;
+      const auto mixedFallback = mixed(true);
+      require(program->served().commands == adaptedBefore && aneFfn->served().commands == baseBefore &&
+                  providerCalls == callsBefore,
+              "mixed adapter versions unexpectedly used an ANE program");
+      require(mixedGpu == mixedFallback, "mixed adapter fallback changed GPU logits or state");
+      // Fail an evaluation on an adapted program and compare the complete
+      // publication and captured state with the same pinned GPU adapter.
+      // The calibrated split may have no one-step share. Prepare a matching
+      // immutable bundle for a one-step program so the retry and GPU
+      // reference both use the same 256-row chunk.
+      const uint32_t retryUnits = shares.oneStep ? shares.oneStep : shares.twoSteps;
+      // Retain both kinds: the bounded combined program has at most fifteen
+      // functions, while a one-kind MMA program needs sixteen on this model.
+      const ops::AneFfn::Shares retryShares{retryUnits, retryUnits};
+      require(retryShares.oneStep != 0, "adapted retry has no ANE share");
+      auto retrySource = std::make_shared<model::PeftAdapter>(directoryA.path(), dimensions, binding);
+      auto retryAdapter = std::make_shared<model::AdapterExecutionView>(backend, retrySource, &model);
+      retryAdapter->attachAneLoraFactors(ops::AneFfn::prepareLora(
+          backend, layers, retryShares, adapterA->aneLoraFactors()->layers));
+      require(retryAdapter->versionId() == adapterA->versionId(), "retry adapter version changed");
+      ane::ProgramInstrumentation::arm({.failingEvaluation = 1});
+      const ops::AneFfn::Rows retryRows{promptRows, 2 * promptRows};
+      auto failingProgram = std::make_shared<ops::AneFfn>(backend, operators.linear(), layers, retryShares, retryRows,
+                                                         nullptr, std::nullopt, 32);
+      uint32_t publications = 0, failureProviderCalls = 0;
+      const auto retryRun = [&](uint64_t id, bool allowAne) {
+        executor.setAneFfn(allowAne ? aneFfn.get() : nullptr);
+        executor.setAdaptedAneFfnProvider(allowAne ? model::RuntimeModel::AdaptedAneFfnProvider(
+            [&](const model::AdapterExecutionView &view) -> std::shared_ptr<ops::AneFfn> {
+              require(&view == retryAdapter.get(), "retry changed its pinned adapter version");
+              ++failureProviderCalls;
+              return failingProgram->retired() ? nullptr : failingProgram;
+            }) : model::RuntimeModel::AdaptedAneFfnProvider{});
+        EngineRequest request = makeRequest(id, prompt, 2);
+        request.adapter = retryAdapter;
+        request.sampling.temperature = 0.7F;
+        request.sampling.seed = 71;
+        beginCold(executor, request, 0);
+        BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, promptRows}}, .decodeStage = DecodeStage::Regular};
+        ModelBatchItem item = withRevision({id, 0, promptRows, table});
+        item.inputTokens = prompt;
+        metal::AllocationFailure refusal;
+        auto reservation = executor.reserveState(id, promptRows, refusal);
+        require(reservation != nullptr, "adapted ANE retry capture reservation failed");
+        item.stateCaptures.push_back({promptRows, std::move(reservation)});
+        const uint32_t beforePublication = publications;
+        auto result = executor.submit(plan, std::span(&item, 1), [&] { ++publications; })->wait();
+        require(result.size() == 1 && result[0].failure.empty() &&
+                    result[0].consumedPromptTokens == promptRows && result[0].capturedStates.size() == 1 &&
+                    publications == beforePublication + 1,
+                "adapted ANE retry did not publish one completed result and capture");
+        const auto draws = model::RuntimeInstrumentation::rngCounter(executor, id);
+        const auto lengths = states.metadata(0).lengths;
+        const auto state = bytesOf(states.current(0).stateBase);
+        const auto window = bytesOf(states.window(0));
+        executor.end(id);
+        return std::tuple{std::move(result[0]), draws, lengths, state, window};
+      };
+      const auto [gpuRetryReference, gpuDraws, gpuLengths, gpuState, gpuWindow] = retryRun(83200, false);
+      const uint64_t rerunsBefore = executor.telemetry().aneFfnReruns;
+      const auto [retried, retryDraws, retryLengths, retryState, retryWindow] = retryRun(83201, true);
+      const auto attempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+      require(attempts.size() == 2 && attempts[0] == attempts[1] && !attempts[0].empty(),
+              "adapted ANE retry changed the original chunk layout");
+      for (const auto &part : attempts[0])
+        require(part.adapterVersion == retryAdapter->versionId(), "adapted ANE retry lost its pinned version");
+      require(failingProgram->retired() && failureProviderCalls == 1 &&
+                  executor.telemetry().aneFfnReruns == rerunsBefore + 1,
+              "adapted ANE failure did not retire the program and trigger one GPU retry");
+      require(retried.outputTokens == gpuRetryReference.outputTokens && retryDraws == gpuDraws &&
+                  retryLengths == gpuLengths && retryState == gpuState && retryWindow == gpuWindow,
+              "adapted ANE retry changed GPU selection, RNG or state");
+      std::vector<uint32_t> restorePrompt = prompt;
+      restorePrompt.push_back(prompt.back());
+      const auto retryCapture = restoredBytes(executor, states, 83202, 0, restorePrompt, promptRows,
+                                               retried.capturedStates.front());
+      const auto gpuCapture = restoredBytes(executor, states, 83203, 0, restorePrompt, promptRows,
+                                             gpuRetryReference.capturedStates.front());
+      require(retryCapture.cell == gpuCapture.cell && retryCapture.window == gpuCapture.window,
+              "adapted ANE retry changed captured state contents");
+      const uint64_t servedBeforeFallback = failingProgram->served().commands;
+      const auto [following, followingDraws, followingLengths, followingState, followingWindow] = retryRun(83204, true);
+      require(failureProviderCalls == 2 && failingProgram->served().commands == servedBeforeFallback &&
+                  executor.telemetry().aneFfnReruns == rerunsBefore + 1 &&
+                  following.outputTokens == gpuRetryReference.outputTokens && followingDraws == gpuDraws &&
+                  followingLengths == gpuLengths && followingState == gpuState && followingWindow == gpuWindow,
+              "retired adapted ANE program did not fall back to the pinned GPU adapter");
+      executor.setAdaptedAneFfnProvider({});
+      std::cout << "PASS A/B/A, mixed fallback and adapted retry" << std::endl;
+      // The split-reference scope tests the native arithmetic. The ordinary
+      // GPU effect bound is reported in both scopes and required by the
+      // original --ane-lora-only comparison, which uses different precision.
+      if (aneLoraSplitReference) {
+        std::cout << "native split reference=PASS; ordinary GPU effect=" << (gpuEffectPass ? "PASS" : "FAIL") << '\n';
+      } else {
+        require(gpuEffectPass, "adapted ANE effects disagree with the ordinary GPU endpoint or its controls");
+        std::cout << "PASS model-runtime-oracle scope=ane-lora-only\n";
+      }
+      return 0;
+    }
+    if (loraDecodeOnly || loraMixedOnly) {
+      const model::QwenTargetDimensions dimensions = std::visit(
+          [](const auto &layout) -> model::QwenTargetDimensions { return layout; }, model.descriptor.target);
+      const std::string binding(64, 'e');
+      const test::TemporaryDirectory directory("splash-lora-decode-runtime");
+      test::writeFile(directory.path() / "splash_base_binding.json",
+                      "{\"target_model_sha256\":\"" + binding + "\"}");
+      test::writeFile(directory.path() / "adapter_config.json",
+                      R"({"peft_type":"LORA","target_modules":["gate_proj"],"r":1,"lora_alpha":1})");
+      const std::string prefix = "base_model.model.model.language_model.layers.0.mlp.gate_proj.";
+      const uint64_t aBytes = uint64_t{dimensions.hiddenSize} * sizeof(float);
+      const uint64_t bBytes = uint64_t{dimensions.intermediateSize} * sizeof(float);
+      const std::string header = "{\"" + prefix + "lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[1," +
+          std::to_string(dimensions.hiddenSize) + "],\"data_offsets\":[0," + std::to_string(aBytes) + "]},\"" +
+          prefix + "lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(dimensions.intermediateSize) +
+          ",1],\"data_offsets\":[" + std::to_string(aBytes) + "," + std::to_string(aBytes + bBytes) + "]}}";
+      std::vector<uint8_t> file(sizeof(uint64_t) + header.size() + aBytes + bBytes, 0);
+      const uint64_t headerBytes = header.size();
+      std::memcpy(file.data(), &headerBytes, sizeof(headerBytes));
+      std::memcpy(file.data() + sizeof(headerBytes), header.data(), header.size());
+      const float factor = 0.125F;
+      std::memcpy(file.data() + sizeof(headerBytes) + header.size(), &factor, sizeof(factor));
+      std::memcpy(file.data() + sizeof(headerBytes) + header.size() + aBytes, &factor, sizeof(factor));
+      test::writeFile(directory.path() / "adapter_model.safetensors", file);
+      auto source = std::make_shared<model::PeftAdapter>(directory.path(), dimensions, binding);
+      auto adapter = std::make_shared<model::AdapterExecutionView>(backend, source, &model);
+      constexpr uint32_t promptRows = 32;
+      std::vector<uint32_t> prompt(promptRows);
+      for (uint32_t row = 0; row < promptRows; ++row)
+        prompt[row] = targetTokens->samplingSeed[row % targetTokens->samplingSeed.size()];
+      const auto table = pageRange(0, 4);
+      const auto run = [&](uint64_t id, bool adapted) {
+        EngineRequest request = makeRequest(id, prompt, 16);
+        if (adapted) request.adapter = adapter;
+        beginCold(executor, request, 0);
+        const auto initial = prefillChunk(executor, id, 0, prompt, table);
+        require(initial.failure.empty(), "decode fixture prefill failed");
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        const auto decoded = decodeOne(executor, id, promptRows, table);
+        const auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(decoded.failure.empty(), "decode fixture verify failed");
+        require(logits.size() == 1 && !logits.front().empty(), "decode fixture captured no target logits");
+        const auto lengths = states.metadata(0).lengths;
+        const auto state = bytesOf(states.current(0).stateBase);
+        executor.end(id);
+        return std::tuple{initial.outputTokens, decoded.outputTokens, lengths, state, logits};
+      };
+      const auto first = run(82001, true);
+      const auto base = run(82002, false);
+      const auto repeated = run(82003, true);
+      require(first == repeated, "A/base/A decode changed a pinned adapter result or state");
+      require(std::get<4>(first) != std::get<4>(base), "nonzero adapter did not change target logits");
+
+      // An independently computed rank-one head update at the production
+      // decode boundary, using the actual normalized input and stored factors.
+      const test::TemporaryDirectory headDirectory("splash-lora-head-reference");
+      test::writeFile(headDirectory.path() / "splash_base_binding.json",
+                      "{\"target_model_sha256\":\"" + binding + "\"}");
+      test::writeFile(headDirectory.path() / "adapter_config.json",
+                      R"({"peft_type":"LORA","target_modules":["lm_head"],"r":1,"lora_alpha":1})");
+      const uint64_t headBBytes = uint64_t{dimensions.vocabularySize} * sizeof(float);
+      const std::string headPrefix = "base_model.model.lm_head.";
+      const std::string headHeader = "{\"" + headPrefix + "lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[1," +
+          std::to_string(dimensions.hiddenSize) + "],\"data_offsets\":[0," + std::to_string(aBytes) + "]},\"" +
+          headPrefix + "lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(dimensions.vocabularySize) +
+          ",1],\"data_offsets\":[" + std::to_string(aBytes) + "," + std::to_string(aBytes + headBBytes) + "]}}";
+      std::vector<uint8_t> headFile(sizeof(uint64_t) + headHeader.size() + aBytes + headBBytes, 0);
+      const uint64_t headHeaderBytes = headHeader.size();
+      std::memcpy(headFile.data(), &headHeaderBytes, sizeof(headHeaderBytes));
+      std::memcpy(headFile.data() + sizeof(headHeaderBytes), headHeader.data(), headHeader.size());
+      constexpr uint32_t headToken = 10;
+      constexpr float headFactor = 0.5F;
+      std::memcpy(headFile.data() + sizeof(headHeaderBytes) + headHeader.size(), &headFactor, sizeof(headFactor));
+      std::memcpy(headFile.data() + sizeof(headHeaderBytes) + headHeader.size() + aBytes + headToken * sizeof(float),
+                  &headFactor, sizeof(headFactor));
+      test::writeFile(headDirectory.path() / "adapter_model.safetensors", headFile);
+      auto headSource = std::make_shared<model::PeftAdapter>(headDirectory.path(), dimensions, binding);
+      auto headAdapter = std::make_shared<model::AdapterExecutionView>(backend, headSource, &model);
+      const auto runHead = [&](uint64_t id, bool adapted) {
+        EngineRequest request = makeRequest(id, prompt, 16);
+        if (adapted) request.adapter = headAdapter;
+        beginCold(executor, request, 0);
+        require(prefillChunk(executor, id, 0, prompt, table).failure.empty(), "head reference prefill failed");
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        const auto decoded = decodeOne(executor, id, promptRows, table);
+        auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        auto inputs = model::RuntimeInstrumentation::takeTargetHeadInputs(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(decoded.failure.empty() && logits.size() == 1 && inputs.size() == 1 &&
+                    logits[0].size() == dimensions.vocabularySize && inputs[0].size() == dimensions.hiddenSize,
+                "head reference capture failed");
+        executor.end(id);
+        return std::pair{std::move(logits[0]), std::move(inputs[0])};
+      };
+      model::RuntimeInstrumentation::forceStepRows(executor, 1);
+      const auto baseHead = runHead(82007, false);
+      const auto adaptedHead = runHead(82008, true);
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+      require(baseHead.second == adaptedHead.second, "head adapter changed its input");
+      const double expectedUpdate = double(test::bf16ToFloat(baseHead.second[0])) * headFactor * headFactor;
+      require(std::abs(expectedUpdate) > 1e-6, "head reference update was zero");
+      require(std::abs(double(adaptedHead.first[headToken]) - baseHead.first[headToken] - expectedUpdate) < 1e-4,
+              "head adapter disagreed with independent rank-one reference");
+      require(adaptedHead.first[headToken + 1] == baseHead.first[headToken + 1],
+              "head adapter changed an untouched logit");
+
+      // The mask handshake must preserve the adapter selected for the lane's
+      // target forward. Compare its actual head input and logits to the same
+      // independent rank-one reference used for ordinary decode.
+      const auto runMaskedHead = [&](uint64_t id, bool adapted) {
+        EngineRequest request = makeRequest(id, prompt, 16);
+        request.constraint = ConstraintMode::TokenMask;
+        if (adapted) request.adapter = headAdapter;
+        beginCold(executor, request, 0);
+        const auto prefilled = prefillChunk(executor, id, 0, prompt, table);
+        require(prefilled.failure.empty() && prefilled.nextDecodeStage == DecodeStage::ApplyInitialMask,
+                "masked head prefill failed");
+        const uint32_t words = targetTokens->maskWords();
+        std::vector<uint32_t> initialMask(words, 0);
+        initialMask[headToken / 32] = 1u << (headToken % 32);
+        provideMask(executor, id, initialMask);
+        require(decodeOne(executor, id, promptRows, table, DecodeStage::ApplyInitialMask).failure.empty(),
+                "masked head initial selection failed");
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetHeadInputs(executor));
+        PendingMaskedDecode pending = beginMaskedDecodeOne(executor, id, promptRows, table);
+        require(pending.maskRequests.size() == 1, "masked head did not request its mask");
+        const size_t rows = pending.maskRequests[0].simulationTokens.size() + 1;
+        std::vector<uint32_t> masks(rows * words, ~0u);
+        provideMask(executor, id, masks);
+        const auto decoded = finishMaskedDecode(std::move(pending));
+        auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+        auto inputs = model::RuntimeInstrumentation::takeTargetHeadInputs(executor);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(decoded.size() == 1 && decoded[0].failure.empty() && logits.size() == 1 && inputs.size() == 1 &&
+                    logits[0].size() == dimensions.vocabularySize && inputs[0].size() == dimensions.hiddenSize,
+                "masked head target capture failed");
+        executor.end(id);
+        return std::pair{std::move(logits[0]), std::move(inputs[0])};
+      };
+      model::RuntimeInstrumentation::forceStepRows(executor, 1);
+      const auto maskedBase = runMaskedHead(82009, false);
+      const auto maskedAdapted = runMaskedHead(82010, true);
+      model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+      require(maskedBase.second == maskedAdapted.second, "masked head adapter changed its input");
+      const double maskedExpected = double(test::bf16ToFloat(maskedBase.second[0])) * headFactor * headFactor;
+      require(std::abs(maskedExpected) > 1e-6 &&
+                  std::abs(double(maskedAdapted.first[headToken]) - maskedBase.first[headToken] - maskedExpected) < 1e-4,
+              "masked head adapter disagreed with the rank-one reference");
+      require(maskedAdapted.first[headToken + 1] == maskedBase.first[headToken + 1],
+              "masked head adapter changed an untouched logit");
+
+      // Score-only requests use the prompt's final head, rather than decode's
+      // head. Verify the requested score and an untouched neighboring score.
+      const auto runHeadScore = [&](uint64_t id, bool adapted) {
+        EngineRequest request = makeRequest(id, prompt, 0);
+        request.scoreTokens = {headToken, headToken + 1};
+        if (adapted) request.adapter = headAdapter;
+        beginCold(executor, request, 0);
+        model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetHeadInputs(executor));
+        const auto result = prefillChunk(executor, id, 0, prompt, table);
+        auto inputs = model::RuntimeInstrumentation::takeTargetHeadInputs(executor);
+        static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+        model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+        require(result.failure.empty() && result.scoreLogits.size() == 2 && inputs.size() == 1 &&
+                    inputs[0].size() == dimensions.hiddenSize,
+                "head adapter scoring failed");
+        executor.end(id);
+        return std::pair{result.scoreLogits, std::move(inputs[0])};
+      };
+      const auto baseScores = runHeadScore(82011, false);
+      const auto adaptedScores = runHeadScore(82012, true);
+      require(baseScores.second == adaptedScores.second, "score head adapter changed its input");
+      const double scoreExpected = double(test::bf16ToFloat(baseScores.second[0])) * headFactor * headFactor;
+      require(std::abs(scoreExpected) > 1e-6 &&
+                  std::abs(double(adaptedScores.first[0]) - baseScores.first[0] - scoreExpected) < 1e-4,
+              "score head adapter disagreed with the rank-one reference");
+      require(adaptedScores.first[1] == baseScores.first[1], "head adapter changed an untouched score");
+
+      // A replacement at the same package path must create a new immutable
+      // version while an earlier request keeps its original execution view.
+      EngineRequest pinned = makeRequest(82004, prompt, 16);
+      pinned.adapter = adapter;
+      beginCold(executor, pinned, 0);
+      const float replacementFactor = -0.25F;
+      std::memcpy(file.data() + sizeof(headerBytes) + header.size() + aBytes,
+                  &replacementFactor, sizeof(replacementFactor));
+      test::writeFile(directory.path() / "adapter_model.safetensors", file);
+      auto replacementSource = std::make_shared<model::PeftAdapter>(directory.path(), dimensions, binding);
+      auto replacement = std::make_shared<model::AdapterExecutionView>(backend, replacementSource, &model);
+      require(adapter->versionId() != replacement->versionId(), "replacement did not change adapter version");
+      EngineRequest later = makeRequest(82005, prompt, 16);
+      later.adapter = replacement;
+      beginCold(executor, later, 1);
+      require(prefillChunk(executor, pinned.id, 0, prompt, table).failure.empty(), "pinned version prefill failed");
+      const auto pinnedAttempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+      require(!pinnedAttempts.empty() && !pinnedAttempts.back().empty() &&
+                  pinnedAttempts.back().front().adapterVersion == adapter->versionId(),
+              "in-flight request did not retain the old adapter");
+      require(prefillChunk(executor, later.id, 0, prompt, pageRange(4, 4)).failure.empty(),
+              "replacement version prefill failed");
+      const auto attempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+      require(!attempts.empty() && !attempts.back().empty() &&
+                  attempts.back().front().adapterVersion == replacement->versionId(),
+              "later request did not retain the replacement adapter");
+      executor.end(pinned.id);
+      executor.end(later.id);
+
+      // Exercise the real draft's multi-row verification with two distinct
+      // head versions. The base run supplies the unadapted projection for
+      // the very same draft rows; their captured inputs must also agree.
+      const test::TemporaryDirectory secondHeadDirectory("splash-lora-head-second");
+      test::writeFile(secondHeadDirectory.path() / "splash_base_binding.json",
+                      "{\"target_model_sha256\":\"" + binding + "\"}");
+      test::writeFile(secondHeadDirectory.path() / "adapter_config.json",
+                      R"({"peft_type":"LORA","target_modules":["lm_head"],"r":1,"lora_alpha":1})");
+      const float secondHeadFactor = -0.5F;
+      const size_t headAOffset = sizeof(headHeaderBytes) + headHeader.size();
+      const size_t headBOffset = headAOffset + aBytes + headToken * sizeof(float);
+      float firstStoredB;
+      std::memcpy(&firstStoredB, headFile.data() + headBOffset, sizeof(firstStoredB));
+      std::memcpy(headFile.data() + headBOffset, &secondHeadFactor, sizeof(secondHeadFactor));
+      test::writeFile(secondHeadDirectory.path() / "adapter_model.safetensors", headFile);
+      auto secondHeadSource = std::make_shared<model::PeftAdapter>(secondHeadDirectory.path(), dimensions, binding);
+      auto secondHeadAdapter = std::make_shared<model::AdapterExecutionView>(backend, secondHeadSource, &model);
+      require(headAdapter->versionId() != secondHeadAdapter->versionId(), "head versions must differ");
+      float storedA, storedB;
+      std::memcpy(&storedA, headFile.data() + headAOffset, sizeof(storedA));
+      std::memcpy(&storedB, headFile.data() + headBOffset, sizeof(storedB));
+      const std::array<double, 2> headProducts{double(storedA) * firstStoredB, double(storedA) * storedB};
+      const std::array<std::shared_ptr<const model::AdapterExecutionView>, 2> headVersions{
+          headAdapter, secondHeadAdapter};
+      const std::array headPages{pageRange(0, 4), pageRange(4, 4)};
+      struct HeadVerifyRun final {
+        std::array<std::vector<float>, 2> logits;
+        std::array<std::vector<uint16_t>, 2> inputs;
+        std::array<std::vector<uint32_t>, 2> output;
+        std::array<uint32_t, 2> rows{};
+      };
+      const auto runHeadVerify = [&](bool adapted, bool mixed, bool reversed) {
+        HeadVerifyRun result;
+        const auto laneOf = [&](uint32_t version) { return reversed ? 1u - version : version; };
+        constexpr uint32_t laneRows = model::ExecutionLimits::targetVerifyRows / 2;
+        model::RuntimeInstrumentation::forceStepRows(executor, mixed ? 2 * laneRows : laneRows);
+        for (uint32_t version = 0; version < 2; ++version) {
+          EngineRequest request = makeRequest(82200 + version, prompt, 16);
+          request.flags = RequestIgnoreEndOfSequence;
+          if (adapted) request.adapter = headVersions[version];
+          beginCold(executor, request, mixed ? laneOf(version) : 0);
+          require(prefillChunk(executor, request.id, 0, prompt, headPages[version]).failure.empty(),
+                  "head verification prefill failed");
+          if (!mixed) {
+            model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+            const auto decoded = decodeOne(executor, request.id, promptRows, headPages[version]);
+            auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+            auto inputs = model::RuntimeInstrumentation::takeTargetHeadInputs(executor);
+            model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+            require(decoded.failure.empty() && logits.size() == 1 && inputs.size() == 1,
+                    "single-lane head verification failed");
+            result.rows[version] = model::RuntimeInstrumentation::lastVerifyRows(executor, 0);
+            result.logits[version] = std::move(logits[0]);
+            result.inputs[version] = std::move(inputs[0]);
+            result.output[version] = decoded.outputTokens;
+            const uint64_t position = promptRows + decoded.outputTokens.size() - decoded.outputTokensWithoutKv;
+            const auto next = decodeOne(executor, request.id, position, headPages[version]);
+            require(next.failure.empty(), "single-lane head continuation failed");
+            result.output[version].insert(result.output[version].end(), next.outputTokens.begin(), next.outputTokens.end());
+            executor.end(request.id);
+          }
+        }
+        if (mixed) {
+          BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          std::array<ModelBatchItem, 2> items;
+          for (uint32_t version = 0; version < 2; ++version)
+            items[laneOf(version)] = withRevision({82200 + version, promptRows, 0, headPages[version]});
+          for (const auto &item : items) plan.items.push_back({item.requestId, 0});
+          model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+          const auto decoded = executor.decode(plan, items);
+          auto logits = model::RuntimeInstrumentation::takeTargetLogits(executor);
+          auto inputs = model::RuntimeInstrumentation::takeTargetHeadInputs(executor);
+          model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+          require(decoded.size() == 2 && logits.size() == 2 && inputs.size() == 2,
+                  "mixed head verification lost a lane");
+          BatchPlan nextPlan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          for (uint32_t version = 0; version < 2; ++version) {
+            const uint32_t lane = laneOf(version);
+            require(decoded[lane].failure.empty(), "mixed head verification failed");
+            result.rows[version] = model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
+            result.logits[version] = std::move(logits[lane]);
+            result.inputs[version] = std::move(inputs[lane]);
+            result.output[version] = decoded[lane].outputTokens;
+            const uint64_t position = promptRows + decoded[lane].outputTokens.size() -
+                                      decoded[lane].outputTokensWithoutKv;
+            items[lane] = withRevision({82200 + version, position, 0, headPages[version]});
+          }
+          for (const auto &item : items) nextPlan.items.push_back({item.requestId, 0});
+          const auto next = executor.decode(nextPlan, items);
+          require(next.size() == 2, "mixed head continuation lost a lane");
+          for (uint32_t version = 0; version < 2; ++version) {
+            const auto &continued = next[laneOf(version)];
+            require(continued.failure.empty(), "mixed head continuation failed");
+            result.output[version].insert(result.output[version].end(), continued.outputTokens.begin(),
+                                          continued.outputTokens.end());
+            executor.end(82200 + version);
+          }
+        }
+        model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+        return result;
+      };
+      const auto singleHeadVerify = runHeadVerify(true, false, false);
+      for (bool reversed : {false, true}) {
+        const auto baseVerify = runHeadVerify(false, true, reversed);
+        const auto mixedVerify = runHeadVerify(true, true, reversed);
+        for (uint32_t version = 0; version < 2; ++version) {
+          const uint32_t rows = mixedVerify.rows[version];
+          require(rows > 1 && rows == baseVerify.rows[version] &&
+                      mixedVerify.inputs[version] == baseVerify.inputs[version] &&
+                      mixedVerify.inputs[version].size() == uint64_t{rows} * dimensions.hiddenSize &&
+                      mixedVerify.logits[version].size() == uint64_t{rows} * dimensions.vocabularySize &&
+                      baseVerify.logits[version].size() == mixedVerify.logits[version].size(),
+                  "head verification did not capture matching live draft rows");
+          for (uint32_t row = 0; row < rows; ++row) {
+            const double input = test::bf16ToFloat(mixedVerify.inputs[version][uint64_t{row} * dimensions.hiddenSize]);
+            const double expected = input * headProducts[version];
+            const double swapped = input * headProducts[1 - version];
+            const size_t index = uint64_t{row} * dimensions.vocabularySize + headToken;
+            const double actual = double(mixedVerify.logits[version][index]) - baseVerify.logits[version][index];
+            constexpr double tolerance = 1e-4;
+            require(std::abs(expected) > tolerance && std::abs(expected - swapped) > 2 * tolerance &&
+                        std::abs(actual - expected) < tolerance &&
+                        std::abs(actual) > tolerance && std::abs(actual - swapped) > tolerance,
+                    "draft head row disagreed with its version or failed a negative control");
+          }
+          require(mixedVerify.output[version] == singleHeadVerify.output[version],
+                  "mixed head accepted continuation differs from single lane");
+        }
+      }
+      if (loraMixedOnly) {
+        std::cout << "PASS model-runtime-oracle scope=lora-mixed-only multi-row head versions and continuation\n";
+        return 0;
+      }
+
+      // Compare old and replacement versions alone and together, then swap
+      // their batch lanes. One verification row keeps the plans equivalent.
+      struct VersionRun final {
+        std::array<std::vector<uint32_t>, 2> output;
+        std::array<std::vector<float>, 2> logits;
+        std::array<CommittedState, 2> state;
+      };
+      const std::array<std::shared_ptr<const model::AdapterExecutionView>, 2> versions{adapter, replacement};
+      const std::array versionPages{pageRange(0, 4), pageRange(4, 4)};
+      const auto runVersions = [&](bool mixed, bool reversed) {
+        VersionRun result;
+        const auto laneOf = [&](uint32_t version) { return reversed ? 1u - version : version; };
+        model::RuntimeInstrumentation::forceStepRows(executor, 1);
+        for (uint32_t version = 0; version < 2; ++version) {
+          EngineRequest request = makeRequest(82100 + version, prompt, 16);
+          request.flags = RequestIgnoreEndOfSequence;
+          request.adapter = versions[version];
+          beginCold(executor, request, mixed ? laneOf(version) : 0);
+          require(prefillChunk(executor, request.id, 0, prompt, versionPages[version]).failure.empty(),
+                  "version comparison prefill failed");
+          if (!mixed) {
+            model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+            const auto decoded = decodeOne(executor, request.id, promptRows, versionPages[version]);
+            const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+            model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+            require(decoded.failure.empty() && captured.size() == 1, "isolated version decode failed");
+            result.output[version] = decoded.outputTokens;
+            result.logits[version] = captured.front();
+            result.state[version] = committedState(executor, states, 0);
+            const uint64_t nextPosition = promptRows + decoded.outputTokens.size() - decoded.outputTokensWithoutKv;
+            const auto next = decodeOne(executor, request.id, nextPosition, versionPages[version]);
+            require(next.failure.empty(), "isolated version continuation failed");
+            result.output[version].insert(result.output[version].end(), next.outputTokens.begin(), next.outputTokens.end());
+            executor.end(request.id);
+          }
+        }
+        if (mixed) {
+          BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          std::array<ModelBatchItem, 2> items;
+          for (uint32_t version = 0; version < 2; ++version)
+            items[laneOf(version)] = withRevision({82100 + version, promptRows, 0, versionPages[version]});
+          for (const auto &item : items) plan.items.push_back({item.requestId, 0});
+          model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+          const auto decoded = executor.decode(plan, items);
+          const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+          model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+          require(decoded.size() == 2 && captured.size() == 2, "mixed version decode lost a lane");
+          BatchPlan nextPlan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+          for (uint32_t version = 0; version < 2; ++version) {
+            const uint32_t lane = laneOf(version);
+            require(decoded[lane].failure.empty(), "mixed version decode failed");
+            result.output[version] = decoded[lane].outputTokens;
+            result.logits[version] = captured[lane];
+            result.state[version] = committedState(executor, states, lane);
+            const uint64_t nextPosition = promptRows + decoded[lane].outputTokens.size() -
+                                          decoded[lane].outputTokensWithoutKv;
+            items[lane] = withRevision({82100 + version, nextPosition, 0, versionPages[version]});
+          }
+          for (const auto &item : items) nextPlan.items.push_back({item.requestId, 0});
+          const auto continued = executor.decode(nextPlan, items);
+          require(continued.size() == 2, "mixed version continuation lost a lane");
+          for (uint32_t version = 0; version < 2; ++version) {
+            const auto &next = continued[laneOf(version)];
+            require(next.failure.empty(), "mixed version continuation failed");
+            result.output[version].insert(result.output[version].end(), next.outputTokens.begin(), next.outputTokens.end());
+            executor.end(82100 + version);
+          }
+        }
+        model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+        return result;
+      };
+      const auto isolated = runVersions(false, false);
+      for (bool reversed : {false, true}) {
+        const auto mixed = runVersions(true, reversed);
+        for (uint32_t version = 0; version < 2; ++version) {
+          require(mixed.output[version] == isolated.output[version] &&
+                      mixed.logits[version] == isolated.logits[version],
+                  "mixed version changed its isolated logits or selected token");
+          requireSameCommittedState(mixed.state[version], isolated.state[version],
+                                    "mixed adapter version retained state");
+        }
+      }
+
+      // The invocation splits prefill ownership at its existing prompt boundary.
+      const std::string activationConfig =
+          "{\"peft_type\":\"LORA\",\"target_modules\":[\"gate_proj\"],\"r\":1,\"lora_alpha\":1,"
+          "\"alora_invocation_tokens\":[" + std::to_string(prompt[8]) + "," + std::to_string(prompt[9]) + "]}";
+      test::writeFile(directory.path() / "adapter_config.json", activationConfig);
+      auto activationSource = std::make_shared<model::PeftAdapter>(directory.path(), dimensions, binding);
+      auto activation = std::make_shared<model::AdapterExecutionView>(backend, activationSource, &model);
+      EngineRequest activated = makeRequest(82006, prompt, 16);
+      activated.adapter = activation;
+      beginCold(executor, activated, 0);
+      require(prefillChunk(executor, activated.id, 0, prompt, table).failure.empty(), "aLoRA prefill failed");
+      const auto activationAttempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+      require(!activationAttempts.empty(), "aLoRA prefill ownership was not recorded");
+      bool beforeActivation = false, afterActivation = false;
+      const uint32_t activationAt = model::aloraActivation(prompt, activation->invocationTokens()).value();
+      for (const auto &part : activationAttempts.back()) {
+        if (part.position < activationAt)
+          beforeActivation |= part.adapterVersion.empty() && part.position + part.rows <= activationAt;
+        else
+          afterActivation |= part.adapterVersion == activation->versionId();
+      }
+      require(beforeActivation && afterActivation, "aLoRA ownership did not change at its invocation boundary");
+      executor.end(activated.id);
+
+      // Real automatic-budget cycles must teach separate adapter-version
+      // histories, including the base history before an aLoRA invocation.
+      uint32_t absentToken = 0;
+      while (std::ranges::find(prompt, absentToken) != prompt.end()) ++absentToken;
+      const std::string inactiveConfig =
+          "{\"peft_type\":\"LORA\",\"target_modules\":[\"gate_proj\"],\"r\":1,\"lora_alpha\":1,"
+          "\"alora_invocation_tokens\":[" + std::to_string(absentToken) + "]}";
+      test::writeFile(directory.path() / "adapter_config.json", inactiveConfig);
+      auto inactiveSource = std::make_shared<model::PeftAdapter>(directory.path(), dimensions, binding);
+      auto inactive = std::make_shared<model::AdapterExecutionView>(backend, inactiveSource, &model);
+      runtime.reset();
+      context.verifyRows = model::VerifyRows::Auto;
+      require(static_cast<bool>(governedFor(governor, "the automatic-budget runtime arenas")(
+                  arenaBytes, [&] { runtime.emplace(context); })),
+              "automatic-budget runtime arenas exceed the oracle Metal budget");
+      model::Runtime &automatic = *runtime;
+      static_cast<void>(automatic.warmupDecodeBatch(1));
+      static_cast<void>(automatic.warmupDecodeBatch(2));
+      for (uint32_t version = 0; version < 2; ++version) {
+        EngineRequest request = makeRequest(82200 + version, prompt, 16);
+        request.flags = RequestIgnoreEndOfSequence;
+        request.adapter = versions[version];
+        beginCold(automatic, request, version);
+        require(prefillChunk(automatic, request.id, 0, prompt, versionPages[version]).failure.empty(),
+                "automatic version prefill failed");
+      }
+      BatchPlan historyPlan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+      std::array<ModelBatchItem, 2> historyItems;
+      for (uint32_t version = 0; version < 2; ++version) {
+        historyPlan.items.push_back({82200 + version, 0});
+        historyItems[version] = withRevision({82200 + version, promptRows, 0, versionPages[version]});
+      }
+      const auto historyResults = automatic.decode(historyPlan, historyItems);
+      require(historyResults.size() == 2 && historyResults[0].failure.empty() && historyResults[1].failure.empty(),
+              "automatic version decode failed");
+      auto histories = model::RuntimeInstrumentation::versionHistories(automatic);
+      const auto countHistory = [&](std::string_view version) {
+        for (const auto &history : histories)
+          if (history.version == version) return history.greedyLabels + history.sampledLabels;
+        return size_t{0};
+      };
+      require(countHistory(adapter->versionId()) > 0 && countHistory(replacement->versionId()) > 0,
+              "automatic mixed decode did not teach both version histories");
+      const size_t oldLabels = countHistory(adapter->versionId());
+      const size_t newLabels = countHistory(replacement->versionId());
+      automatic.end(82200);
+      automatic.end(82201);
+      EngineRequest inactiveRequest = makeRequest(82202, prompt, 16);
+      inactiveRequest.adapter = inactive;
+      beginCold(automatic, inactiveRequest, 0);
+      require(prefillChunk(automatic, inactiveRequest.id, 0, prompt, table).failure.empty(),
+              "inactive aLoRA prefill failed");
+      require(decodeOne(automatic, inactiveRequest.id, promptRows, table).failure.empty(),
+              "inactive aLoRA decode failed");
+      histories = model::RuntimeInstrumentation::versionHistories(automatic);
+      require(countHistory("") > 0 && countHistory(inactive->versionId()) == 0 &&
+                  countHistory(adapter->versionId()) == oldLabels &&
+                  countHistory(replacement->versionId()) == newLabels,
+              "inactive aLoRA did not teach only the base history");
+      automatic.end(inactiveRequest.id);
+      std::cout << "PASS model-runtime-oracle scope=lora-decode-only A/base/A, versions and aLoRA ownership\n";
+      return 0;
+    }
+    if (aneRetryOnly) {
+      require(aneFfn && aneFfnFault, "ANE retry fixture needs a split and an injected evaluation failure");
+      const auto layers = model::aneFfnLayers(model);
+      const uint32_t units = ops::AneFfn::units(layers);
+      const uint32_t selectedUnits = std::max(1u, std::min(units - 1,
+          static_cast<uint32_t>(std::lround(mostShare(*aneFfn) * units))));
+      executor.setAneFfn(nullptr);
+      aneFfn.reset();
+      ane::ProgramInstrumentation::arm({.failingEvaluation = aneFfnFault});
+      aneFfn = std::make_unique<ops::AneFfn>(backend, operators.linear(), layers,
+          ops::AneFfn::Shares{selectedUnits, selectedUnits},
+          ops::AneFfn::Rows{ops::AneFfn::minimumFunctionRows(operators.calibration().simdgroupMma),
+                             ops::AneFfn::twoStepRows(operators.calibration().simdgroupMma)}, nullptr);
+      executor.setAneFfn(aneFfn.get());
+      const model::QwenTargetDimensions dimensions = std::visit(
+          [](const auto &layout) -> model::QwenTargetDimensions { return layout; }, model.descriptor.target);
+      const std::string binding(64, 'c');
+      const test::TemporaryDirectory adapterDirectory("splash-ane-retry-adapter");
+      test::writeFile(adapterDirectory.path() / "splash_base_binding.json",
+                      "{\"target_model_sha256\":\"" + binding + "\"}");
+      test::writeFile(adapterDirectory.path() / "adapter_config.json",
+                      R"({"peft_type":"LORA","target_modules":["gate_proj"],"r":1,"lora_alpha":1})");
+      const std::string prefix = "base_model.model.model.language_model.layers.0.mlp.gate_proj.";
+      const uint64_t aBytes = uint64_t{dimensions.hiddenSize} * sizeof(float);
+      const uint64_t bBytes = uint64_t{dimensions.intermediateSize} * sizeof(float);
+      const std::string header = "{\"" + prefix + "lora_A.weight\":{\"dtype\":\"F32\",\"shape\":[1," +
+          std::to_string(dimensions.hiddenSize) + "],\"data_offsets\":[0," + std::to_string(aBytes) + "]},\"" +
+          prefix + "lora_B.weight\":{\"dtype\":\"F32\",\"shape\":[" +
+          std::to_string(dimensions.intermediateSize) + ",1],\"data_offsets\":[" +
+          std::to_string(aBytes) + "," + std::to_string(aBytes + bBytes) + "]}}";
+      std::vector<uint8_t> adapterFile(sizeof(uint64_t) + header.size() + aBytes + bBytes, 0);
+      const uint64_t headerSize = header.size();
+      std::memcpy(adapterFile.data(), &headerSize, sizeof(headerSize));
+      std::memcpy(adapterFile.data() + sizeof(headerSize), header.data(), header.size());
+      test::writeFile(adapterDirectory.path() / "adapter_model.safetensors", adapterFile);
+      const auto source = std::make_shared<model::PeftAdapter>(adapterDirectory.path(), dimensions, binding);
+      const auto adapter = std::make_shared<model::AdapterExecutionView>(backend, source, &model);
+      require(pages.pageCount() >= 64, "ANE retry fixture needs 64 KV pages");
+      constexpr uint32_t count = 1024;
+      std::vector<uint32_t> prompt(count);
+      for (uint32_t index = 0; index < count; ++index)
+        prompt[index] = targetTokens->samplingSeed[index % targetTokens->samplingSeed.size()];
+      const auto table = pageRange(0, count / kv::kPageTokens);
+      const uint32_t firstRows = aneFfn->firstStepRows(count);
+      require(firstRows < count, "ANE retry fixture needs a two-step command");
+      uint32_t completionCalls = 0;
+      const auto run = [&](uint64_t id, bool separate) {
+        EngineRequest request = makeRequest(id, prompt, 2);
+        request.adapter = adapter;
+        request.sampling.temperature = 0.7F;
+        request.sampling.seed = 71;
+        beginCold(executor, request, 0);
+        const std::array<uint32_t, 1> capture{count};
+        ModelStepResult result;
+        if (separate) {
+          static_cast<void>(prefillChunk(executor, id, 0, std::span(prompt).first(firstRows), table));
+          result = prefillChunk(executor, id, firstRows, std::span(prompt).subspan(firstRows), table, {}, capture);
+        } else {
+          BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count}}, .decodeStage = DecodeStage::Regular};
+          ModelBatchItem item = withRevision({id, 0, count, table});
+          item.inputTokens = prompt;
+          metal::AllocationFailure refusal;
+          auto reservation = executor.reserveState(id, count, refusal);
+          require(reservation != nullptr, "retry capture reservation failed");
+          item.stateCaptures.push_back({count, std::move(reservation)});
+          auto ticket = executor.submit(plan, std::span(&item, 1), [&] { ++completionCalls; });
+          auto results = ticket->wait();
+          require(results.size() == 1 && results[0].consumedPromptTokens == count,
+                  "retry did not publish exactly one result");
+          result = std::move(results[0]);
+        }
+        const uint64_t draws = model::RuntimeInstrumentation::rngCounter(executor, id);
+        const auto metadata = states.metadata(0).lengths;
+        const auto state = bytesOf(states.current(0).stateBase);
+        const auto window = bytesOf(states.window(0));
+        executor.end(id);
+        return std::tuple{std::move(result), draws, metadata, state, window};
+      };
+      const auto [retried, retryDraws, retryLengths, retryState, retryWindow] = run(81001, false);
+      const auto attempts = model::RuntimeInstrumentation::prefillAttempts(executor);
+      require(attempts.size() == 2 && attempts[0] == attempts[1] && attempts[0].size() == 2 &&
+                  attempts[0][0].chunk == 0 && attempts[0][0].position == 0 &&
+                  attempts[0][0].rows == firstRows && attempts[0][0].row == 0 &&
+                  attempts[0][1].chunk == 1 && attempts[0][1].position == firstRows &&
+                  attempts[0][1].rows == count - firstRows && attempts[0][1].row == 0 &&
+                  attempts[0][0].adapterVersion == adapter->versionId() &&
+                  attempts[0][1].adapterVersion == adapter->versionId(),
+              "GPU retry changed captured chunk, row or adapter version mapping");
+      require(aneFfn->retired() && executor.telemetry().aneFfnReruns == 1 && completionCalls == 1,
+              "the injected ANE failure did not produce one GPU retry and one completion");
+      const auto [gpu, gpuDraws, gpuLengths, gpuState, gpuWindow] = run(81002, true);
+      require(retried.capturedStates.size() == 1 && gpu.capturedStates.size() == 1,
+              "retry fixture did not publish exactly one capture per request");
+      std::vector<uint32_t> restorePrompt = prompt;
+      restorePrompt.push_back(prompt.back());
+      const StateBytes retryCapture = restoredBytes(executor, states, 81003, 0, restorePrompt, count,
+                                                     retried.capturedStates.front());
+      const StateBytes gpuCapture = restoredBytes(executor, states, 81004, 0, restorePrompt, count,
+                                                   gpu.capturedStates.front());
+      require(retryCapture.cell == gpuCapture.cell && retryCapture.window == gpuCapture.window,
+              "GPU retry changed captured state contents");
+      std::cout << "retry_compare tokens=" << (retried.outputTokens == gpu.outputTokens)
+                << " draws=" << retryDraws << "/" << gpuDraws
+                << " lengths=" << (retryLengths == gpuLengths)
+                << " state=" << (retryState == gpuState) << " window=" << (retryWindow == gpuWindow)
+                << " captures=" << retried.capturedStates.size() << "/" << gpu.capturedStates.size()
+                << " failures=" << retried.failure << "/" << gpu.failure << '\n';
+      require(retried.failure.empty() && gpu.failure.empty() && retried.outputTokens == gpu.outputTokens &&
+                  retryDraws == gpuDraws && retryLengths == gpuLengths && retryState == gpuState &&
+                  retryWindow == gpuWindow && retried.capturedStates.size() == 1 && gpu.capturedStates.size() == 1 &&
+                  executor.telemetry().aneFfnReruns == 1,
+              "GPU retry changed selection, RNG, state, capture count or following command");
+      std::cout << "PASS model-runtime-oracle scope=ane-retry-only\n";
+      return 0;
+    }
+    // The scheduler plans no unit below the split's least chunk, where the GPU
+    // alone runs the FFN (model::CommandLimits::minimumUnitRows).
+    require(executor.commandLimits().minimumUnitRows == (aneFfn ? aneFfn->minimumRows() : 1u),
+            "the runtime's least unit rows are not the Neural Engine split's least chunk");
+    // Warmup runs on the KV runway and never allocates: without it, after
+    // actual state activation, warmupPrefill fails and cleans up.
+    pages.releaseExtent(0);
+    {
+      const uint64_t beforeWarmupRows = executor.telemetry().targetPrefillRows;
+      const uint64_t beforeCommands =
+          BackendInstrumentation::submittedCommands(backend);
+      rejects([&] { static_cast<void>(executor.warmupPrefill(1)); },
+              "is outside the startup runway", "real warmup ran without its KV runway");
+      require(!states.metadata(0).assigned() &&
+                  executor.telemetry().targetPrefillRows == beforeWarmupRows &&
+                  BackendInstrumentation::submittedCommands(backend) ==
+                      beforeCommands,
+              "a refused warmup executed or leaked work");
+    }
+    require(static_cast<bool>(pages.allocateExtent(0)),
+            "warmup runway fixture failed to recover its KV extent");
+    while (states.releaseOneIdle(false)) {
+    }
+    if (siblingsOnly) {
+      requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);
+      std::cout << "PASS model-runtime-oracle scope=siblings-only model=" << model.name()
+                << " (a branched lane's path computes what it computes whatever its tree's other rows hold, every "
+                   "expert tile on the staged tile)\n";
+      return 0;
+    }
+    // The engine refuses image requests to a model without vision before they
+    // reach the runtime, which treats one as a broken invariant.
+    if (model.descriptor.hasVision()) {
+      requireAtomicImageAdmission(executor, backend, states, model, allocationFault);
+      requireImageRowsAfterReclaim(executor, backend, states, model, allocationFault);
+      requireRepeatedImagePlacements(executor, backend, states, allocationFault);
+      requireConcurrentRequestsShareOneEncode(executor, backend);
+      requireNonFiniteChunkLeavesItsImageToEncode(executor, pages, states, backend);
+      requireSuspendedLaneKeepsItsRows(executor, backend);
+      requireInjectedRowsBecomeReclaimable(executor, backend);
+      requireCoveredImagesAreNotStaged(executor, backend, states);
+      requireRefusedStartKeepsItsRows(executor, backend, states, model, allocationFault);
+      requirePoolReleaseTakesOneUnit(executor, backend, model);
+      requireEncoderFitsItsImages(executor, backend, model, allocationFault);
+      requireReplayPointKeepsItsImageRows(executor, backend);
+      requireCapturedStateKeepsItsImageRows(executor, backend);
+      requireImageRegistryKeepsOnlyHeldRows(executor);
+    } else {
+      require(!imagesOnly, "--images-only needs a model that serves vision");
+      std::cout << "image scenarios: skipped, the model serves text only\n";
+    }
+    if (imagesOnly) {
+      std::cout << "PASS model-runtime-oracle scope=images-only model=" << model.name()
+                << " (admission rollback, chunk reclaim, cache-only budget, mixed/repeated images,"
+                   " shared, suspended and injected rows, rows a failed chunk encoded,"
+                   " covered images, refused starts,"
+                   " one unit per pool release, replay point and captured state rows,"
+                   " registry entries of rows nothing holds)\n";
+      return 0;
+    }
+
+    requireWeightReadsAreTheStoresAlone(executor, model, targetTokens->productionSeed);
+    const std::vector<uint32_t> &samplingSeedTokens = targetTokens->samplingSeed;
+    if (prefillGroupsOnly) {
+      requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
+                                          model.descriptor.hasVision());
+      requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
+      std::cout << "PASS model-runtime-oracle scope=prefill-groups-only model=" << model.name()
+                << " (a prefill group leaves what its chunks' commands leave, and in passes what it leaves "
+                   "whole)\n";
+      return 0;
+    }
+    // A natural token pattern: a run of zero tokens can make the target select
+    // a stop token right after prefill, which leaves no decode cycle to test.
+    std::vector<uint32_t> prompt128(128);
+    for (uint32_t index = 0; index < prompt128.size(); ++index)
+      prompt128[index] = samplingSeedTokens[index % samplingSeedTokens.size()];
+    std::vector<uint32_t> prompt129 = prompt128;
+    prompt129.push_back(samplingSeedTokens[128 % samplingSeedTokens.size()]);
+    const std::vector<uint32_t> pageTable = pageRange(0, 8);
+    EngineRequest request = makeRequest(1, prompt128, 16);
+    beginCold(executor, request, 0);
+    prefillChunk(executor, 1, 0, prompt128, pageTable);
+    require(states.metadata(0).lengths.targetTokens == 128 &&
+                states.metadata(0).lengths.hasCompleteDraftWindow(
+                    model::ExecutionLimits::draftContextTokens),
+            "prefill state length mismatch");
+
+    const uint64_t predictedPromptSnapshotBytes =
+        states.layout().cachedBytes();
+    std::shared_ptr<const CompositeState> promptSnapshot =
+        executor.snapshot(1);
+    require(promptSnapshot != nullptr,
+            "prompt snapshot allocation failed");
+    require(promptSnapshot->bytes() <= predictedPromptSnapshotBytes,
+            "prompt snapshot exceeded preflight prediction");
+
+    const uint64_t beforeFirstDecode =
+        BackendInstrumentation::submittedCommands(backend);
+    ModelStepResult decoded = decodeOne(executor, 1, 128, pageTable);
+    require(BackendInstrumentation::submittedCommands(backend) ==
+                beforeFirstDecode + 1,
+            "speculative verify and commit were not one Metal command");
+    require(!decoded.outputTokens.empty(), "decode produced no tokens");
+    require(states.metadata(0).lengths.targetTokens ==
+                    128 + decoded.outputTokens.size() &&
+                states.metadata(0).lengths.hasCompleteDraftWindow(
+                    model::ExecutionLimits::draftContextTokens),
+            "decode committed length mismatch");
+
+    std::cout << "TOKENS";
+    for (uint32_t token : decoded.outputTokens) {
+      std::cout << ' ' << token;
+    }
+    std::cout << "\naccepted=" << decoded.acceptedDraftTokens
+              << " drafted=" << decoded.draftedTokens
+              << " target_length=" << states.metadata(0).lengths.targetTokens
+              << '\n';
+    const model::ModelTelemetry telemetry = executor.telemetry();
+    std::cout << "prefill_wall_seconds=" << telemetry.lastPrefillWallSeconds
+              << " decode_cycle_wall_seconds="
+              << telemetry.lastDecodeWallSeconds << '\n';
+
+    // The runtime builds every policy kernel when it is constructed: after
+    // a greedy first token and verify, a sampled, penalized request's
+    // compile nothing more.
+    {
+      const size_t pipelines = BackendInstrumentation::cachedPipelines(backend);
+      EngineRequest sampled = makeRequest(2, prompt128, 16);
+      sampled.sampling = {
+          .temperature = 1.0F, .topP = 0.95F, .topK = 0, .seed = 4242};
+      sampled.sampling.minP = 0.05F;
+      sampled.sampling.repetitionPenalty = 1.1F;
+      sampled.sampling.presencePenalty = 0.5F;
+      sampled.sampling.frequencyPenalty = 0.5F;
+      beginCold(executor, sampled, 1);
+      const std::vector<uint32_t> sampledPages = pageRange(8, 8);
+      static_cast<void>(firstStep(
+          executor, prefillChunk(executor, 2, 0, prompt128, sampledPages), 2,
+          128, sampledPages));
+      require(BackendInstrumentation::cachedPipelines(backend) == pipelines,
+              "a sampled, penalized request compiled a pipeline the runtime "
+              "had not built at construction");
+      executor.end(2);
+    }
+
+    executor.end(1);
+    EngineRequest reusedId = makeRequest(1, {1}, 1);
+    beginCold(executor, reusedId, 0);
+    executor.end(1);
+
+    // Direct score-only prefill: raw final-position logits, no sampling or
+    // decode. The greedy first generated token must be the max among options.
+    {
+      const uint32_t greedy = decoded.outputTokens.front();
+      const uint32_t otherA = greedy == 1 ? 2u : 1u;
+      const uint32_t otherB = greedy == 7 ? 8u : 7u;
+      EngineRequest scored = makeRequest(99, prompt128, 0);
+      scored.scoreTokens = {greedy, otherA, otherB};
+      beginCold(executor, scored, 0);
+      ModelStepResult scoredResult =
+          prefillChunk(executor, 99, 0, prompt128, pageTable);
+      require(scoredResult.finished && scoredResult.outputTokens.empty() &&
+                  scoredResult.scoreLogits.size() == 3,
+              "score prefill did not return ordered logits without tokens");
+      for (float logit : scoredResult.scoreLogits)
+        require(std::isfinite(logit), "score logit is not finite");
+      require(scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[1] &&
+                  scoredResult.scoreLogits[0] >= scoredResult.scoreLogits[2],
+              "greedy decode token is not the maximum scored logit");
+      rejects([&] { decodeOne(executor, 99, 128, pageTable); },
+              "decode request has no current anchor", "score request allowed a decode step");
+      executor.end(99);
+    }
+    requireNonFiniteRowFailsOnlyItsLane(executor, pages, states, backend,
+                                        samplingSeedTokens, prompt128);
+    requireConstrainedLaneTakesTheMasksItAskedFor(executor, model.descriptor, samplingSeedTokens);
+    requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens);
+    requireGrammarChainsAreVerified(executor, model.descriptor, samplingSeedTokens);
+    requireThinkingBudgetClosesThinking(executor);
+    requireThinkingBudgetKeepsLookupChains(executor);
+    requireConstrainedThinkingEndWaitsForItsMask(executor);
+    requireCyclesVerifyTheirOutputLeft(executor);
+    requireConstrainedFirstTokensKeepTheirLanes(executor);
+    requireThinkingEndVerifiesItsTokens(executor, model);
+    requireStatesCapturedInsideCommands(executor, backend, pages, states, aneFfn.get(), samplingSeedTokens);
+    requireCapturesOutliveTheirItems(executor, states, samplingSeedTokens);
+    requireDecodeCaptureMatchesTheLane(executor, states, samplingSeedTokens);
+    requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);
+    requireCacheHitMatchesCold(executor, samplingSeedTokens, model.descriptor.capabilities.vocabularySize,
+                               exactCachedStates);
+    requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor);
+    requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
+                                        model.descriptor.hasVision());
+    requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
+    requireBatchedLanesMatchReordered(executor, states, samplingSeedTokens);
+    requirePromptEndsShareOneHead(executor, samplingSeedTokens);
+    requireConstrainedLaneSharesDecode(executor, states, model.descriptor, samplingSeedTokens);
+    requireDecodedIndexMatchesPrefill(executor, pages, states, samplingSeedTokens);
+
+
+    // Compare the active GDN state from one 16-row chunk and two M8 commits
+    // within the numerical tolerance below. Their next-token decisions are
+    // diagnostic because the command partitions round differently. A BF16
+    // state is also rounded where the first commit stores it, which the rows
+    // after it carry through the model, and a mixture of experts amplifies
+    // (convolution cosine 0.998 on the 35B): its bound is looser, and the FP32
+    // run holds the partition itself to the tight one. A sparse MoE target's
+    // partitions take the looser bound too where their expert tiles summed the
+    // rows in other orders (an expert's tile of few rows runs the column tile,
+    // moe_column_tile), which leaves the KV the two wrote unlike: 0.998 again
+    // on the 35B's UD-Q2_K_XL (12-core M6) and 0.9987 on its UD-Q4_K_M
+    // (20-core M5 Pro) with an FP32 state.
+    const std::vector<uint32_t> prompt16(samplingSeedTokens.begin(), samplingSeedTokens.begin() + 16);
+    const std::vector<uint32_t> baselinePages{8};
+    const std::vector<uint32_t> partitionedPages{9};
+    EngineRequest chunkBaseline = makeRequest(50, prompt16, 2);
+    EngineRequest partitioned = makeRequest(51, prompt16, 2);
+    beginCold(executor, chunkBaseline, 2);
+    ModelStepResult baselinePrefill =
+        prefillChunk(executor, 50, 0, prompt16, baselinePages);
+    beginCold(executor, partitioned, 3);
+    prefillChunk(executor, 51, 0,
+                 std::span<const uint32_t>(prompt16).first(8),
+                 partitionedPages);
+    ModelStepResult partitionedPrefill =
+        prefillChunk(executor, 51, 8,
+                     std::span<const uint32_t>(prompt16).subspan(8, 8),
+                     partitionedPages);
+
+    const model::QwenLaneMetadata &baselineMetadata = states.metadata(2);
+    const model::QwenLaneMetadata &partitionedMetadata = states.metadata(3);
+    bool partitionKvAlike = true;
+    {
+      const auto left = pages.spans(baselinePages[0]), right = pages.spans(partitionedPages[0]);
+      for (size_t tensor = 0; tensor < left.size() && partitionKvAlike; ++tensor)
+        partitionKvAlike = left[tensor].size() == right[tensor].size() &&
+                           std::memcmp(left[tensor].data(), right[tensor].data(), left[tensor].size()) == 0;
+    }
+    const bool sparseMoe = std::visit(
+        [](const auto &weights) { return weights.layout.ffnKind == model::QwenFfnKind::SparseMoe; }, model.target);
+    require(baselineMetadata.lengths == partitionedMetadata.lengths &&
+                baselineMetadata.lengths.targetTokens == prompt16.size(),
+            "partitioned prefill logical state diverged");
+    const model::GdnStateLayout &gdnLayout = states.layout().target;
+    const bool bfloatState = gdnLayout.format == ops::GdnStateFormat::BFloat16;
+    const Similarity convolution =
+        compareBfloat(convolutionHalf(backend, states.current(2), gdnLayout),
+                      convolutionHalf(backend, states.current(3), gdnLayout));
+    const metal::MetalBuffer baselineRecurrent = recurrentHalf(backend, states.current(2), gdnLayout),
+                             partitionedRecurrent = recurrentHalf(backend, states.current(3), gdnLayout);
+    const Similarity recurrent = bfloatState ? compareBfloat(baselineRecurrent, partitionedRecurrent)
+                                             : compareFloat(baselineRecurrent, partitionedRecurrent);
+    std::cout
+        << "partition_equivalence conv_cos=" << convolution.cosine
+        << " parity=" << baselineMetadata.activeParity << '/'
+        << partitionedMetadata.activeParity
+        << " conv_norms=" << convolution.leftNorm << '/'
+        << convolution.rightNorm << " partition_other_conv_norm="
+        << compareBfloat(convolutionHalf(backend, states.current(2), gdnLayout),
+                         convolutionHalf(backend, states.next(3), gdnLayout))
+               .rightNorm
+        << " recurrent_cos=" << recurrent.cosine
+        << " recurrent_norms=" << recurrent.leftNorm << '/'
+        << recurrent.rightNorm << " kv_alike=" << partitionKvAlike << '\n';
+    const double bound = bfloatState || (sparseMoe && !partitionKvAlike) ? 0.99 : 0.999;
+    require(convolution.cosine > bound && recurrent.cosine > bound,
+            "partitioned prefill numerical state diverged");
+
+    ModelStepResult baselinePending =
+        firstStep(executor, std::move(baselinePrefill), 50,
+                  prompt16.size(), baselinePages);
+    ModelStepResult partitionedPending =
+        firstStep(executor, std::move(partitionedPrefill), 51,
+                  prompt16.size(), partitionedPages);
+    std::cout << "partition_decisions tokens_equal="
+              << (baselinePending.outputTokens == partitionedPending.outputTokens)
+              << " baseline_rows=" << baselinePending.outputTokens.size()
+              << " partitioned_rows=" << partitionedPending.outputTokens.size()
+              << " accepted=" << baselinePending.acceptedDraftTokens << '/'
+              << partitionedPending.acceptedDraftTokens << '\n';
+    executor.end(50);
+    executor.end(51);
+    requireBranchedPathsMatchChains(executor, pages, model.descriptor, samplingSeedTokens, states);
+    // A routed target's lanes alone have no bound (requireMixedStepMatchesLanesAlone).
+    requireMixedStepMatchesLanesAlone(executor, backend, samplingSeedTokens,
+                                      model.descriptor.capabilities.vocabularySize,
+                                      sparseMoe ? std::nullopt : std::optional<double>(bound));
+    requireRowsOfNoLane(executor, samplingSeedTokens);
+
+    // A reusable composite state contains no final hidden. A fresh
+    // consumer must replay at least one complete input token; that replay
+    // regenerates target hidden, performs the matching draft injection, and
+    // selects the consumer's policy-specific anchor.
+    std::vector<uint32_t> promptAligned(128);
+    for (uint32_t index = 0; index < promptAligned.size(); ++index)
+      promptAligned[index] = prompt16[index % prompt16.size()];
+    std::vector<uint32_t> policyReplayPrompt = promptAligned;
+    policyReplayPrompt.push_back(prompt16.front());
+    const std::vector<uint32_t> policyPages = pageRange(10, 5);
+    EngineRequest partitionedSampling = makeRequest(54, promptAligned, 1);
+    partitionedSampling.sampling = {
+        .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 8128};
+    beginCold(executor, partitionedSampling, 0);
+    prefillChunk(executor, 54, 0,
+                 std::span<const uint32_t>(promptAligned).first(120),
+                 policyPages);
+    prefillChunk(executor, 54, 120,
+                 std::span<const uint32_t>(promptAligned).subspan(120, 8),
+                 policyPages);
+    std::shared_ptr<const CompositeState> partitionedSamplingSnapshot =
+        executor.snapshot(54);
+    require(partitionedSamplingSnapshot != nullptr,
+            "partitioned sampling snapshot allocation failed");
+    executor.end(54);
+    // A restore decodes the target state's codes, so after the replayed
+    // token the restored lane and a cold lane whose state passed through the
+    // same codes hold the same GDN cell and select the same anchor. Their
+    // draft rings differ: a cached state keeps the 4-bit context window, from
+    // which the restore computes them again, and a sampled cycle draws a
+    // rejected proposal's correction from the target's distribution less the
+    // draft's, so the cycle's later tokens may differ.
+    EngineRequest restoredMicroSampling =
+        makeRequest(55, policyReplayPrompt, 2);
+    restoredMicroSampling.sampling = partitionedSampling.sampling;
+    beginCold(executor, restoredMicroSampling, 0);
+    restoreActivePrefix(executor, 55, policyReplayPrompt.size(),
+                        promptAligned.size(), partitionedSamplingSnapshot);
+    ModelStepResult restoredReplay = prefillChunk(
+        executor, 55, promptAligned.size(),
+        std::span<const uint32_t>(policyReplayPrompt).subspan(128, 1),
+        policyPages);
+    const std::vector<uint32_t> coldPolicyPages = pageRange(15, 5);
+    EngineRequest coldMicroSampling = restoredMicroSampling;
+    coldMicroSampling.id = 57;
+    beginCold(executor, coldMicroSampling, 1);
+    prefillChunk(executor, 57, 0,
+                 std::span<const uint32_t>(policyReplayPrompt).first(120),
+                 coldPolicyPages);
+    prefillChunk(executor, 57, 120,
+                 std::span<const uint32_t>(policyReplayPrompt).subspan(120, 8),
+                 coldPolicyPages);
+    decodeLane(states, 1);
+    ModelStepResult coldReplay = prefillChunk(
+        executor, 57, 128,
+        std::span<const uint32_t>(policyReplayPrompt).subspan(128, 1),
+        coldPolicyPages);
+    require(bytesOf(states.current(0).stateBase) == bytesOf(states.current(1).stateBase),
+            "one-token recurrent restore replay left another GDN state than "
+            "cold prefill");
+    const ModelStepResult restoredMicroSample = firstStep(
+        executor, std::move(restoredReplay), 55, policyReplayPrompt.size(),
+        policyPages);
+    const ModelStepResult coldMicroSample = firstStep(
+        executor, std::move(coldReplay), 57, policyReplayPrompt.size(),
+        coldPolicyPages);
+    require(!restoredMicroSample.outputTokens.empty() &&
+                !coldMicroSample.outputTokens.empty() &&
+                restoredMicroSample.outputTokens.front() ==
+                    coldMicroSample.outputTokens.front(),
+            "one-token recurrent restore replay selected another anchor than "
+            "cold prefill");
+    executor.end(55);
+    executor.end(57);
+    partitionedSamplingSnapshot.reset();
+
+    const std::vector<uint32_t> prompt8(prompt16.begin(), prompt16.begin() + 8);
+    const std::vector<uint32_t> constrainedPages{20};
+    EngineRequest constrainedShort = makeRequest(56, prompt8, 1);
+    constrainedShort.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, constrainedShort, 0);
+    require(prefillChunk(executor, 56, 0, prompt8, constrainedPages)
+                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
+            "constrained short prefill did not ask for its first mask");
+    const std::array<uint32_t, 1> forcedMicroToken{106};
+    provideMask(executor, 56, singletonMasks(forcedMicroToken));
+    ModelStepResult forcedMicro =
+        decodeOne(executor, 56, prompt8.size(), constrainedPages,
+                  DecodeStage::ApplyInitialMask);
+    require(forcedMicro.outputTokens ==
+                std::vector<uint32_t>{forcedMicroToken.front()},
+            "constrained short prefill final hidden is unusable");
+    executor.end(56);
+
+    // Every decode runs and verifies a draft block's eight rows a lane, its
+    // anchor and the rows of its tree, and retains no more than its output
+    // budget leaves. Compare each budgeted commit with a
+    // constrained cycle that retains the same prefix, its masks walking its
+    // tree down the committed path and rejecting every child of the path's
+    // last row. The constrained request has the same budget, so it verifies
+    // the same rows, which a MoE target's expert tiles group alike, and both
+    // acceptance paths agree on the GDN cell, the retained rows and the exact
+    // draft ring. Kernel tests cover the recurrence's FP64 accuracy; this
+    // check does not mix prefill and decode summation orders, whose tiny
+    // differences can amplify through the full model.
+    std::string comparedCounts;
+    for (uint32_t outputLimit = 2; outputLimit <= 8; ++outputLimit) {
+      uint64_t id = 10 + outputLimit;
+      EngineRequest variant = makeRequest(id, prompt129, outputLimit);
+      beginCold(executor, variant, 0);
+      restoreActivePrefix(executor, id, prompt129.size(), 128, promptSnapshot);
+      ModelStepResult result = firstStep(
+          executor,
+          prefillChunk(executor, id, 128,
+                       std::span<const uint32_t>(prompt129).subspan(128, 1),
+                       pageTable),
+          id, 129, pageTable);
+      require(result.draftedTokens >= 1, "oracle prompt ended right after prefill");
+      require(!result.outputTokens.empty() &&
+                  result.outputTokens.size() <= outputLimit,
+              "fixed DFlash-8 decode exceeded its output limit");
+      require(result.acceptedDraftTokens <= result.draftedTokens,
+              "fixed DFlash-8 acceptance accounting mismatch");
+      const size_t stored =
+          result.outputTokens.size() - result.outputTokensWithoutKv;
+      require(stored >= 1 && states.metadata(0).lengths.targetTokens ==
+                                 129 + stored,
+              "fixed DFlash-8 state length mismatch");
+
+      const uint64_t replayId = 100 + outputLimit;
+      std::vector<uint32_t> replayPages = pageTable;
+      // Composite snapshots exclude KV: share sealed history and give the
+      // comparison its own writable page for the speculative suffix.
+      replayPages[4] = 80;
+      EngineRequest replayRequest = makeRequest(replayId, prompt129, outputLimit);
+      replayRequest.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, replayRequest, 1);
+      restoreActivePrefix(executor, replayId, prompt129.size(), 128,
+                          promptSnapshot);
+      require(prefillChunk(executor, replayId, 128,
+                           std::span<const uint32_t>(prompt129).subspan(128, 1),
+                           replayPages)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "replay did not request its initial mask");
+      const std::array<uint32_t, 1> firstAnchor{result.outputTokens.front()};
+      provideMask(executor, replayId, singletonMasks(firstAnchor));
+      static_cast<void>(decodeOne(executor, replayId, 129, replayPages,
+                                  DecodeStage::ApplyInitialMask));
+      auto pending =
+          beginMaskedDecodeOne(executor, replayId, 129, replayPages);
+      // Its mask request simulates the rows the replay verifies, the
+      // budgeted cycle's: its anchor and its tree's rows, a draft's block.
+      require(pending.maskRequests.size() == 1, "replay proposals were not exposed");
+      const ModelMaskRequest &asked = pending.maskRequests[0];
+      require(asked.simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                  result.draftedTokens + 1 == std::min<size_t>(asked.simulationTokens.size(), outputLimit),
+              "the cycle verified other rows than a draft's block");
+      const std::span<const uint32_t> path = std::span(result.outputTokens).first(stored);
+      provideMask(executor, replayId,
+                  pathMasks(asked, path, unlikeChildren(asked, pathRows(asked, path).back(), 101), 100));
+      const auto replayed = finishMaskedDecode(std::move(pending));
+      require(replayed.size() == 1 &&
+                  replayed[0].acceptedDraftTokens == stored - 1 &&
+                  replayed[0].outputTokens.size() -
+                          replayed[0].outputTokensWithoutKv == stored &&
+                  states.metadata(1).lengths.targetTokens == 129 + stored,
+              "replay did not commit exactly the supplied prefix");
+      requireCommittedStateIdentical(
+          executor, states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
+      comparedCounts += (comparedCounts.empty() ? "" : ",") + std::to_string(stored);
+      executor.end(replayId);
+      executor.end(id);
+    }
+    std::cout << "budget_mask_commits=PASS retained=" << comparedCounts << '\n';
+
+    // The next cycle folds the rows a cycle retained into the cell it writes:
+    // a budgeted lane and a masked lane that retain the same rows in two
+    // cycles must then hold the same GDN cell, each folded from its own tape.
+    {
+      constexpr uint64_t id = 60, replayId = 160;
+      EngineRequest budgeted = makeRequest(id, prompt129, 64);
+      beginCold(executor, budgeted, 0);
+      restoreActivePrefix(executor, id, prompt129.size(), 128, promptSnapshot);
+      const ModelStepResult first = firstStep(
+          executor,
+          prefillChunk(executor, id, 128,
+                       std::span<const uint32_t>(prompt129).subspan(128, 1),
+                       pageTable),
+          id, 129, pageTable);
+      const uint64_t firstEnd = states.metadata(0).lengths.targetTokens;
+      require(first.outputTokensWithoutKv == 0 &&
+                  firstEnd == 129 + first.outputTokens.size(),
+              "the budgeted lane's first cycle did not continue");
+      const std::vector<uint8_t> beforeFold = bytesOf(states.current(0).stateBase);
+      const ModelStepResult second =
+          decodeOne(executor, id, firstEnd, pageTable);
+      require(!second.outputTokens.empty() &&
+                  second.outputTokensWithoutKv == 0,
+              "the budgeted lane's second cycle did not continue");
+
+      std::vector<uint32_t> replayPages = pageTable;
+      replayPages[4] = 80;
+      EngineRequest replayRequest = makeRequest(replayId, prompt129, 64);
+      replayRequest.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, replayRequest, 1);
+      restoreActivePrefix(executor, replayId, prompt129.size(), 128,
+                          promptSnapshot);
+      require(prefillChunk(executor, replayId, 128,
+                           std::span<const uint32_t>(prompt129).subspan(128, 1),
+                           replayPages)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "continued replay did not request its initial mask");
+      const std::array<uint32_t, 1> anchor{first.outputTokens.front()};
+      provideMask(executor, replayId, singletonMasks(anchor));
+      static_cast<void>(decodeOne(executor, replayId, 129, replayPages,
+                                  DecodeStage::ApplyInitialMask));
+      // A cycle's masks walk its tree down the budgeted lane's path, then
+      // after the path's last row allow its next anchor, or else a token no
+      // child of that row is, which ends the cycle's acceptance there.
+      const auto replayCycle = [&](uint64_t start, const ModelStepResult &cycle,
+                                   std::optional<uint32_t> next) {
+        auto pending =
+            beginMaskedDecodeOne(executor, replayId, start, replayPages);
+        require(pending.maskRequests.size() == 1 &&
+                    pending.maskRequests[0].simulationTokens.size() == 8,
+                "continued replay proposals were not exposed");
+        const ModelMaskRequest &asked = pending.maskRequests[0];
+        const size_t rows = cycle.outputTokens.size();
+        const uint32_t after = next ? *next : unlikeChildren(asked, pathRows(asked, cycle.outputTokens).back(), 101);
+        provideMask(executor, replayId, pathMasks(asked, cycle.outputTokens, after, 100));
+        const auto replayed = finishMaskedDecode(std::move(pending));
+        require(replayed.size() == 1 && replayed[0].outputTokensWithoutKv == 0 &&
+                    replayed[0].outputTokens == cycle.outputTokens &&
+                    states.metadata(1).lengths.targetTokens == start + rows,
+                "continued replay did not commit the budgeted lane's rows");
+      };
+      replayCycle(129, first, second.outputTokens.front());
+      replayCycle(firstEnd, second, std::nullopt);
+      requireCommittedStateIdentical(executor, states, 0, 1, "continued second cycle");
+      // A target without GDN layers keeps no rows to fold.
+      const std::vector<uint8_t> folded = bytesOf(states.current(0).stateBase);
+      require(folded.size() == beforeFold.size() && (beforeFold.empty() || folded != beforeFold),
+              "the second cycle did not fold the first one's rows in");
+      executor.end(replayId);
+      executor.end(id);
+    }
+
+    // A Page32 composite state followed by one replayed token must equal a cold
+    // run with the same 128+1 command partition, whose state passes through
+    // the codes the composite state holds.
+    EngineRequest extended = makeRequest(20, prompt129, 2);
+    beginCold(executor, extended, 0);
+    restoreActivePrefix(executor, 20, prompt129.size(), 128, promptSnapshot);
+    ModelStepResult extendedResult = firstStep(
+        executor,
+        prefillChunk(executor, 20, 128,
+                     std::span<const uint32_t>(prompt129).subspan(128, 1),
+                     pageTable),
+        20, 129, pageTable);
+    require(!extendedResult.outputTokens.empty() &&
+                states.metadata(0).lengths.targetTokens ==
+                    129 + extendedResult.outputTokens.size() -
+                        extendedResult.outputTokensWithoutKv,
+            "one-token replay boundary failed");
+    executor.end(20);
+
+    const std::vector<uint32_t> coldReplayPages = pageRange(21, 5);
+    EngineRequest coldExtended = makeRequest(21, prompt129, 2);
+    beginCold(executor, coldExtended, 0);
+    prefillChunk(executor, 21, 0,
+                 std::span<const uint32_t>(prompt129).first(128),
+                 coldReplayPages);
+    decodeLane(states, 0);
+    ModelStepResult coldExtendedResult = firstStep(
+        executor,
+        prefillChunk(executor, 21, 128,
+                     std::span<const uint32_t>(prompt129).subspan(128, 1),
+                     coldReplayPages),
+        21, 129, coldReplayPages);
+    require(coldExtendedResult.outputTokens == extendedResult.outputTokens,
+            "teacher-forced cached suffix diverged from cold prompt");
+    executor.end(21);
+
+    // Recurrent cache entries are policy-neutral. The consumer replays one
+    // teacher-forced token, then selects from the regenerated final hidden
+    // with its own sampling stream: its anchor is a cold run's whose state
+    // passed through the entry's codes. The tokens
+    // after the anchor come from draft rings the restore computed again from
+    // the context window (compareCommittedSamples), so they are compared with
+    // those of a second consumer, of a second producer's snapshot under
+    // another policy, whose rings come from an equal context window.
+    std::vector<uint32_t> samplingPrefix(128);
+    for (uint32_t index = 0; index < samplingPrefix.size(); ++index) {
+      samplingPrefix[index] =
+          samplingSeedTokens[index % samplingSeedTokens.size()];
+    }
+    std::vector<uint32_t> samplingPrompt = samplingPrefix;
+    samplingPrompt.push_back(samplingSeedTokens.front());
+    const std::vector<uint32_t> samplingPages = pageRange(26, 5);
+    EngineRequest samplingSource = makeRequest(30, samplingPrefix, 1);
+    samplingSource.sampling = {
+        .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 40106};
+    beginCold(executor, samplingSource, 0);
+    prefillChunk(executor, 30, 0,
+                 std::span<const uint32_t>(samplingPrefix).first(120),
+                 samplingPages);
+    prefillChunk(executor, 30, 120,
+                 std::span<const uint32_t>(samplingPrefix).subspan(120, 8),
+                 samplingPages);
+    std::shared_ptr<const CompositeState> samplingPromptSnapshot =
+        executor.snapshot(30);
+    require(samplingPromptSnapshot != nullptr,
+            "sampling snapshot allocation failed");
+    executor.end(30);
+
+    EngineRequest replayedSampling = makeRequest(31, samplingPrompt, 2);
+    replayedSampling.sampling = {
+        .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 91199};
+    beginCold(executor, replayedSampling, 0);
+    restoreActivePrefix(executor, 31, samplingPrompt.size(), 128,
+                        samplingPromptSnapshot);
+    ModelStepResult replayedSample = firstStep(
+        executor,
+        prefillChunk(executor, 31, 128,
+                     std::span<const uint32_t>(samplingPrompt).subspan(128, 1),
+                     samplingPages),
+        31, samplingPrompt.size(), samplingPages);
+    require(!replayedSample.outputTokens.empty(),
+            "replayed sampling hit did not emit an anchor");
+    executor.end(31);
+
+    const std::vector<uint32_t> coldSamplingPages = pageRange(31, 5);
+    EngineRequest coldSampling = replayedSampling;
+    coldSampling.id = 32;
+    beginCold(executor, coldSampling, 0);
+    prefillChunk(executor, 32, 0,
+                 std::span<const uint32_t>(samplingPrompt).first(120),
+                 coldSamplingPages);
+    prefillChunk(executor, 32, 120,
+                 std::span<const uint32_t>(samplingPrompt).subspan(120, 8),
+                 coldSamplingPages);
+    decodeLane(states, 0);
+    ModelStepResult coldSample = firstStep(
+        executor,
+        prefillChunk(executor, 32, 128,
+                     std::span<const uint32_t>(samplingPrompt).subspan(128, 1),
+                     coldSamplingPages),
+        32, samplingPrompt.size(), coldSamplingPages);
+    require(!coldSample.outputTokens.empty() &&
+                coldSample.outputTokens.front() == replayedSample.outputTokens.front(),
+            "sampling restore replay did not select from the regenerated final hidden");
+    executor.end(32);
+    samplingPromptSnapshot.reset();
+
+    EngineRequest otherSource = samplingSource;
+    otherSource.id = 33;
+    otherSource.sampling = {
+        .temperature = 0.7F, .topP = 0.9F, .topK = 8, .seed = 27183};
+    beginCold(executor, otherSource, 0);
+    prefillChunk(executor, 33, 0,
+                 std::span<const uint32_t>(samplingPrefix).first(120),
+                 coldSamplingPages);
+    prefillChunk(executor, 33, 120,
+                 std::span<const uint32_t>(samplingPrefix).subspan(120, 8),
+                 coldSamplingPages);
+    std::shared_ptr<const CompositeState> otherSnapshot = executor.snapshot(33);
+    require(otherSnapshot != nullptr, "sampling snapshot allocation failed");
+    executor.end(33);
+    EngineRequest otherReplay = replayedSampling;
+    otherReplay.id = 34;
+    beginCold(executor, otherReplay, 0);
+    restoreActivePrefix(executor, 34, samplingPrompt.size(), 128, otherSnapshot);
+    ModelStepResult otherSample = firstStep(
+        executor,
+        prefillChunk(executor, 34, 128,
+                     std::span<const uint32_t>(samplingPrompt).subspan(128, 1),
+                     coldSamplingPages),
+        34, samplingPrompt.size(), coldSamplingPages);
+    require(otherSample.outputTokens == replayedSample.outputTokens,
+            "sampling restore replay reused producer policy state");
+    executor.end(34);
+    otherSnapshot.reset();
+
+    const auto beforeConstrained = executor.telemetry();
+
+    // The constraint handshake exposes the rows the cycle verifies: the
+    // pending anchor and its tree's rows, a draft's block, whatever its
+    // budget of two tokens leaves. The next mask therefore has a row before
+    // the anchor and one after each of them.
+    EngineRequest constrained = makeRequest(40, prompt129, 2);
+    constrained.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, constrained, 0);
+    restoreActivePrefix(executor, 40, prompt129.size(), 128, promptSnapshot);
+    require(prefillChunk(executor, 40, 128,
+                         std::span<const uint32_t>(prompt129).subspan(128, 1),
+                         pageTable)
+                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
+            "initial constrained anchor did not request empty simulation");
+    const uint32_t anchorA = 100;
+    std::array<uint32_t, 1> initialTokens{anchorA};
+    std::vector<uint32_t> initialWords = singletonMasks(initialTokens);
+    require(initialWords.size() == targetTokens->maskWords(),
+            "empty simulation did not produce exactly one mask row");
+    provideMask(executor, 40, initialWords);
+    // The first token's selection drafts nothing and, with budget left,
+    // emits nothing: the first cycle emits it.
+    const ModelStepResult anchorSelection =
+        decodeOne(executor, 40, 129, pageTable,
+                  DecodeStage::ApplyInitialMask);
+    require(anchorSelection.outputTokens.empty() &&
+                anchorSelection.draftedTokens == 0 &&
+                anchorSelection.nextDecodeStage == DecodeStage::Regular,
+            "the first token's selection drafted or emitted a token");
+
+    PendingMaskedDecode verify =
+        beginMaskedDecodeOne(executor, 40, 129, pageTable);
+    require(verify.maskRequests.size() == 1 &&
+                verify.maskRequests[0].requestId == 40 &&
+                verify.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                verify.maskRequests[0].simulationTokens.front() == anchorA &&
+                verify.ticket->ownsMaskWait(40),
+            "constraint proposals were not exposed during target forward");
+    const size_t verifySimulated = verify.maskRequests[0].simulationTokens.size();
+    // A successor that no proposal is.
+    const uint32_t nextB = unlikeChildren(verify.maskRequests[0], 0, 101);
+    std::vector<uint32_t> verifyWords = pathMasks(verify.maskRequests[0], std::array{anchorA}, nextB, 103);
+    require(verifyWords.size() == (verifySimulated + 1) * targetTokens->maskWords(),
+            "the verify did not produce a mask row before its anchor and one after each row");
+    provideMask(executor, 40, verifyWords);
+    auto constrainedResults = finishMaskedDecode(std::move(verify));
+    require(constrainedResults.size() == 1,
+            "constrained overlap returned the wrong batch width");
+    // The rejected proposals make the masked successor the next anchor; as
+    // the last budgeted token it is emitted at once, without a KV row. The
+    // cycle verified its anchor and its tree's rows.
+    ModelStepResult constrainedFirst = std::move(constrainedResults[0]);
+    require(constrainedFirst.nextDecodeStage == DecodeStage::Regular &&
+                constrainedFirst.outputTokens ==
+                    std::vector<uint32_t>{anchorA, nextB} &&
+                constrainedFirst.outputTokensWithoutKv == 1 &&
+                !constrainedFirst.finished &&
+                constrainedFirst.draftedTokens == std::min<size_t>(verifySimulated, 2) - 1 &&
+                constrainedFirst.acceptedDraftTokens == 0,
+            "constrained verify mask offset is incorrect");
+    executor.end(40);
+
+    // Accept the proposals down a path of the tree the cycle grew and reject
+    // the others. Whatever its budget of four tokens leaves, the cycle
+    // verifies a draft's block, seven proposals, the draft's largest
+    // estimates after an anchor the target did not choose, so the tree's
+    // shape is the machine's. Where the tree holds a row two deep the path is
+    // the first one's: the cycle accepts its two proposals, its masks reject
+    // the third, and the successor they select, the budget's last token, is
+    // emitted at once without a KV row. Else it is the anchor's first
+    // child's, whose successor the next cycle would emit. The mask request
+    // simulates the tree after its anchor; the verified rows are counted only
+    // after target verification.
+    EngineRequest perfectConstraint = makeRequest(44, prompt129, 4);
+    perfectConstraint.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, perfectConstraint, 0);
+    restoreActivePrefix(executor, 44, prompt129.size(), 128, promptSnapshot);
+    require(prefillChunk(executor, 44, 128,
+                         std::span<const uint32_t>(prompt129).subspan(128, 1),
+                         pageTable)
+                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
+            "perfect constrained accounting skipped its initial mask");
+    const uint32_t perfectAnchor = 120;
+    std::array<uint32_t, 1> perfectInitialTokens{perfectAnchor};
+    provideMask(executor, 44, singletonMasks(perfectInitialTokens));
+    static_cast<void>(decodeOne(executor, 44, 129, pageTable,
+                                DecodeStage::ApplyInitialMask));
+    PendingMaskedDecode perfectPending =
+        beginMaskedDecodeOne(executor, 44, 129, pageTable);
+    require(perfectPending.maskRequests.size() == 1,
+            "perfect constraint did not overlap its mask request");
+    const ModelMaskRequest &perfectAsked = perfectPending.maskRequests[0];
+    const std::vector<uint32_t> perfectDepths = maskDepths(perfectAsked);
+    const size_t perfectSimulated = perfectAsked.simulationTokens.size();
+    require(perfectAsked.simulationTokens.front() == perfectAnchor &&
+                perfectSimulated == model::StepCosts::kNarrowCap,
+            "perfect constraint's cycle verifies other rows than a draft's block");
+    // The tree's first row two deep, or without one its first proposal, and
+    // the tokens down to it from the anchor's.
+    const auto perfectLast = static_cast<uint32_t>(
+        std::ranges::find(perfectDepths, std::min(std::ranges::max(perfectDepths), 2U)) - perfectDepths.begin());
+    std::vector<uint32_t> perfectPath{perfectAsked.simulationTokens[perfectLast]};
+    for (uint32_t row = perfectLast; row;) {
+      row = perfectAsked.parents[row];
+      perfectPath.insert(perfectPath.begin(), perfectAsked.simulationTokens[row]);
+    }
+    provideMask(executor, 44,
+                pathMasks(perfectAsked, perfectPath,
+                          unlikeChildren(perfectAsked, pathRows(perfectAsked, perfectPath).back(), 121), 123));
+    auto perfectResults = finishMaskedDecode(std::move(perfectPending));
+    require(perfectResults.size() == 1,
+            "perfect constrained overlap returned the wrong width");
+    ModelStepResult perfectResult = std::move(perfectResults[0]);
+    // The cycle commits its path, and after two proposals the successor too.
+    const size_t perfectAccepted = perfectPath.size() - 1;
+    const size_t perfectEmitted = perfectAccepted == 2 ? 1 : 0;
+    require(perfectResult.nextDecodeStage == DecodeStage::Regular &&
+                perfectResult.outputTokens.size() == perfectPath.size() + perfectEmitted &&
+                std::equal(perfectPath.begin(), perfectPath.end(), perfectResult.outputTokens.begin()) &&
+                perfectResult.outputTokensWithoutKv == perfectEmitted &&
+                perfectResult.draftedTokens == std::min<size_t>(perfectSimulated, 4) - 1 &&
+                perfectResult.acceptedDraftTokens == perfectAccepted,
+            "constrained acceptance did not report its path's " + std::to_string(perfectAccepted) + " of the " +
+                std::to_string(perfectSimulated - 1) + " proposals it verified");
+    std::cout << "constrained_path proposals=" << perfectSimulated - 1 << " accepted=" << perfectAccepted << '\n';
+    executor.end(44);
+
+    EngineRequest alternateConstraint = makeRequest(41, prompt129, 1);
+    alternateConstraint.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, alternateConstraint, 0);
+    restoreActivePrefix(executor, 41, prompt129.size(), 128, promptSnapshot);
+    require(prefillChunk(executor, 41, 128,
+                         std::span<const uint32_t>(prompt129).subspan(128, 1),
+                         pageTable)
+                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
+            "second exact constrained hit skipped initial mask");
+    const uint32_t anchorC = 105;
+    std::array<uint32_t, 1> alternateTokens{anchorC};
+    provideMask(executor, 41, singletonMasks(alternateTokens));
+    ModelStepResult alternateOutput =
+        decodeOne(executor, 41, 129, pageTable,
+                  DecodeStage::ApplyInitialMask);
+    require(!alternateOutput.finished &&
+                alternateOutput.outputTokensWithoutKv == 1 &&
+                alternateOutput.outputTokens ==
+                    std::vector<uint32_t>{anchorC} &&
+                anchorC != anchorA,
+            "exact prefix reused the producer constraint decision");
+    executor.end(41);
+
+    // A B2 constrained cycle keeps both lanes reserved while host grammar
+    // work overlaps the target forward. No proposal/logit state is copied to
+    // a different arena lane between draft and commit. One B2 plan selects
+    // both lanes' first tokens under their masks; each lane's first cycle
+    // runs alone and the B2 cycle continues both.
+    EngineRequest crossLane0 = makeRequest(42, prompt129, 3);
+    crossLane0.constraint = ConstraintMode::TokenMask;
+    crossLane0.sampling = {
+        .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 7001};
+    EngineRequest crossLane1 = crossLane0;
+    crossLane1.id = 43;
+    crossLane1.sampling.seed = 7002;
+    beginCold(executor, crossLane0, 0);
+    restoreActivePrefix(executor, 42, prompt129.size(), 128, promptSnapshot);
+    beginCold(executor, crossLane1, 1);
+    restoreActivePrefix(executor, 43, prompt129.size(), 128, promptSnapshot);
+    const std::vector<uint32_t> crossPages0{0, 1, 2, 3, 36};
+    const std::vector<uint32_t> crossPages1{0, 1, 2, 3, 37};
+    BatchPlan crossReplayPlan{.kind = WorkKind::Prefill,
+                              .items = {{42, 1}, {43, 1}},
+                              .decodeStage = DecodeStage::Regular};
+    std::array<ModelBatchItem, 2> crossReplayItems{
+        withRevision({.requestId = 42, .logicalPosition = 128, .tokenCount = 1,
+                      .pageTable = crossPages0}),
+        withRevision({.requestId = 43, .logicalPosition = 128, .tokenCount = 1,
+                      .pageTable = crossPages1})};
+    const auto crossReplayToken =
+        std::span<const uint32_t>(prompt129).subspan(128, 1);
+    crossReplayItems[0].inputTokens = crossReplayToken;
+    crossReplayItems[1].inputTokens = crossReplayToken;
+    auto crossReplay = executor.prefill(crossReplayPlan, crossReplayItems);
+    require(crossReplay.size() == 2 &&
+                crossReplay[0].consumedPromptTokens == 1 &&
+                crossReplay[1].consumedPromptTokens == 1 &&
+                crossReplay[0].nextDecodeStage ==
+                    DecodeStage::ApplyInitialMask &&
+                crossReplay[1].nextDecodeStage ==
+                    DecodeStage::ApplyInitialMask,
+            "B2 recurrent restore did not replay one complete token");
+    const std::array<uint32_t, 2> crossAnchors{110, 111};
+    provideMask(executor, 42, singletonMasks(std::span(crossAnchors).first(1)));
+    provideMask(executor, 43, singletonMasks(std::span(crossAnchors).last(1)));
+    const BatchPlan crossInitialPlan{.kind = WorkKind::Decode,
+                                     .items = {{42, 0}, {43, 0}},
+                                     .decodeStage = DecodeStage::ApplyInitialMask};
+    const std::vector<ModelBatchItem> crossItems{
+        withRevision({.requestId = 42, .logicalPosition = 129, .pageTable = crossPages0}),
+        withRevision({.requestId = 43, .logicalPosition = 129, .pageTable = crossPages1})};
+    const auto crossInitial = executor.decode(crossInitialPlan, crossItems);
+    require(crossInitial.size() == 2 && crossInitial[0].outputTokens.empty() &&
+                crossInitial[1].outputTokens.empty() &&
+                crossInitial[0].nextDecodeStage == DecodeStage::Regular &&
+                crossInitial[1].nextDecodeStage == DecodeStage::Regular,
+            "a B2 plan did not select both lanes' first tokens");
+    // Each lane's first cycle keeps its anchor; the masked successor, which
+    // rejects every proposal after it, becomes its next anchor.
+    std::array<uint32_t, 2> crossNext{};
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const uint64_t id = 42 + lane;
+      PendingMaskedDecode initial = beginMaskedDecodeOne(
+          executor, id, 129, lane ? crossPages1 : crossPages0);
+      // Its anchor and its tree's rows, a draft's block, whatever its budget
+      // of three tokens leaves.
+      require(initial.maskRequests.size() == 1 &&
+                  initial.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                  initial.maskRequests[0].simulationTokens.front() ==
+                      crossAnchors[lane],
+              "B1 initial constrained cycle did not draft from its anchor");
+      crossNext[lane] = unlikeChildren(initial.maskRequests[0], 0, 112);
+      provideMask(executor, id,
+                  pathMasks(initial.maskRequests[0], std::array{crossAnchors[lane]}, crossNext[lane], 114));
+      const auto initialResults = finishMaskedDecode(std::move(initial));
+      require(initialResults.size() == 1 &&
+                  initialResults[0].outputTokens ==
+                      std::vector<uint32_t>{crossAnchors[lane]} &&
+                  initialResults[0].outputTokensWithoutKv == 0,
+              "B1 initial constrained cycle did not keep only its anchor");
+    }
+    BatchPlan crossPlan{.kind = WorkKind::Decode,
+                        .items = {{42, 0}, {43, 0}},
+                        .decodeStage = DecodeStage::Regular};
+    const std::vector<ModelBatchItem> crossCycleItems{
+        withRevision({.requestId = 42, .logicalPosition = 130, .pageTable = crossPages0}),
+        withRevision({.requestId = 43, .logicalPosition = 130, .pageTable = crossPages1})};
+    PendingMaskedDecode crossPending =
+        beginMaskedDecode(executor, crossPlan, crossCycleItems);
+    require(crossPending.maskRequests.size() == 2 &&
+                crossPending.ticket->ownsMaskWait(42) &&
+                crossPending.ticket->ownsMaskWait(43),
+            "B2 target forward did not own both constraint masks");
+    // Each lane's B2 cycle verifies its anchor and its tree's rows, a
+    // draft's block whatever its budget leaves; a successor rejects them all.
+    std::array<uint32_t, 2> crossRejected{};
+    std::array<size_t, 2> crossSimulated{};
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const ModelMaskRequest &asked = crossPending.maskRequests[lane];
+      crossSimulated[lane] = asked.simulationTokens.size();
+      require(crossSimulated[lane] == model::StepCosts::kNarrowCap,
+              "a B2 constrained lane simulated other rows than a draft's block");
+      crossRejected[lane] = unlikeChildren(asked, 0, 121);
+      provideMask(executor, asked.requestId,
+                  pathMasks(asked, std::array{crossNext[lane]}, crossRejected[lane], 123));
+    }
+    auto crossResults = finishMaskedDecode(std::move(crossPending));
+    // Each lane verified its anchor and its tree's rows.
+    require(crossResults.size() == 2 &&
+                crossResults[0].outputTokens ==
+                    std::vector<uint32_t>{crossNext[0], crossRejected[0]} &&
+                crossResults[1].outputTokens ==
+                    std::vector<uint32_t>{crossNext[1], crossRejected[1]} &&
+                crossResults[0].outputTokensWithoutKv == 1 &&
+                crossResults[1].outputTokensWithoutKv == 1 &&
+                crossResults[0].draftedTokens == std::min<size_t>(crossSimulated[0], 2) - 1 &&
+                crossResults[1].draftedTokens == std::min<size_t>(crossSimulated[1], 2) - 1 &&
+                crossResults[0].acceptedDraftTokens == 0 &&
+                crossResults[1].acceptedDraftTokens == 0,
+            "B2 constrained overlap corrupted a lane");
+    const model::ModelTelemetry constrainedTelemetry =
+        executor.telemetry();
+    require(constrainedTelemetry.constrainedMaskOverlapBatches -
+                    beforeConstrained.constrainedMaskOverlapBatches == 5 &&
+                constrainedTelemetry.constrainedMaskOverlapRequests -
+                    beforeConstrained.constrainedMaskOverlapRequests == 6 &&
+                constrainedTelemetry.totalConstrainedTargetForwardGpuSeconds >
+                    beforeConstrained.totalConstrainedTargetForwardGpuSeconds,
+            "constrained overlap telemetry does not match B1/B2 execution");
+    executor.end(42);
+    executor.end(43);
+
+    // Width three is a real M24 graph, never a B2+B1 decomposition or a
+    // rendezvous for a fourth request. State lanes are intentionally permuted
+    // to prove that batch lanes belong to plan order.
+    constexpr std::array<uint64_t, 3> b3Ids{60, 61, 62};
+    constexpr std::array<uint32_t, 3> b3StateLanes{2, 0, 3};
+    std::array<std::vector<uint32_t>, 3> b3Pages{std::vector<uint32_t>{40},
+                                                 std::vector<uint32_t>{41},
+                                                 std::vector<uint32_t>{42}};
+    constexpr std::array<uint32_t, 3> b3Words{279, 314, 264};
+    for (uint32_t lane = 0; lane < b3Ids.size(); ++lane) {
+      beginCold(executor, makeRequest(b3Ids[lane], {b3Words[lane]}, 16),
+                b3StateLanes[lane]);
+      prefillToken(executor, b3Ids[lane], 0, b3Words[lane],
+                   b3Pages[lane]);
+    }
+    BatchPlan b3Plan{.kind = WorkKind::Decode,
+                     .items = {{b3Ids[0], 0}, {b3Ids[1], 0}, {b3Ids[2], 0}},
+                     .decodeStage = DecodeStage::Regular};
+    std::array<ModelBatchItem, 3> b3Items{
+        withRevision({.requestId = b3Ids[0], .logicalPosition = 1, .pageTable = b3Pages[0]}),
+        withRevision({.requestId = b3Ids[1], .logicalPosition = 1, .pageTable = b3Pages[1]}),
+        withRevision({.requestId = b3Ids[2], .logicalPosition = 1, .pageTable = b3Pages[2]})};
+    auto b3Decoded = executor.decode(b3Plan, b3Items);
+    require(b3Decoded.size() == 3 && !b3Decoded[0].outputTokens.empty() &&
+                !b3Decoded[1].outputTokens.empty() &&
+                !b3Decoded[2].outputTokens.empty(),
+            "B3 decode did not run one three-lane graph");
+    for (uint64_t id : b3Ids)
+      executor.end(id);
+
+    // Identical inputs within one B4 graph must make identical decisions.
+    // B1 uses a different numerical graph, so its decisions are diagnostic.
+    constexpr std::array<uint64_t, 4> equivalentIds{64, 65, 66, 67};
+    std::array<std::vector<uint32_t>, 4> equivalentPages{
+        std::vector<uint32_t>{43}, std::vector<uint32_t>{44},
+        std::vector<uint32_t>{45}, std::vector<uint32_t>{46}};
+    for (uint32_t lane = 0; lane < equivalentIds.size(); ++lane) {
+      beginCold(executor, makeRequest(equivalentIds[lane], {279}, 16), lane);
+      prefillToken(executor, equivalentIds[lane], 0, 279,
+                   equivalentPages[lane]);
+    }
+    BatchPlan equivalentPlan;
+    equivalentPlan.kind = WorkKind::Decode;
+    std::array<ModelBatchItem, 4> equivalentItems;
+    for (uint32_t lane = 0; lane < equivalentIds.size(); ++lane) {
+      equivalentPlan.items.push_back({equivalentIds[lane], 0});
+      equivalentItems[lane] =
+          withRevision({.requestId = equivalentIds[lane], .logicalPosition = 1,
+                        .pageTable = equivalentPages[lane]});
+    }
+    auto equivalentB4 = executor.decode(equivalentPlan, equivalentItems);
+    for (uint64_t id : equivalentIds)
+      executor.end(id);
+    beginCold(executor, makeRequest(68, {279}, 16), 0);
+    prefillToken(executor, 68, 0, 279, {47});
+    ModelStepResult equivalentB1 = decodeOne(executor, 68, 1, {47});
+    require(equivalentB4.size() == 4, "B4 equivalence width mismatch");
+    for (const ModelStepResult &lane : equivalentB4) {
+      require(!lane.outputTokens.empty() && lane.outputTokens.size() <= 16 &&
+                  lane.acceptedDraftTokens <= lane.draftedTokens &&
+                  lane.outputTokensWithoutKv <= lane.outputTokens.size(),
+              "B4 speculative output accounting is invalid");
+      const auto &first = equivalentB4.front();
+      require(lane.outputTokens == first.outputTokens &&
+                  lane.acceptedDraftTokens == first.acceptedDraftTokens &&
+                  lane.draftedTokens == first.draftedTokens &&
+                  lane.outputTokensWithoutKv == first.outputTokensWithoutKv &&
+                  lane.finished == first.finished &&
+                  lane.nextDecodeStage == first.nextDecodeStage,
+              "identical B4 lanes made different speculative decisions");
+    }
+    require(!equivalentB1.outputTokens.empty() &&
+                equivalentB1.outputTokens.size() <= 16 &&
+                equivalentB1.acceptedDraftTokens <= equivalentB1.draftedTokens &&
+                equivalentB1.outputTokensWithoutKv <= equivalentB1.outputTokens.size(),
+            "B1 speculative output accounting is invalid");
+    std::cout << "batch_decisions b4_tokens_equal_b1="
+              << (equivalentB4.front().outputTokens == equivalentB1.outputTokens)
+              << " accepted=" << equivalentB4.front().acceptedDraftTokens << '/'
+              << equivalentB1.acceptedDraftTokens
+              << " rows=" << equivalentB4.front().outputTokens.size() << '/'
+              << equivalentB1.outputTokens.size() << '\n';
+    executor.end(68);
+
+    const std::vector<uint32_t> &productionSeedTokens = targetTokens->productionSeed;
+    std::vector<uint32_t> productionPrefix(128);
+    for (uint32_t index = 0; index < productionPrefix.size(); ++index) {
+      productionPrefix[index] =
+          productionSeedTokens[index % productionSeedTokens.size()];
+    }
+    std::vector<uint32_t> productionPrompt = productionPrefix;
+    productionPrompt.push_back(
+        productionSeedTokens[productionPrefix.size() %
+                             productionSeedTokens.size()]);
+    beginCold(executor, makeRequest(70, productionPrefix, 16), 0);
+    const std::vector<uint32_t> productionPages{48, 49, 50, 51};
+    prefillChunk(executor, 70, 0, productionPrefix, productionPages);
+    std::shared_ptr<const CompositeState> productionSnapshot =
+        executor.snapshot(70);
+    require(productionSnapshot != nullptr,
+            "production snapshot allocation failed");
+    executor.end(70);
+
+    // One ragged command consumes exactly 2048 real, unequal rows. Repeating
+    // its M32 decode with permuted lanes proves ragged addressing and state
+    // isolation without requiring another batch width's numerical decisions.
+    constexpr std::array<uint64_t, 4> raggedIds{100, 101, 102, 103};
+    constexpr std::array<uint32_t, 4> raggedStateLanes{3, 1, 0, 2};
+    constexpr std::array<uint32_t, 4> raggedRows{1, 31, 257, 1759};
+    std::array<std::vector<uint32_t>, 4> raggedPrompts;
+    for (uint32_t lane = 0; lane < raggedIds.size(); ++lane) {
+      raggedPrompts[lane].reserve(raggedRows[lane]);
+      for (uint32_t row = 0; row < raggedRows[lane]; ++row) {
+        raggedPrompts[lane].push_back(
+            productionSeedTokens[(row + lane) % productionSeedTokens.size()]);
+      }
+    }
+    std::array<std::vector<uint32_t>, 4> raggedPages{
+        pageRange(52, 1), pageRange(53, 2), pageRange(55, 9),
+        pageRange(64, 56)};
+    const auto raggedRequest = [&](uint64_t id, uint32_t lane) {
+      const bool sampled = lane % 2;
+      auto value = makeRequest(id, raggedPrompts[lane], 16);
+      value.flags = RequestIgnoreEndOfSequence;
+      value.sampling = {.temperature = sampled ? 0.8F : 0.0F,
+                        .topP = 0.95F,
+                        .topK = 20,
+                        .seed = 731 + lane};
+      return value;
+    };
+    BatchPlan raggedPrefillPlan;
+    raggedPrefillPlan.kind = WorkKind::Prefill;
+    std::array<ModelBatchItem, 4> raggedPrefillItems;
+    for (uint32_t lane = 0; lane < raggedIds.size(); ++lane) {
+      beginCold(executor,
+          raggedRequest(raggedIds[lane], lane),
+          raggedStateLanes[lane]);
+      raggedPrefillPlan.items.push_back({raggedIds[lane], raggedRows[lane]});
+      raggedPrefillItems[lane] = withRevision({.requestId = raggedIds[lane],
+                                               .tokenCount = raggedRows[lane],
+                                               .pageTable = raggedPages[lane]});
+      raggedPrefillItems[lane].inputTokens = raggedPrompts[lane];
+    }
+    const uint64_t beforeRaggedPrefill =
+        BackendInstrumentation::submittedCommands(backend);
+    const uint64_t rerunsBeforeRaggedPrefill = executor.telemetry().aneFfnReruns;
+    auto raggedPrefill =
+        executor.prefill(raggedPrefillPlan, raggedPrefillItems);
+    // The GPU runs a chunk again alone where the Neural Engine split stops.
+    require(raggedPrefill.size() == raggedIds.size() &&
+                BackendInstrumentation::submittedCommands(backend) ==
+                    beforeRaggedPrefill + 1 + executor.telemetry().aneFfnReruns - rerunsBeforeRaggedPrefill,
+            "ragged 2048-row prefill was not one Metal command");
+    for (uint32_t lane = 0; lane < raggedIds.size(); ++lane) {
+      require(raggedPrefill[lane].consumedPromptTokens == raggedRows[lane] &&
+                  states.metadata(raggedStateLanes[lane]).lengths.targetTokens ==
+                      raggedRows[lane],
+              "ragged prefill consumed or addressed the wrong rows");
+      requireOpen(raggedPrefill[lane], "ragged prefill");
+    }
+
+    BatchPlan raggedDecodePlan;
+    raggedDecodePlan.kind = WorkKind::Decode;
+    std::array<ModelBatchItem, 4> raggedDecodeItems;
+    for (uint32_t lane = 0; lane < raggedIds.size(); ++lane) {
+      raggedDecodePlan.items.push_back({raggedIds[lane], 0});
+      raggedDecodeItems[lane] = withRevision({.requestId = raggedIds[lane],
+                                              .logicalPosition = raggedRows[lane],
+                                              .pageTable = raggedPages[lane]});
+    }
+    auto raggedDecoded = executor.decode(raggedDecodePlan, raggedDecodeItems);
+    require(raggedDecoded.size() == raggedIds.size(),
+            "permuted ragged B4 did not run one four-lane graph");
+    for (uint64_t id : raggedIds)
+      executor.end(id);
+
+    // Re-run the same real M32 workload with request order and state lanes
+    // permuted. This isolates cross-lane addressing without conflating M32
+    // with the independently optimized M8 numerical path.
+    constexpr std::array<uint32_t, 4> raggedPermutation{2, 0, 3, 1};
+    constexpr std::array<uint32_t, 4> referenceStateLanes{1, 3, 0, 2};
+    BatchPlan raggedReferencePrefillPlan;
+    raggedReferencePrefillPlan.kind = WorkKind::Prefill;
+    std::array<ModelBatchItem, 4> raggedReferencePrefillItems;
+    for (uint32_t order = 0; order < raggedPermutation.size(); ++order) {
+      const uint32_t lane = raggedPermutation[order];
+      const uint64_t referenceId = 104 + lane;
+      beginCold(executor,
+          raggedRequest(referenceId, lane),
+          referenceStateLanes[order]);
+      raggedReferencePrefillPlan.items.push_back(
+          {referenceId, raggedRows[lane]});
+      raggedReferencePrefillItems[order] = withRevision(
+          {.requestId = referenceId, .tokenCount = raggedRows[lane], .pageTable = raggedPages[lane]});
+      raggedReferencePrefillItems[order].inputTokens = raggedPrompts[lane];
+    }
+    auto raggedReferencePrefill = executor.prefill(raggedReferencePrefillPlan,
+                                                   raggedReferencePrefillItems);
+    require(raggedReferencePrefill.size() == raggedPermutation.size(),
+            "permuted ragged reference prefill width mismatch");
+
+    BatchPlan raggedReferenceDecodePlan;
+    raggedReferenceDecodePlan.kind = WorkKind::Decode;
+    std::array<ModelBatchItem, 4> raggedReferenceDecodeItems;
+    for (uint32_t order = 0; order < raggedPermutation.size(); ++order) {
+      const uint32_t lane = raggedPermutation[order];
+      const uint64_t referenceId = 104 + lane;
+      raggedReferenceDecodePlan.items.push_back({referenceId, 0});
+      raggedReferenceDecodeItems[order] = withRevision(
+          {.requestId = referenceId, .logicalPosition = raggedRows[lane],
+           .pageTable = raggedPages[lane]});
+    }
+    auto raggedReferenceDecoded =
+        executor.decode(raggedReferenceDecodePlan, raggedReferenceDecodeItems);
+    require(raggedReferenceDecoded.size() == raggedPermutation.size(),
+            "permuted ragged reference was not one four-lane graph");
+    for (uint32_t order = 0; order < raggedPermutation.size(); ++order) {
+      const uint32_t lane = raggedPermutation[order];
+      const ModelStepResult &reference = raggedReferenceDecoded[order];
+      require(reference.outputTokens == raggedDecoded[lane].outputTokens &&
+                  reference.acceptedDraftTokens ==
+                      raggedDecoded[lane].acceptedDraftTokens,
+              "ragged M32 lane changed after order/state-lane permutation");
+      executor.end(104 + lane);
+    }
+
+    // Lanes that finish their prompts in one ragged prefill share one LM
+    // head and one selection. Kernels choose their tiles by a command's
+    // rows, so the reference for a lane is a command of the same rows, not
+    // the lane alone. With the lanes in the reverse order, each finishing
+    // lane must select what it selected and a score lane must read the same
+    // logits, and a lane whose prompt the command does not finish must stay
+    // out of the head and end its prompt as it did. With every other lane's
+    // prompt changed, a score lane must still read the same logits where its
+    // rows computed alike, which a dense target's always do: a MoE target's
+    // expert tiles follow the routes the command makes to them (an expert's
+    // tile of few rows sums in the column tile's order), which the other
+    // prompts move, so where they leave its KV unlike, the lane must hold to
+    // that rounding alone, which has no size of its own: three option logits
+    // show it at one position, and an option near 0 moves most. Its GDN
+    // state, which every row of its prompt writes in each GDN layer, must then
+    // keep the cosine a partitioned prefill holds a sparse MoE's state to, and
+    // its best option must hold unless its lead over the runner-up is within
+    // the rounding the lane's options take alone in a command of their own:
+    // their largest change from the shared command's, twice over, since the
+    // lead moves with both options.
+    {
+      constexpr uint32_t kScoredRow = 0, kGreedy = 1, kOpen = 2, kSampled = 3;
+      // The score lane's KV pages (pageRange(52, 2)) as a command left them.
+      const auto scoredKv = [&storage = pages] {
+        std::vector<std::byte> bytes;
+        for (const uint32_t page : {52U, 53U})
+          for (const std::span<std::byte> tensor : storage.spans(page))
+            bytes.insert(bytes.end(), tensor.begin(), tensor.end());
+        return bytes;
+      };
+      constexpr std::array<uint32_t, 4> rows{33, 40, 64, 72};
+      constexpr uint32_t openPromptTokens = 200;
+      // A lane's prompt, or another one of the same length.
+      const auto prompt = [&](uint32_t lane, bool other) {
+        std::vector<uint32_t> tokens(lane == kOpen ? openPromptTokens
+                                                   : rows[lane]);
+        for (uint32_t row = 0; row < tokens.size(); ++row)
+          tokens[row] = productionSeedTokens[(row + 3 * lane + (other ? 17 : 0)) %
+                                             productionSeedTokens.size()];
+        return tokens;
+      };
+      const auto requestFor = [&](uint64_t id, uint32_t lane, bool other) {
+        EngineRequest value = makeRequest(id, prompt(lane, other), 1);
+        if (lane == kScoredRow) {
+          value.maxNewTokens = 0;
+          value.scoreTokens = {11, 220, 1683};
+        } else if (lane == kSampled) {
+          value.sampling = {
+              .temperature = 0.8F, .topP = 0.95F, .topK = 20, .seed = 4099};
+        }
+        return value;
+      };
+      const model::GdnStateLayout &gdnLayout = states.layout().target;
+      const std::array<std::vector<uint32_t>, 4> pages{
+          pageRange(52, 2), pageRange(54, 2), pageRange(56, 7),
+          pageRange(63, 3)};
+      // One ragged prefill of the four lanes, each on its own state lane, in
+      // `order`; `others` gives every lane but the score lane another
+      // prompt. The open lane's prompt then ends in a command of its own.
+      // The results are by lane.
+      uint64_t nextId = 140;
+      const auto prefillInOrder = [&](const std::array<uint32_t, 4> &order,
+                                      bool others) {
+        BatchPlan plan{.kind = WorkKind::Prefill,
+                       .decodeStage = DecodeStage::Regular};
+        std::array<EngineRequest, 4> requests;
+        std::array<ModelBatchItem, 4> items;
+        for (uint32_t position = 0; position < order.size(); ++position) {
+          const uint32_t lane = order[position];
+          requests[lane] =
+              requestFor(nextId++, lane, others && lane != kScoredRow);
+          beginCold(executor, requests[lane], lane);
+          plan.items.push_back({requests[lane].id, rows[lane]});
+          items[position] = withRevision({.requestId = requests[lane].id,
+                                          .tokenCount = rows[lane],
+                                          .pageTable = pages[lane]});
+          items[position].inputTokens =
+              std::span(requests[lane].prompt).first(rows[lane]);
+        }
+        std::vector<ModelStepResult> byPosition = executor.prefill(plan, items);
+        require(byPosition.size() == items.size(), "ragged prefill width mismatch");
+        std::array<ModelStepResult, 4> results;
+        for (uint32_t position = 0; position < order.size(); ++position)
+          results[order[position]] = std::move(byPosition[position]);
+        require(results[kOpen].outputTokens.empty() && !results[kOpen].finished &&
+                    states.metadata(kOpen).lengths.targetTokens == rows[kOpen],
+                "a lane that did not finish its prompt took part in the head");
+        const EngineRequest &open = requests[kOpen];
+        results[kOpen] = prefillChunk(executor, open.id, rows[kOpen],
+                                      std::span(open.prompt).subspan(rows[kOpen]),
+                                      pages[kOpen]);
+        // The score lane's GDN state halves, copied before its lane is reused.
+        std::pair state{bytesOf(convolutionHalf(backend, states.current(kScoredRow), gdnLayout)),
+                        bytesOf(recurrentHalf(backend, states.current(kScoredRow), gdnLayout))};
+        for (const EngineRequest &request : requests)
+          executor.end(request.id);
+        return std::tuple{results, scoredKv(), std::move(state)};
+      };
+      // The score lane's prompt alone in a command of its own rows.
+      const auto scoreAlone = [&] {
+        const EngineRequest request = requestFor(nextId++, kScoredRow, false);
+        beginCold(executor, request, kScoredRow);
+        BatchPlan plan{.kind = WorkKind::Prefill,
+                       .decodeStage = DecodeStage::Regular};
+        plan.items.push_back({request.id, rows[kScoredRow]});
+        ModelBatchItem item = withRevision({.requestId = request.id,
+                                            .tokenCount = rows[kScoredRow],
+                                            .pageTable = pages[kScoredRow]});
+        item.inputTokens = std::span(request.prompt).first(rows[kScoredRow]);
+        std::vector<ModelStepResult> results =
+            executor.prefill(plan, std::span<const ModelBatchItem>(&item, 1));
+        require(results.size() == 1, "a lone score lane's prefill width mismatch");
+        executor.end(request.id);
+        return std::move(results[0]);
+      };
+      // The largest difference of two score lanes' option logits, relative to
+      // the larger of 1 and the logit.
+      const auto scoreDifference = [](const ModelStepResult &left,
+                                      const ModelStepResult &right) {
+        require(left.scoreLogits.size() == 3 && right.scoreLogits.size() == 3,
+                "the score lane of a shared head returned no logits");
+        float difference = 0.0F;
+        for (uint32_t option = 0; option < 3; ++option)
+          difference = std::max(difference, std::fabs(left.scoreLogits[option] - right.scoreLogits[option]) /
+                                                std::max(1.0F, std::fabs(right.scoreLogits[option])));
+        return difference;
+      };
+      const auto sameScores = [&](const ModelStepResult &left,
+                                  const ModelStepResult &right,
+                                  const char *message) {
+        require(scoreDifference(left, right) <= 1e-3F, message);
+      };
+      const auto [inOrder, inOrderKv, inOrderState] =
+          prefillInOrder({kScoredRow, kGreedy, kOpen, kSampled}, false);
+      const auto reversed =
+          std::get<0>(prefillInOrder({kSampled, kOpen, kGreedy, kScoredRow}, false));
+      for (const uint32_t lane : {kGreedy, kOpen, kSampled}) {
+        require(reversed[lane].outputTokens == inOrder[lane].outputTokens &&
+                    inOrder[lane].outputTokens.size() == 1,
+                "a lane selected another first token beside the lanes in "
+                "another order");
+      }
+      sameScores(reversed[kScoredRow], inOrder[kScoredRow],
+                 "a score lane read other logits beside the lanes in another "
+                 "order");
+      const auto [others, othersKv, othersState] =
+          prefillInOrder({kScoredRow, kGreedy, kOpen, kSampled}, true);
+      const bool alike = othersKv == inOrderKv;
+      require(alike || sparseMoe, "a dense target's score lane computed its rows otherwise beside other prompts");
+      const float difference = scoreDifference(others[kScoredRow], inOrder[kScoredRow]);
+      if (alike) {
+        sameScores(others[kScoredRow], inOrder[kScoredRow],
+                   "a score lane's logits changed with the other lanes' prompts");
+        std::cout << "shared_head other_prompts_kv_alike=1 score_difference=" << difference << '\n';
+      } else {
+        const Similarity convolution = compareBfloatBytes(othersState.first, inOrderState.first);
+        const Similarity recurrent = gdnLayout.format == ops::GdnStateFormat::BFloat16
+                                         ? compareBfloatBytes(othersState.second, inOrderState.second)
+                                         : compareFloatBytes(othersState.second, inOrderState.second);
+        const std::vector<float> &shared = inOrder[kScoredRow].scoreLogits, &moved = others[kScoredRow].scoreLogits;
+        const std::vector<float> alone = scoreAlone().scoreLogits;
+        require(alone.size() == shared.size(), "a lone score lane returned no logits");
+        float rounding = 0.0F;
+        for (size_t option = 0; option < shared.size(); ++option)
+          rounding = std::max(rounding, std::fabs(alone[option] - shared[option]));
+        const auto best = std::max_element(shared.begin(), shared.end()) - shared.begin();
+        float lead = std::numeric_limits<float>::infinity();
+        for (ptrdiff_t option = 0; option < static_cast<ptrdiff_t>(shared.size()); ++option)
+          if (option != best)
+            lead = std::min(lead, shared[best] - shared[option]);
+        const bool bestHeld = std::max_element(moved.begin(), moved.end()) - moved.begin() == best;
+        std::cout << "shared_head other_prompts_kv_alike=0 score_difference=" << difference
+                  << " conv_cos=" << convolution.cosine << " recurrent_cos=" << recurrent.cosine
+                  << " best_held=" << bestHeld << " lead=" << lead << " alone_rounding=" << rounding << '\n';
+        require(convolution.cosine > 0.99 && recurrent.cosine > 0.99,
+                "a sparse MoE score lane's GDN state left the expert tiles' rounding beside the other lanes' prompts");
+        require(bestHeld || lead <= 2.0F * rounding,
+                "a sparse MoE score lane's best option changed beside the other lanes' prompts though its lead "
+                "exceeded the expert tiles' rounding");
+      }
+    }
+
+    constexpr std::array<uint64_t, 4> productionB4Ids{71, 72, 73, 74};
+    std::array<std::vector<uint32_t>, 4> productionB4Pages{
+        std::vector<uint32_t>{48, 49, 50, 51, 72},
+        std::vector<uint32_t>{48, 49, 50, 51, 73},
+        std::vector<uint32_t>{48, 49, 50, 51, 74},
+        std::vector<uint32_t>{48, 49, 50, 51, 75}};
+    for (uint32_t lane = 0; lane < productionB4Ids.size(); ++lane) {
+      beginCold(executor,
+          makeRequest(productionB4Ids[lane], productionPrompt, 16), lane);
+      restoreActivePrefix(executor, productionB4Ids[lane],
+                          productionPrompt.size(), productionPrefix.size(),
+                          productionSnapshot);
+    }
+    BatchPlan productionB4ReplayPlan{.kind = WorkKind::Prefill,
+                                     .items = {{productionB4Ids[0], 1},
+                                               {productionB4Ids[1], 1},
+                                               {productionB4Ids[2], 1},
+                                               {productionB4Ids[3], 1}},
+                                     .decodeStage = DecodeStage::Regular};
+    std::array<ModelBatchItem, 4> productionB4ReplayItems;
+    for (uint32_t lane = 0; lane < productionB4Ids.size(); ++lane) {
+      productionB4ReplayItems[lane] = withRevision(
+          {.requestId = productionB4Ids[lane], .logicalPosition = productionPrefix.size(),
+           .tokenCount = 1, .pageTable = productionB4Pages[lane]});
+      productionB4ReplayItems[lane].inputTokens =
+          std::span<const uint32_t>(productionPrompt)
+              .subspan(productionPrefix.size(), 1);
+    }
+    auto productionB4Replay =
+        executor.prefill(productionB4ReplayPlan, productionB4ReplayItems);
+    require(productionB4Replay.size() == 4,
+            "B4 recurrent restore did not replay one input token");
+    for (const ModelStepResult &replay : productionB4Replay)
+      requireOpen(replay, "production B4 replay");
+    std::array<std::vector<uint32_t>, 4> productionB4Tokens;
+    std::array<std::vector<uint32_t>, 4> productionB4Accepted;
+    std::array<uint64_t, 4> productionB4Lengths{
+        productionPrompt.size(), productionPrompt.size(),
+        productionPrompt.size(), productionPrompt.size()};
+    bool productionFinished = false;
+    for (uint32_t cycle = 0; cycle < 16 && !productionFinished; ++cycle) {
+      BatchPlan cyclePlan;
+      cyclePlan.kind = WorkKind::Decode;
+      std::array<ModelBatchItem, 4> cycleItems;
+      for (uint32_t lane = 0; lane < productionB4Ids.size(); ++lane) {
+        cyclePlan.items.push_back({productionB4Ids[lane], 0});
+        cycleItems[lane] = withRevision({.requestId = productionB4Ids[lane],
+                                         .logicalPosition = productionB4Lengths[lane],
+                                         .pageTable = productionB4Pages[lane]});
+      }
+      auto cycleResults = executor.decode(cyclePlan, cycleItems);
+      require(cycleResults.size() == 4, "production B4 width mismatch");
+      for (uint32_t lane = 0; lane < cycleResults.size(); ++lane) {
+        const auto &result = cycleResults[lane];
+        const auto &first = cycleResults.front();
+        require(!result.outputTokens.empty() &&
+                    result.outputTokens.size() <= 16 - productionB4Tokens[lane].size() &&
+                    result.acceptedDraftTokens <= result.draftedTokens &&
+                    result.outputTokensWithoutKv <= result.outputTokens.size(),
+                "production B4 output accounting is invalid");
+        require(result.outputTokens == first.outputTokens &&
+                    result.acceptedDraftTokens == first.acceptedDraftTokens &&
+                    result.draftedTokens == first.draftedTokens &&
+                    result.outputTokensWithoutKv == first.outputTokensWithoutKv &&
+                    result.finished == first.finished &&
+                    result.nextDecodeStage == first.nextDecodeStage,
+                "identical B4 lanes made different cycle decisions");
+        productionB4Tokens[lane].insert(productionB4Tokens[lane].end(),
+                                        cycleResults[lane].outputTokens.begin(),
+                                        cycleResults[lane].outputTokens.end());
+        productionB4Accepted[lane].push_back(
+            cycleResults[lane].acceptedDraftTokens);
+        productionB4Lengths[lane] += cycleResults[lane].outputTokens.size() -
+                                     cycleResults[lane].outputTokensWithoutKv;
+        require(states.metadata(lane).lengths.targetTokens == productionB4Lengths[lane],
+                "production B4 committed length differs from its output accounting");
+      }
+      // Budget exhaustion is the engine's decision; the oracle mirrors it.
+      productionFinished =
+          cycleResults[0].finished || productionB4Tokens[0].size() >= 16;
+    }
+    require(productionFinished, "production B4 oracle did not terminate");
+    for (uint64_t id : productionB4Ids)
+      executor.end(id);
+
+    constexpr std::array<uint64_t, 2> productionB2Ids{76, 77};
+    constexpr std::array<uint32_t, 2> productionB2StateLanes{3, 1};
+    std::array<std::vector<uint32_t>, 2> productionB2Pages{
+        std::vector<uint32_t>{48, 49, 50, 51, 76},
+        std::vector<uint32_t>{48, 49, 50, 51, 77}};
+    for (uint32_t lane = 0; lane < productionB2Ids.size(); ++lane) {
+      beginCold(executor,
+          makeRequest(productionB2Ids[lane], productionPrompt, 16),
+          productionB2StateLanes[lane]);
+      restoreActivePrefix(executor, productionB2Ids[lane],
+                          productionPrompt.size(), productionPrefix.size(),
+                          productionSnapshot);
+    }
+    BatchPlan productionB2ReplayPlan{
+        .kind = WorkKind::Prefill,
+        .items = {{productionB2Ids[0], 1}, {productionB2Ids[1], 1}},
+        .decodeStage = DecodeStage::Regular};
+    std::array<ModelBatchItem, 2> productionB2ReplayItems;
+    for (uint32_t lane = 0; lane < productionB2Ids.size(); ++lane) {
+      productionB2ReplayItems[lane] = withRevision(
+          {.requestId = productionB2Ids[lane], .logicalPosition = productionPrefix.size(),
+           .tokenCount = 1, .pageTable = productionB2Pages[lane]});
+      productionB2ReplayItems[lane].inputTokens =
+          std::span<const uint32_t>(productionPrompt)
+              .subspan(productionPrefix.size(), 1);
+    }
+    auto productionB2Replay =
+        executor.prefill(productionB2ReplayPlan, productionB2ReplayItems);
+    require(productionB2Replay.size() == 2,
+            "B2 recurrent restore did not replay one input token");
+    for (const ModelStepResult &replay : productionB2Replay)
+      requireOpen(replay, "production B2 replay");
+    std::array<std::vector<uint32_t>, 2> productionB2Tokens;
+    std::array<std::vector<uint32_t>, 2> productionB2Accepted;
+    std::array<uint64_t, 2> productionB2Lengths{productionPrompt.size(),
+                                                productionPrompt.size()};
+    bool productionB2Finished = false;
+    for (uint32_t cycle = 0; cycle < 16 && !productionB2Finished; ++cycle) {
+      BatchPlan cyclePlan;
+      cyclePlan.kind = WorkKind::Decode;
+      std::array<ModelBatchItem, 2> cycleItems;
+      for (uint32_t lane = 0; lane < productionB2Ids.size(); ++lane) {
+        cyclePlan.items.push_back({productionB2Ids[lane], 0});
+        cycleItems[lane] = withRevision({.requestId = productionB2Ids[lane],
+                                         .logicalPosition = productionB2Lengths[lane],
+                                         .pageTable = productionB2Pages[lane]});
+      }
+      auto cycleResults = executor.decode(cyclePlan, cycleItems);
+      require(cycleResults.size() == 2, "production B2 width mismatch");
+      for (uint32_t lane = 0; lane < cycleResults.size(); ++lane) {
+        const auto &result = cycleResults[lane];
+        const auto &first = cycleResults.front();
+        require(!result.outputTokens.empty() &&
+                    result.outputTokens.size() <= 16 - productionB2Tokens[lane].size() &&
+                    result.acceptedDraftTokens <= result.draftedTokens &&
+                    result.outputTokensWithoutKv <= result.outputTokens.size(),
+                "production B2 output accounting is invalid");
+        require(result.outputTokens == first.outputTokens &&
+                    result.acceptedDraftTokens == first.acceptedDraftTokens &&
+                    result.draftedTokens == first.draftedTokens &&
+                    result.outputTokensWithoutKv == first.outputTokensWithoutKv &&
+                    result.finished == first.finished &&
+                    result.nextDecodeStage == first.nextDecodeStage,
+                "identical B2 lanes made different cycle decisions");
+        productionB2Tokens[lane].insert(productionB2Tokens[lane].end(),
+                                        cycleResults[lane].outputTokens.begin(),
+                                        cycleResults[lane].outputTokens.end());
+        productionB2Accepted[lane].push_back(
+            cycleResults[lane].acceptedDraftTokens);
+        productionB2Lengths[lane] += cycleResults[lane].outputTokens.size() -
+                                     cycleResults[lane].outputTokensWithoutKv;
+        require(states.metadata(productionB2StateLanes[lane]).lengths.targetTokens ==
+                    productionB2Lengths[lane],
+                "production B2 committed length differs from its output accounting");
+      }
+      productionB2Finished =
+          cycleResults[0].finished || productionB2Tokens[0].size() >= 16;
+    }
+    require(productionB2Finished, "production B2 oracle did not terminate");
+    for (uint64_t id : productionB2Ids)
+      executor.end(id);
+
+    beginCold(executor, makeRequest(75, productionPrompt, 16), 0);
+    const std::vector<uint32_t> productionB1Pages{48, 49, 50, 51, 78};
+    restoreActivePrefix(executor, 75, productionPrompt.size(),
+                        productionPrefix.size(), productionSnapshot);
+    requireOpen(prefillChunk(executor, 75, productionPrefix.size(),
+                             std::span<const uint32_t>(productionPrompt)
+                                 .subspan(productionPrefix.size(), 1),
+                             productionB1Pages),
+                "production B1 replay");
+    std::vector<uint32_t> productionB1Tokens;
+    std::vector<uint32_t> productionB1Accepted;
+    uint64_t productionB1Length = productionPrompt.size();
+    bool productionB1Finished = false;
+    for (uint32_t cycle = 0; cycle < 16 && !productionB1Finished; ++cycle) {
+      ModelStepResult result =
+          decodeOne(executor, 75, productionB1Length, productionB1Pages);
+      require(!result.outputTokens.empty() &&
+                  result.outputTokens.size() <= 16 - productionB1Tokens.size() &&
+                  result.acceptedDraftTokens <= result.draftedTokens &&
+                  result.outputTokensWithoutKv <= result.outputTokens.size(),
+              "production B1 output accounting is invalid");
+      productionB1Tokens.insert(productionB1Tokens.end(),
+                                result.outputTokens.begin(),
+                                result.outputTokens.end());
+      productionB1Accepted.push_back(result.acceptedDraftTokens);
+      productionB1Length +=
+          result.outputTokens.size() - result.outputTokensWithoutKv;
+      require(states.metadata(0).lengths.targetTokens == productionB1Length,
+              "production B1 committed length differs from its output accounting");
+      productionB1Finished =
+          result.finished || productionB1Tokens.size() >= 16;
+    }
+    require(productionB1Finished, "production B1 oracle did not terminate");
+    // Per-cycle lane identity and commit accounting above are hard checks.
+    // Batch-width rounding can change acceptance and later autoregressive
+    // inputs; record those cross-path outcomes once per width.
+    std::cout << "multi_cycle_decisions b4_tokens_equal_b1="
+              << (productionB4Tokens.front() == productionB1Tokens)
+              << " b4_acceptance_equal_b1="
+              << (productionB4Accepted.front() == productionB1Accepted)
+              << " b2_tokens_equal_b1="
+              << (productionB2Tokens.front() == productionB1Tokens)
+              << " b2_acceptance_equal_b1="
+              << (productionB2Accepted.front() == productionB1Accepted)
+              << " b1_rows=" << productionB1Tokens.size()
+              << " b2_rows=" << productionB2Tokens.front().size()
+              << " b4_rows=" << productionB4Tokens.front().size()
+              << " b1_cycles=" << productionB1Accepted.size()
+              << " b2_cycles=" << productionB2Accepted.front().size()
+              << " b4_cycles=" << productionB4Accepted.front().size() << '\n';
+    executor.end(75);
+    productionSnapshot.reset();
+
+    promptSnapshot.reset();
+
+    // Recompute preemption keeps policy/grammar continuation on the host but
+    // releases all request-owned state. Replay must not duplicate output,
+    // sample another initial anchor, or repeat the initial mask handshake.
+    struct PreemptionRun final {
+      std::vector<uint32_t> transcript;
+      uint32_t pendingAnchorIndex = 0;
+    };
+    enum class RequestKind : uint32_t { Greedy, Sampling, Constrained };
+    // A sampling request keeps the tokens minP leaves it, the topK of those,
+    // all of them for 0, then its topP nucleus.
+    const auto runPreemption = [&](RequestKind kind, uint32_t preemptionMode,
+                                   ops::SamplingPenalties penalties = {},
+                                   uint32_t topK = 20, float topP = 0.95F,
+                                   uint32_t flags = 0, float minP = 0.0F) {
+      const bool preempt = preemptionMode != 0;
+      const bool constrained = kind == RequestKind::Constrained;
+      EngineRequest sequence = makeRequest(80, prompt129, 24);
+      sequence.flags = flags;
+      if (kind == RequestKind::Sampling) {
+        sequence.sampling = {.temperature = 0.8F,
+                             .topP = topP,
+                             .topK = topK,
+                             .minP = minP,
+                             .seed = 91199};
+      }
+      if (constrained)
+        sequence.constraint = ConstraintMode::TokenMask;
+      sequence.sampling.presencePenalty = penalties.presence;
+      sequence.sampling.frequencyPenalty = penalties.frequency;
+      sequence.sampling.repetitionPenalty = penalties.repetition;
+      PenaltyProbe penaltyProbe(executor, model.descriptor.capabilities.vocabularySize,
+                                 prompt129, penalties,
+                                 kind == RequestKind::Greedy && penalties.active());
+      beginCold(executor, sequence, 0);
+      // Its lookup index follows its tokens through every step: none before
+      // its first chunk, a chunk's once it ran, its pending anchor from its
+      // prompt's end, every selection, none once suspended, and all again
+      // after a resume's replay.
+      requireLookupIndex(executor, sequence.id, {}, "a request's start");
+      uint32_t stateLane = 0;
+      // A penalized request resumes in a state lane other than 0 and decodes
+      // in batch lane 0: its penalty words follow the state lane, not the
+      // batch lane.
+      const auto resume = [&] {
+        std::optional<EngineRequest> holder;
+        if (penalties.active()) {
+          holder = makeRequest(81, {1}, 1);
+          beginCold(executor, *holder, 0);
+        }
+        StateAdmission admission = executor.resume(sequence.modelView());
+        if (holder)
+          executor.end(holder->id);
+        require(admission.granted() && (!holder || *admission.lane != 0),
+                "recompute admission failed");
+        return *admission.lane;
+      };
+      const auto rebuild = [&](bool repeatDuringReplay,
+                                bool deliverInitialMask = false) {
+        executor.suspend(sequence.id);
+        require(!states.metadata(stateLane).assigned(),
+                "preempted request retained its GDN/draft buffers");
+        requireLookupIndex(executor, sequence.id, {}, "a suspension");
+        if (deliverInitialMask) {
+          const std::array<uint32_t, 1> anchor{100};
+          provideMask(executor, sequence.id, singletonMasks(anchor));
+        }
+        stateLane = resume();
+        const uint32_t length = static_cast<uint32_t>(sequence.prompt.size());
+        executor.setDraftContextPlan(sequence.id, planDraftContext(0, length, {}));
+        if (repeatDuringReplay) {
+          requireOpen(prefillChunk(executor, sequence.id, 0,
+                                   std::span(sequence.prompt).first(32),
+                                   pageTable),
+                      "interrupted state replay");
+          requireLookupIndex(executor, sequence.id, std::span(sequence.prompt).first(32), "an interrupted replay");
+          executor.suspend(sequence.id);
+          require(!states.metadata(stateLane).assigned(),
+                  "repeated preemption retained its state buffers");
+          requireLookupIndex(executor, sequence.id, {}, "a suspension during a replay");
+          stateLane = resume();
+          executor.setDraftContextPlan(sequence.id, planDraftContext(0, length, {}));
+        }
+        ModelStepResult replay = prefillChunk(
+            executor, sequence.id, 0, sequence.prompt, pageTable);
+        penaltyProbe.initial(replay);
+        requireOpen(replay, "regeneration replay emitted historical tokens");
+        requireLookupIndex(executor, sequence.id, withAnchor(executor, sequence.id, sequence.prompt), "a replay");
+        if (repeatDuringReplay) {
+          const StateSamples rebuilt = sampleCommittedState(backend, states, stateLane);
+          // Decode and prefill use different floating-point graphs, so
+          // recovery is compared to an independent cold teacher-forced
+          // execution with the identical history and geometry.
+          EngineRequest teacher = sequence;
+          teacher.id = 82;
+          const uint32_t teacherLane = stateLane == 0 ? 1 : 0;
+          const auto teacherPages = pageRange(80, 8);
+          beginCold(executor, teacher, teacherLane);
+          static_cast<void>(prefillChunk(executor, teacher.id, 0,
+                                        teacher.prompt, teacherPages));
+          require(states.metadata(stateLane).lengths == states.metadata(teacherLane).lengths,
+                  "recomputed logical lengths differ from teacher forcing");
+          compareCommittedSamples(
+              rebuilt, sampleCommittedState(backend, states, teacherLane));
+          executor.end(teacher.id);
+        }
+        return replay.nextDecodeStage;
+      };
+      DecodeStage stage = DecodeStage::Regular;
+      if (preempt) {
+        requireOpen(prefillChunk(executor, sequence.id, 0,
+                                 std::span(sequence.prompt).first(32),
+                                 pageTable),
+                    "unfinished prefill before preemption");
+        requireLookupIndex(executor, sequence.id, std::span(sequence.prompt).first(32), "an unfinished prompt");
+        stage = rebuild(false);
+      } else {
+        const ModelStepResult promptEnd = prefillChunk(
+            executor, sequence.id, 0, sequence.prompt, pageTable);
+        penaltyProbe.initial(promptEnd);
+        requireOpen(promptEnd, "preemption prompt");
+        requireLookupIndex(executor, sequence.id, withAnchor(executor, sequence.id, sequence.prompt),
+                           "a prompt's end");
+        stage = promptEnd.nextDecodeStage;
+      }
+      require(stage == (constrained ? DecodeStage::ApplyInitialMask
+                                    : DecodeStage::Regular),
+              "the prompt's end misreported its first mask");
+      // Preempted at its prompt's end, a request replays without asking for
+      // its first mask again; a constrained one is given it meanwhile.
+      if (preempt)
+        require(rebuild(false, constrained) == DecodeStage::Regular,
+                "prompt-end preemption asked for the first mask again");
+      if (constrained) {
+        if (!preempt) {
+          const std::array<uint32_t, 1> anchor{100};
+          provideMask(executor, sequence.id, singletonMasks(anchor));
+        }
+        const ModelStepResult selected =
+            decodeOne(executor, sequence.id, sequence.prompt.size(), pageTable,
+                      DecodeStage::ApplyInitialMask);
+        require(selected.outputTokens.empty(),
+                "the first token's selection emitted a token with budget left");
+        requireLookupIndex(executor, sequence.id, withAnchor(executor, sequence.id, sequence.prompt),
+                           "a first mask's selection");
+        stage = selected.nextDecodeStage;
+      }
+      PreemptionRun run;
+      auto &transcript = run.transcript;
+      bool generationPreempted = false;
+      for (uint32_t cycle = 0; cycle < 24 && transcript.size() < 24; ++cycle) {
+        penaltyProbe.beforeDecode(sequence.id);
+        ModelStepResult result;
+        if (constrained) {
+          auto pending = beginMaskedDecodeOne(
+              executor, sequence.id, sequence.prompt.size(), pageTable);
+          // A mask at the anchor and one after each row the cycle simulates.
+          // Each position's token forced, a row's mask by its depth in the
+          // lane's tree: at the anchor's, then past each simulated token's.
+          const ModelMaskRequest &asked = pending.maskRequests.front();
+          const auto at = [&](size_t position) { return 100 + static_cast<uint32_t>(transcript.size() + position); };
+          std::vector<uint32_t> depths(asked.simulationTokens.size(), 0), forced{at(0)};
+          for (size_t row = 1; row < depths.size(); ++row) depths[row] = depths.at(asked.parents[row]) + 1;
+          for (const uint32_t depth : depths) forced.push_back(at(depth + 1));
+          provideMask(executor, sequence.id, singletonMasks(forced));
+          result = finishMaskedDecode(std::move(pending)).front();
+          for (size_t row = 0; row < result.outputTokens.size(); ++row)
+            require(row < forced.size() && result.outputTokens[row] == at(row),
+                    "preempted constrained decode violated its provided mask");
+        } else {
+          result = decodeOne(executor, sequence.id, sequence.prompt.size(),
+                             pageTable, stage);
+        }
+        require(!result.outputTokens.empty(), "preempted decode made no progress");
+        penaltyProbe.decoded(transcript, result);
+        require(result.outputTokens.size() <= sequence.maxNewTokens - transcript.size() &&
+                    result.acceptedDraftTokens <= result.draftedTokens &&
+                    result.outputTokensWithoutKv <= result.outputTokens.size(),
+                "preempted decode output accounting is invalid");
+        if (kind == RequestKind::Sampling)
+          std::cout << "preemption_sampling mode=" << preemptionMode
+                    << " cycle=" << cycle << " rows=" << result.outputTokens.size()
+                    << " accepted=" << result.acceptedDraftTokens << '\n';
+        transcript.insert(transcript.end(), result.outputTokens.begin(),
+                          result.outputTokens.end());
+        stage = result.nextDecodeStage;
+        if (result.finished || transcript.size() == sequence.maxNewTokens)
+          break;
+        require(result.outputTokensWithoutKv == 0,
+                "nonterminal preemption history contains a token without KV");
+        sequence.prompt.insert(sequence.prompt.end(), result.outputTokens.begin(),
+                               result.outputTokens.end());
+        requireLookupIndex(executor, sequence.id, withAnchor(executor, sequence.id, sequence.prompt),
+                           "a decode cycle");
+        if (preemptionMode == 2 && !generationPreempted) {
+          run.pendingAnchorIndex = static_cast<uint32_t>(transcript.size());
+          require(rebuild(true) == stage,
+                  "generation replay reset the decode stage");
+          generationPreempted = true;
+        }
+      }
+      require(preemptionMode != 2 || generationPreempted,
+              "preemption fixture stopped before its generation replay");
+      executor.end(sequence.id);
+      penaltyProbe.report();
+      return run;
+    };
+    for (RequestKind kind : {RequestKind::Greedy, RequestKind::Sampling,
+                             RequestKind::Constrained}) {
+      const auto reference = runPreemption(kind, 0);
+      const auto promptResumed = runPreemption(kind, 1);
+      // The interrupted 32-row prefix is discarded. Both prompt-only paths
+      // finish with the same full 129-row prefill and policy continuation.
+      require(promptResumed.transcript == reference.transcript,
+              "prompt recomputation changed the request policy/initial anchor");
+      const auto resumed = runPreemption(kind, 2);
+      require(resumed.transcript.size() > resumed.pendingAnchorIndex &&
+                  reference.transcript.size() > resumed.pendingAnchorIndex &&
+                  std::equal(resumed.transcript.begin(),
+                             resumed.transcript.begin() + resumed.pendingAnchorIndex + 1,
+                             reference.transcript.begin()),
+              "preemption changed already-emitted history or its pending anchor");
+      if (kind == RequestKind::Sampling) {
+        const auto repeated = runPreemption(kind, 2);
+        require(resumed.transcript == repeated.transcript,
+                "fixed-seed recomputation is not deterministic for the same schedule");
+      }
+      // Generated history is rebuilt through ragged prefill, whose numerical
+      // path differs from decode. Already-emitted tokens and the pending
+      // anchor remain exact above; subsequent decisions are diagnostic.
+      std::cout << "preemption_decisions kind=" << static_cast<uint32_t>(kind)
+                << " transcript_equal=" << (resumed.transcript == reference.transcript)
+                << " reference_rows=" << reference.transcript.size()
+                << " resumed_rows=" << resumed.transcript.size()
+                << " preserved_prefix_rows=" << resumed.pendingAnchorIndex + 1 << '\n';
+    }
+
+    // Penalized requests keep every preemption guarantee above, and
+    // PenaltyProbe checks each greedy decision against the logits of the
+    // forward that made it, not a cold prefill's: the prefill and verify
+    // graphs can rank tokens the penalties leave near a tie differently, and
+    // which tokens those are changes with how the kernels compile (#437, #526).
+    // Negative presence and frequency favour the output's tokens by their
+    // counts, so the decisions they change follow the counts, a verify row's
+    // draft prefix included; presence 1.5 is Qwen's recommendation, and
+    // repetition also reads the prompt's tokens. The prompt repeats a chat
+    // template, which a model's greedy transcript may copy by margins the
+    // milder settings leave alone (the 35B mxfp4's survive them all);
+    // repetition 3 divides the copied tokens' logits, and repetition 100
+    // leaves them a hundredth, which Flint's copy survives no more than the
+    // Qwen models' do repetition 3, so that on every model one setting
+    // changes the greedy transcript, and the preemption checks run on a
+    // history the penalties chose.
+    const PreemptionRun control = runPreemption(RequestKind::Greedy, 0);
+    bool penaltiesDecided = false;
+    for (const ops::SamplingPenalties penalties :
+         {ops::SamplingPenalties{1.0F, -2.0F, -2.0F},
+          ops::SamplingPenalties{1.0F, 1.5F, 0.0F},
+          ops::SamplingPenalties{1.3F, 1.5F, 0.0F},
+          ops::SamplingPenalties{3.0F, 0.0F, 0.0F},
+          ops::SamplingPenalties{100.0F, 0.0F, 0.0F}}) {
+      const auto reference = runPreemption(RequestKind::Greedy, 0, penalties);
+      const auto promptResumed =
+          runPreemption(RequestKind::Greedy, 1, penalties);
+      require(promptResumed.transcript == reference.transcript,
+              "prompt recomputation changed a penalized transcript");
+      const auto resumed = runPreemption(RequestKind::Greedy, 2, penalties);
+      require(resumed.transcript.size() > resumed.pendingAnchorIndex &&
+                  reference.transcript.size() > resumed.pendingAnchorIndex &&
+                  std::equal(resumed.transcript.begin(),
+                             resumed.transcript.begin() +
+                                 resumed.pendingAnchorIndex + 1,
+                             reference.transcript.begin()),
+              "preemption changed penalized history or its pending anchor");
+      penaltiesDecided |= reference.transcript != control.transcript;
+      std::cout << "penalty_probe presence=" << penalties.presence
+                << " frequency=" << penalties.frequency
+                << " repetition=" << penalties.repetition
+                << " changed=" << (reference.transcript != control.transcript) << '\n';
+    }
+    require(penaltiesDecided, "no penalty setting changed the greedy transcript");
+    // Sampled lanes with presence and frequency repeat under a fixed seed;
+    // a constrained lane with repetition keeps its masked continuation.
+    {
+      const ops::SamplingPenalties sampled{1.0F, 1.5F, 0.5F};
+      const auto reference = runPreemption(RequestKind::Sampling, 0, sampled);
+      require(runPreemption(RequestKind::Sampling, 1, sampled).transcript ==
+                  reference.transcript,
+              "prompt recomputation changed a penalized sampled transcript");
+      const auto resumed = runPreemption(RequestKind::Sampling, 2, sampled);
+      require(std::equal(resumed.transcript.begin(),
+                         resumed.transcript.begin() +
+                             resumed.pendingAnchorIndex + 1,
+                         reference.transcript.begin()) &&
+                  runPreemption(RequestKind::Sampling, 2, sampled).transcript ==
+                      resumed.transcript,
+              "penalized sampled recomputation is not deterministic");
+      const ops::SamplingPenalties repetition{1.3F, 0.0F, 0.0F};
+      const auto masked =
+          runPreemption(RequestKind::Constrained, 0, repetition);
+      require(
+          runPreemption(RequestKind::Constrained, 1, repetition).transcript ==
+              masked.transcript,
+          "prompt recomputation changed a penalized constrained transcript");
+      const auto maskedResumed =
+          runPreemption(RequestKind::Constrained, 2, repetition);
+      require(std::equal(maskedResumed.transcript.begin(),
+                         maskedResumed.transcript.begin() +
+                             maskedResumed.pendingAnchorIndex + 1,
+                         masked.transcript.begin()),
+              "preemption changed penalized constrained history");
+    }
+    // Sampled requests whose top_k keeps every token keep the preemption
+    // guarantees and repeat under a fixed seed, at top_p 0.95 and 1. They
+    // ignore the stop tokens: a row that keeps every token can draw one, the
+    // first row too (the 35B UD-Q4_K_M at top_p 1 does under this seed),
+    // which would end the request at its prompt.
+    for (const float topP : {0.95F, 1.0F}) {
+      const auto run = [&](uint32_t preemptionMode) {
+        return runPreemption(RequestKind::Sampling, preemptionMode, {}, 0, topP,
+                             RequestIgnoreEndOfSequence);
+      };
+      const auto reference = run(0);
+      require(run(1).transcript == reference.transcript,
+              "prompt recomputation changed a top_k -1 transcript");
+      const auto resumed = run(2);
+      require(std::equal(resumed.transcript.begin(),
+                         resumed.transcript.begin() +
+                             resumed.pendingAnchorIndex + 1,
+                         reference.transcript.begin()) &&
+                  run(2).transcript == resumed.transcript,
+              "top_k -1 recomputation is not deterministic");
+      std::cout << "top_k -1 top_p=" << topP
+                << " transcript_equal=" << (resumed.transcript == reference.transcript)
+                << " rows=" << reference.transcript.size() << '\n';
+    }
+    // Sampled requests that min_p alone cuts (top_k and top_p keep every
+    // token) keep the preemption guarantees and repeat under a fixed seed. At
+    // min_p 1 each row keeps its most likely token only, so the request
+    // decodes as a greedy one does (ops::SamplingPolicy::samples), draft
+    // tokens and corrections included.
+    {
+      const auto run = [&](uint32_t preemptionMode, float minP) {
+        return runPreemption(RequestKind::Sampling, preemptionMode, {}, 0, 1.0F,
+                             RequestIgnoreEndOfSequence, minP);
+      };
+      const auto reference = run(0, 0.1F);
+      require(run(1, 0.1F).transcript == reference.transcript,
+              "prompt recomputation changed a min_p transcript");
+      const auto resumed = run(2, 0.1F);
+      require(std::equal(resumed.transcript.begin(),
+                         resumed.transcript.begin() +
+                             resumed.pendingAnchorIndex + 1,
+                         reference.transcript.begin()) &&
+                  run(2, 0.1F).transcript == resumed.transcript,
+              "min_p recomputation is not deterministic");
+      const auto greedy = runPreemption(RequestKind::Greedy, 0, {}, 20, 0.95F,
+                                        RequestIgnoreEndOfSequence);
+      const auto heaviest = run(0, 1.0F);
+      require(heaviest.transcript == greedy.transcript,
+              "min_p 1 did not select each row's most likely token");
+      std::cout << "min_p 0.1 transcript_equal="
+                << (resumed.transcript == reference.transcript)
+                << " rows=" << reference.transcript.size()
+                << " min_p 1 greedy_rows=" << greedy.transcript.size() << '\n';
+    }
+
+    // Prefill telemetry counts the captures each dispatch makes: a cold
+    // prompt with a checkpoint, prefilled in budget-sized chunks, adds what
+    // its plan's spans and boundaries hold, a skipped gap and two windows
+    // included.
+    {
+      std::vector<uint32_t> prompt(3800);
+      for (uint32_t index = 0; index < prompt.size(); ++index)
+        prompt[index] = samplingSeedTokens[index % samplingSeedTokens.size()];
+      const std::array<uint32_t, 1> checkpoints{1024};
+      const DraftContextPlan plan = planDraftContext(
+          0, static_cast<uint32_t>(prompt.size()), checkpoints);
+      uint64_t capturedRows = 0;
+      uint64_t resets = 0;
+      for (const DraftCaptureSpan &span : plan.captureSpans) {
+        capturedRows += span.end - span.begin;
+        if (span.resetDraftState)
+          ++resets;
+      }
+      uint64_t activeRows = 0;
+      uint64_t materializationRows = 0;
+      for (const DraftBoundaryPlan &boundary : plan.boundaries) {
+        const uint64_t rows = boundary.boundary - boundary.captureBegin;
+        if (boundary.purpose == DraftBoundaryPurpose::Active)
+          activeRows += rows;
+        else
+          materializationRows += rows;
+      }
+      require(resets == 2 && capturedRows < prompt.size(),
+              "draft telemetry fixture neither resets twice nor skips rows");
+      const model::ModelTelemetry before = executor.telemetry();
+      beginCold(executor, makeRequest(91, prompt, 1), 0);
+      executor.setDraftContextPlan(91, plan);
+      const std::vector<uint32_t> pages = pageRange(0, 119);
+      for (uint32_t begin = 0; begin < prompt.size();) {
+        const uint32_t rows =
+            std::min<uint32_t>(model::ExecutionLimits::prefillTokenBudget,
+                               static_cast<uint32_t>(prompt.size()) - begin);
+        prefillChunk(executor, 91, begin,
+                     std::span<const uint32_t>(prompt).subspan(begin, rows),
+                     pages);
+        begin += rows;
+      }
+      executor.end(91);
+      const model::ModelTelemetry after = executor.telemetry();
+      require(after.targetPrefillRows - before.targetPrefillRows ==
+                      prompt.size() &&
+                  after.draftContextRowsActive -
+                          before.draftContextRowsActive ==
+                      activeRows &&
+                  after.draftContextRowsMaterialization -
+                          before.draftContextRowsMaterialization ==
+                      materializationRows &&
+                  after.draftContextRowsAvoided -
+                          before.draftContextRowsAvoided ==
+                      prompt.size() - capturedRows &&
+                  after.draftStateResets - before.draftStateResets == resets,
+              "prefill draft telemetry does not follow the plan");
+      std::cout << "draft_telemetry_follows_plan=PASS\n";
+    }
+
+    // A plan whose first capture continues a draft ring the restore skipped
+    // fails the prefill that would continue the empty ring, rather than
+    // building a shorter window that decode then finds incomplete.
+    {
+      const std::vector<uint32_t> pages = pageRange(0, 8);
+      beginCold(executor, makeRequest(92, prompt128, 1), 0);
+      prefillChunk(executor, 92, 0, prompt128, pages);
+      std::shared_ptr<const CompositeState> state = executor.snapshot(92);
+      require(state != nullptr, "discontinuity fixture snapshot allocation failed");
+      executor.end(92);
+      std::vector<uint32_t> extended = prompt128;
+      extended.insert(extended.end(), prompt128.begin(), prompt128.begin() + 100);
+      beginCold(executor, makeRequest(93, extended, 1), 0);
+      require(!executor.beginRestore(93, 128, state, false, {}),
+              "resident restore returned a read");
+      executor.setDraftContextPlan(
+          93, planDraftContext(128, static_cast<uint32_t>(extended.size()), {}));
+      BatchPlan plan{.kind = WorkKind::Prefill,
+                     .items = {{93, 100}},
+                     .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item = withRevision({.requestId = 93,
+                                          .logicalPosition = 128,
+                                          .tokenCount = 100,
+                                          .pageTable = pages});
+      item.inputTokens = std::span<const uint32_t>(extended).subspan(128, 100);
+      auto ticket =
+          executor.submit(plan, std::span<const ModelBatchItem>(&item, 1), {});
+      rejects([&] { static_cast<void>(ticket->wait()); },
+              "draft capture does not continue the draft ring",
+              "a capture continued a draft ring its restore skipped");
+      executor.end(93);
+      std::cout << "discontinuous_capture_fails=PASS\n";
+    }
+    requireFullWindowRestore(executor, backend, states);
+
+    const auto rowsBeforeInvalidWarmup = executor.telemetry().targetPrefillRows;
+    for (uint32_t rows : {0U, model::ExecutionLimits::prefillTokenBudget + 1,
+                          std::numeric_limits<uint32_t>::max()}) {
+      rejects([&] { static_cast<void>(executor.warmupPrefill(rows)); },
+              "invalid prefill warmup row count", "invalid warmup rows were accepted");
+      require(executor.telemetry().targetPrefillRows == rowsBeforeInvalidWarmup,
+              "invalid warmup rows reached the production prefill phase");
+    }
+    for (uint32_t rows : {32U, 128U, 512U}) {
+      const auto smallerWarmup = executor.warmupPrefill(rows);
+      require(smallerWarmup.wallSeconds >= executor.telemetry().lastPrefillWallSeconds &&
+                  smallerWarmup.wallSeconds > 0 && smallerWarmup.lanes.size() == 1 &&
+                  smallerWarmup.lanes[0].step.consumedPromptTokens == rows &&
+                  smallerWarmup.lanes[0].committedTokens == rows,
+              "parameterized warmup changed actual rows or omitted its measured result");
+      if (rows == 32) {
+        const auto repeatedWarmup = executor.warmupPrefill(rows);
+        require(repeatedWarmup.lanes == smallerWarmup.lanes,
+                "adjacent baseline prefill warmups changed their deterministic result");
+      }
+    }
+    model::WarmupStepResult prefillWarmup =
+        executor.warmupPrefill(model::ExecutionLimits::prefillTokenBudget);
+    require(prefillWarmup.wallSeconds > 0.0,
+            "real prefill warmup did not report timing");
+    require(prefillWarmup.wallSeconds >= executor.telemetry().lastPrefillWallSeconds &&
+                prefillWarmup.lanes.size() == 1 &&
+                prefillWarmup.lanes[0].step.consumedPromptTokens ==
+                    model::ExecutionLimits::prefillTokenBudget &&
+                prefillWarmup.lanes[0].committedTokens ==
+                    model::ExecutionLimits::prefillTokenBudget,
+            "prefill warmup omitted production wall time or its deterministic result");
+    const auto decodeWarmupsStarted = std::chrono::steady_clock::now();
+    // A decode warmup of each width up to the runtime's lanes, the widest's
+    // repeated.
+    std::vector<model::WarmupStepResult> batches;
+    for (uint32_t width = 1; width <= lanes; ++width) batches.push_back(executor.warmupDecodeBatch(width));
+    const double decodeWarmupSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - decodeWarmupsStarted).count();
+    for (size_t laneCount = 1; laneCount <= batches.size(); ++laneCount) {
+      const auto &batch = batches[laneCount - 1];
+      require(laneCount == 1 || batch.wallSeconds > 0.0,
+              "real B" + std::to_string(laneCount) + " decode warmup did not report timing");
+      require(batch.lanes.size() == laneCount,
+              "decode warmup omitted a batch-plan lane result");
+      for (const auto &lane : batch.lanes)
+        require(!lane.step.outputTokens.empty() && lane.committedTokens > 1,
+                "decode warmup omitted its committed deterministic result");
+    }
+    const model::WarmupStepResult &widest = batches.back();
+    const model::ModelTelemetry widestTelemetry =
+        executor.telemetry();
+    require(widest.wallSeconds >= widestTelemetry.lastDecodeWallSeconds,
+            "decode warmup excluded production work from phase wall time");
+    const auto repeatedWidest = executor.warmupDecodeBatch(lanes);
+    require(repeatedWidest.lanes == widest.lanes,
+            "repeated baseline B" + std::to_string(lanes) + " decode changed its deterministic result");
+    std::cout << "prefill_2048_wall_seconds=" << prefillWarmup.wallSeconds;
+    for (size_t laneCount = 1; laneCount <= batches.size(); ++laneCount)
+      std::cout << " b" << laneCount << "_cycle_wall_seconds=" << batches[laneCount - 1].wallSeconds;
+    std::cout << " decode_warmups_seconds=" << decodeWarmupSeconds << '\n';
+    model::WarmupStepResult historical =
+        executor.warmupCompositeStateRestore();
+    require(historical.wallSeconds > 0.0,
+            "historical restore-continuation warmup did not complete");
+    const model::ModelTelemetry historicalTelemetry =
+        executor.telemetry();
+    std::cout << "cache_restore_prefill_wall_seconds="
+              << historicalTelemetry.lastPrefillWallSeconds
+              << " cache_restore_b1_cycle_wall_seconds="
+              << historicalTelemetry.lastDecodeWallSeconds << '\n';
+    // An armed fault stops the split once, in the chunk whose evaluation
+    // fails, which the GPU runs again alone, as every chunk after it.
+    std::cout << "ane_ffn_reruns=" << historicalTelemetry.aneFfnReruns
+              << (aneFfn && aneFfn->retired() ? " ane_ffn_stopped=" + aneFfn->reason() : std::string()) << '\n';
+    require(!aneFfnFault || (aneFfn && aneFfn->retired() && historicalTelemetry.aneFfnReruns == 1),
+            "an armed fault did not stop the split once");
+    // --verify-rows auto's cycles, on a runtime of their own admitted in the
+    // main one's place, whose decode warmups measure every lane count's step
+    // costs and remember each; then starts that recall them, which check
+    // their level once and measure them all again only where that check
+    // finds them stale (StepCosts::stale). The checks hold the rule, not a
+    // timing: what a start measures follows the level the runtime reports.
+    // Every lane count the runtime runs.
+    const uint32_t kWidths = lanes;
+    std::unordered_map<uint32_t, std::string> remembered;
+    // The times each lane count was remembered since the last start.
+    std::unordered_map<uint32_t, uint32_t> remembers;
+    context.verifyRows = model::VerifyRows::Auto;
+    context.recallStepCosts = [&](uint32_t lanes) -> std::optional<std::string> {
+      const auto found = remembered.find(lanes);
+      return found == remembered.end() ? std::nullopt : std::optional(found->second);
+    };
+    context.rememberStepCosts = [&](uint32_t lanes, std::string_view line) {
+      remembered[lanes] = line;
+      ++remembers[lanes];
+    };
+    context.forgetStepCosts = [&](uint32_t lanes) { remembered.erase(lanes); };
+    // Whether the runtime holds a cost of every point of a lane count's
+    // steps: measured, or recalled from a line of costs.
+    const auto measured = [&](uint32_t lanes) {
+      const std::vector<model::StepCosts::Point> points = model::RuntimeInstrumentation::stepPoints(*runtime, lanes);
+      return !points.empty() &&
+             std::ranges::all_of(points, [](const model::StepCosts::Point &p) { return p.milliseconds > 0.0; });
+    };
+    const auto budgeted = [&] {
+      runtime.reset();
+      const metal::AllocationResult budgetArenas =
+          governedFor(governor, "the budgeted runtime's arenas")(arenaBytes, [&] { runtime.emplace(context); });
+      require(static_cast<bool>(budgetArenas), "the budgeted runtime's arenas exceed the oracle Metal budget");
+    };
+    budgeted();
+    const bool streamed = model.expertStore() != nullptr;
+    requireBudgetedCyclesAreWellFormed(*runtime, states, model.descriptor, samplingSeedTokens, streamed);
+    requireRowsOfNoLane(*runtime, samplingSeedTokens);
+    // A target whose experts stream measures no table: its cycles' cost line
+    // prices its steps (model::CostLine).
+    if (streamed) {
+      require(remembered.empty() && model::RuntimeInstrumentation::stepPoints(*runtime, 1).empty(),
+              "a target whose experts stream measured a step table");
+      std::cout << "streamed_cost_line=PASS\n";
+    }
+    for (uint32_t lanes = 1; lanes <= kWidths && !streamed; ++lanes)
+      require(measured(lanes) && remembers[lanes] == 1,
+              "the decode warmups did not measure and remember " + std::to_string(lanes) + " lanes' step costs");
+    if (!streamed) {
+      const std::unordered_map<uint32_t, std::string> first = remembered;
+      // A start that warms one lane up to `widths`, as a start whose memory
+      // affords no more does.
+      const auto warmups = [&](uint32_t widths = 0) {
+        remembers.clear();
+        budgeted();
+        for (uint32_t width = 1; width <= (widths ? widths : kWidths); ++width)
+          static_cast<void>(runtime->warmupDecodeBatch(width));
+      };
+      // A start that recalls every lane count checks their level once and
+      // measures them all again exactly where the check found them stale
+      // (its step more than kStale cheaper than the table), else none.
+      const auto followsTheRule = [&](const std::unordered_map<uint32_t, std::string> &recalled,
+                                      const std::string &what) {
+        const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
+        require(level.has_value(), what + " did not check their level");
+        const bool stale = model::StepCosts::stale(*level);
+        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
+          require(measured(lanes) && remembers[lanes] == (stale ? 1U : 0U) &&
+                      (remembered.at(lanes) != recalled.at(lanes)) == stale,
+                  what + (stale ? " found them stale and did not measure " : " found them level and measured ") +
+                      std::to_string(lanes) + " lanes again");
+        return *level;
+      };
+      const auto recalledStarted = std::chrono::steady_clock::now();
+      warmups();
+      const double recalledSeconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - recalledStarted).count();
+      std::cout << "step_costs_level_ratio=" << followsTheRule(first, "a start that recalled its step costs") << '\n';
+      // That start's runtime has served no cycle: its cost of history is none.
+      requireServedCyclesTeachHistoryCost(*runtime, samplingSeedTokens);
+      // Tables remembered at twice their cost, as a start on a busy Mac would
+      // measure them: the next start finds them stale, as no Mac halves its
+      // speed between two starts of one run, and measures them all again.
+      for (auto &[lanes, line] : remembered) {
+        std::istringstream text(first.at(lanes));
+        std::ostringstream doubled;
+        doubled << std::setprecision(9);
+        for (std::string point; text >> point;) {
+          const size_t colon = point.rfind(':');
+          doubled << (doubled.tellp() > 0 ? " " : "") << point.substr(0, colon + 1) << 2.0 * std::stod(point.substr(colon + 1));
+        }
+        line = doubled.str();
+      }
+      const std::unordered_map<uint32_t, std::string> slowed = remembered;
+      warmups();
+      const double slowedLevel = followsTheRule(slowed, "a start that recalled tables twice their cost");
+      require(model::StepCosts::stale(slowedLevel), "a start that recalled tables twice their cost found them level");
+      std::cout << "step_costs_slowed_ratio=" << slowedLevel << '\n';
+      // The kept tables are one start's. A start that warms a width the kept
+      // set has no table for measures every width it warms and replaces the
+      // set; one that finds them stale replaces it too, so the tables of
+      // widths it does not warm go.
+      if (kWidths > 1) {
+        remembered.erase(kWidths);
+        warmups();
+        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
+          require(measured(lanes) && remembers[lanes] == 1,
+                  "a start that warmed past the kept tables did not measure and remember " + std::to_string(lanes) +
+                      " lanes again");
+        for (auto &[lanes, line] : remembered) line = slowed.at(lanes);
+        warmups(kWidths - 1);
+        const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
+        require(level && model::StepCosts::stale(*level) && !remembered.contains(kWidths),
+                "a start of fewer widths that recalled tables twice their cost kept the table of " +
+                    std::to_string(kWidths) + " lanes");
+      }
+      // A remembered line of points another build's classes made, beside the
+      // first start's tables of the other lane counts: the lane count is not
+      // recalled, so the start forgets the others and measures and remembers
+      // them all. Its costs lie far below any step's, so that a line recalled
+      // in error would pass its level check and keep every table. verify-budget
+      // holds the refusal of a line of a point at no cost.
+      remembered = first;
+      const std::string foreign = "8:8:0.001 16:16:0.001";
+      remembered[1] = foreign;
+      warmups();
+      for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
+        require(measured(lanes) && remembers[lanes] == 1 && remembered[1] != foreign,
+                "a start that recalled a line of another build's steps did not measure and remember " +
+                    std::to_string(lanes) + " lanes again");
+      std::cout << "recalled_step_costs=PASS decode_warmups_seconds=" << recalledSeconds << '\n';
+    }
+    std::cout << "model_runtime_oracle_test: PASS\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "model_runtime_oracle_test: FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}
