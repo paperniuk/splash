@@ -26,7 +26,8 @@
 // - int8 activations: the quantizer's codes at their bytes and its scales bit for bit by the int8-activation rule;
 // - int8 prefill (af4g64, af5g64 and Q8_0, where the family runs it): the products of the inputs rounded per row and
 //   64-input group, also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
-//   their own height and a view of leading inputs bitwise, and a non-finite input's row alone not finite;
+//   their own height, a view of leading inputs and fused segments of one format in one dispatch bitwise, and a
+//   non-finite input's row alone not finite;
 // - row views: the fp32 decode of a view of a tensor's leading and last rows (the draft's vocabulary head over its
 //   subset), a dispatch per range, bitwise those columns of the whole tensor's, every format on both decode tiles
 //   and rotated PQ2_0 in bf16 and int8 activations;
@@ -1524,7 +1525,8 @@ void int8Activations(MetalBackend &backend) {
 // af8g64, as a mixed MLX quantization fuses them, and with Q8_0, as a safetensors target's BF16 projections load beside
 // its MLX ones). A chunk's last 1 and 4 rows at their own
 // height, as a prefill's last layer runs the rows something reads (Linear::plan of a chunk's rows), write the chunk's
-// bits. A fused projection quantizes its rows once and runs a GEMM dispatch per segment, and a SwiGLU's up takes its
+// bits. A fused projection quantizes its rows once and runs a GEMM dispatch per format over its segments, each
+// segment's columns its own projection's bit for bit, and a SwiGLU's up takes its
 // gate's codes (LinearInput::Int8), bit for bit, whatever the two formats: Q8_0's tile reads the codes in the
 // affine tiles' order. A view of leading inputs gives its inputs repacked bit for bit. A non-finite input leaves its
 // row's outputs not finite, as the bf16 tile's, and no other row's changed. Unlike the int8 decode test's exact model,
@@ -1576,15 +1578,32 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (epilogue == LinearEpilogue::None)
       floatOutput(backend, linear, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
                   out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, name);
-    // One quantization of the chunk's rows, then a GEMM dispatch per segment.
+    // One quantization of the chunk's rows, then a GEMM dispatch per format over its segments, each segment's columns
+    // bitwise its own projection's.
     const auto dispatches = [&](bool gemm) {
       return std::count_if(out.pipelines.begin(), out.pipelines.end(), [&](const std::string &pipeline) {
         return pipeline.starts_with("gguf_prefill_int8_") && (pipeline != "gguf_prefill_int8_quantize") == gemm;
       });
     };
-    if (dispatches(false) != 1 || size_t(dispatches(true)) != parts.size())
+    std::set<Fmt> formats;
+    for (const Tensor *t : parts) formats.insert(t->format);
+    if (dispatches(false) != 1 || size_t(dispatches(true)) != formats.size())
       fail(name + ": ran " + std::to_string(dispatches(false)) + " quantizations and " +
-           std::to_string(dispatches(true)) + " GEMM dispatches for " + std::to_string(parts.size()) + " segments");
+           std::to_string(dispatches(true)) + " GEMM dispatches for " + std::to_string(formats.size()) + " formats");
+    if (parts.size() > 1) {
+      uint32_t offset = 0;
+      for (const Tensor *t : parts) {
+        const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, kInt8, FloatOutput::BFloat16);
+        const Outcome segment = run(backend, linear, own, projection({t}, t->N), nullptr,
+                                    storageRows(x, K, rows, own.storageRows()), aux, kPoisonNaN, t->N,
+                                    name + " " + fmtName(t->format) + " alone");
+        for (uint32_t r = 0; r < rows; ++r)
+          if (!std::equal(segment.output.begin() + uint64_t{r} * t->N, segment.output.begin() + uint64_t{r + 1} * t->N,
+                          out.output.begin() + uint64_t{r} * columns + offset))
+            fail(name + ": " + fmtName(t->format) + "'s columns differ from its own projection's");
+        offset += t->N;
+      }
+    }
     // The output of products `d` through the epilogue.
     const auto output = [&](double d, double a) {
       if (epilogue == LinearEpilogue::Residual) return d + a;
@@ -1651,8 +1670,10 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       chunk(p, {&t}, LinearEpilogue::None, SPLASH_PREFILL_TOKEN_BUDGET, false, fmtName(f));
       const Tensor b = tensor(backend, f, 256, K), c = tensor(backend, f, 512, K);
       const std::vector<const Tensor *> parts{&t, &b, &c};
-      chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, 168, false,
-            std::string(fmtName(f)) + " fused");
+      // 600 rows: each segment on its own walk, a block of 16 row tiles down its column tiles, then one of 3.
+      for (const uint32_t rows : {168u, 600u})
+        chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, false,
+              std::string(fmtName(f)) + " fused");
     }
     // A view of 512 of 1024 inputs against those inputs repacked, over two plane tiles of rows.
     constexpr uint32_t N = 128, K = 1024, kLeading = 512, kChunk = 168;
@@ -1777,7 +1798,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           "plain/residual/up-with-gate over 168-, 136- and 65-row chunks with and without outliers, 600 rows and the " +
           std::to_string(SPLASH_PREFILL_TOKEN_BUDGET) + "-row budget: worst added relative RMS " +
           std::to_string(worst) + ", worst error from the inputs rounded per group " + std::to_string(worstRounded) +
-          "x the bf16 tile's; a fused projection quantized once and a GEMM a segment; last rows, leading inputs and "
+          "x the bf16 tile's; a fused projection quantized once and a GEMM a format, each segment's columns bitwise "
+          "its own; last rows, leading inputs and "
           "an up on its gate's codes (4- and 8-bit affine and q80 gates) bitwise; a non-finite input leaves its row "
           "alone not "
           "finite");

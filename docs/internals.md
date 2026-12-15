@@ -851,10 +851,13 @@ The rules:
    the draft's past eight lanes too.
    A projection of several segments and no epilogue runs those of each format
    in one dispatch on the 128-row prefill tile; the int8 tile runs a GEMM
-   dispatch per segment beside the quantization of its input, which a SwiGLU's
-   gate and up share. (The segments of a format in one dispatch took the
-   27B's fused inputs 6-11% less time at 65-128 rows but 1-3% more at
-   512-2048, 12-core M6.)
+   dispatch per format over its segments alike, at every epilogue, beside the
+   quantization of its input, which a SwiGLU's gate and up share. (The
+   segments of a format in one int8 dispatch took the 27B's and 35B's fused
+   inputs 20-43% less time at 65-128 rows on a 32-core M5 Max, and the 27B's
+   GDN in-projection 0.6-1.0% more at 2048; on a 12-core M6 that
+   in-projection 6-9% less at 65-128 rows and the same within noise at
+   512-2048.)
 2. *Projection, decode tiles.* A plan of up to 64 rows, a decode step's or a
    prompt chunk's, and a decode step's (on Apple9 also a prompt chunk's) of
    up to 128 runs them, its rows in table tiles of 8 (the last padded,
@@ -1418,7 +1421,7 @@ experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their dow
 `gguf_decode_sg_fused_l<lanes>` in decode and in prefill chunks
 of up to 64 rows, and in longer prefill chunks one `gguf_prefill_<format>_a` per format over that
 format's segments (or, on the int8-activation tile, `gguf_prefill_int8_quantize` and one
-`gguf_prefill_int8_<format>_a` per segment). A `gguf_decode_fused_m<rows>` pipeline decodes
+`gguf_prefill_int8_<format>_a` per format alike). A `gguf_decode_fused_m<rows>` pipeline decodes
 its segments' formats alone, and a `moe_expert_gguf_m<rows>` pipeline its pass's routed and
 shared formats alone, which specialize it as Metal function constants
 (`ComputeDispatch::constants`, a pipeline per name and values), so its first use compiles a
@@ -1565,7 +1568,8 @@ bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` 
 group of each row as int8 codes with its own scale, by the int8-activation rule (`Int8Rows`,
 `kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
 (`LinearInput::Int8`) rather than quantizing the same rows again; the GEMM
-(`gguf_prefill_int8_<format>_<e>`, one dispatch per segment) feeds the weights' 4- or 5-bit codes
+(`gguf_prefill_int8_<format>_<e>`, at every epilogue one dispatch per format over its segments, as
+the bf16 tile's plain kernel takes them) feeds the weights' 4- or 5-bit codes
 straight from the planes into int8 `matmul2d` fragments and folds each
 group's affine correction, `(sa s) sum(qa q) + z (sa sum(qa))`, once in fp32. Q8_0's codes are int8
 already: its tile runs a 64-input group as two pairs of fragment steps, each pair one 32-input group
@@ -1590,7 +1594,11 @@ projections at 0.95-1.12x the bf16 tile's speed. The GEMM's grid is 16 threadgro
 the walk's tiles in order, so each run of 16 along x is one column tile's row tiles of a block
 whatever the segment's column count; a grid of column tiles by row tiles kept that only where the
 column tiles were a multiple of 16 (M6, 2048 rows: 260 column tiles took 29% longer than 256, on the
-16-wide grid 1.7%, as their columns). Over the 27B's projection shapes in `af4g64` and
+16-wide grid 1.7%, as their columns). A fused projection's segments take their tiles in turn, each
+on its own walk, as their own dispatches walked them: one walk over all of their column tiles came
+back to a column tile's weights for the next block only after every segment's, and took the 27B's
+GDN in-projection 5.9% longer at 2048 rows than its dispatches per segment (32-core M5 Max).
+Over the 27B's projection shapes in `af4g64` and
 `af5g64` at 65-2048 rows the tile takes 1.13-2.4x less time than the bf16 tile on a 32-core M5 Max,
 a 16-core M5 Pro and a 12-core M6. With its Q8_0 projections on the tile, Inkling-2-Mini
 UD-Q4_K_M prefills 1.3% faster at 512 tokens, 0.4% at 4K and 1.5% at 32K, and Qwen3.6-35B-A3B
@@ -1625,8 +1633,8 @@ INT8 attention queries alone give at the same positions (0.087 and 0.154: the bu
 tile, `--activations auto` against `bf16`). `gguf-projection` checks that the tile computes the
 products of the inputs so rounded within the bf16 tile's error, also with an outlier input per row,
 and bounds the RMS error it adds over the bf16 tile on dense inputs at 1%, that a fused projection
-quantizes once and runs a GEMM per segment, and an up on its gate's codes bitwise its own run;
-`gguf-projection-benchmark` times it as `prefill int8`.
+quantizes once and runs a GEMM per format, and that each of its segments' columns and an up on its
+gate's codes are bitwise their own runs; `gguf-projection-benchmark` times it as `prefill int8`.
 
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:

@@ -114,8 +114,9 @@ struct GgufPrefillLeadingParams {
 };
 static_assert(sizeof(GgufPrefillLeadingParams) == 20,
               "GGUF leading-input prefill parameters are 20 bytes on both sides");
-// The plain prefill kernels (gguf_prefill_<format>_a): up to three column segments of the kernel's format in one
-// dispatch, tiles in segment order, as a fused decode dispatch takes them; a single tensor is one segment.
+// The plain prefill kernels (gguf_prefill_<format>_a) and the int8 ones (GgufPrefillInt8Params): up to three column
+// segments of the kernel's format in one dispatch, tiles in segment order, as a fused decode dispatch takes them; a
+// single tensor is one segment.
 struct GgufPrefillSegmentsParams {
   uint32_t input_size;  // K
   uint32_t rows;        // rows of the chunk
@@ -154,18 +155,16 @@ struct GgufPrefillInt8QuantizeParams {
 };
 static_assert(sizeof(GgufPrefillInt8QuantizeParams) == 12,
               "int8 prefill quantize parameters are 12 bytes on both sides");
-// gguf_prefill_int8_<format>_<e>: grid (16, ceil(tiles / 16)), the walk of
-// GGUF_PREFILL_INT8_WALK row tiles down each column tile.
+// gguf_prefill_int8_<format>_<e>: up to three segments of the kernel's
+// format in one dispatch, as the plain prefill kernels take them, at every
+// epilogue; grid (16, ceil(tiles / 16)), each segment's tiles in turn on the
+// walk of GGUF_PREFILL_INT8_WALK row tiles down its column tiles.
 struct GgufPrefillInt8Params {
-  uint32_t input_size;        // K
-  uint32_t rows;              // rows of the chunk
+  GgufPrefillSegmentsParams segments;
   uint32_t storage_rows;      // row stride of the scales
-  uint32_t out_stride;        // columns of a destination row
-  uint32_t out_offset;        // first destination column of the segment
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
-  uint32_t column_tiles;      // the segment's tiles of GGUF_TILE_COLUMNS columns
 };
-static_assert(sizeof(GgufPrefillInt8Params) == 28, "int8 prefill parameters are 28 bytes on both sides");
+static_assert(sizeof(GgufPrefillInt8Params) == 44, "int8 prefill parameters are 44 bytes on both sides");
 // The int8 activations of `storage` rows of K inputs (ops::LinearInput::Int8),
 // which Int8Rows writes (kernels/common/int8_activations.h): the codes
 // [storage][K] in the table, a byte an input, and in the sums buffer float2
