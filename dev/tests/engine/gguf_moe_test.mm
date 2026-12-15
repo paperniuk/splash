@@ -2368,6 +2368,13 @@ std::string chainedExpertDifference(const MoeScratch &apart, const MoeScratch &c
 // A race may show in few runs, so count every run that differs and return
 // the iterations that had one.
 int chainedStress(MetalBackend &backend, int iterations) {
+  // Apple7/8 run their expert passes on the MMA kernels, which have no chained kernel, and never chain them
+  // (kernel_selection_test chainedMoeSteps). The staged chained kernel this stress forces writes no intermediate
+  // there (an M1 Max, upstream 1.8.2 as well), so it is not run.
+  if (mmaTiles(backend)) {
+    printf("chained-stress: skipped on the Apple7/8 MMA expert kernels, which never chain\n");
+    return 0;
+  }
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
   const std::array<std::array<Fmt, 6>, 3> formatSets{
