@@ -2327,9 +2327,11 @@ expert store's chunks as a resident model's routed planes: a decode command
 reads few of them, and in a residency set attached to the queue the 18 GiB of a
 streamed 35B's chunks made every command buffer wait for all of them, a decode
 cycle ten times longer. So are a batched kernel's lanes' own buffers, the GDN
-decode's state cells and the draft's K/V rings: a lane table
-(`ops::laneTable`) lists each lane's buffer of every set in turn, for exactly
-the dispatch's lanes. Whatever an encoder makes resident brings what its bytes
+decode's state cells, the draft's K/V rings and the attention's page tables:
+a lane table (`ops::laneTable`) lists each lane's buffer of every set in turn,
+for exactly the dispatch's lanes. An attention layer's dispatches share one
+table of their command's page tables, sequence s of a dispatch reading entry
+`first_sequence + s`. Whatever an encoder makes resident brings what its bytes
 reach as a table, listed or reached through another table as well as bound: a
 kernel may follow an address to the entries of the table it names.
 

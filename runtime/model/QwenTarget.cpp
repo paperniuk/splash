@@ -206,9 +206,12 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
     step.chunks[index] = sequence.chunk;
     if (sequence.pageTables.size() != geometry_.kvLayout.blockPages())
       throw std::invalid_argument("a Qwen prefill sequence's page tables do not match its blocks' pages");
-    step.pageTables.resize(sequence.pageTables.size());
-    for (size_t page = 0; page < sequence.pageTables.size(); ++page)
-      step.pageTables[page][index] = sequence.pageTables[page];
+  }
+  std::vector<metal::MetalBuffer> tables(chunk.sequences.size());
+  for (uint32_t page = 0; page < geometry_.kvLayout.blockPages(); ++page) {
+    for (size_t index = 0; index < chunk.sequences.size(); ++index)
+      tables[index] = chunk.sequences[index].pageTables[page];
+    step.pageTables.push_back(ops::laneTable({tables}));
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, chunk.rows,
@@ -228,8 +231,26 @@ void QwenTarget::planAttention(PrefillStep &step) const {
                                                         geometry_.kvLayout, workspace, {.windowTokens = window}));
 }
 
+ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer,
+                                               std::span<ops::AttentionHistory> histories,
+                                               std::span<const ops::AttentionBlocks> blocks) const {
+  const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
+  std::vector<metal::MetalBuffer> tables;
+  for (size_t index = 0; index < step.sequences.size(); ++index) {
+    const QwenTargetPrefillSequence &sequence = step.sequences[index];
+    const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
+    const PrefillKv history =
+        step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
+                             kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
+                             {(*pageTables)[index], step.kvLayers[layer]});
+    histories[index] = {history.kv, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
+    tables.push_back(history.table);
+  }
+  return step.spilled.active() ? ops::laneTable({tables}) : pageTables;
+}
+
 void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                                 std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
+                                 const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                  uint32_t laneRows, const metal::MetalBuffer &paths) const {
   ops::PagedAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
@@ -330,8 +351,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
-  const std::span<const metal::MetalBuffer> pageTables =
-      std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
+  const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
               .prepared = std::move(normalized)},
@@ -341,6 +361,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
                                      geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
+  ops::LaneTable historyTables = pageTables;
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
     std::copy(blocks.begin(), blocks.end(), attended.begin());
@@ -362,17 +383,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       }
     }
     for (size_t index = 0; index < sequences.size(); ++index)
-      histories[index] = {step.kvLayers[layer], pageTables[index], attended[index]};
+      histories[index] = {step.kvLayers[layer], attended[index]};
   } else {
-    for (size_t index = 0; index < step.sequences.size(); ++index) {
-      const QwenTargetPrefillSequence &sequence = step.sequences[index];
-      const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
-      const PrefillKv history =
-          step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
-                               kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
-                               {pageTables[index], step.kvLayers[layer]});
-      histories[index] = {history.kv, history.table, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
-    }
+    historyTables = addPrefillHistories(step, layer, histories, blocks);
   }
   // Only each sequence's last row is read (planOutputRows): the tile that
   // holds it attends as in the chunk (lastTiles), and its gated row is
@@ -384,7 +397,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
-      b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
+      b.attentionStatistics, sequences, historyTables, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);

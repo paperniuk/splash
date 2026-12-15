@@ -597,25 +597,22 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
                                              "inkling-counters")};
   std::memset(result.workspace.counters.contents(), 0, result.workspace.counters.sizeBytes());
   const SplashKvLayer layer = fixture.pool().layer(plan.geometry.layer);
-  std::vector<metal::MetalBuffer> tables;
-  for (uint32_t lane = 0; lane < plan.lanes; ++lane) tables.push_back(fixture.buffer(AttentionFixturePlan::table(lane)));
   const AttentionOutputRows output{result.rows.projection, result.output};
   if (!prefill) {
-    (void)RelativeAttention::addDecode(result.graph, attention, result.rows, result.weights, layer, tables, sequences,
-                                       fixture.rows(), result.workspace, output);
+    (void)RelativeAttention::addDecode(result.graph, attention, result.rows, result.weights, layer,
+                                       fixture.pageTables(), sequences, fixture.rows(), result.workspace, output);
     return result;
   }
   const RelativeAttentionStagingBytes staged = RelativeAttention::stagingBytes(sequences, layout);
   result.staging = {backend.allocateBuffer(staged.queries, metal::BufferStorage::Private, "inkling-queries"),
                     backend.allocateBuffer(staged.states, metal::BufferStorage::Private, "inkling-states"),
                     backend.allocateBuffer(staged.sinks, metal::BufferStorage::Private, "inkling-sinks")};
-  RelativeAttention::addProjection(result.graph, result.rows, result.weights, result.staging, layer, tables, sequences,
-                                   fixture.rows(), layout, variant);
-  std::vector<AttentionHistory> histories;
-  for (uint32_t lane = 0; lane < plan.lanes; ++lane) histories.push_back({layer, tables[lane]});
+  RelativeAttention::addProjection(result.graph, result.rows, result.weights, result.staging, layer,
+                                   fixture.pageTables(), sequences, fixture.rows(), layout, variant);
+  const std::vector<AttentionHistory> histories(plan.lanes, {layer});
   (void)RelativeAttention::addAttention(result.graph, attention, result.staging, result.weights,
-                                        result.workspace.partials, result.workspace.statistics, sequences, histories,
-                                        fixture.rows(), output);
+                                        result.workspace.partials, result.workspace.statistics, sequences,
+                                        fixture.pageTables(), histories, fixture.rows(), output);
   return result;
 }
 

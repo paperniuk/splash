@@ -1346,9 +1346,10 @@ void producerTableContract(metal::MetalBackend &backend) {
                                                     PagedAttention::workspace(kv::kAttentionMaximumSplits, 24, layout));
     const metal::MetalBuffer partials = allocate(backend, plan.workspace().partialsBytes),
                              statistics = allocate(backend, plan.workspace().statisticsBytes);
-    const std::array histories{AttentionHistory{{1, 0}, allocate(backend, sizeof(SplashKvPage))}};
+    const LaneTable tables = laneTable({std::array{allocate(backend, sizeof(SplashKvPage))}});
+    const std::array histories{AttentionHistory{{1, 0}}};
     const auto attend = [&](metal::CommandGraph &graph, LinearInput input) {
-      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, histories, rows,
+      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, tables, histories, rows,
                                           {packed, hidden, AttentionOutput::Every, {}, input});
     };
     metal::CommandGraph graph;

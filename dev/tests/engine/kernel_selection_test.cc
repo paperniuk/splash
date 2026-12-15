@@ -194,7 +194,7 @@ public:
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
-      const std::array tables{b};
+      const LaneTable tables = laneTable({std::array{b}});
       const std::array<uint32_t, 1> committed{0};
       RelativeAttention::addProjection(graph, {b, b, b}, {b, b, b}, {b, b, b}, SplashKvLayer{}, tables, sequences,
                                        {b, kv::kPageTokens}, layout, variant);
@@ -209,7 +209,7 @@ public:
       const metal::MetalBuffer &b = buffer_;
       const ops::NormWeights norms{b, float32};
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
-      const std::array tables{b};
+      const LaneTable tables = laneTable({std::array{b}});
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
                                     variant.rotated ? b : metal::MetalBuffer{}, b, SplashKvLayer{}, tables, sequences,
                                     {b, kv::kPageTokens}, queryHeads, layout, variant);

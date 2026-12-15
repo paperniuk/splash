@@ -395,8 +395,7 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   }
 
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
-  const std::span<const metal::MetalBuffer> pageTables =
-      std::span(step.pageTables[geometry_.kvLayout.blockPage(kvLayer)]).first(sequences.size());
+  const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(kvLayer)];
   const ops::AttentionRows attentionRows{b.laneRows, rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const ops::RelativeAttentionRows layerRows{b.fullPacked, s.convolvedKeys, s.convolvedValues};
   const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, mixer.relativeBias};
@@ -417,17 +416,9 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
                                           sequences, attentionRows, geometry_.kvLayout,
                                           full ? weights_.layout.fullAttention() : weights_.layout.slidingAttention());
     std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
-    for (size_t index = 0; index < step.sequences.size(); ++index) {
-      const QwenTargetPrefillSequence &sequence = step.sequences[index];
-      const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
-      const PrefillKv history =
-          step.spilled.prefill(step.graph, kvLayer, sequence.lane, firstPage,
-                               kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
-                               {pageTables[index], step.kvLayers[kvLayer]});
-      histories[index] = {history.kv, history.table, {}};
-    }
+    const ops::LaneTable historyTables = addPrefillHistories(step, kvLayer, histories);
     gated = ops::RelativeAttention::addAttention(step.graph, plan, staging, weights, b.attentionPartials,
-                                                 b.attentionStatistics, sequences,
+                                                 b.attentionStatistics, sequences, historyTables,
                                                  std::span(histories).first(sequences.size()), attentionRows, output);
   }
   linear.add(step.graph,
@@ -539,9 +530,8 @@ void Inkling2LoopTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFold
 }
 
 void Inkling2LoopTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                                         std::span<const metal::MetalBuffer> pageTables,
-                                         std::span<const uint32_t> committed, uint32_t laneRows,
-                                         const metal::MetalBuffer &paths) const {
+                                         const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
+                                         uint32_t laneRows, const metal::MetalBuffer &paths) const {
   ops::RelativeAttention::addPathCommit(graph, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 

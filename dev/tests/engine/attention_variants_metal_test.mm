@@ -122,7 +122,8 @@ struct Case final {
   HostKvExtents pool;
   SplashKvLayer layer;
   std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> pages;
-  std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> tables;
+  // The lanes' page tables, a lane table.
+  ops::LaneTable tables;
   uint32_t poisoned = 0;
   metal::MetalBuffer sinks;
 
@@ -191,6 +192,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
       }
   }
   uint32_t firstPage = 0;
+  std::vector<metal::MetalBuffer> tables(lanes);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     data.pages[lane].assign(ids.begin() + firstPage, ids.begin() + firstPage + pageCounts[lane]);
     firstPage += pageCounts[lane];
@@ -200,8 +202,8 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
         table[page] = nan;
         ++data.poisoned;
       }
-    data.tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
-    data.pool.writeTable(table, data.tables[lane]);
+    tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
+    data.pool.writeTable(table, tables[lane]);
     for (uint32_t token = 0; token < histories[lane]; ++token)
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         const uint32_t id = data.page(lane, token), place = token % kPageTokens;
@@ -226,7 +228,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
         }
       }
   }
-  for (uint32_t lane = lanes; lane < data.tables.size(); ++lane) data.tables[lane] = data.tables[0];
+  data.tables = ops::laneTable({tables});
   return data;
 }
 
@@ -461,14 +463,12 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
   metal::CommandGraph graph;
   const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, staging);
   const ops::AttentionRows rows{staging.layout, data.lanes * staging.rows, tree};
-  test::addStagedStore(graph, data.layer, staging.keys, staging.values, std::span(data.tables).first(data.lanes),
-                       sequences, rows, data.layout);
-  std::vector<ops::AttentionHistory> histories;
-  for (uint32_t lane = 0; lane < data.lanes; ++lane) histories.push_back({data.layer, data.tables[lane]});
+  test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequences, rows, data.layout);
+  const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
   const ops::PreparedInput prepared =
-      ops::PagedAttention::addAttention(graph, plan, staging.queries, partials, statistics, sequences, histories,
-                                        rows, output ? *output : ops::AttentionOutputRows{{}, staging.output},
-                                        data.sinks);
+      ops::PagedAttention::addAttention(graph, plan, staging.queries, partials, statistics, sequences, data.tables,
+                                        histories, rows,
+                                        output ? *output : ops::AttentionOutputRows{{}, staging.output}, data.sinks);
   return {std::move(graph), prepared};
 }
 
@@ -766,8 +766,10 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
       SplashAttentionParams params{.sequences = data.lanes, .first_sequence = 0, .rows = data.lanes * kLaneRows,
                                    .tiles = data.lanes, .trees = 0, .last_rows = 0, .kv = data.layer,
-                                   .sequence = {}};
-      for (uint32_t lane = 0; lane < data.lanes; ++lane)
+                                   .sequence = {}, .tile_sequence = {}};
+      // A lane's one tile, the dispatch's tile `lane`.
+      for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+        params.tile_sequence[lane] = static_cast<uint8_t>(lane);
         params.sequence[lane] = {.committed_tokens = sequences[lane].committed_tokens,
                                  .row_bound = kLaneRows,
                                  .layout_row = 0,
@@ -779,12 +781,12 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .first_slot = lane * kKvHeads * splits,
                                  .block_stride = 0,
                                  .block_list = 0};
+      }
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
-      std::vector<metal::MetalBuffer> split{staging.queries, partials, statistics};
-      split.insert(split.end(), data.tables.begin(), data.tables.end());
-      split.insert(split.end(), {partials, staging.layout});
-      graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, data.lanes, splits});
+      graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
+                {kKvHeads, data.lanes, splits});
+      graph.addresses(data.tables);
       // The ungated plain reduce reads no packed row and writes no table, so
       // the output rows take those bindings too.
       graph.add(plan.reducePipeline(),
@@ -911,19 +913,21 @@ void checkPlans(metal::MetalBackend &backend) {
   const metal::MetalBuffer fewSinks = zeroed(backend, kQueryHeads * 4 - 4);
   const std::array chunk{ops::PagedAttention::chunkParams(0, 8, 32, 1)};
   const ops::AttentionOutputRows output{buffer, buffer};
-  const std::array histories{ops::AttentionHistory{{1, 0}, buffer}};
+  const ops::LaneTable tables = ops::laneTable({std::array{buffer}});
+  const std::array histories{ops::AttentionHistory{{1, 0}}};
   const ops::AttentionRows rows{buffer, 8};
   const auto plan = planOf(8, 0, kQueryHeads, layout, kWindowed);
   metal::CommandGraph graph;
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, histories, rows, output);
+    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output);
   }, "attention sinks buffer holds", "a plan with sinks encoded without them");
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, histories, rows, output, fewSinks);
+    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output,
+                                      fewSinks);
   }, "attention sinks buffer holds", "a plan with sinks encoded with too few");
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, planOf(8, 0, 24, qwen), buffer, buffer, buffer, chunk, histories, rows,
-                                      output, sinks);
+    ops::PagedAttention::addAttention(graph, planOf(8, 0, 24, qwen), buffer, buffer, buffer, chunk, tables,
+                                      histories, rows, output, sinks);
   }, "the attention kernels take no sinks", "a plan without sinks encoded with some");
   require(graph.empty(), "a refused attention encoded a dispatch");
   std::cout << "variant plans PASS\n";
@@ -981,12 +985,14 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   }
   metal::CommandGraph graph;
   ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, pool.layer(0),
-                                     tables, sequences, {layoutRows, lanes * rows}, kQueryHeads, layout, variant);
+                                     ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads,
+                                     layout, variant);
   const std::string kernel = std::string(int8 ? "attention_q8_qkv_kv4_g8_d128" : "attention_bf16_qkv_kv4_g8_d128") +
                              (rotated ? "" : "_nope") + (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
-              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) + SPLASH_MAXIMUM_BATCH_WIDTH,
+              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
+              graph.dispatches()[0].addresses.buffers->size() == lanes,
           "the projection runs another kernel or binds tables it does not read");
   // A row's stored element of a K/V tensor: a BF16 page's value, or an INT8
   // page's code times its row's scale, and the scale.

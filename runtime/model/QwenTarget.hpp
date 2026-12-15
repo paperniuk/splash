@@ -626,7 +626,7 @@ public:
   // arguments these are): the shared attention's, or a family's that stores
   // its K/V through its own operator.
   virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                               std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
+                               const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   // The table rows a lane's rows of the last step read (`rows`, its rows of
   // the step), each row's in order, for tests
@@ -650,11 +650,12 @@ protected:
     uint32_t rows;
     std::span<const SplashKvLayer> kvLayers;
     SpilledKvReads &spilled;
-    // Each sequence's chunk, and its page table of each page of a block, in
-    // sequence order, as the attention layers take them: those of the page
-    // that holds a layer (layerTables).
+    // Each sequence's chunk, in sequence order, and a lane table of their
+    // page tables for each page of a block, as the attention layers take
+    // them: a layer reads the table of the page that holds it
+    // (kv::Layout::blockPage).
     std::array<kv::ChunkedPrefillParams, ExecutionLimits::maximumBatchWidth> chunks{};
-    std::vector<std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>> pageTables{};
+    std::vector<ops::LaneTable> pageTables{};
     // The sequences' attention plan, which every attention layer runs, and
     // with a sliding window (kv::Layout::windowTokens) their windowed plan,
     // which the sliding layers run instead (planAttention).
@@ -776,6 +777,16 @@ protected:
   // (PrefillStep::attention, windowedAttention): each such target plans each
   // of its steps after prefillSteps.
   void planAttention(PrefillStep &step) const;
+  // The histories a prompt chunk's sequences attend in attention layer
+  // `layer`, as the step's reads of spilled K/V give them
+  // (SpilledKvReads::prefill): each sequence's placement of the layer, with
+  // its block lists of `blocks` where given, into `histories`, and the lane
+  // table of their page tables: the step's own (PrefillStep::pageTables),
+  // or where the step reads spilled K/V (SpilledKvReads::active) one of the
+  // table each sequence's reads give it.
+  [[nodiscard]] ops::LaneTable addPrefillHistories(PrefillStep &step, uint32_t layer,
+                                                   std::span<ops::AttentionHistory> histories,
+                                                   std::span<const ops::AttentionBlocks> blocks = {}) const;
   // Throws unless a family's `layers` match the geometry's layers and its
   // attention layers.
   template <class Layer> void requireLayers(std::span<const Layer> layers) const {
