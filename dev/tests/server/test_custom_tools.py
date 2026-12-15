@@ -280,14 +280,14 @@ class CustomToolTests(HarnessTestCase):
         )
         self.assertEqual(messages[-1]["role"], "tool")
         # An empty additional_tools item declares nothing and adds no system message.
-        empty_messages = responses_dialect.normalize_input(
+        empty = responses_dialect.normalize_input(
             None,
             [
                 {"type": "additional_tools", "role": "developer", "tools": []},
                 {"type": "message", "role": "user", "content": "Hi"},
             ],
         )
-        self.assertEqual(empty_messages, [{"role": "user", "content": "Hi"}])
+        self.assertEqual(empty, ([{"role": "user", "content": "Hi"}], {}))
 
     def test_an_additional_tools_item_refuses_what_top_level_tools_refuse(self):
         harness = self.patching()

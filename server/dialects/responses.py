@@ -231,11 +231,11 @@ def _content(content):
     return media_content(parts, apart=True)
 
 
-def normalize_input(instructions, items, namespaces=None):
-    """The Chat messages of a Responses input. An additional_tools item
-    declares its tools where it occurs, as a system message's tools do in
-    Chat, and adds how they are named to `namespaces` (to_chat_tools)."""
-    namespaces = {} if namespaces is None else namespaces
+def normalize_input(instructions, items):
+    """The Chat messages of a Responses input, and how its additional_tools
+    items name their tools (to_chat_tools). Such an item declares its tools
+    where it occurs, as a system message's tools do in Chat."""
+    namespaces = {}
     instructions = "" if instructions is None else instructions
     if not isinstance(instructions, str):
         raise APIError(400, "instructions must be a string")
@@ -363,7 +363,7 @@ def normalize_input(instructions, items, namespaces=None):
                 "input items are supported",
             )
     flush()
-    return messages
+    return messages, namespaces
 
 
 def _image_paths(items):
@@ -410,7 +410,7 @@ HOSTED_TOOL = re.compile(
 
 
 def _namespace_alias(namespace, name):
-    """The name a namespace's function goes by in the prompt and its calls,
+    """The name a namespace's tool goes by in the prompt and its calls,
     which the tools' own name rule then applies to."""
     if not (
         isinstance(namespace, str) and namespace and isinstance(name, str) and name
@@ -419,14 +419,12 @@ def _namespace_alias(namespace, name):
     return f"{namespace}__{name}"
 
 
-def _response_function(tool, name=None):
+def _response_function(tool):
     function = {
         key: tool[key]
         for key in ("name", "description", "parameters", "strict")
         if key in tool
     }
-    if name is not None:
-        function["name"] = name
     return {"type": "function", "function": function}
 
 
@@ -551,9 +549,9 @@ def to_chat_body(body, items):
         raise APIError(400, "background responses are not supported")
     if body.get("truncation") not in (None, "disabled"):
         raise APIError(400, "only disabled truncation is supported")
-    namespaces = {}
+    messages, namespaces = normalize_input(body.get("instructions"), items)
     chat = {
-        "messages": normalize_input(body.get("instructions"), items, namespaces),
+        "messages": messages,
         "parallel_tool_calls": body.get("parallel_tool_calls"),
     }
     if body.get("tools") is not None:

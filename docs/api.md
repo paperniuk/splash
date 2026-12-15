@@ -146,8 +146,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 `stream_options.include_usage` work as in Chat. Batched prompts, `suffix`,
 `echo`, `logprobs`, `best_of` and `n` other than 1 are rejected.
 
-Responses takes `input` and `instructions`, function `tools` and `namespace`
-groups of them, custom (freeform) `tools`, `additional_tools` input items,
+Responses takes `input` and `instructions`, function and custom (freeform)
+`tools` and `namespace` groups of them, `additional_tools` input items,
 `tool_choice`,
 `parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
 `thinking_token_budget`,
