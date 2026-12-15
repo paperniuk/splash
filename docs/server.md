@@ -1178,7 +1178,7 @@ restores what one with `auto` computed, or the other way round (`auto` adds no l
 its own). The manifest names each image's path, declared size and
 header, the format each of its tensors loads in (so a model's 16-bit projections loaded
 under `--weights auto` and under `--weights original` keep two caches, and a model without them one), and the SHA-256 of the assembly's `model.json`, which records the
-resolved sources and each linked file's path, size, times and digest
+resolved sources and each linked file's path, size, modification time and digest
 ([Installation](internals.md#installation)). One engine holds a directory at a time;
 another waits 20 s, then uses temporary files, as
 `auto` does when the root's volume is not local or leaves the cache too little

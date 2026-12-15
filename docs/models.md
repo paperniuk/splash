@@ -1807,7 +1807,7 @@ download (a missing file or split part, an unsupported format, a draft of
 another model), a `ModelError` names the file and the reason. The directory
 returned is an assembly of links to the files ([Installation](internals.md#installation)),
 which never changes. Preparing the same files again returns it, reading only
-their metadata, sizes and times and a vision tower's weights, which the engine
+their metadata, sizes and modification times and a vision tower's weights, which the engine
 prepares at every preparation, in under a second; the first preparation reads
 each file outside the Hugging Face cache once, for its digest. Once a file
 changes, or a download moves the draft's default branch, preparing again

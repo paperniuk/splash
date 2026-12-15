@@ -100,10 +100,13 @@ loader reads it, and the server holds it while it runs, as `test-http-real`
 does across the servers it starts, so a
 concurrent installation cannot collect the assembly they serve. It is local
 installation metadata, not a file model publishers supply. It records each
-file's path, size, times and digest: a Hub cache file's is the blob's name,
-any other file's its SHA-256, which an assembly that replaces another keeps
-for each file it still links unchanged in path, size and times, so only a
-new or changed file is read for it, before the installation lock is taken.
+file's path, size, modification time and digest: a Hub cache file's is the
+blob's name, any other file's its SHA-256, which an assembly that replaces
+another keeps for each file it still links unchanged in path, size and
+modification time, so only a new or changed file is read for it, before the
+installation lock is taken. A file's change time is not recorded: it also
+moves when only the file's attributes change (an extended attribute, a
+permission, another link).
 
 Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
@@ -188,8 +191,8 @@ runtime pins. The agents the agent commands start do not inherit it.
 `hub.Repository.resolve` alone decides whether a start asks the Hub
 ([Revisions](server.md#revisions)), each request within `hub.HUB_TIMEOUT`:
 
-- The installed commits: the assembly's links, sizes and times are checked and
-  it starts. It is re-assembled first when the draft's repository moved (its
+- The installed commits: the assembly's links, sizes and modification times
+  are checked and it starts. It is re-assembled first when the draft's repository moved (its
   default branch, or the branch `--draft-revision` names; a commit never
   moves) or
   this release changed the GGUF metadata adapter, from the snapshots it links
