@@ -588,6 +588,13 @@ def parse_args(argv=None):
         "record /status once its cached states are gone",
     )
     parser.add_argument(
+        "--soak",
+        action="store_true",
+        default=None,
+        help="load: a soak, each level judged on the drift of its load window's "
+        "last third from its second",
+    )
+    parser.add_argument(
         "--gpu-idle-percent",
         type=int,
         help="wait until the GPU is this idle before the run (the machine's recorded idle level)",
@@ -643,6 +650,7 @@ def parse_args(argv=None):
             ("mix", args.mix),
             ("max_tokens", args.max_tokens),
             ("release", args.release),
+            ("soak", args.soak),
         )
         if value is not None
     }

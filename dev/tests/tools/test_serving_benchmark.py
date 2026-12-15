@@ -2233,7 +2233,7 @@ class ConversationScenarioTests(unittest.TestCase):
         load = ran(
             "load",
             *("--n", "8", "--minutes", "3", "--turns", "6", "--mix", "decode"),
-            *("--no-max-tokens", "--release"),
+            *("--no-max-tokens", "--release", "--soak"),
             part="s-n8",
         )
         self.assertEqual(load.args[3:], (8, 3.0))
@@ -2245,6 +2245,7 @@ class ConversationScenarioTests(unittest.TestCase):
                 "mix": "decode",
                 "max_tokens": False,
                 "release": True,
+                "soak": True,
             },
         )
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
@@ -2897,6 +2898,128 @@ class LoadScenarioTests(unittest.TestCase):
                     f"{host}.0 MiB"
                 )
             )
+
+    def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
+        def request(start, ttft):
+            return {
+                "kind": "done",
+                "t": start + 1,
+                "client": 0,
+                "role": "chat",
+                "tag": "chat0-t0",
+                "start": start,
+                "ttft_ms": ttft,
+                "queue_ms": 0.0,
+                "prompt": 10,
+                "cached": 0,
+                "out": 3,
+                "chunks_ms": [ttft, ttft + 50.0, ttft + 100.0],
+            }
+
+        def sample(t, footprint):
+            return status(
+                t,
+                memory_actual__current_bytes=1000 << 20,
+                memory_governor__charged_bytes=1200 << 20,
+                memory_governor__host_telemetry__phys_footprint_bytes=footprint << 20,
+                kv__allocated_bytes=100 << 20,
+                state__allocated_bytes=300 << 20,
+            )
+
+        # A soak of a minute: its second third's first tokens took 100 ms and
+        # its last's 130, more than 10 % more; its decode gaps and its output
+        # held; the footprint outside Metal memory was 500 MiB on average
+        # over its second third and 540 over its last, within 10 %.
+        records = [request(at, 100.0) for at in (5.0, 25.0, 30.0)]
+        records += [request(at, 130.0) for at in (45.0, 50.0)]
+        samples = [
+            sample(0, 1400),
+            sample(10, 1450),
+            sample(30, 1500),
+            sample(50, 1540),
+        ]
+        values = [(s["t"], clients.load_values(s["status"])) for s in samples]
+        write_jsonl(
+            self.directory / "l-n1.events.jsonl",
+            [
+                {"kind": "start", "t": 0.0, "scenario": "load", "n": 1, "soak": True},
+                *records,
+                level_summary(1, 60, records, values),
+                {"kind": "end", "t": 61.0},
+            ],
+        )
+        write_jsonl(self.directory / "l-n1.status.jsonl", samples)
+        result = self.judged()
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("Soak")],
+            [
+                f"Soak: l-n1's first token {p} went from 100.0 to 130.0 ms from its "
+                "load window's second third to its last, more than 10 % worse"
+                for p in ("p50", "p99")
+            ],
+        )
+        self.assertIn(
+            "l-n1 soak, its load window's second third then its last: first token "
+            "p50 100.0 then 130.0 ms; first token p99 100.0 then 130.0 ms; decode "
+            "gap p99 50.0 then 50.0 ms; output 0.3 then 0.3 tokens/s; footprint "
+            "outside Metal 500.0 then 540.0 MiB",
+            result["notes"],
+        )
+        # Each window on a line, its Metal memory outside its KV pool and
+        # state buffers and outside the accounts among its means; the first
+        # sent no request.
+        windows = [n for n in result["notes"] if n.startswith("l-n1 soak ")]
+        self.assertEqual(len(windows), clients.LOAD_WINDOWS)
+        memory = (
+            "Metal 1,000.0 MiB, outside KV and states 600.0 MiB, outside the "
+            "accounts -200.0 MiB, footprint outside Metal {} MiB, cached states "
+            "unknown on average; pressure at most normal"
+        )
+        self.assertEqual(
+            windows[0],
+            "l-n1 soak 0-5 s: first token p50 unknown, p99 unknown; decode gaps p99 "
+            "unknown; 0 tokens/s; requests {}; " + memory.format("400.0"),
+        )
+        self.assertEqual(
+            windows[6],
+            "l-n1 soak 30-35 s: first token p50 100 ms, p99 100 ms; decode gaps p99 "
+            "50 ms; 0.6 tokens/s; requests {'done': 1}; " + memory.format("500.0"),
+        )
+
+    def test_a_soak_names_itself_and_samples_its_leak_lines(self):
+        def status():
+            return {
+                "memory_actual": {"current_bytes": 3 << 20},
+                "memory_governor": {
+                    "charged_bytes": 2 << 20,
+                    "host_telemetry": {"phys_footprint_bytes": 7 << 20},
+                },
+            }
+
+        with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
+            requests, summary, result = self.load(
+                FakeCachingServer().answer,
+                "s",
+                1.0,
+                n=2,
+                options={"soak": True},
+                status=status,
+            )
+        (start,) = [
+            json.loads(line)
+            for line in (self.directory / "s.events.jsonl").read_text().splitlines()
+            if '"kind": "start"' in line
+        ]
+        self.assertTrue(start["soak"])
+        # Each sample's leak lines, which each window reports.
+        self.assertEqual(
+            (summary["gauges"]["metal_unaccounted"], summary["gauges"]["host"]),
+            ([1 << 20, float(1 << 20), 1 << 20], [4 << 20, float(4 << 20), 4 << 20]),
+        )
+        self.assertEqual(
+            len([n for n in result["notes"] if n.startswith("s soak ")]),
+            clients.LOAD_WINDOWS,
+        )
 
     def test_each_levels_gap_p99_is_held_to_its_units_and_the_widths_cycle(self):
         # N=4's and N=8's servers have a G of 500 ms, which holds their

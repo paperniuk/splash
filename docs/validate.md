@@ -558,11 +558,13 @@ tool call's arguments come in fewer chunks than tokens; the least, mean and
 largest of memory pressure, Metal memory, what the memory governor charges,
 the engine's footprint, active KV, KV allocated, cached KV pages, cached
 states, the state buffers allocated and the state pool's idle buffers of
-each kind, the SSD cache's use, the lanes in use, prefilling and decoding,
-the queue, whether a request waited in the queue while a lane was free (its
-mean the share of the samples that saw one), the requests held behind a
-refusal and those waiting for memory; the load window in twelve equal
-windows, each with those at their least, mean and largest, the rise of
+each kind, the SSD cache's use, the lanes in use, prefilling and
+decoding, the queue, whether a request waited in the queue while a lane
+was free (its mean the share of the samples that saw one), the requests
+held behind a refusal and those waiting for memory, and the Metal memory
+no account of the memory governor charges and the footprint outside
+Metal memory, the host's own; the load window in twelve equal windows,
+each with those at their least, mean and largest, the rise of
 cancellations, prompt and reused tokens, prefill and decode wall time, SSD
 writes and reads and spilled KV, and its requests' outcomes, latencies and
 output tokens a second; and the recovery: how long the server took to go
@@ -584,15 +586,18 @@ until its cached states are gone, written to the SSD cache or dropped, and
 reports the `/status` values then and how long that took (`released`,
 `release_s`): what memory a release gives back. That writes the cached
 states and KV to the SSD cache, which lengthens each level. A soak is a long
-load run at one concurrency under server options that admit every client and
-keep it short of memory, such as `--n 64 --minutes 240 --server-args
-'--queue-size 64 --max-memory SIZE'`. G4 holds a soak's gaps to the same
-bound as any load's: decoding lanes held up by memory pressure or a claim
-waiting for memory count against it as those a prefill unit holds up do. A
-decode command reading from the SSD lengthens the decode cycle of the span
-between the two samples it ran between, so that once more than one span in
-a hundred holds one, its read widens the bound and does not count against
-it. Each gap past G is noted by the cause its server counted.
+load run at one concurrency with `--soak`, under server options that admit
+every client and keep it short of memory, such as `--n 64 --minutes 240
+--soak --server-args '--queue-size 64 --max-memory SIZE'`. Its check reads
+out each of its twelve windows on a line and judges its drift (Soak): what
+its last third of the load window measured against its second, the first
+taken by the ramp and the caches filling. G4 holds a soak's gaps to the
+same bound as any load's: decoding lanes held up by memory pressure or a
+claim waiting for memory count against it as those a prefill unit holds up
+do. A decode command reading from the SSD lengthens the decode cycle of the
+span between the two samples it ran between, so that once more than one
+span in a hundred holds one, its read widens the bound and does not count
+against it. Each gap past G is noted by the cause its server counted.
 
 `agent` and `edit` measure what the SSD cache writes for the prefixes requests
 reuse; run them with the cache options to measure, such as
@@ -704,19 +709,21 @@ these do not excuse, notes them.
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
+| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states; and its memory pressure at its highest |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
-conversation gate to `agent` and `edit` runs, the others to churn runs, and
-the check of an `agent`, `edit` or `load` run notes what it measured. The
-check of a `churn` run also counts the client gaps past the decode gap target
-of 500 ms by cause, each taking the first of these that the `/status`
-samples from 2 s before it to 2 s after it show: a claim waiting for memory,
-the experts' size changing, a compaction, a replan, a history-stream wait, a
-committed prefill command; else it is unattributed. That of a `load` run
-notes at each concurrency, beside its G4 bound, the decode gaps past G its
-server counted from the idle before the load to its last sample, by the cause
-the server gave each (`metrics.decode_gap_causes`).
+conversation gate to `agent` and `edit` runs, Soak to `load` runs with
+`--soak`, the others to churn runs, and the check of an `agent`, `edit` or
+`load` run notes what it measured. The check of a `churn` run also counts
+the client gaps past the decode gap target of 500 ms by cause, each taking
+the first of these that the `/status` samples from 2 s before it to 2 s
+after it show: a claim waiting for memory, the experts' size changing, a
+compaction, a replan, a history-stream wait, a committed prefill command;
+else it is unattributed. That of a `load` run notes at each concurrency,
+beside its G4 bound, the decode gaps past G its server counted from the
+idle before the load to its last sample, by the cause the server gave each
+(`metrics.decode_gap_causes`).
 
 Copy a tree to another Mac by content (`rsync --checksum`): `git archive`
 leaves `dev/tests` and `dev/benchmarks` out (`.gitattributes`), and a copy

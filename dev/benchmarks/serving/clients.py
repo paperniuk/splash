@@ -1647,12 +1647,25 @@ LOAD_POLL_SECONDS = 5.0
 LOAD_WINDOWS = 12
 # The /status values each sample keeps: gauges, whose least, mean and largest
 # each window reports, memory pressure among them as its index in
-# PRESSURE_LEVELS and, as 1 or 0, whether a request waited in the queue while
-# a lane was free (QUEUED_LANE_FREE), whose mean is the share of the samples
-# that saw one; and counters, whose rise each window reports. The lanes in
-# use (state.active_lanes) are those prefilling and those decoding.
+# PRESSURE_LEVELS, as 1 or 0 whether a request waited in the queue while a
+# lane was free (QUEUED_LANE_FREE), whose mean is the share of the samples
+# that saw one, and the leak lines (LOAD_LEAKS), each a value less another:
+# the Metal memory no account of the memory governor charges and the
+# footprint outside Metal memory, the host's own; and counters, whose rise
+# each window reports. The lanes in use (state.active_lanes) are those
+# prefilling and those decoding.
 PRESSURE_LEVELS = ("normal", "warning", "critical")
 QUEUED_LANE_FREE = "queued_lane_free"
+LOAD_LEAKS = {
+    "metal_unaccounted": (
+        "memory_actual.current_bytes",
+        "memory_governor.charged_bytes",
+    ),
+    "host": (
+        "memory_governor.host_telemetry.phys_footprint_bytes",
+        "memory_actual.current_bytes",
+    ),
+}
 # The state pool's idle buffers by kind, which it keeps for the lanes to
 # come until a reclaim gives them back.
 IDLE_POOL = (
@@ -1680,6 +1693,7 @@ LOAD_GAUGES = (
     QUEUED_LANE_FREE,
     "admission.held_behind_refusal",
     "memory_governor.claims.waiting",
+    *LOAD_LEAKS,
 )
 LOAD_COUNTERS = (
     "requests.cancelled",
@@ -1705,24 +1719,12 @@ REQUEST_COUNTERS = (
 # KV pool's allocation, which keeps the extents it emptied until a reclaim,
 # and the state buffers, cached or idle in the pool, what the load left that
 # nothing holds; the pool's idle buffers, the state buffers less the cached
-# states, and their count by kind; and LOAD_LEAKS, the Metal memory no
-# account of the memory governor charges and the footprint outside Metal
-# memory, the host's own.
+# states, and their count by kind; and LOAD_LEAKS.
 LOAD_MEMORY = (
     "memory_actual.current_bytes",
     "memory_governor.host_telemetry.phys_footprint_bytes",
 )
 LOAD_CACHES = ("kv.allocated_bytes", "state.allocated_bytes")
-LOAD_LEAKS = {
-    "metal_unaccounted": (
-        "memory_actual.current_bytes",
-        "memory_governor.charged_bytes",
-    ),
-    "host": (
-        "memory_governor.host_telemetry.phys_footprint_bytes",
-        "memory_actual.current_bytes",
-    ),
-}
 # A load request's outcomes: answered, whole (done) or given up by its client
 # (cut); refused past the server's capacity, a 503 of OVERLOADED, which asks
 # the client to come back; failed by the server, an HTTP error or an error
@@ -1823,6 +1825,9 @@ def load_values(status: dict) -> dict:
     values[QUEUED_LANE_FREE] = (
         None if None in (lanes, queued, used) else int(queued > 0 and used < lanes)
     )
+    for name, (path, less) in LOAD_LEAKS.items():
+        known = values[path], values[less]
+        values[name] = None if None in known else known[0] - known[1]
     return values
 
 
@@ -1852,9 +1857,7 @@ def memory_left(before: dict, after: dict) -> dict:
             "bytes": rise(before, after, "state.allocated_bytes", "state.bytes"),
             **{path: rise(before, after, path) for path in IDLE_POOL},
         },
-        "leaks": {
-            name: rise(before, after, *paths) for name, paths in LOAD_LEAKS.items()
-        },
+        "leaks": {name: rise(before, after, name) for name in LOAD_LEAKS},
     }
 
 
@@ -2110,6 +2113,7 @@ def run_load(
     mix: str = "mixed",
     max_tokens: bool = True,
     release: bool = False,
+    soak: bool = False,
 ) -> dict:
     """One concurrency of the load scenario against a fresh server: `n`
     clients, each with the traffic of its role by its index in `mix`
@@ -2135,7 +2139,8 @@ def run_load(
     both idles' /status values and what the idle after held beyond the idle
     before (memory_left); with `release`, then the /status values once a
     release gave the server's cached states up (release_memory), and how
-    long that took. Records LABEL.events.jsonl (start, the requests,
+    long that took. A `soak` names itself one in its start, for check.py
+    to judge its drift. Records LABEL.events.jsonl (start, the requests,
     summary, end) and LABEL.status.jsonl (the idle before, /status every
     `poll_seconds`, the idle after and the release's). Each request may
     take `timeout` seconds (Stream)."""
@@ -2254,6 +2259,7 @@ def run_load(
             gap=gap,
             max_tokens=max_tokens,
             release=release,
+            soak=soak,
         )
         threads = [
             threading.Thread(target=run_client, args=(index,), daemon=True)

@@ -112,6 +112,21 @@ GROWING_TTFT_FLOOR_S = 10
 # WindowServer at 36.6 % and more): compare fails its runs, and their own
 # check notes it.
 FOREIGN_CPU_PERCENT = 24
+# Soak: a soak's load window in thirds, the first the ramp's and the caches'
+# filling; each of SOAK_MEASURES of its last at most this share worse than
+# of its second.
+SOAK_DRIFT = 0.1
+# What a soak's drift is judged on, of a third's LoadSummary window: (name,
+# path, unit, 1 where a rise is worse and -1 where a fall is), a gauge by its
+# mean in MiB. The footprint outside Metal memory is the host's own, which a
+# leak grows.
+SOAK_MEASURES = (
+    ("first token p50", "ttft_ms.p50", "ms", 1),
+    ("first token p99", "ttft_ms.p99", "ms", 1),
+    ("decode gap p99", "gap_ms.p99", "ms", 1),
+    ("output", "tokens_per_second", "tokens/s", -1),
+    ("footprint outside Metal", "host", "MiB", 1),
+)
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -809,6 +824,79 @@ def load_notes(run: Run) -> list[str]:
     return notes
 
 
+def soak_window(name: str, row: dict) -> str:
+    """A soak's window (a LoadSummary window) on one line: its first tokens
+    at p50 and p99, its decode gaps at p99, its output tokens a second, its
+    requests by outcome; on average its Metal memory, that outside its KV
+    pool's allocation and state buffers, which a leak of Metal memory grows,
+    and that outside the governor's accounts, its footprint outside Metal
+    memory and its cached states; and its memory pressure at its highest."""
+
+    def mean(path, *less):
+        extents = [row[p] for p in (path, *less)]
+        if None in extents:
+            return "unknown"
+        return mebibytes(extents[0][1] - sum(extent[1] for extent in extents[1:]))
+
+    ttft, pressure = row["ttft_ms"], row["memory_pressure"]
+    metal = "memory_actual.current_bytes"
+    return (
+        f"{name} soak {row['t'][0]:g}-{row['t'][1]:g} s: first token p50 "
+        f"{milliseconds(ttft.get('p50'))}, p99 {milliseconds(ttft.get('p99'))}; "
+        f"decode gaps p99 {milliseconds(row['gap_ms'].get('p99'))}; "
+        f"{row['tokens_per_second']:g} tokens/s; requests {row['outcomes']}; "
+        f"Metal {mean(metal)}, outside KV and states "
+        f"{mean(metal, *clients.LOAD_CACHES)}, outside the accounts "
+        f"{mean('metal_unaccounted')}, footprint outside Metal {mean('host')}, "
+        f"cached states {mean('state.bytes')} on average; pressure at most "
+        + ("unknown" if pressure is None else clients.PRESSURE_LEVELS[pressure[2]])
+    )
+
+
+def soak(run: Run) -> tuple[list[str], list[str]]:
+    """Soak, on each level of a load run with --soak: its windows read out
+    (its summary's, soak_window), and its load window in thirds, its
+    requests and samples summarized again (clients.LoadSummary), each of
+    SOAK_MEASURES of the last at most SOAK_DRIFT worse than of the second.
+    Returns the failures and the notes."""
+
+    def measure(third, path):
+        found = clients.dig(third, path)
+        return found[1] / (1 << 20) if isinstance(found, list) else found
+
+    failures, notes = [], []
+    for name, server in run.servers.items():
+        events = server["events"]
+        start = next((e for e in events if e.get("kind") == "start"), {})
+        summary = next((e for e in events if e.get("kind") == "summary"), None)
+        if not start.get("soak") or summary is None:
+            continue
+        notes += [soak_window(name, row) for row in summary["windows"]]
+        thirds = clients.LoadSummary(summary["seconds"], windows=3)
+        for record in events:
+            if record.get("kind") in clients.SERVED + clients.FAILED + ("refused",):
+                thirds.add(record)
+        samples = [(s["t"], clients.load_values(s["status"])) for s in server["status"]]
+        _, second, last = thirds.summary(samples)["windows"]
+        compared = []
+        for label, path, unit, worse in SOAK_MEASURES:
+            before, after = measure(second, path), measure(last, path)
+            if before is None or after is None:
+                continue
+            compared.append(f"{label} {before:,.1f} then {after:,.1f} {unit}")
+            if worse * (after - before) > SOAK_DRIFT * before:
+                failures.append(
+                    f"Soak: {name}'s {label} went from {before:,.1f} to "
+                    f"{after:,.1f} {unit} from its load window's second third to "
+                    f"its last, more than {SOAK_DRIFT * 100:g} % worse"
+                )
+        notes.append(
+            f"{name} soak, its load window's second third then its last: "
+            + "; ".join(compared)
+        )
+    return failures, notes
+
+
 def check_run(
     run: Run,
     minutes: float | None = None,
@@ -823,7 +911,8 @@ def check_run(
     (conversation_failures), and notes what it measured (write_notes); one
     with no request, or with an answer that lacks its prompt length or a
     cached token count of at most that length, is invalid instead. A load
-    run's check notes its summaries (load_notes)."""
+    run's check notes its summaries (load_notes), and judges a soak's drift
+    (soak)."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
@@ -847,6 +936,9 @@ def check_run(
         result["notes"] += write_notes(run)
     if scenario == "load":
         result["notes"] += load_notes(run)
+        soak_failures, soak_notes = soak(run)
+        result["failures"] += soak_failures
+        result["notes"] += soak_notes
     if scenario in TIMED_SCENARIOS:
         for gate in (g4, g9):
             gate_failures, gate_notes = gate(run)
