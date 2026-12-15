@@ -763,6 +763,9 @@ enum class DecodeTensor : uint32_t {
   // (DraftTreeParams in metal/abi/Sampling.h), which the host writes.
   ChainTokens,
   ChainRates,
+  // Each lane's thinking cutoff end tokens (ops::SamplingBuffers::
+  // cutoffTokens), which the host writes as it encodes a selection.
+  CutoffTokens,
   // Indexed by state lane: the lane's page tables, one of
   // kMaximumPageTableEntries entries per page of a block
   // (kv::Layout::blockPages), one after another.

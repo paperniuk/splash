@@ -145,6 +145,9 @@ struct IndirectGrid {
 inline constexpr size_t kInlineBufferBindings = 28;
 // Production dispatches bind at most one parameter struct.
 inline constexpr size_t kInlineBytesBindings = 1;
+// The most bytes setBytes passes, which bounds a dispatch's parameter struct
+// (CommandGraph::add) and its address table, to 512 addresses (AddressTable).
+inline constexpr uint64_t kBytesArgumentLimit = 4096;
 // Buffers a dispatch reaches through their GPU addresses: the backend writes
 // each one's address at encode time, in order, as a constant ulong table at
 // `index` (setBytes, so at most 512 of them), and makes their memory resident

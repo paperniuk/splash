@@ -57,7 +57,7 @@ inline bool selects(constant TargetSamplingParams &params,
                     device const SplashLaneRows *lane_rows, uint lane, uint index,
                     bool sampled) {
   return index < lane_rows[lane].rows &&
-         ((params.sampling_mask & (1u << lane)) != 0) == sampled;
+         ((params.flags[lane] & SPLASH_LANE_SAMPLES) != 0) == sampled;
 }
 inline uint selected_logits_row(device const SplashLaneRows *lane_rows,
                                 uint lane, uint index) {
@@ -75,8 +75,8 @@ inline TargetRow selected_row(device const float *logits,
           token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                         params.mask_row + index) *
                            params.mask_words,
-          (params.constrained_mask & (1u << lane)) != 0,
-          (params.exclude_stop_mask & (1u << lane)) != 0,
+          (params.flags[lane] & SPLASH_LANE_CONSTRAINED) != 0,
+          (params.flags[lane] & SPLASH_LANE_EXCLUDES_STOP) != 0,
           params.stop_tokens,
           params.vocabulary,
           params.temperature[lane],
@@ -2088,16 +2088,18 @@ kernel void decode_sample_thinking_cutoff(
     device const SplashTreeRow *tree [[buffer(2)]],
     device uint *tokens [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
-    constant ThinkingCutoffParams &params [[buffer(5)]],
+    device const uint *cutoff_tokens [[buffer(5)]],
+    constant ThinkingCutoffParams &params [[buffer(6)]],
     uint lane [[threadgroup_position_in_grid]]) {
   const uint rows = lane_rows[lane].rows, first = lane_rows[lane].first;
-  const bool waits = (params.waiting_mask & (1u << lane)) != 0;
+  const bool waits = params.waits[lane] != 0;
   // The lane's mask rows, as selected_row reads them.
   device const uint *masks =
       token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                     params.mask_row) *
                        params.mask_words;
-  const uint start = params.tokens[lane][0];
+  device const uint *end = cutoff_tokens + lane * SPLASH_TARGET_VERIFY_ROWS;
+  const uint start = end[0];
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
     const uint depth = tree[first + at].depth;
@@ -2120,7 +2122,7 @@ kernel void decode_sample_thinking_cutoff(
     }
     // A row with no selectable logit keeps its sentinel, so the lane fails.
     if (!ended && tokens[first + at] < params.vocabulary)
-      tokens[first + at] = params.tokens[lane][depth - cut];
+      tokens[first + at] = end[depth - cut];
   }
 }
 

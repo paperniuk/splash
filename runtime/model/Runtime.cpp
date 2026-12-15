@@ -1690,7 +1690,8 @@ struct Runtime::Impl {
             d(DecodeTensor::VerifySources),
             d(DecodeTensor::Candidates),
             d(DecodeTensor::DraftTreeDraws),
-            d(DecodeTensor::DraftTreeNext)};
+            d(DecodeTensor::DraftTreeNext),
+            d(DecodeTensor::CutoffTokens)};
   }
 
   // A completed cycle's lane's retained tokens, from its first row.
@@ -4596,10 +4597,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // encoding 0.14; M5 Max, 2K), which a command built whole spent before the
   // GPU started: 0.28 ms a cycle, 1.7% of a one-lane cycle and 0.9% of a
   // four-lane one, and 1.0% to 0.4% of Qwen3.8-27B's. The target's part
-  // writes no buffer as it is built: every input the CPU makes is written
-  // above (prepareDecodeLane), before the draft's part goes. Where it cannot
-  // be built the draft's part has run alone, which wrote the cycle's own
-  // rows of the decode arena and nothing a lane keeps.
+  // writes no buffer the draft's part reads as it is built: every input the
+  // CPU makes is written above (prepareDecodeLane), before the draft's part
+  // goes, but its selection's thinking cutoff tokens, which the selection
+  // writes as it is encoded (ops::SamplingBuffers::cutoffTokens). Where it
+  // cannot be built the draft's part has run alone, which wrote the cycle's
+  // own rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();

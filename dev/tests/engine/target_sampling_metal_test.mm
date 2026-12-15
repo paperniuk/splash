@@ -272,7 +272,8 @@ Batch makeBatch(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
               filled(backend, uint64_t{rows} * sizeof(uint32_t), 0xff),
               allocate(backend, uint64_t{lanes} * kPositions * kCandidates * sizeof(uint32_t)),
               filled(backend, uint64_t{lanes} * kBlock * kChildren, 0xff),
-              allocate(backend, uint64_t{lanes} * kBlock * kCandidates * sizeof(float))},
+              allocate(backend, uint64_t{lanes} * kBlock * kCandidates * sizeof(float)),
+              allocate(backend, uint64_t{lanes} * kBlock * sizeof(uint32_t))},
           vocabulary, rows};
 }
 
