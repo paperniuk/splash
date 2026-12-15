@@ -1083,6 +1083,15 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   // still see.
   require(checked < device.currentAllocatedSize + 2 * lane,
           "the start's last check of the host counted the lanes' state its warmups left idle");
+  // The start gave that state back by destruction after the audit's sample
+  // of Metal's count, the last before Ready, and the device count status
+  // reports left it at once: a sample now differs from it by less than a
+  // lane.
+  const metal::MetalBackend &backend = bootstrap->resources().backend();
+  const uint64_t reported = backend.memoryStats().deviceCurrentAllocatedBytes;
+  const uint64_t sampled = backend.refreshMemoryStats().deviceCurrentAllocatedBytes;
+  require(std::max(reported, sampled) - std::min(reported, sampled) < lane,
+          "the device count status reports kept the state the start gave back until the next sample");
   // The runtime answers its loop's status requests itself.
   require(bootstrap->nativeLoop().receive(protocol::peer::serialize(protocol::StatusRequestFrame{1})),
           "the loop refused a status request");
