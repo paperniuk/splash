@@ -617,7 +617,7 @@ table whose rows the GGUF does not store as the gathers read them (NVFP4,
 which the loader rebuilds, or any table of a rotated GGUF) loads with the
 weights, and the engine refuses a SIZE for it.
 The reservation holds the buffer each thread that reads rows (the 32 readers
-and the two that stage) reads a row's blocks into, 16 KiB for rows up to
+and the one that stages) reads a row's blocks into, 16 KiB for rows up to
 8 KiB. It is not a strict bound on host allocations: prefetch scratch,
 excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
@@ -665,24 +665,26 @@ size with a warning.
   is dropped. Either way the bytes read are the same, and the gather
   then reads the rows with the table's own kernel, so a row's values are
   computed exactly as from the table.
-- A prefill knows its rows on the CPU and stages them before its command is
-  submitted. A decode cycle's rows are those of the draft's proposals, which
-  only the GPU has: the verify hashes them on the GPU, and a host step of the
-  same command stages them between the hash and the gather while the GPU runs
-  the cycle's work before the PLE layer (its RoPE tables and embedding, the
+- A prefill knows its rows on the CPU, and a host step of its command
+  stages them before its PLE layer while the GPU waits, so that the engine
+  goes on answering the server while a slow volume reads them. A decode
+  cycle's rows are those of the draft's proposals, which only the GPU has:
+  the verify hashes them on the GPU, and a host step of the same command
+  stages them between the hash and the gather while the GPU runs the
+  cycle's work before the PLE layer (its RoPE tables and embedding, the
   streams' start and layer 0), keeping the GPU awake through the stage
   ([Streamed experts](#streamed-experts)).
 - A prefill command reads ahead the rows of the prompt tokens that follow its
-  rows, as many as a command holds, while it runs; the next command's first
-  stage finds them cached or finishes what is still in flight. A read ahead
-  runs only while no stage or expert load reads.
+  rows, as many as a command holds, from its last stage on; the next
+  command's first stage finds them cached or finishes what is still in
+  flight. A read ahead runs only while no stage or expert load reads.
 - A row enters the cache only after the file was found unchanged since it was
   read. The table is read from the source its metadata was parsed from, so a
   new file at its path changes nothing; a write to that file, a failed read
-  (after one retry) or a short file fails the step before the command that
-  requires those rows is submitted. The engine stops as it does for a weight
-  read error, and the server starts it again. A row a read-ahead fails to
-  read is dropped, and the stage that needs it reads it again.
+  (after one retry) or a short file fails the command that requires those
+  rows in its stage. The engine stops as it does for a weight read error, and
+  the server starts it again. A row a read-ahead fails to read is dropped,
+  and the stage that needs it reads it again.
 - The cache counts as fixed runtime memory in the plan
   (`streamed_table_bytes`): the governor charges it beside Metal's
   allocations, and the startup memory audit bounds it by the plan and counts
