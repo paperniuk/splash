@@ -1,0 +1,46 @@
+name: Star history
+
+# Redraws .github/star-history/stars.svg, the README's star chart, from the
+# stargazers' dates and the releases. It commits only when the chart changes;
+# a commit made with GITHUB_TOKEN starts no other workflow.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: star-history
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  draw:
+    if: github.repository == 'paperniuk/splash'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: m1
+      - name: Fetch stars and releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H "Accept: application/vnd.github.star+json" --paginate \
+            "repos/${GITHUB_REPOSITORY}/stargazers?per_page=100" --jq '.[].starred_at' > "$RUNNER_TEMP/stars.txt"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,publishedAt,isPrerelease \
+            --jq '.[] | "\(.publishedAt)\t\(.tagName)\t\(.isPrerelease)"' > "$RUNNER_TEMP/releases.tsv"
+      - name: Draw
+        run: python3 .github/star-history/star_chart.py "$RUNNER_TEMP/stars.txt" "$RUNNER_TEMP/releases.tsv" .github/star-history/stars.svg
+      - name: Commit if changed
+        run: |
+          git add .github/star-history/stars.svg
+          if git diff --cached --quiet; then echo "chart unchanged"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs: update the star history chart"
+          git push origin HEAD:m1

@@ -248,6 +248,10 @@ follows upstream and does not run on M1/M2.
 Problems on M1/M2 belong in [this fork's issues](https://github.com/paperniuk/splash/issues),
 not upstream's.
 
+## Star history
+
+![Stars of paperniuk/splash over time, with its releases marked](.github/star-history/stars.svg)
+
 ## Credits
 
 Splash is built by [Inco](https://github.com/incoai/splash); the
