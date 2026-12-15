@@ -175,10 +175,12 @@ StatusInputs representativeStatus() {
   engine.resources.window =
       engine::KvWindowSnapshot{.windowPages = 16, .pinnedBlocks = 4, .windowUnits = 6, .upgrades = 1, .refusedStates = 2};
   engine.spill = {.spill = 1, .resident = 2, .converted = 1, .bounded = 1};
-  // Prefill ran six units, three of them beside decoders; a command ran in
-  // passes and a superseding plan abandoned it between them; one plan was
-  // prepared again.
+  // Prefill ran six units, three of them beside decoders, which it cut to
+  // eight times its commands' fixed part of 132 ms; a command ran in passes
+  // and a superseding plan abandoned it between them; one plan was prepared
+  // again.
   engine.scheduler.decodeGapTargetMilliseconds = 500.0;
+  engine.scheduler.unitTargetMilliseconds = 1056.0;
   // Four decode gaps past the bound: three a prefill unit caused, priced at
   // 1.2 s and taking 1.5 s, and one a claim's wait caused.
   engine.decodeGapCauses.gaps[static_cast<size_t>(engine::GapCause::PrefillUnit)] = 3;
@@ -194,6 +196,20 @@ StatusInputs representativeStatus() {
   engine.scheduler.abandonedPassCommands = 1;
   engine.scheduler.boundCuts = 1;
   engine.scheduler.indexPageConflicts = 2;
+  // Two of the units uncontended, two cut, a rest an overdue request led and
+  // a group's pass.
+  const auto units = [&](engine::UnitCause cause, uint64_t count, double milliseconds, uint64_t rows, uint64_t lanes,
+                         uint64_t overdue) {
+    engine.scheduler.units[static_cast<size_t>(cause)] = {
+        .milliseconds = {.count = count, .totalMilliseconds = count * milliseconds,
+                         .maximumMilliseconds = milliseconds, .p50Milliseconds = milliseconds,
+                         .p95Milliseconds = milliseconds, .p99Milliseconds = milliseconds},
+        .rows = rows, .lanes = lanes, .overdueLeaders = overdue};
+  };
+  units(engine::UnitCause::Uncontended, 2, 3400.0, 4096, 2, 0);
+  units(engine::UnitCause::Cut, 2, 480.0, 592, 2, 0);
+  units(engine::UnitCause::Rest, 1, 240.0, 408, 1, 1);
+  units(engine::UnitCause::GroupPass, 1, 450.0, 8192, 1, 0);
   engine.replans = 1;
   // Twelve ticks submitted a command, the longest after 1.75 ms of planning.
   engine.tickHostMilliseconds = {.count = 12, .totalMilliseconds = 4.5, .maximumMilliseconds = 1.75,

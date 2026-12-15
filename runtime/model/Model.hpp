@@ -817,9 +817,10 @@ struct ChunkFill final {
 // run past a chunk as the lanes fill them (ChunkFill), and at most
 // indexPageLanes lanes whose history holds Index pages. Any lane of a decode
 // may hold Index pages: each reads its spilled K/V through the hot block
-// cache. CommandLimits::attentionPairs and minimumUnitRows bound planning and
-// are not checked here. Neither the runtime nor the engine tests' model runs
-// a command that breaks one.
+// cache. CommandLimits::attentionPairs, which bounds planning, and
+// minimumUnitRows, which splits its cost lines and floors its contended
+// units, are not checked here. Neither the runtime nor the engine tests'
+// model runs a command that breaks one.
 [[nodiscard]] inline std::optional<std::string_view>
 commandViolation(const CommandLimits &limits, const BatchPlan &plan,
                  std::span<const ModelBatchItem> items) noexcept {

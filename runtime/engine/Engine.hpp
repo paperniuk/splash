@@ -67,9 +67,13 @@ struct EngineConfig final {
   // zero alternates one command of each kind.
   double decodeShare = 0.5;
   // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode; a unit takes longer
-  // only where one layer of a group, or a cut at its floor rows, does
-  // (Scheduler). Finite and positive.
+  // while requests of equal or higher priority decode, as its commands'
+  // measured cost puts it; a unit takes longer only where one layer of a
+  // group does, its fixed part would take more than an eighth of G
+  // (Scheduler::unitMilliseconds), a cut at its floor does, with the Neural
+  // Engine FFN split at least its least rows, or a rest runs whole: within a
+  // tenth past the unit's time, or with the split below its least rows
+  // (Scheduler::cutRows). Finite and positive.
   double decodeGapMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;

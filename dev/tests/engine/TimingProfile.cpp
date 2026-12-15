@@ -162,7 +162,9 @@ const TimingProfile kStoreLessSpillFlashNext = [] {
 // Qwen3.8-27B UD-IQ3_XXS on the M6, dense: 64 layers, full attention every
 // 4th. The backend benchmark's prompts (kDense27BPrompts) as commands of 2048
 // rows, solved exactly; decode the benchmark's GPU time a step by width
-// (round1001/intB backend-regression.json, baseline round 1, medians).
+// (round1001/intB backend-regression.json, baseline round 1, medians). It
+// models no Neural Engine split, which that M6 takes from 512 rows by
+// default: its contended units are cut as under --disable-ane.
 const TimingProfile kDense27B{
     .name = "m6-dense-27b",
     .layers = 64,
@@ -172,6 +174,45 @@ const TimingProfile kDense27B{
     .rowMilliseconds = 2.9725,
     .megapairMilliseconds = 1.8532,
     .decodeMilliseconds = {114.61, 114.49, 140.14, 145.34},
+};
+
+// Two Macs' contended prefill units in the serving benchmark's load scenario
+// on 1.8.2 (2026-12-15) as shapes, not fits: its /status samples gave a
+// unit's rows, lanes and wall, not its depth. Decode at a draft's block a
+// lane, each start's measured steps.
+//
+// Qwen3.8-27B MLX 4-bit on a 48 GB M5 Pro, kDense27B's layers, its Neural
+// Engine split from 517 rows: units of those rows took 766-1109 ms, a median
+// of 856 (eight clients), which 1.35 ms a row with the split and a pair at
+// kDense27B's cost scaled as the GPU alone's rows' (1.65 against 2.97 ms)
+// put at 0.71 s at a history's start and 1.07 s at 40K; units cut within G
+// below the split, on the GPU alone, held 247-269 rows at a p50 of 0.49 s,
+// 1.65 ms a row beside a fixed part of 0-20 ms.
+const TimingProfile k48G27B = [] {
+  TimingProfile profile = kDense27B;
+  profile.name = "48g-27b";
+  profile.turnaroundMilliseconds = 10.0;
+  profile.chunkMilliseconds = 0.0;
+  profile.rowMilliseconds = 1.65;
+  profile.splitRows = 517;
+  profile.splitRowMilliseconds = 1.35;
+  profile.megapairMilliseconds = kDense27B.megapairMilliseconds * 1.65 / kDense27B.rowMilliseconds;
+  profile.decodeMilliseconds = {68.1, 71.7, 92.0, 95.4};
+  return profile;
+}();
+
+// Qwen3.6-35B-A3B UD-Q2_K_XL on the M6, its experts resident: 40 layers,
+// full attention every 4th. A 16K prompt's 512-row units took 230-405 ms, a
+// median of 290 (eight clients), which 30 ms a command, 0.40 ms a row and
+// 1.3 ms per 1e6 pairs put at 237-346 ms over its depths, 291 halfway.
+const TimingProfile kM635B{
+    .name = "m6-35b",
+    .layers = 40,
+    .attentionEvery = 4,
+    .turnaroundMilliseconds = 30.0,
+    .rowMilliseconds = 0.40,
+    .megapairMilliseconds = 1.3,
+    .decodeMilliseconds = {23.3, 32.8, 40.5, 46.8},
 };
 
 // unsloth/flint-GGUF UD-Q4_K_XL on the Studio: 49 attending layers, a

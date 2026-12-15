@@ -3091,13 +3091,14 @@ a prefill only rebuilds old rows and hands the lane back to decode, it keeps
 its turn for one decode step. It has to compete again for another prefill.
 
 Each promotion buys one command of the work above, the time it takes: a lane
-more in its decode, a prefill unit cut to G or the 512-row floor, or a
-command in passes whole, a chunk of it while a request of a higher own
-priority waits. Beside a Foreground lane that decodes without end
-and a Foreground prompt every 8 s, a starved Normal and Background request
-cost the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's
-35B at 18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B and 17% on
-the M6's Flash-Next, whose commands in passes take seconds (engine-sim).
+more in its decode, a prefill unit cut to its time or the Neural Engine
+split's least rows, or a command in passes whole, a chunk of it while a
+request of a higher own priority waits. Beside a Foreground lane that
+decodes without end and a Foreground prompt every 8 s, a starved Normal
+and Background request cost the Foreground lane 0.4% of its decode on
+Flint, 1.1% on the Studio's 35B at 18G, 6% on the Studio's Flash-Next,
+11% on the M6's 27B with its Neural Engine split off and 17% on the
+M6's Flash-Next, whose commands in passes take seconds (engine-sim).
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a
@@ -3619,23 +3620,81 @@ same way at the time a layer of the group's own heaviest pass so far took
 (`Scheduler::nextPass`), so a group whose first passes were sized for more
 work than it has runs in about its time over G passes; before such a pass,
 the time of its passes holds none of its attention, and the planned passes
-stay. Any other command
-runs whole in one pass: a chunk, or, while a lane of its priority or a higher
-one decodes, the rows the last completed command ran in G at its measured time
-a row, fewer where the lane's layers reach more attention pairs than that
-command's heaviest did. `scheduler.bound_cuts` counts the plans whose leader
-such a cut, or a promotion's bound to one chunk, gave fewer rows than it
-would run alone. A cut never goes below
-max(512, the model's least rows), the floor before any command is measured,
-nor past a chunk; a rest below the floor runs with the unit, up to a chunk. A
-command whose time was not measured, or whose completion added work, sizes
-nothing. The query-key pairs one attention layer computes bound a command's
-rows, never its passes (`CommandLimits::attentionPairs`). A lane whose
-commands run in passes joins only a command that does. Another ready prompt
-of the priority joins the command with the fewest rows that spare it a command
-of its own, all of a short prompt's, where the command's rows (a cut's, a
-group's or a chunk), its lanes past a chunk and its attention pairs allow, and
-a command holds at most `CommandLimits::indexPageLanes` lanes whose history
+stay. Passes keep this pricing for now, not the cost line below, which
+no group's command feeds. Any other command runs whole in one pass: a
+chunk, or, while a lane of its priority or a higher one decodes, the
+most whole tiles of the leader's rows that the commands' cost line puts
+within a unit's time at the leader's depth (`Scheduler::cutRows`).
+The line prices a command at a fixed part, a part a row and a part a
+query-key pair over its attention layers, fitted as the decode cost line is
+(`model::CostLine`): least squares over the latest timed commands that ran
+whole, each weighing 0.97 times the next, the fixed part and the pair's part
+shrunk toward none as five commands would pull them, so that commands
+whose rows barely vary, as a split's units at its least rows, are priced
+through their mean at about no fixed part, a command counted at most twice the
+larger of its price and the mean. Commands below the least rows of the Neural
+Engine split, whose FFN runs on the GPU alone, and those from them have lines
+of their own, each priced by the other's until it has a command; before any
+command was timed a row costs G over 512 rows, 1.8.2's floor. A unit's time
+is G, or where the line's fixed part would take more than an eighth of G,
+eight times that part (`Scheduler::unitMilliseconds`), so that the fixed part a
+prompt pays with each of its units takes about an eighth of its prefill. As a
+prompt deepens the fit puts that part lower, which cuts deep units shorter, so
+that the part takes more than an eighth of them: on the M6's dense 27B below,
+the fit puts it at 0.86 of its 132 ms at 40K, where the 132 ms take about 14.6%
+of each unit. Cut within G, a runtime whose fixed part dominates pays it as
+often as G makes units: in engine-sim the M6's dense 27B with its split off,
+132 ms a command, prefilled a 64K prompt beside two decoders in units of 72-120
+rows 35% slower than alone, and beside a Foreground decoder with a Foreground
+prompt every 8 s a 1K prompt waited 8.5 s for its first token, where 1.8.2's
+512-row floor took 5.8 s; the prompts filled the four lanes and preempted a
+starved Background request each time, which progressed once in 96 s. In units
+of eight times that part, about 1.05 s, the 64K prompt prefills 13% slower than
+alone (4.8% at that floor, whose units took up to 2.6 s) and its decoders'
+longest gap is 1.17 s, against 0.72 s cut within G; the 1K prompt waits 6.7
+s, and the Background request progresses every 24 s. Against that floor this
+costs the Foreground decoder 6-7% of its tokens, a lone prompt's first token
+14% and the 64K prompt's prefill 8%, for a longest decode gap of 1.17 s where
+the floor's units of up to 2.6 s would hold gaps of up to about 2.7 s. A cut
+never goes below 64 rows, so a unit passes its time only where 64 rows at the
+leader's depth take more. A rest the line puts within a tenth past the unit's
+time runs whole, one past that which two units hold in two even halves of
+whole tiles. 1.8.2 sized a cut from the last command alone, scaled by its
+heaviest attention layer's pairs as if attention were all its cost, from
+a floor of 512 rows or the split's least: on a 48 GB M5 Pro's Qwen3.8-27B
+units of the split's 517 rows took 766-1109 ms where G holds about 300
+rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s, and on an M6's
+Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms. A runtime
+whose Neural Engine split is on keeps that floor at the split's least rows
+(`CommandLimits::minimumUnitRows`): no half holds fewer, and a rest a unit
+would leave below them runs with it, so that, as with its chunks, no command
+a prompt leads holds fewer of its rows than the split takes but its last and
+one that ends at the state a waiting request starts from or at a state
+boundary whose capture was refused. Its units pass G as 1.8.2's did: on that
+48 GB Mac, whose split took chunks from 514-543 rows over its starts, they
+hold 520-544 rows, and on an M6's Qwen3.8-27B UD-IQ3_XXS, whose split takes
+chunks from 512 rows by default, 512 rows. The split's share of the FFN still
+follows a command's rows: from 1,024 rows a command runs in two steps at a
+share of its own, on that 48 GB Mac 0.50-0.53 of the channels against 0.35 in
+one step, so a prompt beside a decoder, whose units run one step where its
+chunks alone run two, computes less of its FFN in the split's W8A8 and
+its logits differ slightly. A split that stops while serving ([Neural
+Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
+engine reads the model's limits once, as the start sets the split up, so
+its units keep the split's least rows on the GPU alone. `--disable-ane`
+leaves the FFN to the GPU alone and the cuts within the unit's time.
+`scheduler.bound_cuts` counts the plans whose leader such a cut, or a
+promotion's bound to one chunk, gave fewer rows than it would run alone,
+and `scheduler.prefill_unit_causes` each unit by what sized it. A command
+whose time was not measured, or whose completion added work, sizes nothing.
+The query-key pairs one attention layer computes bound a command's rows,
+never its passes (`CommandLimits::attentionPairs`). A lane whose commands
+run in passes joins only a command that does. Another ready prompt of
+the priority joins the command with the fewest rows that spare it a
+command of its own, all of a short prompt's, where the command's rows (a
+group's or a chunk), a cut's time (the unit's, or its leader's where that
+is more), its lanes past a chunk and its attention pairs allow, and a
+command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
 left one out for it). When the leader will finish its prompt in this
 command, a joining lane can take more than one chunk only if it will

@@ -171,8 +171,8 @@ struct RuntimeGeometry final {
 // What one prefill command of a runtime of `geometry` may hold: its chunks'
 // rows; passes over the target's layers, at most one a layer, or with the
 // Neural Engine's FFN split one, as the split takes a chunk's layers whole
-// (QwenTarget::requirePrefill), and at the rate of its larger commands from
-// the least rows of a chunk the split takes (`aneFfnRows`,
+// (QwenTarget::requirePrefill), and the least rows of a chunk the split
+// takes, from which a command costs the split's rate (`aneFfnRows`,
 // ops::AneFfn::minimumRows; 0 without the split); one lane whose rows run
 // past a chunk, as a prefill group passes each lane's state between its
 // parts through its one scratch cell (PrefillArena::groupCell); the history

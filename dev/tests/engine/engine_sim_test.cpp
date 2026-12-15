@@ -24,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -41,6 +42,10 @@ using test::require;
 
 constexpr uint64_t kSlotBytes = 1'382'400;  // a Flash-Next expert as the store streams it
 constexpr uint32_t kTokensPerCommand = 8;   // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
+// A contended unit takes G, or where a command's fixed part would take more
+// than this share of G the time it takes this share of; a rest within this
+// many of that time runs whole (Scheduler.cpp).
+constexpr double kFixedShare = 0.125, kWholeRest = 1.1;
 
 // --- The machine ----------------------------------------------------------------------------------------------
 
@@ -616,6 +621,7 @@ struct TimedHarness final {
                    model.groupRows = model::ExecutionLimits::prefillTokenBudget;
                    model.passes = profile.layers;
                    model.streamedExperts = test::streamsExperts(profile);
+                   model.splitRows = profile.splitRows;
                  }}) {
     harness.model.decodeTokens = kTokensPerCommand;
     harness.model.decodeFinishes = false;
@@ -640,9 +646,12 @@ struct TimedHarness final {
   std::map<uint64_t, double> submitted;
 };
 
-// The 27B's 64K prompt beside two decoders: their gaps stay within the unit
-// bound and a decode command; the prompt slows at most kLongPromptSlowdown.
-constexpr double kLongPromptSlowdown = 1.08;
+// The 27B's 64K prompt beside two decoders: past its first three units each
+// takes at most a tenth past a unit's time, eight times the profile's 132 ms
+// a command (kDense27B), a decoder's gap holds one unit and a decode command,
+// and the prompt slows at most kLongPromptSlowdown: its units pay that part
+// an eighth of their time, and it prefills 13% slower than alone.
+constexpr double kLongPromptSlowdown = 1.15;
 void testLongPromptBesideTwoDecoders() {
   const test::TimingProfile &profile = test::kDense27B;
   // The prompt's prefill time, its decode share taken out.
@@ -656,25 +665,27 @@ void testLongPromptBesideTwoDecoders() {
     const size_t first = served.harness.commands().size();
     served.submit(3, prompt(3, 65'536), kTokensPerCommand);
     served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
-    double decode = 0.0, floorUnit = 0.0;
+    const double unit = std::max(served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds,
+                                 (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / kFixedShare);
+    double decode = 0.0, longest = 0.0;
+    uint32_t units = 0;
     for (size_t index = first; index < served.harness.commands().size(); ++index) {
       const test::EngineHarness::Command &command = served.harness.commands()[index];
-      uint32_t rows = 0;
-      for (const uint32_t lane : command.rows)
-        rows += lane;
-      if (command.kind == WorkKind::Decode)
+      if (command.kind == WorkKind::Decode) {
         decode += command.wallMilliseconds;
-      else if (command.kind == WorkKind::Prefill && rows <= 512)
-        floorUnit = std::max(floorUnit, command.wallMilliseconds);
+        continue;
+      }
+      longest = std::max(longest, command.wallMilliseconds);
+      ++units;
+      require(!decoders || units <= 3 || command.wallMilliseconds <= kWholeRest * unit,
+              "unit " + std::to_string(units) + " of the long prompt took " +
+                  std::to_string(command.wallMilliseconds) + " ms");
     }
-    if (decoders) {
-      const double bound = std::max(served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds, floorUnit) +
-                           decodeCommand(profile, 2, 1.0, 0);
+    if (decoders)
       for (const uint64_t decoder : {1u, 2u})
-        require(served.harness.longestDecodeGap(decoder) <= bound,
+        require(served.harness.longestDecodeGap(decoder) <= longest + decodeCommand(profile, 2, 1.0, 0) + 1e-6,
                 "a decoder's gap beside the long prompt, " + std::to_string(served.harness.longestDecodeGap(decoder)) +
-                    " ms, passed " + std::to_string(bound) + " ms");
-    }
+                    " ms, held more than its longest unit, " + std::to_string(longest) + " ms, and a decode command");
     return *served.ttft(3) - decode;
   };
   const double alone = prefillOf(false), opposed = prefillOf(true);
@@ -683,6 +694,88 @@ void testLongPromptBesideTwoDecoders() {
                                                        std::to_string(alone) + " ms alone");
   note("the 27B's 64K prompt prefilled in " + std::to_string(opposed) + " ms of its own beside two decoders, " +
        std::to_string(alone) + " ms alone");
+}
+
+// The serving benchmark's load scenario at four clients, closed loop, each
+// sending its next request half a second after its last ended: an agent
+// session whose turns add 1,000 tokens to a history of 4K to 40K, 160
+// tokens out; a chat of four 300-token turns, 128 out; a 16K cold prompt,
+// 256 out; and another agent. On the fakes of a 48 GB M5 Pro and an M6
+// (k48G27B, kM635B), over five minutes, the M6's contended units of each
+// cause take G and a tenth at their p99; on the 48 GB Mac, whose Neural
+// Engine split takes commands from 517 rows, every prefill command holds
+// that many rows but one that ends its leader's prompt, as its chunks do;
+// and on both a lane's decode gap holds one unit and a decode command.
+void testALoadMixBoundsItsUnits() {
+  for (const test::TimingProfile *profile : {&test::k48G27B, &test::kM635B}) {
+    TimedHarness served(*profile);
+    test::EngineHarness &harness = served.harness;
+    enum class Role { Agent, Chat, Cold };
+    constexpr std::array roles{Role::Agent, Role::Chat, Role::Cold, Role::Agent};
+    // Client c's request n: its session's seed, prompt and output.
+    const auto requestOf = [](Role role, uint64_t client, uint32_t sent) {
+      const uint32_t turns = role == Role::Agent ? 37 : role == Role::Chat ? 4 : 1, turn = sent % turns;
+      const uint64_t seed = client << 8 | (sent / turns + 1);
+      const uint32_t tokens = role == Role::Agent ? 4096 + 1000 * turn : role == Role::Chat ? 300 * (turn + 1) : 16'384;
+      return std::pair{prompt(seed, tokens), role == Role::Agent ? 160u : role == Role::Chat ? 128u : 256u};
+    };
+    uint64_t id = 0;
+    std::array<std::optional<uint64_t>, roles.size()> waiting{};
+    std::array<uint32_t, roles.size()> sent{};
+    std::array<double, roles.size()> sendAt{};
+    harness.runUntil(
+        [&] {
+          for (size_t client = 0; client < roles.size(); ++client) {
+            if (waiting[client] && harness.events.usage.contains(*waiting[client])) {
+              waiting[client].reset();
+              sendAt[client] = harness.now() + 500.0;
+            }
+            if (!waiting[client] && harness.now() >= sendAt[client]) {
+              auto [tokens, output] = requestOf(roles[client], client, sent[client]++);
+              served.submit(++id, std::move(tokens), output);
+              waiting[client] = id;
+            }
+          }
+          return harness.now() >= 300'000.0;
+        },
+        "the load did not move", 10'000'000);
+    const engine::SchedulerSnapshot scheduler = harness.engine.snapshot().scheduler;
+    const double gap = scheduler.decodeGapTargetMilliseconds;
+    double longest = 0.0;
+    std::string units;
+    for (const engine::UnitCause cause : {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest}) {
+      const engine::SchedulerSnapshot::Units &of = scheduler.units[static_cast<size_t>(cause)];
+      require(profile->splitRows || of.milliseconds.p99Milliseconds <= kWholeRest * gap,
+              std::string(profile->name) + ": contended units of a cause took " +
+                  std::to_string(of.milliseconds.p99Milliseconds) + " ms at their p99");
+      longest = std::max(longest, of.milliseconds.maximumMilliseconds);
+      units += std::to_string(of.milliseconds.count) + " of " +
+               std::to_string(of.milliseconds.count ? of.rows / of.milliseconds.count : 0) + " rows, p99 " +
+               std::to_string(of.milliseconds.p99Milliseconds) + " ms, max " +
+               std::to_string(of.milliseconds.maximumMilliseconds) + "; ";
+    }
+    // Each lane's last prefill command.
+    const std::vector<test::EngineHarness::Command> &commands = harness.commands();
+    std::map<uint64_t, size_t> last;
+    for (size_t index = 0; index < commands.size(); ++index)
+      if (commands[index].kind == WorkKind::Prefill)
+        for (const uint64_t lane : commands[index].lanes)
+          last[lane] = index;
+    for (size_t index = 0; index < commands.size(); ++index) {
+      const test::EngineHarness::Command &command = commands[index];
+      const uint32_t rows = std::accumulate(command.rows.begin(), command.rows.end(), 0u);
+      require(command.kind == WorkKind::Decode || rows >= profile->splitRows || last[command.lanes.front()] == index,
+              std::string(profile->name) + ": a prefill command of " + std::to_string(rows) +
+                  " rows, below the split's least, did not end its leader's prompt");
+    }
+    const double decode = decodeCommand(*profile, roles.size(), 1.0, 0);
+    require(harness.events.failedCount == 0 && harness.longestDecodeGap() <= longest + decode + 1e-6,
+            std::string(profile->name) + ": a decode gap of " + std::to_string(harness.longestDecodeGap()) +
+                " ms held more than its longest unit, " + std::to_string(longest) + " ms, and a decode command");
+    note(std::string(profile->name) + ": " + std::to_string(harness.events.completedCount) +
+         " requests in five minutes; contended units cut, at the floor and rests: " + units +
+         "the longest decode gap " + std::to_string(harness.longestDecodeGap()) + " ms");
+  }
 }
 
 // Steady attended traffic: a Foreground lane decodes without end and a
@@ -1361,6 +1454,7 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
 std::span<const test::TestCase> simTests() {
   static constexpr test::TestCase kTests[] = {
       {"testLongPromptBesideTwoDecoders", testLongPromptBesideTwoDecoders},
+      {"testALoadMixBoundsItsUnits", testALoadMixBoundsItsUnits},
       {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
       {"testLanePressureWhileAPromotedCommandRuns", testLanePressureWhileAPromotedCommandRuns},
       {"testInterruptedPrefillRecoversWithAllLanesBusy", testInterruptedPrefillRecoversWithAllLanesBusy},

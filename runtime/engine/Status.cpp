@@ -111,6 +111,9 @@ static_assert(std::size(kStreamedUses) == model::kSparseRowUses);
 constexpr std::string_view kGapCauseNames[] = {"prefill_unit", "claim_wait",   "ssd_read",
                                                "pool_release", "replan", "other"};
 static_assert(std::size(kGapCauseNames) == kGapCauses);
+// What sized a prefill unit, by UnitCause.
+constexpr std::string_view kUnitCauseNames[] = {"uncontended", "cut", "floor", "rest", "group_pass"};
+static_assert(std::size(kUnitCauseNames) == kUnitCauses);
 
 // A latency histogram (model::LatencyStats) in milliseconds, as ttft_ms is:
 // its quantiles, maximum and total, and its samples.
@@ -666,7 +669,9 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
       for (uint32_t width = 1; width <= lanes; ++width)
         w.key("b" + std::to_string(width)).value(scheduler.decodeBatchesByWidth[width - 1]);
     });
-    w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds).key("contended_prefill_ms");
+    w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds)
+        .field("prefill_unit_target_ms", scheduler.unitTargetMilliseconds)
+        .key("contended_prefill_ms");
     writeLatency(w, scheduler.contendedPrefill);
     w.field("prefill_units", scheduler.prefillUnits)
         .field("pass_commands", scheduler.passCommands)
@@ -674,6 +679,16 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         .field("bound_cuts", scheduler.boundCuts)
         .field("index_page_conflicts", scheduler.indexPageConflicts)
         .field("replans", core.replans);
+    w.object("prefill_unit_causes", [&] {
+      for (size_t cause = 0; cause < kUnitCauses; ++cause) {
+        const SchedulerSnapshot::Units &units = scheduler.units[cause];
+        w.object(kUnitCauseNames[cause], [&] {
+          w.key("ms");
+          writeLatency(w, units.milliseconds);
+          w.field("rows", units.rows).field("lanes", units.lanes).field("overdue_leaders", units.overdueLeaders);
+        });
+      }
+    });
   });
 }
 

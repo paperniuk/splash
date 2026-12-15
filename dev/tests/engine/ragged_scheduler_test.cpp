@@ -1,6 +1,7 @@
 // The scheduler (engine::Scheduler): its phases, decode commands and debt,
-// and the prefill rules: grouping, passes and cuts sized from the last
-// command's time, the per-layer pair bound, joins, order and aging, a
+// and the prefill rules: grouping, passes sized from the last command's
+// time, cuts from the commands' cost line, the per-layer pair bound, the
+// units by what sized them, joins, order and aging, a
 // higher priority abandoning a command between its passes, and a starved
 // lane's promotion through its command's passes. Prefill targets are the
 // fakes' fitted profiles (TimingProfile.cpp).
@@ -43,8 +44,19 @@ constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
 // other lanes, of a runtime of the default's lanes.
 constexpr uint32_t kOvertakes = model::ExecutionLimits::defaultLanes - 1;
 constexpr double kGap = 500.0;
+// A contended unit's least rows, its rows before any command was measured,
+// the most of its time a command's fixed part takes, and the rest within
+// this many of that time that runs whole (Scheduler.cpp).
+constexpr uint32_t kMinimumPrefillRows = 64, kUnmeasuredRows = 512;
+constexpr double kFixedShare = 0.125, kWholeRest = 1.1;
 
 uint32_t wholeTiles(uint32_t rows) { return (rows + kTileRows - 1) / kTileRows * kTileRows; }
+
+// A contended unit's time on the profile: G, or where longer the time a
+// command's fixed part, its turnaround and a chunk's, takes kFixedShare of.
+double unitTime(const test::TimingProfile &profile) {
+  return std::max(kGap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / kFixedShare);
+}
 
 model::CommandLimits limits(uint32_t commandRows = kChunk, uint32_t passes = 1, uint32_t indexPageLanes = 1,
                             uint64_t attentionPairs = std::numeric_limits<uint64_t>::max(),
@@ -58,9 +70,11 @@ model::CommandLimits limits(uint32_t commandRows = kChunk, uint32_t passes = 1, 
           .attentionPairs = attentionPairs};
 }
 
-// The limits the target reports: whether its experts stream is the profile's.
+// The limits the target reports: whether its experts stream, and its Neural
+// Engine split's least rows, are the profile's.
 model::CommandLimits reported(const test::TimingProfile &profile, model::CommandLimits commandLimits) {
   commandLimits.streamsWeights = test::streamsExperts(profile);
+  commandLimits.minimumUnitRows = profile.splitRows ? profile.splitRows : 1u;
   return commandLimits;
 }
 
@@ -83,6 +97,14 @@ std::vector<test::TimingProfile> atEveryTurnaround(std::initializer_list<const t
   for (const test::TimingProfile *profile : profiles)
     for (const double turnaround : kTurnarounds)
       result.push_back(withTurnaround(*profile, turnaround));
+  return result;
+}
+
+// The profile with its Neural Engine split off (--disable-ane): every row
+// at the GPU alone's time.
+test::TimingProfile withoutSplit(const test::TimingProfile &profile) {
+  test::TimingProfile result = profile;
+  result.splitRows = 0;
   return result;
 }
 
@@ -507,7 +529,8 @@ void testAUnitsWaitEndsWithItsReason() {
 // off: three units. A unit that ran while the decoder, which had decoded, was left out owes it nothing more, and is
 // the unit in its gap: the next one waits from that unit's end. And the wait is no longer than a unit beside a
 // decoder is sized to take: after a decoder's own prompt's last command, whole and uncontended at 5,000 ms for its
-// 2,048 rows, the next prompt's first unit, 512 rows, waits the decode gap target, 500 ms.
+// 2,048 rows, the next prompt's first unit, the 200 rows that command's time a row puts within G, waits the decode
+// gap target, 500 ms.
 void testAUnitsWaitLastsOneUnitsTime() {
   {
     DenseSim sim(0.5);
@@ -578,7 +601,7 @@ void testAUnitsWaitLastsOneUnitsTime() {
             "the next prompt's first unit waits as long as the whole command that ended the decoder's prompt took");
     sim.now = 5'000.0 + kGap;
     const BatchPlan unit = sim.plan();
-    require(unit.kind == WorkKind::Prefill && rowsOf(unit) == 512, "the unit beside the decoder was not cut");
+    require(unit.kind == WorkKind::Prefill && rowsOf(unit) == 200, "the unit beside the decoder was not cut to G");
   }
 }
 
@@ -810,29 +833,90 @@ void testOnlyContendedUnitsAreBounded() {
   completeDecode(sim);
   const BatchPlan contended = sim.plan();
   require(contended.kind == WorkKind::Prefill && contended.passes == 1 && contended.items[0].tokenCount < kChunk &&
-              contended.items[0].tokenCount >= 512,
-          "a contended dense unit was not cut to its floor or more");
+              contended.items[0].tokenCount >= kMinimumPrefillRows,
+          "a contended dense unit was not cut");
   sim.run(contended);
   completeDecode(sim, true);
   require(sim.plan().items[0].tokenCount == kChunk, "prefill did not run whole again once its peer ended");
 }
 
+// The commands a prefill cost line fits, as (depth, rows), and their
+// attention pairs over 16 layers.
+using Command = std::pair<uint64_t, uint64_t>;
+uint64_t pairsOf(const Command &command) { return 16 * command.second * (command.first + command.second / 2); }
+
+// A line of 40 ms, 0.4 ms a row and 2e-6 ms a pair, the commands it prices.
+constexpr PrefillCost::Line kLine{.fixed = 40.0, .row = 0.4, .pair = 2e-6};
+
+PrefillCost costOf(std::span<const Command> commands) {
+  PrefillCost cost;
+  for (const Command &command : commands)
+    cost.observe(command.second, pairsOf(command), kLine.at(command.second, pairsOf(command)));
+  return cost;
+}
+
+// PrefillCost: none before a command; one command's time a row; commands of
+// rows from 128 to 2048 through a 64K prompt the line that priced them; and
+// 64 commands of 512 rows through a 32K prompt, which leave the fixed part to
+// the prior, the line through their mean at no fixed part, which prices them.
+void testAPrefillCostFitsItsCommandsLine() {
+  require(!PrefillCost{}.line(), "a cost line without a command priced one");
+  const Command one{0, 512};
+  const PrefillCost::Line alone = *costOf({&one, 1}).line();
+  require(std::abs(alone.fixed) < 1e-6 && alone.pair * pairsOf(one) < 1e-6 &&
+              std::abs(alone.row * 512 - kLine.at(512, pairsOf(one))) < 1e-6,
+          "one command fitted a fixed part of " + std::to_string(alone.fixed) + " ms");
+  std::vector<Command> varied, even;
+  for (uint64_t depth = 0, index = 0; depth < 65'536; depth += varied.back().second, ++index)
+    varied.push_back({depth, std::array{128U, 512U, 2048U, 256U, 1024U}[index % 5]});
+  for (uint64_t depth = 0; depth < 32'768; depth += 512)
+    even.push_back({depth, 512});
+  const PrefillCost::Line fitted = *costOf(varied).line();
+  require(std::abs(fitted.fixed - kLine.fixed) < 0.4 && std::abs(fitted.row / kLine.row - 1.0) < 0.01 &&
+              std::abs(fitted.pair / kLine.pair - 1.0) < 0.01,
+          "varied commands fitted " + std::to_string(fitted.fixed) + " ms, " + std::to_string(fitted.row) +
+              " a row and " + std::to_string(fitted.pair) + " a pair");
+  const PrefillCost::Line through = *costOf(even).line();
+  require(std::abs(through.fixed) < 1e-3, "commands of one row count fitted a fixed part of " +
+                                              std::to_string(through.fixed) + " ms");
+  for (const Command &command : even)
+    require(std::abs(through.at(512, pairsOf(command)) / kLine.at(512, pairsOf(command)) - 1.0) < 1e-3,
+            "the line through commands of one row count mispriced one at " + std::to_string(command.first));
+}
+
+// A command that stalled, ten times its price, counts as one that took twice
+// it, its price above the commands' mean.
+void testAPrefillCostCountsAStallAtTwiceItsPrice() {
+  std::vector<Command> commands;
+  for (uint64_t depth = 0, index = 0; depth < 32'768; depth += commands.back().second, ++index)
+    commands.push_back({depth, std::array{128U, 512U, 2048U}[index % 3]});
+  PrefillCost stalled = costOf(commands), doubled = stalled;
+  const Command last{32'768, 2048};
+  const double price = stalled.line()->at(last.second, pairsOf(last));
+  stalled.observe(last.second, pairsOf(last), 10.0 * price);
+  doubled.observe(last.second, pairsOf(last), 2.0 * price);
+  const PrefillCost::Line a = *stalled.line(), b = *doubled.line();
+  require(a.fixed == b.fixed && a.row == b.row && a.pair == b.pair,
+          "a stall moved the line past a command at twice its price");
+}
+
 // Dense and resident-expert commands never run in passes. Contended, a unit
-// is cut toward G from the floor, max(512, the model's least rows): the floor
-// before any command ran, then the rows the last command ran in G, never
-// fewer than the floor but at the prompt's end.
-void testContendedCutsApproachGFromTheFloor() {
-  for (const auto &[profile, least] : std::initializer_list<std::pair<const test::TimingProfile *, uint32_t>>{
-           {&test::kDense27B, 1}, {&test::kDense27B, 850}, {&test::kStoreLessSpillFlashNext, 1}}) {
-    model::CommandLimits commandLimits = limits(kChunk, profile->layers);
-    commandLimits.minimumUnitRows = least;
-    Sim sim(*profile, commandLimits);
-    const uint32_t floor = std::max(512u, least);
-    // A contended cut ends on an attention tile's rows.
-    const uint32_t tileFloor = wholeTiles(floor);
-    const std::string of = std::string(profile->name) + " of least rows " + std::to_string(least) + ": ";
+// holds kUnmeasuredRows before any command ran, then the most whole tiles
+// its commands' cost line puts within its time, G, or on the 27B, whose 132
+// ms a command would take more than an eighth of G, eight times that: past
+// the first three units every unit but the prompt's last takes half of that
+// time to a tenth past it, and of the time /status gives units are cut to, G
+// before any command ran.
+void testContendedCutsApproachG() {
+  for (const test::TimingProfile *profile : {&test::kDense27B, &test::kStoreLessSpillFlashNext}) {
+    Sim sim(*profile, limits(kChunk, profile->layers));
+    const std::string of = std::string(profile->name) + ": ";
+    const double time = unitTime(*profile);
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
+    require(sim.scheduler.snapshot().unitTargetMilliseconds == kGap,
+            of + "before any command, units were cut to " +
+                std::to_string(sim.scheduler.snapshot().unitTargetMilliseconds) + " ms");
     uint32_t units = 0;
     while (sim.scheduler.phase(2) == Phase::Prefill) {
       const BatchPlan plan = sim.plan();
@@ -842,51 +926,237 @@ void testContendedCutsApproachGFromTheFloor() {
       }
       const uint32_t rows = plan.items[0].tokenCount, left = 40'000 - sim.scheduler.promptProcessed(2);
       require(plan.passes == 1, of + "a contended unit ran in passes");
-      require(units || rows == tileFloor, of + "the first contended unit ran " + std::to_string(rows) + " rows");
-      require(rows >= floor || rows == left, of + "a contended unit ran " + std::to_string(rows) + " rows");
-      const double wall = sim.run(plan);
+      require(units || rows == kUnmeasuredRows, of + "the first contended unit ran " + std::to_string(rows) + " rows");
+      const double target = sim.scheduler.snapshot().unitTargetMilliseconds, wall = sim.run(plan);
+      const auto within = [wall](double milliseconds) {
+        return wall >= 0.5 * milliseconds && wall <= kWholeRest * milliseconds;
+      };
       ++units;
-      require(units <= 2 || rows == left ||
-                  ((rows <= tileFloor || wall <= 1.25 * kGap) && (rows >= kChunk || wall >= 0.5 * kGap)),
+      require(units <= 3 || rows == left || (within(time) && within(target)),
               of + "unit " + std::to_string(units) + " of " + std::to_string(rows) + " rows took " +
-                  std::to_string(wall) + " ms");
+                  std::to_string(wall) + " ms, cut to " + std::to_string(target));
     }
   }
 }
 
-// A cut sizes a deep lane by the pairs its layers reach: on Flint a lane at 64K
-// runs its first contended unit within 2G after units measured near the start. A
-// rest below the floor runs with its unit.
+// A cut sizes a deep lane by the pairs its layers reach: on Flint, whose rows
+// cost only their pairs, a lane at 64K runs its first contended unit within a
+// tenth past its unit's time, eight times its 197 ms a command, after units
+// measured near the start, and in fewer rows than the whole chunk a cut blind
+// to its depth would take.
 void testACutFollowsItsLanesDepth() {
-  {
-    Sim sim(test::kFlint, limits(kChunk, test::kFlint.layers));
-    sim.decoder(1);
-    sim.lane(2, 0, 40'000);
-    while (sim.scheduler.promptProcessed(2) < 8192)
-      sim.step();
-    sim.scheduler.cancel(2);
-    sim.scheduler.remove(2);
-    sim.lane(3, 65536, 20'000);
-    BatchPlan plan = sim.plan();
-    for (uint32_t decodes = 0; decodes < 100 && plan.kind == WorkKind::Decode; ++decodes) {
-      sim.run(plan);
-      plan = sim.plan();
-    }
-    require(plan.kind == WorkKind::Prefill && plan.items[0].requestId == 3, "the deep lane did not lead a unit");
-    const double wall = sim.run(plan);
-    require(wall <= 2.0 * kGap, "the first unit at 64K ran " + std::to_string(plan.items[0].tokenCount) +
-                                    " rows in " + std::to_string(wall) + " ms");
-  }
-  Sim sim(test::kDense27B, limits(kChunk, test::kDense27B.layers));
+  Sim sim(test::kFlint, limits(kChunk, test::kFlint.layers));
   sim.decoder(1);
-  sim.lane(2, 0, 612);
+  sim.lane(2, 0, 40'000);
+  while (sim.scheduler.promptProcessed(2) < 8192)
+    sim.step();
+  sim.scheduler.cancel(2);
+  sim.scheduler.remove(2);
+  sim.lane(3, 65536, 20'000);
   BatchPlan plan = sim.plan();
-  if (plan.kind == WorkKind::Decode) {
+  for (uint32_t decodes = 0; decodes < 100 && plan.kind == WorkKind::Decode; ++decodes) {
     sim.run(plan);
     plan = sim.plan();
   }
-  require(plan.kind == WorkKind::Prefill && plan.items[0].tokenCount == 612,
-          "a contended lane of 612 rows ran " + std::to_string(plan.items[0].tokenCount) + " rows of its unit");
+  require(plan.kind == WorkKind::Prefill && plan.items[0].requestId == 3, "the deep lane did not lead a unit");
+  const uint32_t rows = plan.items[0].tokenCount;
+  const double wall = sim.run(plan);
+  require(rows < kChunk && wall <= kWholeRest * unitTime(test::kFlint),
+          "the first unit at 64K ran " + std::to_string(rows) + " rows in " + std::to_string(wall) + " ms");
+}
+
+// A 48 GB M5 Pro's 27B beside a decoder (k48G27B) with its Neural Engine
+// split off: past the first three units every unit takes at most G and a
+// tenth, none of 517 rows or more, where a floor at the split's least rows
+// would hold a 16K prompt's units at 517 rows and run agent turns of
+// 518-1033 rows at depth whole.
+void testA48GUnitsStayWithinG() {
+  const test::TimingProfile gpu = withoutSplit(test::k48G27B);
+  Sim sim(gpu, limits(kChunk, gpu.layers));
+  sim.decoder(1);
+  sim.lane(2, 0, 16'384);
+  const std::array turns{518u, 700u, 1033u};
+  uint64_t turn = 10;
+  sim.lane(turn, 20'480, turns[0]);
+  for (uint32_t units = 0; sim.scheduler.phase(2) == Phase::Prefill;) {
+    const BatchPlan plan = sim.plan();
+    const double wall = sim.run(plan);
+    if (sim.scheduler.phase(turn) != Phase::Prefill) {
+      sim.scheduler.cancel(turn);
+      sim.scheduler.remove(turn);
+      ++turn;
+      sim.lane(turn, 20'480, turns[turn % turns.size()]);
+    }
+    units += plan.kind == WorkKind::Prefill;
+    if (plan.kind == WorkKind::Prefill)
+      require(units <= 3 || (wall <= kWholeRest * kGap && rowsOf(plan) < 517),
+              "unit " + std::to_string(units) + " of " + std::to_string(rowsOf(plan)) + " rows took " +
+                  std::to_string(wall) + " ms");
+  }
+}
+
+// The 48 GB M5 Pro's 27B beside a decoder with its split, from 517 rows: no
+// command a prompt leads holds fewer of its rows than that but the prompt's
+// last, so that the split takes them as it takes its chunks. A 16K prompt's
+// units hold the 520 rows of whole tiles from 517, its last the 784 that
+// would have left 264, and agent turns of 518-1033 rows at 20K run whole,
+// in 0.9-1.8 s.
+void testA48GUnitsTakeTheSplit() {
+  Sim sim(test::k48G27B, limits(kChunk, test::k48G27B.layers));
+  sim.decoder(1);
+  sim.lane(2, 0, 16'384);
+  // Turn n's rows.
+  const auto turnRows = [](uint64_t turn) { return std::array{518u, 700u, 1033u}[turn % 3]; };
+  uint64_t turn = 10;
+  sim.lane(turn, 20'480, turnRows(turn));
+  std::vector<uint32_t> units;
+  while (sim.scheduler.phase(2) == Phase::Prefill) {
+    const BatchPlan plan = sim.plan();
+    const uint32_t rows = plan.kind == WorkKind::Prefill ? plan.items[0].tokenCount : 0;
+    const uint64_t leader = plan.items[0].requestId;
+    const double wall = sim.run(plan);
+    if (sim.scheduler.phase(turn) != Phase::Prefill) {
+      sim.scheduler.cancel(turn);
+      sim.scheduler.remove(turn);
+      ++turn;
+      sim.lane(turn, 20'480, turnRows(turn));
+    }
+    if (rows && leader == 2)
+      units.push_back(rows);
+    else
+      require(!rows || rows == turnRows(leader), "a turn of " + std::to_string(turnRows(leader)) + " rows ran " +
+                                                     std::to_string(rows) + " of them in " + std::to_string(wall) +
+                                                     " ms");
+  }
+  std::vector<uint32_t> expected(30, 520);
+  expected.push_back(784);
+  require(units == expected, "the 16K prompt ran " + std::to_string(units.size()) + " units, " +
+                                 std::to_string(std::ranges::count(units, 520u)) + " of 520 rows");
+}
+
+// The M6's 35B beside a decoder (kM635B), a 300-row chat at the start of
+// its history arriving as each one leaves: a 16K prompt's units past its
+// first three take most of G, where a cut sized from the last command
+// alone, a chat's, as if attention were all its cost, would hold the
+// prompt at a 512-row floor.
+void testADeepPromptsUnitsTakeAboutG() {
+  Sim sim(test::kM635B, limits(kChunk, test::kM635B.layers));
+  sim.decoder(1);
+  sim.lane(2, 0, 16'384);
+  uint64_t chat = 10;
+  sim.lane(chat, 0, 300);
+  for (uint32_t units = 0; sim.scheduler.phase(2) == Phase::Prefill;) {
+    const BatchPlan plan = sim.plan();
+    const uint32_t left = 16'384 - sim.scheduler.promptProcessed(2);
+    const double wall = sim.run(plan);
+    if (sim.scheduler.phase(chat) != Phase::Prefill) {
+      sim.scheduler.cancel(chat);
+      sim.scheduler.remove(chat);
+      sim.lane(++chat, 0, 300);
+    }
+    if (plan.kind != WorkKind::Prefill || plan.items[0].requestId != 2)
+      continue;
+    ++units;
+    require(units <= 3 || left <= 2 * plan.items[0].tokenCount || (wall >= 0.8 * kGap && wall <= kWholeRest * kGap),
+            "the prompt's unit " + std::to_string(units) + " of " + std::to_string(rowsOf(plan)) + " rows took " +
+                std::to_string(wall) + " ms");
+  }
+}
+
+// A contended rest the line puts within a tenth past G runs whole, one past
+// that which two units within G hold in two even halves of whole tiles: on
+// the 48 GB M5 Pro's 27B with its split off, measured, G holds 296 rows of a
+// prompt's start and a tenth past it 326, so a rest of 320 runs whole, one
+// of 400 as 200 and 200, and one of 700 as a unit of 296 and then 208 and
+// 196. With its split no half holds fewer than its 517 rows, and a rest a
+// unit of the 520 from them would leave fewer runs with it: rests of 400 and
+// 1000 run whole, one of 1100 as 520 and 580, and one of 1600 as 520, 520
+// and 560. Where G holds more than the split's least rows (1.0 ms a row, 0.8
+// with the split, no pair's cost: G holds 608 rows), a rest of 1100 runs in
+// halves of 552 and 548, one of 1500 as a cut of 608 and the 892 it would
+// leave, one of 1700 as 608 and then 552 and 540, and one of 1000, whose
+// halves and whose cut's rest would hold fewer than 517 rows, whole.
+void testARestRunsInTwoEvenHalves() {
+  const auto rests = [](const std::string &of, const test::TimingProfile &profile,
+                        std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> cases) {
+    Sim sim(profile);
+    for (const uint32_t rows : {2048u, 600u, 300u}) {
+      sim.lane(rows, 0, rows);
+      sim.step();
+      sim.scheduler.cancel(rows);
+      sim.scheduler.remove(rows);
+    }
+    sim.decoder(1);
+    for (const auto &[rest, units] : cases) {
+      sim.lane(2, 0, rest);
+      std::vector<uint32_t> ran;
+      while (sim.scheduler.phase(2) == Phase::Prefill) {
+        const BatchPlan plan = sim.plan();
+        if (plan.kind == WorkKind::Prefill)
+          ran.push_back(plan.items[0].tokenCount);
+        sim.run(plan);
+      }
+      require(ran == units, of + ", a rest of " + std::to_string(rest) + " rows ran in " +
+                                std::to_string(ran.size()) + " units, the first of " + std::to_string(ran.front()) +
+                                " rows");
+      sim.scheduler.cancel(2);
+      sim.scheduler.remove(2);
+    }
+  };
+  rests("without the split", withoutSplit(test::k48G27B),
+        {{320, {320}}, {400, {200, 200}}, {700, {296, 208, 196}}});
+  rests("with the split", test::k48G27B,
+        {{400, {400}}, {1000, {1000}}, {1100, {520, 580}}, {1600, {520, 520, 560}}});
+  test::TimingProfile faster = test::k48G27B;
+  faster.rowMilliseconds = 1.0;
+  faster.splitRowMilliseconds = 0.8;
+  faster.megapairMilliseconds = 0.0;
+  rests("where G holds more than the split's least rows", faster,
+        {{1100, {552, 548}}, {1500, {608, 892}}, {1700, {608, 552, 540}}, {1000, {1000}}});
+}
+
+// The units by what sized them, on the 48 GB 27B with its split off: two
+// chunks alone, uncontended; beside the lane they decode for, 1000 rows as
+// two cuts and then, the prompt overdue after three 8-row turns' rests, its
+// rest in halves; a lane at a million tokens' depth, where 64 rows take past
+// G, at the floor; and a streamed group's passes.
+void testUnitsCountByWhatSizedThem() {
+  const test::TimingProfile gpu = withoutSplit(test::k48G27B);
+  Sim sim(gpu);
+  const auto of = [&](UnitCause cause) { return sim.scheduler.snapshot().units[static_cast<size_t>(cause)]; };
+  sim.lane(1, 0, 4096);
+  while (sim.scheduler.phase(1) == Phase::Prefill)
+    sim.step();
+  sim.lane(2, 0, 1000);
+  while (sim.scheduler.phase(2) == Phase::Prefill && of(UnitCause::Cut).milliseconds.count < 2)
+    sim.step();
+  for (uint64_t id = 10; id < 10 + kOvertakes; ++id) {
+    sim.lane(id, 0, 8);
+    while (sim.scheduler.phase(id) == Phase::Prefill)
+      sim.step();
+    sim.scheduler.cancel(id);
+    sim.scheduler.remove(id);
+  }
+  while (sim.scheduler.phase(2) == Phase::Prefill)
+    sim.step();
+  sim.lane(3, 1u << 20, 2000);
+  while (sim.scheduler.promptProcessed(3) == 1u << 20)
+    sim.step();
+  require(of(UnitCause::Uncontended).milliseconds.count == 2 && of(UnitCause::Uncontended).rows == 4096,
+          "two chunks alone did not count as uncontended units");
+  require(of(UnitCause::Cut).milliseconds.count == 2 && of(UnitCause::Rest).milliseconds.count == 2 + kOvertakes &&
+              of(UnitCause::Cut).rows + of(UnitCause::Rest).rows == 1000 + 8 * kOvertakes &&
+              of(UnitCause::Rest).lanes == 2 + kOvertakes && of(UnitCause::Rest).overdueLeaders == 1,
+          "1000 rows beside a decoder did not count as two cuts and a rest in halves");
+  require(of(UnitCause::Floor).milliseconds.count == 1 && of(UnitCause::Floor).rows == kMinimumPrefillRows,
+          "a lane at a million tokens' depth did not run at the floor");
+  Sim streamed(test::kM6FlashNextQ2, limits(8192, test::kM6FlashNextQ2.layers));
+  streamed.lane(1, 0, 300);
+  uint32_t passes = 0;
+  for (; streamed.scheduler.phase(1) == Phase::Prefill; ++passes)
+    streamed.step();
+  require(streamed.scheduler.snapshot().units[static_cast<size_t>(UnitCause::GroupPass)].milliseconds.count == passes,
+          "a streamed group's passes did not count as group passes");
 }
 
 // A group sizes its passes by its rows and pairs over the command it was
@@ -940,24 +1210,25 @@ void testAGroupRunsItsTimeOverGPasses() {
   runTurn(2, 2039);
 }
 
-// No lane joins a contended cut unit past its rows: before any command was
-// measured a cut unit holds the floor's 512 rows, which two short turns
-// share; a longer one waits.
+// No lane joins a contended unit past G: beside a decoder, once commands
+// measured the line, a 200-row turn leads with all its rows, a 300-row one
+// joins it, and a prompt of 1500, which would take the unit past G, waits.
 void testJoinersStayWithinACutUnit() {
-  Sim sim(test::kDense27B);
-  sim.decoder(1);
+  Sim sim(test::kStoreLessSpillFlashNext, limits(kChunk, test::kStoreLessSpillFlashNext.layers));
+  sim.lane(1, 0, 4096);
+  while (sim.scheduler.phase(1) == Phase::Prefill)
+    sim.step();
   sim.lane(2, 0, 300);
   sim.lane(3, 0, 200);
-  sim.lane(4, 0, 400);
+  sim.lane(4, 0, 1500);
   BatchPlan plan = sim.plan();
-  if (plan.kind == WorkKind::Decode) {
+  while (plan.kind == WorkKind::Decode) {
     sim.run(plan);
     plan = sim.plan();
   }
-  require(plan.kind == WorkKind::Prefill && plan.width() == 2 && rowsOf(plan) == 500 &&
-              std::ranges::count(plan.items, 4u, &BatchItem::requestId) == 0,
-          "a cut unit of the floor's 512 rows held " + std::to_string(rowsOf(plan)) + " rows of " +
-              std::to_string(plan.width()) + " lanes");
+  require(plan.items == std::vector<BatchItem>{{3, 200, 0}, {2, 300, 0}} && sim.run(plan) <= kGap,
+          "a contended unit held " + std::to_string(rowsOf(plan)) + " rows of " + std::to_string(plan.width()) +
+              " lanes");
 }
 
 // A lower priority's decode does not bound a prefill; one of its priority
@@ -2204,8 +2475,15 @@ constexpr test::TestCase kTests[] = {
     {"testReplayKeepsHeldInitialMask", testReplayKeepsHeldInitialMask},
     {"testWaitingMaskBoundsPeerPrefill", testWaitingMaskBoundsPeerPrefill},
     {"testOnlyContendedUnitsAreBounded", testOnlyContendedUnitsAreBounded},
-    {"testContendedCutsApproachGFromTheFloor", testContendedCutsApproachGFromTheFloor},
+    {"testAPrefillCostFitsItsCommandsLine", testAPrefillCostFitsItsCommandsLine},
+    {"testAPrefillCostCountsAStallAtTwiceItsPrice", testAPrefillCostCountsAStallAtTwiceItsPrice},
+    {"testContendedCutsApproachG", testContendedCutsApproachG},
     {"testACutFollowsItsLanesDepth", testACutFollowsItsLanesDepth},
+    {"testA48GUnitsStayWithinG", testA48GUnitsStayWithinG},
+    {"testA48GUnitsTakeTheSplit", testA48GUnitsTakeTheSplit},
+    {"testADeepPromptsUnitsTakeAboutG", testADeepPromptsUnitsTakeAboutG},
+    {"testARestRunsInTwoEvenHalves", testARestRunsInTwoEvenHalves},
+    {"testUnitsCountByWhatSizedThem", testUnitsCountByWhatSizedThem},
     {"testADeeperGroupRunsMorePasses", testADeeperGroupRunsMorePasses},
     {"testAGroupRunsItsTimeOverGPasses", testAGroupRunsItsTimeOverGPasses},
     {"testJoinersStayWithinACutUnit", testJoinersStayWithinACutUnit},
