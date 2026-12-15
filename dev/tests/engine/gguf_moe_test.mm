@@ -1637,7 +1637,9 @@ int moe(MetalBackend &backend) {
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"},
                                          std::array<const char *, 3>{"iq4nl", "iq4nl", "iq4nl"},
                                          std::array<const char *, 3>{"iq4xs", "iq4xs", "q40"},
-                                         std::array<const char *, 3>{"q4k", "q6k", "q40"}})
+                                         std::array<const char *, 3>{"q4k", "q6k", "q40"},
+                                         std::array<const char *, 3>{"af6g64", "af8g64", "q40"},
+                                         std::array<const char *, 3>{"q3k", "af5g64", "q40"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)

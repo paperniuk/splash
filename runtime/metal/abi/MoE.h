@@ -85,11 +85,10 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 
 // Whether Apple7/8's MMA expert passes (kernels/shared/moe_gguf_mma.metal) of `tile_rows`-row tiles run a projection
 // in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: Q2_0 in every pass, IQ2_XXS,
-// IQ2_S, MLX affine 4-bit (group 64), NVFP4 (either block size), IQ4_NL, Q4_K, IQ4_XS and Q6_K in the 8-row (decode)
-// passes only. The
-// kernels and the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an Inkling-2-Mini expert layer of
-// one decode row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark inkling, NVFP4), where the 8-row
-// MMA's padded step and stage barrier bound a one-row tile.
+// IQ2_S, MLX affine (quant_affine_format), NVFP4 (either block size), IQ4_NL, Q4_K, IQ4_XS, Q6_K and Q3_K in the
+// 8-row (decode) passes only. The kernels and the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an
+// Inkling-2-Mini expert layer of one decode row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark
+// inkling, NVFP4), where the 8-row MMA's padded step and stage barrier bound a one-row tile.
 constexpr inline bool moe_mma_nvfp4_format(uint32_t format) {
   return format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
 }
@@ -106,12 +105,14 @@ constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
 // instead of 0.333 (IQ4_XS gate/up, Q4_K down) on the column tile on a 14-core M1 Pro (gguf-moe-benchmark 35b), and
 // of 16 rows routed at random 1.70 instead of 2.55. They keep one column tile a gate/up pass: split, it took 2-5%
 // more from four rows.
+// Q3_K and the remaining MLX affine formats (quant_affine_format): a 35B expert layer of one decode row on a 32-core
+// M1 Max took 0.136 ms instead of 0.197 in AF6G64 and 0.146 instead of 0.204 in Q3_K (gguf-moe-benchmark 35b).
 constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
   return format == GGUF_FMT_Q20 ||
-         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || format == GGUF_FMT_AF4G64 ||
+         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || quant_affine_format(format) ||
                              moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
                              moe_mma_eight_bit_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_IQ4XS ||
-                             format == GGUF_FMT_Q6K));
+                             format == GGUF_FMT_Q6K || format == GGUF_FMT_Q3K));
 }
 
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
