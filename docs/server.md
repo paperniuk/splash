@@ -1189,8 +1189,11 @@ and while the root holds more, as this cache grows or the volume fills, those
 caches are removed, the least recently used first, before this one gives up a
 copy of its own. So two namespaces of one model, such as an `auto` start's and a
 `--activations bf16` start's, share the root's one limit, and the one no running
-server holds goes, least recently used first, when the other needs its room. The
-caches a server may remove are those nobody held when it started. A cache nobody holds when a running server removes it may be
+server holds goes, least recently used first, when the other needs its room. A
+server counts the caches nobody holds each time it measures, so another
+server's cache counts as soon as that server stops. Servers running at once on
+one root each keep to their own limit: none counts or removes a cache another
+holds. A cache nobody holds when a running server removes it may be
 the one another server is starting to open; that start then begins cold.
 Every start, with `--persistent-cache` or without it, removes the namespaces
 under its root (`--cache-dir`, which needs `--persistent-cache`, else the

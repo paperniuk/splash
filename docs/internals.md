@@ -4055,18 +4055,24 @@ in use, and a limit below what a copy takes makes no room for it at all. Off a
 local volume, or
 one that cannot be measured, the quota is the limit. A persistent tier's limit
 bounds its whole root, and the tier may use all of it: the other caches nobody
-holds, looked at once at start, count among what it holds, and while the root
-holds more than the limit, as the tier grows or the volume shrinks, they go,
-oldest first, before any copy of the tier's. A write that finds the volume
-full (`ENOSPC`, `EDQUOT`) only reports it, and the engine measures the volume
-at its next poll of transfers, once the writes that landed or failed are
-collected. A volume that shows room above the floor, or one the tier does not
-follow, met a limit the measure cannot see, or filled and freed again before
-the measure. The first such write changes nothing; from the second on, the
-limit is capped at what the tier holds then, its live slots, for the rest of
-the process, and each such write lowers the cap again. The files go on taking
-writes, so the tier keeps serving and replaces copies within what it has; only
-a write that fails for another reason stops a file.
+holds, listed again at each measure (`CacheDirectory::idle`), count among what
+it holds, and while the root holds more than the limit, as the tier grows or
+the volume shrinks, they go, oldest first, before any copy of the tier's. One
+another process holds is that process's to count, so tiers on one root at once
+each keep their own limit. Listing takes each cache's lock shared, and removal
+takes it alone, so that tiers listing one root at once each count every cache
+nobody holds: a listing that took the lock alone would hide the cache from the
+other tier's measure, and lower that measure's limit wherever the volume sets
+it. A write that finds the volume full (`ENOSPC`, `EDQUOT`) only reports it,
+and the engine measures the volume at its next poll of transfers, once the
+writes that landed or failed are collected. A volume that shows room above the
+floor, or one the tier does not follow, met a limit the measure cannot see, or
+filled and freed again before the measure. The first such write changes
+nothing; from the second on, the limit is capped at what the tier holds then,
+its live slots, for the rest of the process, and each such write lowers the
+cap again. The files go on taking writes, so the tier keeps serving and
+replaces copies within what it has; only a write that fails for another reason
+stops a file.
 
 The write budget, set only by `--max-cache-disk-writes`
 (`RuntimeResourcesConfig::cacheDiskWritesPerDay`), is a token bucket in the
