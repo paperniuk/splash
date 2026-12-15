@@ -469,9 +469,10 @@ that length and the SSD cache has room for its KV, and otherwise the longest
 context they hold, or the KV memory holds if that is more. `/status` reports
 the bounds under `memory_plan.budget.context_bounds`: the model's `window`,
 one request's KV in memory (`resident`), the longest context the floors hold
-(`spilled`) and the room the SSD cache has for active KV beside every lane's
-state (`disk`), and in `bound` which one sets the limit (`model`, `memory` or
-`disk`). Past 128K tokens a lane's block selection shards through a decode
+(`spilled`), the room the SSD cache has for active KV beside every lane's
+state (`disk`) and the `--max-context` asked for (`asked`, 0 for the automatic
+context), and in `bound` which one sets the limit (`asked`, `model`, `memory`
+or `disk`). Past 128K tokens a lane's block selection shards through a decode
 scratch (8.4 MB at four lanes, 16.8 MB at eight); a start holds it only where
 its context reaches that length, and a relaunch of a `--max-context` past it
 whose plan now holds less gives it back. Where the plan reaches past 128K

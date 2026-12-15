@@ -1101,11 +1101,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         stateBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
-    // experts stream (model::RuntimeGeometry::prefillChunks).
+    // experts stream (model::RuntimeGeometry::prefillChunks). The plan holds
+    // at most --max-context (ContextBounds::asked), not a relaunch's context:
+    // the default lanes' plan a relaunch compares with is a first start's.
     const uint32_t commandPages = loadOptions.expertMemoryBytes ? groupPages : 0;
     ModelMemoryProfile modelProfile{
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
-        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
+        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages, requestedContextTokens};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
@@ -1317,7 +1319,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const bool expertsCost = stores && fewerStores && storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
       const bool tableCosts = stores && fewerStores && storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
       if (!expertsCost && !tableCosts && fewer)
-        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served, requestedContextTokens))
+        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served))
           logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,
                   " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
     }
