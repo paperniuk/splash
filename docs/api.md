@@ -163,7 +163,9 @@ a function tool your client runs, or leave it out.
 
 An `additional_tools` input item, as Codex sends in place of top-level
 `tools`, offers its `tools`, which are what the top-level `tools` takes, from
-where it occurs, as a Chat system message's `tools` do.
+where it occurs, as a Chat system message's `tools` do: a later item that
+declares a tool again, as Codex does a tool that changed, replaces its earlier
+definition.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -730,25 +732,32 @@ holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
-Responses `namespace` function or custom tool goes by `namespace__name`, and
-its calls come back with the `namespace`.
+Responses `namespace` function or custom tool goes by `namespace__name`, a
+named `tool_choice` names it by its `namespace` and `name`, and its calls come
+back with the `namespace`; another tool the request offers that goes by the
+same name returns 400.
 
 A Chat system or developer message may carry `tools`, function tools as the
 top-level `tools` takes them, to offer them from where it occurs, as a client
 that finds a tool during a conversation does:
 `{"role": "system", "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]}`,
 with or without `content`; `null` and `[]` offer none. The tools of the
-top level and of every message share one name space, so a name offered twice
-returns 400, one `tool_choice` and one grammar. Before the first user,
-assistant or tool message, a message's tools are declared after the top-level
-ones, as its text joins the leading system message. After it, they are
-declared where the message occurs, ahead of its text, in the block the
-template declares tools with, wherever the template can declare them there
+top level and of every message share one name space, one `tool_choice` and
+one grammar. A list that offers a name twice returns 400; a message that
+offers a name again, as a client whose tool changed during a conversation
+does, replaces its earlier definition, and calls follow the last one. Before
+the first user, assistant or tool message, a message's tools are declared
+after the top-level ones, as its text joins the leading system message, a tool
+declared again there in the place of its first. After it, they are declared
+where the message occurs, ahead of its text, in the block the template
+declares tools with, wherever the template can declare them there
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates);
 `/status` `chat_template.later_tools` is then `in_place`): the turns before
-the message keep their tokens, so the cache reads only what follows them.
+the message keep their tokens, an earlier definition of a tool it declares
+again among them, so the cache reads only what follows them.
 Elsewhere (`top_level`) they are declared after the top-level tools, as
-though the request had sent them there: the request is served, and its
+though the request had sent them there, a tool declared again in the place
+of its first with its last definition: the request is served, and its
 prompt changes from the top-level tools on, which the cache reads again. A
 later request sends the top-level `tools` and the messages, the declaration
 among them, as before, for the model to see the tools in the same place.
