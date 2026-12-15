@@ -66,7 +66,8 @@ public:
   // of r rows is its first r bits; until the next command that selects.
   [[nodiscard]] static uint32_t lastRetainedRows(const Runtime &runtime, uint32_t lane);
   // Every later decode step of a runtime takes `rows` rows, at most a verify
-  // block's a lane and at least a row a lane, each of them verified but
+  // block's a lane and at least a row a lane, within a step's rows (it
+  // throws past QwenTargetGeometry::stepRows), each of them verified but
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. For measuring steps' costs by
@@ -100,10 +101,11 @@ public:
   // greedy lane's most likely candidates. Its verify selects by its own
   // policy and uniforms. For checking what a cycle's own draft decides.
   static void redrawTree(Runtime &runtime, uint64_t requestId, float temperature, uint64_t noise);
-  // Whether a streamed-expert target's later cycles each plan a draft's
-  // block a lane within its store's round, at their floor, whatever class
-  // their floor passes the lanes' last chances into (CostLine::choose): for
-  // measuring what the larger class's kernels cost a cycle.
+  // Whether a streamed-expert target's later cycles each plan a draft's block
+  // a lane within the store's fewest whole rounds that hold an anchor a lane
+  // and a draft's block, at their floor, whatever class their floor passes
+  // the lanes' last chances into (CostLine::choose): for measuring what the
+  // larger class's kernels cost a cycle.
   static void planBlocks(Runtime &runtime, bool enabled);
   // A decode cycle's choice of its step (StepCosts::choose) and what it
   // weighed: its rows and lane cap, the chances its lanes' curves held

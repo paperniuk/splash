@@ -352,8 +352,8 @@ struct ExpertStore::Impl {
   // their rows, and the reads of so few experts end within about a
   // millisecond.
   [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
-  // Whether a load of `rows` rows is a long chunk's, which routes nearly
-  // every expert of its block.
+  // Whether a load of `rows` rows is a long chunk's, a prompt's or a wide
+  // decode step's, which routes nearly every expert of its block.
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
     return uint64_t{rows} * shape.expertsPerToken >= kLongChunkRoutes * shape.experts;
   }

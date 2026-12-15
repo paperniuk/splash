@@ -247,6 +247,35 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   return storage;
 }
 
+uint32_t Linear::headStorageRows(uint32_t rows, ProjectionShape shape) const {
+  const uint32_t passRows = headPassRows(rows);
+  uint32_t storage = 0;
+  for (uint32_t first = 0; first < rows; first += passRows)
+    storage = std::max(storage, first + storageRows(std::min(rows - first, passRows), shape));
+  return storage;
+}
+
+LinearInput Linear::headInput(const Projection &head, uint32_t rows) const {
+  return headPassRows(rows) == rows ? plan(head, rows).input() : LinearInput::Plain;
+}
+
+PreparedInput Linear::addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
+                              const Projection &head, uint32_t rows) const {
+  const uint32_t passRows = headPassRows(rows);
+  if (passRows == rows) return add(graph, std::move(buffers), head, plan(head, rows));
+  const uint64_t inputRow = uint64_t{head.inputSize} * sizeof(uint16_t),
+                 outputRow = uint64_t{head.outputSize} * elementBytes(head.destination);
+  for (uint32_t first = 0; first < rows; first += passRows) {
+    const LinearPlan pass = plan(head, std::min(rows - first, passRows));
+    add(graph,
+        {.input = backend.view(buffers.input, first * inputRow, pass.storageRows() * inputRow),
+         .output = backend.view(buffers.output, first * outputRow, pass.storageRows() * outputRow),
+         .scratch = buffers.scratch},
+        head, pass);
+  }
+  return {};
+}
+
 LinearPlan Linear::plan(LinearWorkload workload) const {
   validate(workload);
   return LinearPlan(workload, selectProjection(calibration_, int8Activations_, step_, workload, {}));
@@ -316,22 +345,28 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each
   // count of rows any tile the device may run it on, an updated pair's up
-  // plan among them (storageRows); the prefill tiles never split
-  // (LinearGguf.cpp).
+  // plan among them (storageRows), and past them with the rows of the int8
+  // decode tiles, which keep the configuration of the staged tile's most rows
+  // (decodeConfigurations), so that the most rows' plans hold any fewer's;
+  // the prefill tiles never split (LinearGguf.cpp).
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
-  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count)
+  const auto decodePlans = [&](uint32_t count) {
     for (const auto epilogue :
          {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate})
       if ((epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows) &&
           (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
+  };
+  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count) decodePlans(count);
+  if (rows > kMaximumStagedRows) decodePlans(rows);
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
-  // prefill tiles' whole 128-row tiles.
+  // prefill tiles' whole 128-row tiles, which hold the int8 decode tiles'
+  // row groups of 32 past them.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
   const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
-                               : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+                               : prefillStorageRows(rows);
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.

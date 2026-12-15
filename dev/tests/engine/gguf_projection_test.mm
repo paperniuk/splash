@@ -21,7 +21,8 @@
 //   rows on the decode tiles equal to them bitwise; fused segments at their column offsets;
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
 //   rounding of the exact products of their int8 codes, at every lane count, split, walk and pass mode, the
-//   production plans in int8 activations, and a non-finite input's row alone not finite;
+//   production plans in int8 activations up to a decode step's most rows, and a non-finite input's row alone not
+//   finite;
 // - int8 prefill (af4g64, af5g64 and Q8_0, where the family runs it): the products of the inputs rounded per row and
 //   64-input group, also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
 //   their own height and a view of leading inputs bitwise, and a non-finite input's row alone not finite;
@@ -1151,9 +1152,9 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
 // Single tensors at one to four lanes (one on the 16-row tile: the int8 tiles hold 16 or 32 rows), every K split that
 // keeps whole PQ2_0 blocks, both walks; the first lane's rows equal a one-lane projection of them bitwise, and a
 // gate/up pair in one pass the two passes; three fused segments; the production plans on [8192, 5120] and
-// [5120, 17408] where they take int8 activations, which they never take over unrotated weights. A NaN or an infinity
-// in a later block of a row's inputs leaves that row's outputs alone not finite, on the int8 tiles as on the bf16
-// tiles. The int8 plans run where the device's row takes int8 activations.
+// [5120, 17408] where they take int8 activations, up to a decode step's most rows, which they never take over
+// unrotated weights. A NaN or an infinity in a later block of a row's inputs leaves that row's outputs alone not
+// finite, on the int8 tiles as on the bf16 tiles. The int8 plans run where the device's row takes int8 activations.
 
 // The bf16 rotated rows H (D x) / 32 the int8 rows quantize (gguf_rotate's, which gguf-rotation checks).
 std::vector<float> rotatedRows(const std::vector<float> &x, uint32_t rows, uint32_t K,
@@ -1360,13 +1361,17 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
     const MetalBuffer signBuffer = signsOf(K, signs);
     const Tensor t = tensor(backend, PQ20, N, K);
     const Projection p = rotatedProjection({&t}, N, signBuffer), plain = projection({&t}, N);
-    const std::vector<float> x = int8Inputs(kMaximumStagedRows, K, signs);
-    const std::vector<float> residual = residuals(kMaximumStagedRows, N);
-    const Int8Products d = int8Tiles ? int8Products({&t}, N, x, kMaximumStagedRows, signs) : Int8Products{};
-    // A decode step's production plans of 8 to 128 rows: in int8 activations from the device's decodeInt8FromRows
-    // (16), past the int8 tiles' 32 rows in row groups of them (int8RowGroups).
+    const std::vector<float> x = int8Inputs(SPLASH_MAXIMUM_STEP_ROWS, K, signs);
+    const std::vector<float> residual = residuals(SPLASH_MAXIMUM_STEP_ROWS, N);
+    const Int8Products d = int8Tiles ? int8Products({&t}, N, x, SPLASH_MAXIMUM_STEP_ROWS, signs) : Int8Products{};
+    // A decode step's production plans of 8 to 128 rows, then of 136 and of a step's most, 512: in int8 activations
+    // from the device's decodeInt8FromRows (16), past the int8 tiles' 32 rows in row groups of them (int8RowGroups),
+    // past the staged tile's 128 on its configuration of 128 (five groups, the last part padding, and sixteen).
     const Linear steps(backend.capabilities(), Int8Activations::On, StepKind::Decode);
-    for (uint32_t lanes = 1; lanes <= kMaximumStagedRows / kLaneRows; ++lanes) {
+    std::vector<uint32_t> laneCounts(kMaximumStagedRows / kLaneRows);
+    std::iota(laneCounts.begin(), laneCounts.end(), 1u);
+    laneCounts.insert(laneCounts.end(), {kMaximumStagedRows / kLaneRows + 1, SPLASH_MAXIMUM_STEP_ROWS / kLaneRows});
+    for (const uint32_t lanes : laneCounts) {
       const LinearWorkload w = decode({N, K}, lanes, epilogue);
       if (steps.plan(w, plain).configuration().decodeInt8)
         fail("an unrotated PQ2_0 projection takes int8 activations");

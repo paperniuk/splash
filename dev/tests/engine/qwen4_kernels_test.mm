@@ -2364,7 +2364,7 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
   }
   // A step of five lanes, 80 rows, past one decode tile: every per-row
   // tensor of the step's scratch holds the 96 rows its plans store, two row
-  // groups of 48 (model::decodeStorageRows).
+  // groups of 48 (model::stepStorageRows).
   model::QwenTargetGeometry five(model::Qwen4ExpLayout{}, captured);
   five.lanes = 5;
   const model::Qwen4Steps fiveSteps(weights, five, backend, 1);

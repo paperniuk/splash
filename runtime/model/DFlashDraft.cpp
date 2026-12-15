@@ -364,16 +364,18 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // The head is the target's weights, so it runs on the target's plans of a
   // decode step, as its storage and scratch are sized (draftStepLanes,
   // DecodeArena::linearScratchSize): only the draft's own projections keep
-  // bf16 activations.
+  // bf16 activations. It runs in one plan or in passes, as the target's
+  // head does (ops::Linear::addHead), whose passes leave the selector no
+  // table.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
-  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
-  const ops::PreparedInput afterHead = target.add(
-      graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
-      vocabularyProjection, headPlan);
+      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm, buffers.finalHidden, layout.hiddenSize,
+      rows, scratch, target.headInput(vocabularyProjection, rows));
+  const ops::PreparedInput afterHead = target.addHead(
+      graph, backend_,
+      {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
+      vocabularyProjection, rows);
   // The logits are left as the head writes them: the selector reads only its
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its

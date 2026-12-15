@@ -1071,8 +1071,9 @@ the price at which a row's chance of a token is worth its time. A cycle
 applies the floor twice. Before it runs, the host applies it to the lanes'
 chances, which pick only the kernels that run: the step is the last rows of
 the kernel class that holds the rows the floor passes, no fewer than a
-draft's block in all and at most one a lane and the store's round of 32
-rows. After its draft, the device applies it to the trees' own
+draft's block in all and at most one a lane and the store's fewest whole
+rounds of 32 rows that hold an anchor a lane and a draft's block (one round
+up to 24 lanes). After its draft, the device applies it to the trees' own
 estimates, which pick the rows: the lanes verify the step's rows at or above
 the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,

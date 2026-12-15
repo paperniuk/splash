@@ -143,14 +143,15 @@ std::vector<ops::StepRows> StepCosts::steps(uint32_t lanes) const {
   return steps;
 }
 
-uint32_t StepCosts::lanePages(size_t points) {
-  return static_cast<uint32_t>((1 + (points + 1) * kWideCap + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) /
-                               SPLASH_TARGET_KV_BLOCK_TOKENS);
+uint32_t StepCosts::lanePages(std::span<const ops::StepRows> steps) {
+  uint32_t rows = 1 + kWideCap;
+  for (const ops::StepRows &step : steps) rows += step.laneCap;
+  return (rows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS;
 }
 
 void StepCosts::requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const {
   for (uint32_t count = 1; count <= lanes; ++count)
-    if (first + count * lanePages(table(count).size()) > runway)
+    if (first + count * lanePages(steps(count)) > runway)
       throw std::logic_error("a lane count's step costs take more pages than the startup runway");
 }
 

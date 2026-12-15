@@ -137,10 +137,11 @@ public:
   [[nodiscard]] std::span<const Point> points(uint32_t lanes) const;
   // The steps that measure a lane count's points, in the points' order.
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
-  // The KV pages of a lane of a measurement of `points` points
+  // The KV pages of a lane of a measurement of `steps`
   // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
-  // its prompt's token, a verify block a point and one more.
-  static uint32_t lanePages(size_t points);
+  // its prompt's token, the rows each step writes and keeps of it at the
+  // most, its lane cap's, and a verify block more.
+  static uint32_t lanePages(std::span<const ops::StepRows> steps);
   // Throws where the measurement of a lane count up to `lanes`, its lanes laid
   // from page `first`, runs past the `runway` pages it is measured on.
   void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;
@@ -309,12 +310,13 @@ public:
   // cycles would pull it.
   static constexpr double kPriorCycles = 5.0;
 
-  // Over `classes`, the fewest rows of each class of a decode step's kernels
-  // (ops::ExecutionPlans::decodeRowClasses), up to the store's round
-  // (ExpertStore::cycleRows), which bounds every step the line chooses
+  // Over `classes`, the fewest rows of each class of a decode step's
+  // kernels (ops::ExecutionPlans::decodeRowClasses), up to the store's
+  // fewest whole rounds (ExpertStore::cycleRows) that hold an anchor a
+  // lane and a draft's block, which bound every step the line chooses
   // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
-  // 10-core M4, a step past it, which loads its experts in two rounds, took
-  // 11.05 ms a token where steps within it took 8.15.
+  // 10-core M4, a step past a round, which loads its experts in two, took
+  // 11.05 ms a token where steps within one took 8.15.
   explicit CostLine(std::span<const std::vector<uint32_t>, kLanes> classes);
   // Every lane count over the same classes.
   explicit CostLine(std::span<const uint32_t> classes);

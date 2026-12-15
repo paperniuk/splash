@@ -639,10 +639,10 @@ struct Runtime::Impl {
   // The fewest rows of each class of a prefill chunk's kernels
   // (ops::ExecutionPlans::prefillRowClasses).
   std::vector<uint32_t> prefillClasses;
-  // The most rows a step runs in one pass: a verify block a lane, and no
-  // more than a streamed expert store's round. Every step --verify-rows auto
-  // chooses and every decode warmup's forced step stays within it
-  // (chooseStep).
+  // The most rows a step runs in one pass: a step's most (stepRows), and no
+  // more than a streamed expert store's fewest whole rounds that hold an
+  // anchor a lane and a draft's block. Every step --verify-rows auto chooses
+  // and every decode warmup's forced step stays within it (chooseStep).
   uint32_t mostStepRows = 0;
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
@@ -768,8 +768,8 @@ struct Runtime::Impl {
   // of its rows verified, which such cycles do not teach: the start's decode
   // warmups' and measured steps' (Runtime::warmupDecodeBatch), or those a
   // test forces (RuntimeInstrumentation::forceStepRows). Its rows, at least
-  // a row and at most a verify block a lane, at `laneCap` where given, else
-  // at the cap its rows need, and the floor a test gives it.
+  // a row and within a step's rows (stepRows), at `laneCap` where given,
+  // else at the cap its rows need, and the floor a test gives it.
   struct ForcedStep final {
     uint32_t rows = 0;
     std::optional<uint32_t> laneCap;
@@ -873,23 +873,30 @@ struct Runtime::Impl {
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
     // A decode step's classes, up to the rows a step runs in one pass: a
-    // streamed expert store's round (a 48-row step on a 32-row store takes a
-    // second round, +30% a step), else a verify block a lane. Under
-    // --verify-rows auto the start measures them (Runtime::warmupDecodeBatch)
-    // unless an earlier start of this model and build on this Mac did; a
-    // target whose experts stream measures none, its cycles' cost line
-    // pricing its rows (CostLine), whose steps end at the classes' last rows.
+    // streamed expert store's fewest whole rounds that hold an anchor a lane
+    // and a draft's block (a 48-row step on a 32-row store takes a second
+    // round, +30% a step), else a step's most (stepRows). Under --verify-rows
+    // auto the start measures them (Runtime::warmupDecodeBatch) unless an
+    // earlier start of this model and build on this Mac did; a target whose
+    // experts stream measures none, its cycles' cost line pricing its rows
+    // (CostLine), whose steps end at the classes' last rows.
     std::optional<std::pair<ops::MoeShape, uint32_t>> moe;
     if (geometry.target.ffnKind == QwenFfnKind::SparseMoe)
       moe.emplace(geometry.target.moeShape(), geometry.target.moeRouterFormat);
     mostStepRows = geometry.target.stepRows();
-    if (model.expertStore())
-      mostStepRows = std::min(mostStepRows, ExpertStore::cycleRows());
-    const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
+    if (model.expertStore()) {
+      const uint32_t round = ExpertStore::cycleRows();
+      mostStepRows = std::min(mostStepRows, (geometry.target.lanes + kDraftRows + round - 1) / round * round);
+    }
+    const bool decodeInt8 = std::ranges::any_of(
+        geometry.target.decodeProjections,
+        [](const ops::ProjectionShape &shape) { return ops::unitFormats(shape).decodeInt8Takes; });
+    const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
                                    .relativeAttention = !layout.relativeAttention().empty(),
-                                   .hyperNorms = layout.hyperConnected()};
+                                   .hyperNorms = layout.hyperConnected(),
+                                   .decodeInt8 = decodeInt8};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
@@ -911,9 +918,7 @@ struct Runtime::Impl {
       } else {
         stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
-        // page 5 (Runtime::measureDecodeSteps): the most points today, a MoE
-        // target's 14, take 37 of four lanes' 64 pages and 69 of eight
-        // lanes' 128 (ExecutionLimits::runwayPages).
+        // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
         stepCosts->requireRunway(5,
                                  ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
                                                               value.kvPages.layout().blockPages()) /
@@ -2793,9 +2798,6 @@ struct Runtime::Impl {
     return rings;
   }
 
-  // Lanes of storage a draft step of `lanes` lanes binds (draftStepLanes).
-  uint32_t draftStorageLanes(uint32_t lanes) const { return draftStepLanes(geometry, operators, lanes); }
-
   // The cycle's step (`step`): each lane's tree of the draft's proposals and
   // its host chain (`proposals`), no deeper than depths[lane], and the rows
   // of the trees it verifies, the best by the acceptance model's estimates
@@ -2830,11 +2832,13 @@ struct Runtime::Impl {
 #endif
 
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
-  // of a draft step of that many (draftStorageLanes), and the lanes' rings.
+  // of that many, of the draft's row tensors those of its storage
+  // (draftStepLanes), and the lanes' rings.
   DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
-    const uint32_t storage = draftStorageLanes(static_cast<uint32_t>(entries.size()));
+    const auto lanes = static_cast<uint32_t>(entries.size());
+    const uint32_t storage = draftStepLanes(geometry, operators, lanes);
     auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, storage);
+      return decodeArena->batchSlice(tensor, draftRowTensor(tensor) ? storage : lanes);
     };
     DFlashDecodeBuffers buffers;
     buffers.linearScratch = decodeArena->linearScratch();
@@ -2892,9 +2896,8 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid draft decode batch");
     }
     const uint32_t lanes = static_cast<uint32_t>(entries.size());
-    const uint32_t storage = draftStorageLanes(lanes);
     auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, storage);
+      return decodeArena->batchSlice(tensor, lanes);
     };
     std::array<uint32_t, kLaneCount> cacheLengths{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -3176,18 +3179,18 @@ struct Runtime::Impl {
     return VerifyBudget::laneChances(draft, chain, depth);
   }
 
-  // A cycle's step over curves.size() lanes, each holding at most `holds`
-  // rows (its output left under --verify-rows auto, or a forced chain): a
-  // forced step of the rows its forcer names (StepCosts::forced; a decode
-  // warmup's within mostStepRows); without step costs (--verify-rows all), a
-  // draft's block a lane, no more than each lane holds, so that a cycle's
-  // shape and outputs repeat (StepCosts::block), past a streamed expert
-  // store's round from five lanes, which loads its experts in two rounds;
-  // else the step its lane count's measured costs choose (StepCosts::choose),
-  // whose tables end at mostStepRows, or a streamed-expert target's step and
-  // floor by its cost line, constrained cycles' apart (CostLine::choose), cut
-  // to mostStepRows. Every step --verify-rows auto chooses stays within
-  // mostStepRows.
+  // A cycle's step over curves.size() lanes, each holding at most `holds` rows
+  // (its output left under --verify-rows auto, or a forced chain): a forced
+  // step of the rows its forcer names (StepCosts::forced), within a step's
+  // rows (stepRows; a decode warmup's within mostStepRows); without step costs
+  // (--verify-rows all), a draft's block a lane, no more than each lane holds,
+  // so that a cycle's shape and outputs repeat (StepCosts::block), past
+  // mostStepRows once a draft's block a lane passes it, which loads a streamed
+  // store's experts in more rounds; else the step its lane count's measured
+  // costs choose (StepCosts::choose), whose tables end at mostStepRows, or a
+  // streamed-expert target's step and floor by its cost line, constrained
+  // cycles' apart (CostLine::choose), cut to mostStepRows. Every step
+  // --verify-rows auto chooses stays within mostStepRows.
   StepCosts::Choice chooseStep(std::span<const std::vector<float>> curves, std::span<const uint32_t> holds,
                                std::span<const uint64_t> contexts, bool constrained) const {
     const auto lanes = static_cast<uint32_t>(curves.size());
@@ -3289,9 +3292,8 @@ struct Runtime::Impl {
       throw std::invalid_argument("invalid draft state commit batch");
     }
     const uint32_t lanes = static_cast<uint32_t>(entries.size());
-    const uint32_t storage = draftStorageLanes(lanes);
     auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, storage);
+      return decodeArena->batchSlice(tensor, lanes);
     };
 
     std::array<uint32_t, kLaneCount> startPositions{};
@@ -5026,7 +5028,7 @@ void Runtime::measureDecodeSteps(uint32_t width) {
   constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
-  const uint32_t lanePages = StepCosts::lanePages(steps.size());
+  const uint32_t lanePages = StepCosts::lanePages(steps);
   const auto stateLane = [&](uint32_t lane) { return impl_->geometry.target.lanes - 1 - lane; };
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5105,7 +5107,8 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages = checking ? StepCosts::lanePages(StepCosts::kReplays) : 1;
+  const uint32_t lanePages =
+      checking ? StepCosts::lanePages(std::vector(StepCosts::kReplays, impl_->stepCosts->steps(width).back())) : 1;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5139,11 +5142,11 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       plan.items.push_back({firstId + lane, 0});
       items.push_back(warmupItem(firstId + lane, 1, 0, pages[lane]));
     }
-    // A forced step of a draft's block a lane, within the rows a step runs
-    // in one pass (a streamed store's round past four lanes): the cycle that
-    // creates the decode's kernels is the run's coldest (a first cycle five
-    // times the next one tilted the costs' lines below zero), and a forced
-    // step teaches nothing.
+    // A forced step of a draft's block a lane, within mostStepRows (a
+    // streamed store's fewest whole rounds that hold an anchor a lane and a
+    // draft's block): the cycle that creates the decode's kernels is the
+    // run's coldest (a first cycle five times the next one tilted the costs'
+    // lines below zero), and a forced step teaches nothing.
     struct Forcing final {
       std::optional<Impl::ForcedStep> &step;
       std::optional<Impl::ForcedStep> before;
@@ -5452,13 +5455,13 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
   const RuntimeGeometry &geometry = sharded ? with : without;
-  const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
+  const uint64_t tables = decodePageTableBytes(geometry, 1);
   return {states.laneBytes(),
           plannedPrefillBytes(geometry, operators),
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,
-          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
+          decodePageTableBytes(geometry, geometry.target.kvLayout.blockPages()) - tables,
           geometry.target.shardedSelection,
           plannedDecodeBytes(with, operators) - plannedDecodeBytes(without, operators)};
 }
@@ -5558,18 +5561,21 @@ uint32_t RuntimeInstrumentation::lastRetainedRows(const Runtime &runtime, uint32
 }
 
 void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor) {
+  if (rows && *rows > runtime.impl_->geometry.target.stepRows())
+    throw std::invalid_argument("a forced step holds at most a step's rows");
   runtime.impl_->forcedStep.reset();
   if (rows)
     runtime.impl_->forcedStep = Runtime::Impl::ForcedStep{.rows = *rows, .laneCap = std::nullopt, .floor = floor};
 }
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
-  if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::targetVerifyRows))
-    throw std::invalid_argument("a plain step takes 1 to a verify block's rows a lane");
   Runtime::Impl &impl = *runtime.impl_;
+  const uint32_t lanes = impl.geometry.target.lanes;
+  if (laneRows && (!*laneRows || uint64_t{*laneRows} * lanes > impl.geometry.target.stepRows()))
+    throw std::invalid_argument("a plain step takes 1 to a verify block's rows a lane, within a step's rows");
   impl.plainRows = laneRows;
   impl.forcedStep.reset();
-  if (laneRows) impl.forcedStep = Runtime::Impl::ForcedStep{.rows = *laneRows * kLaneCount, .laneCap = *laneRows};
+  if (laneRows) impl.forcedStep = Runtime::Impl::ForcedStep{.rows = *laneRows * lanes, .laneCap = *laneRows};
 }
 
 void RuntimeInstrumentation::replaceTreeTokens(Runtime &runtime, uint64_t requestId,

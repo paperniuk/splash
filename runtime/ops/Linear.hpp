@@ -227,6 +227,20 @@ struct Int8RowGroups final {
   const uint32_t rows = storageRows <= kMaximumInt8Rows ? storageRows : storageRows % kMaximumInt8Rows ? 16 : kMaximumInt8Rows;
   return {rows, storageRows / rows};
 }
+// The rows a plan of `rows` rows on the prefill tiles stores: whole tiles of
+// GGUF_PREFILL_ROWS.
+[[nodiscard]] constexpr uint32_t prefillStorageRows(uint32_t rows) noexcept {
+  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+}
+// The rows of each pass of a vocabulary head of `rows` rows on a decode
+// step's plans (Linear::addHead): one plan up to a decode tile's rows; past
+// them, up to the staged tile's, passes of a decode tile's rows, each reading
+// the weights again, which run a head of those rows no slower than the
+// staged tile's row groups; past those one plan, as a projection's (the
+// prefill tile reads them once a tile of GGUF_PREFILL_ROWS rows).
+[[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows) noexcept {
+  return rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows ? kMaximumDecodeTileRows : rows;
+}
 
 // `rows` rows of a matrix through an epilogue. The rows pick the plan's tile
 // (selectProjection), whatever computes them: a plan stores at least its rows
@@ -504,6 +518,19 @@ public:
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
+  // A vocabulary head of `rows` rows of buffers.input into buffers.output:
+  // one plan, or passes of headPassRows rows, each over views of `backend`
+  // of its plan's storage rows, which read the input plain. Returns what the
+  // scratch table describes after it, nothing after passes.
+  PreparedInput addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
+                        const Projection &head, uint32_t rows) const;
+  // The layout the producer of a vocabulary head's input writes (addHead):
+  // its plan's, or plain where it runs passes.
+  [[nodiscard]] LinearInput headInput(const Projection &head, uint32_t rows) const;
+  // Rows of storage a vocabulary head of `rows` rows of `shape` reaches
+  // (addHead): its plan's (storageRows), or the furthest a pass's first row
+  // and its plan's storage rows reach.
+  [[nodiscard]] uint32_t headStorageRows(uint32_t rows, ProjectionShape shape) const;
 
   // The projections of `rows` rows through their own matrix, on the plans of
   // a chunk of `chunkRows` rows (plan). `scratch` holds what the plans need

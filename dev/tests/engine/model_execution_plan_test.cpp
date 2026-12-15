@@ -266,7 +266,7 @@ void checkGateUpLayers() {
                     scratch.partials >= required.partials && scratch.counters >= required.counters &&
                     scratch.loraRows >= required.loraRows && scratch.loraDown >= required.loraDown &&
                     model::DecodeArena::gateScratchBytes(geometry, plans) >= plan.gateScratchBytes() &&
-                    model::decodeStorageRows(1) >= plan.storageRows(),
+                    model::stepStorageRows(geometry.target.stepRows()) >= plan.storageRows(),
                 "the decode arena cannot hold the mixed gate/up plan");
       }
       if (updated) updated->lora = {};
@@ -489,6 +489,17 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
     device.gpuCoreCount = 20;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+    // The most rows the plans over a step of `rows` rows store.
+    const auto storage = [&](const model::RuntimeGeometry &geometry, uint32_t rows) {
+      uint32_t most = 0;
+      for (const auto &p : geometry.target.decodeProjections)
+        most = std::max(most, plans.decodeLinear().storageRows(rows, p));
+      const auto &d = geometry.draft;
+      for (const ops::ProjectionShape p : {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()},
+                                           ops::ProjectionShape{d.contextKvSize(), d.hiddenSize}})
+        most = std::max(most, plans.draftDecodeLinear().storageRows(rows, p));
+      return most;
+    };
     for (uint32_t lanes = 1; lanes <= model::kLaneCount; ++lanes) {
       const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
                                                          lanes);
@@ -497,15 +508,16 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
       require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
                   (lanes > 4 || held == rows),
               "a decode step of " + std::to_string(lanes) + " lanes holds other rows than its verify blocks'");
-      uint32_t storage = 0;
-      for (const auto &p : geometry.target.decodeProjections)
-        storage = std::max(storage, plans.decodeLinear().storageRows(rows, p));
-      const auto &d = geometry.draft;
-      for (const ops::ProjectionShape p : {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()},
-                                           ops::ProjectionShape{d.contextKvSize(), d.hiddenSize}})
-        storage = std::max(storage, plans.draftDecodeLinear().storageRows(rows, p));
-      require(storage <= held, "the decode arena does not hold the storage of a step of " + std::to_string(lanes) +
-                                   " lanes' plans on Apple" + std::to_string(family));
+      require(storage(geometry, rows) <= held, "the decode arena does not hold the storage of a step of " +
+                                                   std::to_string(lanes) + " lanes' plans on Apple" +
+                                                   std::to_string(family));
+      // Past the decode tiles' rows, up to a step's most, the plans run the
+      // prefill tile, whose whole tiles stepStorageRows holds.
+      if (lanes == model::kLaneCount)
+        for (uint32_t most = ops::kMaximumStagedRows + 1; most <= model::ExecutionLimits::maximumStepRows; ++most)
+          require(storage(geometry, most) <= model::stepStorageRows(most),
+                  "a decode step of " + std::to_string(most) + " rows stores more than its row tensors hold on Apple" +
+                      std::to_string(family));
     }
   }
 }
@@ -686,8 +698,8 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                 std::to_string(model::plannedPrefillBytes(four, familyPlans)) + " bytes)");
   }
   // One to eight lanes on every device family: arenas that grow with the
-  // lanes, decode tensors of at least the lanes (the default's four at four),
-  // and a step of a verify block a lane.
+  // lanes, the draft's row tensors of at least the lanes (the default's four
+  // at four), and a step of a verify block a lane.
   for (uint32_t family : {9U, 10U, 11U}) {
     device.appleGpuFamily = family;
     const ops::ExecutionPlans familyPlans(device, ops::Int8Activations::On);
@@ -696,7 +708,7 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
       const auto geometry =
           model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes);
       const uint64_t decode = model::plannedDecodeBytes(geometry, familyPlans);
-      const uint32_t held = model::decodeArenaLanes(geometry, familyPlans);
+      const uint32_t held = model::draftArenaLanes(geometry, familyPlans);
       require(decode >= fewer && held >= lanes && held <= model::ExecutionLimits::maximumBatchWidth &&
                   (lanes != model::ExecutionLimits::defaultLanes || held == lanes) &&
                   model::decodeTargetRows(geometry, familyPlans).rows >= geometry.target.stepRows(),

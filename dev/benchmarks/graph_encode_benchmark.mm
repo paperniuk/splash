@@ -140,13 +140,12 @@ double timeBatchSlices(metal::MetalBackend &backend, uint32_t repeat) {
   const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
   const model::RuntimeGeometry geometry = qwen27bGeometry();
   const model::DecodeArena arena(backend, geometry, operators);
-  const uint32_t lanes = model::decodeArenaLanes(geometry, operators);
   std::vector<std::pair<model::DecodeTensor, uint32_t>> slices;
   for (uint32_t tensor = 0; tensor < model::decodeTensorCount; ++tensor) {
     const auto decodeTensor = static_cast<model::DecodeTensor>(tensor);
     if (!arena.batchSlice(decodeTensor, 1))
       continue;
-    for (uint32_t width = 1; width <= lanes; ++width)
+    for (uint32_t width = 1; width <= arena.lanes(decodeTensor); ++width)
       slices.emplace_back(decodeTensor, width);
   }
   constexpr uint32_t kRounds = 100;

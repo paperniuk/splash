@@ -742,8 +742,9 @@ off` loads every expert, as a SIZE that holds them all does.
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode
-  steps route again stay while the others pass through, and a prompt's
-  experts go first), and reads them from their
+  steps route again stay while the others pass through, and those of a load
+  that routes nearly every expert of a block, a long prompt chunk's or a wide
+  decode step's, go first), and reads them from their
   files into a staging of a decode cycle's experts on the engine's SSD
   readers, and a repack kernel writes them into their slots before the expert
   passes over them run. A load of at most 32 rows (a decode step's under
@@ -790,9 +791,9 @@ off` loads every expert, as a SIZE that holds them all does.
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after a
-  long prefill chunk's last repack, one more host step reads as many of the
-  next block's as the staging holds. A load takes the read-ahead over without
+  router picks from this block's input in a load of a cycle's rows; after the
+  last repack of a load that routes nearly every expert of its block, one more
+  host step reads as many of the next block's as the staging holds. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
   their staging places, and a read ahead of an
   expert no load routes may fail without failing anything. A decode step

@@ -793,7 +793,8 @@ The rules:
    plan of more rows than the decode tiles hold for its command (128 for a
    decode step, two row groups of the staged tile, rule 2; for a prefill
    chunk the device row's `prefillDecodeTileRows`, 128 on Apple9 and 64 on
-   Apple10 and Apple11) runs the 128-row prefill tile, unsplit. Apple9 runs a
+   Apple10 and Apple11) runs the 128-row prefill tile, unsplit, but for a
+   decode step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs a
    chunk of 65-128 rows as a decode step of its rows does: the prefill tile's
    grid of one 128-row tile leaves cores idle, and the staged tile's two row
    groups took 7-72% less time at 65-96 rows on every projection shape
@@ -838,7 +839,8 @@ The rules:
    af4g64 projection takes 0.80 and 1.12 ms there against 1.07 and 1.32 on
    the prefill tile, and a projection of several segments runs them in one
    dispatch up to 64 rows and in one each past them; a decode step's
-   vocabulary head keeps passes of at most 64 rows.
+   vocabulary head, and the draft's over its blocks, runs passes of 64 rows
+   at 65-128 rows and one plan past them (`ops::headPassRows`).
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows
@@ -884,9 +886,11 @@ The rules:
    (`ops::int8RowGroups`: 32 rows each, 16 at 48 rows, whole 32-row groups
    stored past 64 rows), so such a unit, its vocabulary heads among them
    (a decode step's head and the draft's take the step's plans), decodes a
-   plan of 16 rows or more in int8 activations whatever its lanes; a plan
-   that stores fewer (one or two rows on the column tile, three to eight
-   split) keeps bf16. A prefill chunk's plan takes them at 16 or 32 rows.
+   plan of 16 rows or more in int8 activations whatever its lanes, past 128
+   rows (more than eight lanes) on the staged tile's configuration of 128 in
+   its row groups of 32; a plan that stores fewer (one or two rows on the
+   column tile, three to eight split) keeps bf16. A prefill chunk's plan
+   takes them at 16 or 32 rows.
 3. *Float projection.* The accelerator tile runs where the device has one,
    from `minimumRows` rows and a grid of its tiles of at least half the class's
    half tiles per core for BF16 values, F32 values or a quantized format's rows.
@@ -1471,7 +1475,9 @@ Target attention runs once a layer for every sequence of a command, a decode ste
 prompt chunk's sequences (`ops::PagedAttention`, `SplashAttentionSequence`): one q/k projection
 over all their rows, each sequence's queries staged after the one before it, and a split and a
 reduce for each run of sequences whose tiles' splits fit the workspace (`ops::AttentionPlan`),
-each sequence's split count its own bound's and history's. Every kernel
+each sequence's split count its own bound's and history's. A decode step's workspace holds up to
+eight lanes' tiles at the most splits (`model::kAttentionLanes`), which the lanes of a wider step
+take in turn at the splits their plan gives them. Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's
 as its selector writes them on the device (`DecodeTensor::LaneLayout`), each within its bound, its

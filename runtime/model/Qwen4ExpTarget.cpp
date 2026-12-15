@@ -155,7 +155,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
       // position.
-      step.scratch = steps_.verifyScratch(decodeStorageRows(geometry_.lanes));
+      step.scratch = steps_.verifyScratch(stepStorageRows(geometry_.stepRows()));
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       std::vector<metal::MetalBuffer> indexTables;
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {
@@ -187,7 +187,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
                                           metal::MetalBuffer output, bool combines,
-                                          const ops::Projection *next) const {
+                                          ops::LinearInput next) const {
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
@@ -208,8 +208,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
                 : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
-  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
-  if (nextInput == ops::LinearInput::Plain && ops::Linear::takesHyperMix(upPlan, hyper.up)) {
+  if (next == ops::LinearInput::Plain && ops::Linear::takesHyperMix(upPlan, hyper.up)) {
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
                 .prepared = std::move(prepared)},
@@ -219,7 +218,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
-                                      nextInput);
+                                      next);
 }
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
@@ -286,8 +285,9 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
+        const ops::PreparedInput input =
+            addMix(step, layer.mixerHyper, b.normalized, index && defersCombine(step, index - 1),
+                   linear(step).plan(mixer.inputProjection, step.rows).input());
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
@@ -393,14 +393,15 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   });
 }
 
-// A decode step's head reads every row of the final mix, which takes the
-// table the head's plan reads where it runs in one pass (addHead).
+// A decode step's head reads every row of the final mix, which writes them
+// as the head reads them (ops::Linear::headInput).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   const bool combines = defersCombine(step, geometry_.layers - 1);
   if (const QwenTargetDecodeBuffers *d = step.decode) {
-    const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
-    addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
-            addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
+    const ops::Linear &linear = this->linear(step);
+    addHead(step.graph, linear, d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
+            addMix(step, weights_.finalHyper, d->finalHidden, combines,
+                   linear.headInput(vocabularyProjection(), step.rows)));
     return d->finalHidden;
   }
   addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);

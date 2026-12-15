@@ -465,36 +465,18 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
                                    const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
                                    ops::LinearScratch scratch) const {
-  const ops::PreparedInput normalized = ops::Normalization::addRms(
-      graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows, scratch, headInput(linear, rows));
+  const ops::PreparedInput normalized =
+      ops::Normalization::addRms(graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows,
+                                 scratch, linear.headInput(vocabularyProjection(), rows));
   addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
-}
-
-ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
-  return rows <= ops::kMaximumDecodeTileRows ? linear.plan(vocabularyProjection(), rows).input()
-                                             : ops::LinearInput::Plain;
 }
 
 void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                          ops::PreparedInput prepared) const {
-  const ops::Projection &head = vocabularyProjection();
-  if (rows <= ops::kMaximumDecodeTileRows) {
-    linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
-               linear.plan(head, rows));
-  } else {
-    // Each pass's views hold its plan's storage rows, which a step's row
-    // tensors hold (decodeStorageRows): the first 64 rows and the tile of the
-    // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
-    for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
-      const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
-      linear.add(graph,
-                 {.input = rowsOf<uint16_t>(input, first, plan.storageRows(), geometry_.hiddenSize),
-                  .output = rowsOf<float>(logits, first, plan.storageRows(), geometry_.vocabularySize),
-                  .scratch = scratch},
-                 head, plan);
-    }
-  }
+  linear.addHead(graph, backend_,
+                 {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared},
+                 vocabularyProjection(), rows);
   if (geometry_.finishesLogits())
     ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish());
 }

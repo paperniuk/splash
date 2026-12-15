@@ -178,7 +178,6 @@ std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(con
 void LinearPlan::requireConfiguration() const {
   const uint32_t k = workload_.matrix.inputSize;
   const LinearConfig &c = config_;
-  const bool decodeTiles = workload_.rows <= kMaximumStagedRows;
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
@@ -244,7 +243,8 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || (k / 32) % c.splits)
     throw std::invalid_argument("staged block splits take whole 32-input groups");
-  if (!decodeTiles) throw std::invalid_argument("the staged block tile runs plans of up to 128 rows");
+  if (workload_.rows > kMaximumStagedRows && !c.decodeInt8)
+    throw std::invalid_argument("the staged block tile runs plans of up to 128 rows, the int8 tiles of any");
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
@@ -253,7 +253,7 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
-    return (workload_.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+    return prefillStorageRows(workload_.rows);
   return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8);
 }
 
@@ -424,7 +424,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
 // 32-column threadgroups of one simdgroup each. In int8 activations
 // (LinearConfig::decodeInt8) the same dispatches run the int8 tiles of the
 // segments' one format over the int8 rows of b.input, each K split holding
-// whole blocks of it.
+// whole blocks of it, at any rows in their row groups (int8RowGroups).
 void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
                              const Projection &p, const LinearPlan &plan,
                              const Projection *gate) const {

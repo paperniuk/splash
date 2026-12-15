@@ -733,10 +733,11 @@ struct ExecutionLimits final {
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
   // pages a lane past the default's four. A start measures each lane count's
   // decode steps on it from page 5 (Runtime::measureDecodeSteps), a lane
-  // taking StepCosts::lanePages of its table's points: 8 pages for the 14
-  // points of a MoE target's table, the most today, so four lanes take 37 of
-  // the 64 pages and eight 69 of 128. 16 pages a lane hold tables of up to
-  // 28 points (StepCosts::requireRunway refuses more) and keep eight lanes'
+  // taking StepCosts::lanePages of the rows its table's steps write of it, a
+  // lane cap's each: a table of 14 points takes at most 8 pages, so four
+  // lanes take at most 37 of the 64 pages and eight 69 of 128. 16 pages a
+  // lane hold tables of up to 28 points at the wide cap and more at the
+  // narrow one (StepCosts::requireRunway refuses more), and keep eight lanes'
   // runway to 128 pages: one extent where extents are 128 pages or more.
   // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
   // block b takes the runway's pages from b x blockPages, its base page and
@@ -748,18 +749,25 @@ struct ExecutionLimits final {
     return (pages + extentPages - 1) / extentPages * extentPages;
   }
   // The most rows of a decode step of `lanes` lanes: a verify block a lane,
-  // 64 at four lanes and 128 at eight. A step of 64 rows bound five
-  // to eight lanes of predictable text (2K-token code prompts on a 64 GB M5
-  // Pro: 53-100% of the steps of Qwen3.6-35B-A3B and Qwen3.8-27B took all 64,
-  // chat at most 48). Past 64 rows a step's projections run two row groups of
-  // the staged decode tile (ops::stagedRowGroups) and its head passes of at
-  // most 64 rows, every one on a decode step's plans (ops::StepKind), which
-  // take no int8 prefill path at any rows: a lane's logits keep their
-  // precision whatever the other lanes' load, but where a rotated PQ2_0
-  // unit's plan stores fewer than 16 rows (one or two rows on the column
-  // tile, three to eight split: a lone lane's short step, a head's short last
-  // pass), which keeps bf16 activations.
-  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
+  // 64 at four lanes and 128 at eight, up to maximumStepRows, so that up to
+  // 32 lanes take a verify block each and the most lanes a draft's block,
+  // whose --verify-rows all steps (StepCosts::block) every lane count holds.
+  // A step of 64 rows bound five to eight lanes of predictable text (2K-token
+  // code prompts on a 64 GB M5 Pro: 53-100% of the steps of Qwen3.6-35B-A3B
+  // and Qwen3.8-27B took all 64, chat at most 48). Past 64 rows a step's
+  // projections run two row groups of the staged decode tile
+  // (ops::stagedRowGroups) and past 128 the prefill tiles, a rotated PQ2_0
+  // unit's the int8 decode tiles' row groups, and its head passes of 64 rows
+  // up to 128 (ops::headPassRows), every one on a decode step's plans
+  // (ops::StepKind), which take no int8 prefill path at any rows: a lane's
+  // logits keep their precision whatever the other lanes' load, but where a
+  // rotated PQ2_0 unit's plan stores fewer than 16 rows (one or two rows on
+  // the column tile, three to eight split: a lone lane's short step, a head's
+  // short last pass), which keeps bf16 activations.
+  static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
+    return std::min(lanes * targetVerifyRows, maximumStepRows);
+  }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   // The most rows of a lane's verify block, which every target kernel takes.
@@ -780,6 +788,8 @@ struct ExecutionLimits final {
 static_assert(ExecutionLimits::draftQueryRows ==
               ExecutionLimits::draftProposalTokens + 1);
 static_assert(ExecutionLimits::draftQueryRows <= ExecutionLimits::targetVerifyRows);
+static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchWidth * ExecutionLimits::draftQueryRows,
+              "a decode step holds a draft's block of each of the most lanes");
 
 // The rows of a lane's `rows` left that a prefill chunk with `room` rows
 // left holds: all of them where they fit, else the whole attention tiles of

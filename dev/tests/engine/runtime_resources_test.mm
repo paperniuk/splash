@@ -1175,7 +1175,7 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
 // A start of any lanes the option offers is a runtime that warms as a start
 // does: its arenas, its sampling policies' pipelines, its prefill and every
 // decode width up to its lanes (a draft step of one lane may store two
-// lanes' rows, decodeArenaLanes) and the state restore, which moves a state
+// lanes' rows, draftArenaLanes) and the state restore, which moves a state
 // to another state lane where it has one. One, two, three and five lanes.
 void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
   for (const uint32_t lanes : {1U, 2U, 3U, 5U}) {

@@ -19,12 +19,12 @@
 // whose answer ends begins it again between cycles, untimed. --prompt FILE[,FILE...] takes each lane's prompt
 // from a file of token ids, lane i the (i mod n)th of n files, as a served
 // width's lanes read different text; --widths N profiles B1 through BN.
-// --step-rows has every decode step take T
-// rows (at most 16 and at least one a lane: RuntimeInstrumentation::
-// forceStepRows), for the cost of a step by its rows; --lane-rows R has
-// every width's steps take R rows a lane; --attribute off times
-// the fused cycles alone and the prompt's fused prefill. --answer-tokens
-// takes at least two tokens and sizes each lane's pages too. --census on adds each width's fused census:
+// --step-rows has every decode step take T rows (at most 16 and at least one
+// a lane, within a step's rows: RuntimeInstrumentation::forceStepRows), for
+// the cost of a step by its rows; --lane-rows R has every width's steps take
+// R rows a lane; --attribute off times the fused cycles alone and the
+// prompt's fused prefill. --answer-tokens takes at least two tokens and
+// sizes each lane's pages too. --census on adds each width's fused census:
 // --census-cycles N (8) cycles are captured, with their routed experts, and
 // each pipeline's dispatches of a cycle, in order and nothing else, run as
 // one command (3 times, the median), cycle by cycle: what that pipeline's
@@ -44,9 +44,10 @@
 // --warmups on) begins serving after the start's warmups, as a start that is
 // Ready does (MetalBackend::beginServing), then runs a cycle of every step's
 // rows of every width up to --widths, a row a lane to a verify block a lane,
-// and prints each step that created pipelines while serving (the backend
-// logs each with its creation time): the kernels a cycle runs that the
-// start's warmups did not create, any of which fails the check (exit 1). --warmup-widths N warms widths 1 to N
+// up to a step's most rows (ExecutionLimits::stepRows), and prints each step
+// that created pipelines while serving (the backend logs each with its
+// creation time): the kernels a cycle runs that the start's warmups did not
+// create, any of which fails the check (exit 1). --warmup-widths N warms widths 1 to N
 // alone, as a start whose memory affords N widths does (Bootstrap), and
 // creates the rest's pipelines with no step run, as that start does
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
@@ -999,7 +1000,7 @@ int main(int argc, char **argv) {
         for (uint32_t width = 1; width <= widths; ++width) {
           prefill(executor, lanes[width - 1], promptOf(width - 1), answer);
           const std::span<Lane> active(lanes.data(), width);
-          for (uint32_t rows = width; rows <= width * model::ExecutionLimits::targetVerifyRows; ++rows) {
+          for (uint32_t rows = width; rows <= model::ExecutionLimits::stepRows(width); ++rows) {
             model::RuntimeInstrumentation::forceStepRows(executor, rows);
             const uint64_t before = backend.pipelinesCreatedWhileServing();
             const CycleTiming timing = decodeCycle(backend, executor, active);

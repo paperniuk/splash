@@ -151,7 +151,7 @@ public:
   [[nodiscard]] std::vector<uint32_t> readAhead(std::span<const QwenTargetPrefillChunk> chunks) const;
 
   // The scratch of a decode step's first `rows` rows, which a step's forward
-  // takes at its most rows, a verify block's a lane (Qwen4ExpTarget).
+  // (Qwen4ExpTarget) takes at its most rows (stepRows).
   [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
   // Writes batch lane `lane`'s inputs of its verify rows from `position` on:
   // the tokens before them and the records of the QSA blocks a path of a
