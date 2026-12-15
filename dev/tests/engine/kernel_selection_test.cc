@@ -769,9 +769,9 @@ void chainedMoeSteps() {
 
 // A model with trellis (oQh) blocks plans every MoE block on one shape, whose
 // decode steps' 8-row tiles become 16-row ones (selectMoe). Apple7/8's MMA
-// passes have 8- and 32-row kernels only, so an ordinary block of such a model
-// runs its 16-row plan on the staged tiles; without trellis blocks the plans
-// keep their MMA tiles.
+// passes have 8- and 32-row kernels only, so the blocks of such a model run on
+// the staged tiles, as upstream's do; without trellis blocks the plans keep
+// their MMA tiles.
 void trellisMoeTiles() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -784,7 +784,7 @@ void trellisMoeTiles() {
           for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
             const bool mmaTile = c.expertTile == MoeExpertTile::M8 || c.expertTile == MoeExpertTile::M32;
-            test::require(c.ggufTile != MoeGgufTile::Mma || mmaTile,
+            test::require(c.ggufTile != MoeGgufTile::Mma || (mmaTile && !trellis),
                           std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
                               (trellis ? " with trellis blocks" : "") + ": " + std::to_string(rows) +
                               " rows plan MMA passes on " + std::to_string(unsigned(c.expertTile)) +
@@ -1808,7 +1808,8 @@ int main(int argc, char **argv) {
                  "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
               << std::size(kDevices) << " devices\n";
     trellisMoeTiles();
-    std::cout << "PASS kernel selection: a MoE plan with trellis blocks takes MMA passes only on 8- and 32-row tiles, on "
+    std::cout << "PASS kernel selection: a MoE plan takes MMA passes only on 8- and 32-row tiles and without trellis "
+                 "blocks, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

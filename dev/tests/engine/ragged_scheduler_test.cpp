@@ -2132,8 +2132,10 @@ void testAPromotionKeepsTheIsolatedBound() {
   sim.scheduler.submit(request(4, 24, RequestPriority::Foreground));
   const BatchPlan plan = sim.plan();
   require(sim.scheduler.priority(2) == RequestPriority::Foreground && plan.items.front().requestId == 2 &&
-              rowsOf(plan) == 384 && sim.scheduler.snapshot().boundCuts == 0,
+              rowsOf(plan) == 384,
           "a promoted isolated command took " + std::to_string(rowsOf(plan)) + " rows, past its isolated bound");
+  completePrefill(sim, plan, {.wallMilliseconds = 5.0 * rowsOf(plan)});
+  require(sim.scheduler.snapshot().boundCuts == 0, "a promoted isolated command counted a bound cut");
 }
 
 // A promotion runs at most a chunk while a request of a higher own priority
