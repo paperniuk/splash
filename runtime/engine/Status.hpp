@@ -68,6 +68,7 @@ struct StatusSample final {
   uint64_t pipelinesCreatedWhileServing = 0;
   MemoryGovernorSnapshot memoryGovernor;
   AneFfnSnapshot aneFfn;
+  model::AneMixerSnapshot aneMixer;
   ThermalState thermalState = ThermalState::Nominal;
   // The loop's longest tick, which its transport measures.
   double loopMaxTickMilliseconds = 0.0;

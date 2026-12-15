@@ -6,6 +6,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string_view>
 
@@ -177,6 +178,12 @@ public:
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
+  // A mixer computing the gate separately joins it once, after all scans.
+  static void addPrefillWithGateJoin(metal::CommandGraph &graph, const metal::MetalBackend &backend,
+                                     GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
+                                     GdnStateFormat state, GdnHeadOrder order,
+                                     std::span<const GdnPrefillCapture> captures, bool codes,
+                                     const std::function<void()> &join);
   // The step of buffers.tapes' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's

@@ -21,6 +21,7 @@
 #include "engine/Protocol.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <condition_variable>
@@ -65,6 +66,7 @@ struct RuntimeCacheIdentity {
   // every cached page and state was computed at.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  std::optional<model::AneMixerSetting> mixer = std::nullopt;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -72,11 +74,9 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
-// The name of the directory a persistent cache tier keeps its files in:
-// what its copies hold, from the models that computed them, the KV and
-// state layouts, the target's RoPE scaling, bf16 activations and the format
-// of the cache's files. The build is not part of it; a change to what a copy holds bumps
-// the cache's format instead.
+// The persistent directory keys the models, KV and state layouts, RoPE,
+// activations, prefill mixer and file format. Changing what a copy holds
+// bumps the format, so builds with compatible copies share a directory.
 [[nodiscard]] std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
                                                    const model::CompositeStateLayout &states);
 
@@ -327,20 +327,12 @@ public:
   [[nodiscard]] bool closePersistentCache();
 
   [[nodiscard]] metal::MetalBackend &backend() noexcept { return *backend_; }
-  [[nodiscard]] const EngineMemoryPlan &memoryPlan() const noexcept {
-    return memoryPlan_;
-  }
-  [[nodiscard]] MemoryGovernor &memoryGovernor() noexcept {
-    return *memoryGovernor_;
-  }
-  [[nodiscard]] engine::Cache &cache() noexcept {
-    return *cache_;
-  }
+  [[nodiscard]] const EngineMemoryPlan &memoryPlan() const noexcept { return memoryPlan_; }
+  [[nodiscard]] MemoryGovernor &memoryGovernor() noexcept { return *memoryGovernor_; }
+  [[nodiscard]] engine::Cache &cache() noexcept { return *cache_; }
   // Startup warmup holds its runway (KvPool::RunwayHold).
   [[nodiscard]] KvPool &kvPool() noexcept { return *kvPool_; }
-  [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept {
-    return cacheIdentity_;
-  }
+  [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept { return cacheIdentity_; }
   // The larger share the prefill FFN's Neural Engine split runs at, of one
   // step or two, and the least rows of a command it takes; 0 for none.
   [[nodiscard]] double aneFfnShare() const noexcept {
@@ -350,15 +342,13 @@ public:
   [[nodiscard]] uint32_t aneFfnMinimumRows() const noexcept { return aneFfn_ ? aneFfn_->minimumRows() : 0; }
   // How the start's split came out, and the automatic context.
   [[nodiscard]] const AneFfnOutcome &aneFfnOutcome() const noexcept { return aneFfnOutcome_; }
-  // Whether the start left the split to set up once `runtime`, the engine's,
-  // has prefilled a full chunk on the GPU alone; and setting it up then, on
-  // `runtime`'s prefill buffers, with that prefill's `prefillMilliseconds`
-  // of GPU time (engine::finishAneFfn), which `runtime` takes from its next
-  // command on (model::RuntimeModel::setAneFfn).
+  // A pending split uses the GPU time of the first full chunk to set up
+  // on the runtime's prefill buffers and starts with the next command.
   [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
-  // The split as it stands now, for /status.
+  // Neural Engine work as it stands now, for /status.
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
+  [[nodiscard]] model::AneMixerSnapshot aneMixerSnapshot() const;
   // The streamed PLE table's store (--ple-memory), if the model has one.
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   // The streamed routed experts' store (--expert-memory), if the model has one.
@@ -374,8 +364,7 @@ public:
   [[nodiscard]] std::optional<model::KvHistoryStreamStats> kvHistoryStreamStats() const;
 
   [[nodiscard]] model::RuntimeContext modelContext();
-  // What the engine gives back while idle (NativeLoopConfig::weights): the
-  // weight images, and the Neural Engine split's program if it runs one.
+  // Idle release covers the weight images and any active Neural Engine program.
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
@@ -396,7 +385,8 @@ private:
                    std::unique_ptr<DiskSpace> diskSpace,
                    std::unique_ptr<KvPool> kvPool,
                    std::unique_ptr<engine::Cache> cache,
-                   AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+                   AneFfnStart aneFfn, std::unique_ptr<ops::AneMixer> aneMixer,
+                   kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
                    model::VerifyRows verifyRows);
@@ -427,6 +417,8 @@ private:
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;
   std::unique_ptr<ops::AneFfn> aneFfn_;
+  std::unique_ptr<ops::AneMixer> aneMixer_;
+  std::string aneMixerReason_;
   // A spill-capable target's readers of its spilled KV; none for another.
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;

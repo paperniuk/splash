@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -382,6 +383,14 @@ public:
                                     std::span<const kv::ChunkedPrefillParams> sequences,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
                                     const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+  // A mixer computing the gates separately joins them once, between the
+  // first split and its reduce, even for a plan with multiple pieces.
+  static PreparedInput addAttentionWithGateJoin(
+      metal::CommandGraph &graph, const AttentionPlan &plan, metal::MetalBuffer queries,
+      const metal::MetalBuffer &partials, const metal::MetalBuffer &statistics,
+      std::span<const kv::ChunkedPrefillParams> sequences, std::span<const AttentionHistory> histories,
+      const AttentionRows &rows, const AttentionOutputRows &output, metal::MetalBuffer sinks,
+      const std::function<void()> &join);
   // One dispatch of the block lists of up to a batch of sequences of a
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each

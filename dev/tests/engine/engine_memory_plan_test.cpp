@@ -320,6 +320,13 @@ void testNeuralEngineSplitIsBudgeted() {
                   std::string::npos &&
               test::jsonOf(without).find("\"ane_ffn_bytes\":0,") != std::string::npos,
           "the split is missing from the memory plan status");
+  split.footprint.aneFfnBytes = 0;
+  split.footprint.aneMixerBytes = surfaces;
+  const auto mixer = test::requireMemoryPlan(device(), split);
+  require(mixer.breakdown().aneMixerBytes == surfaces && mixer.breakdown().aneFfnBytes == 0 &&
+              mixer.breakdown().fixedRuntimeBytes == budget.fixedRuntimeBytes &&
+              test::jsonOf(mixer).find("\"ane_mixer_bytes\":" + std::to_string(surfaces)) != std::string::npos,
+          "the mixer did not receive its own fixed memory budget");
 }
 
 // A streamed table's host memory (--ple-memory) is fixed runtime memory

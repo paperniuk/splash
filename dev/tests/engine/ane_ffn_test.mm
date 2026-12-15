@@ -330,6 +330,34 @@ uint32_t joined(MetalBackend &backend, const MetalBuffer &output, const std::vec
   return *contents<uint32_t>(status);
 }
 
+// A skipped host step grants no access to the ANE output. Once granted,
+// both signs of infinity and a NaN must be detected even under fast math.
+void mixerUnpack(MetalBackend &backend) {
+  constexpr uint32_t tile = ANE_FFN_TILE;
+  for (uint32_t ready : {0u, 1u}) {
+    for (uint16_t bits : {0x3c00, 0x7c00, 0xfc00, 0x7e00}) {
+      const bool finite = bits == 0x3c00;
+      std::vector<uint16_t> input(tile * tile, 0x7e00);
+      for (uint32_t c = 0; c < tile; ++c) input[c * tile] = bits;
+      const auto dst = filled(backend, 2 * tile * sizeof(uint16_t), kUntouched);
+      const auto status = filled(backend, sizeof(uint32_t), 0);
+      CommandGraph graph;
+      graph.add("ane_mixer_unpack",
+                {upload(backend, input), upload(backend, std::vector<float>{2.f}), dst, status,
+                 upload(backend, std::vector<uint32_t>{ready})},
+                AneMixerUnpackParams{tile, 1, tile, 2 * tile, tile, tile, 2 * tile},
+                {1, 1, 1}, {tile, ANE_FFN_TILE_ROWS, 1});
+      run(backend, graph);
+      if (*contents<uint32_t>(status) != (ready && !finite)) fail("incorrect mixer nonfinite status");
+      const uint16_t expected = ready && finite ? floatToBf16(2.0f) : 0;
+      const auto *out = contents<uint16_t>(dst);
+      for (uint32_t c = 0; c < tile; ++c)
+        if (out[c] != kUntouchedHalf || out[c + tile] != expected) fail("incorrect mixer unpack or offset");
+    }
+  }
+  section("mixer output permits and nonfinite detection");
+}
+
 // The partial rows of a chunk, times each token's intermediate and input scales in fp32, added to its output rows and
 // to no others; a value of the chunk's rows that is not finite sets the status word, and one past them does not.
 void join(MetalBackend &backend) {
@@ -1399,6 +1427,7 @@ int main(int argc, char **argv) {
       inputs(backend, signs, sign);
       weights(backend, signs, sign);
       join(backend);
+      mixerUnpack(backend);
     } else if (mode == "split") {
       split(backend);
     } else if (mode == "faults") {

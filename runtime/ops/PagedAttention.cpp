@@ -424,12 +424,14 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
 }
 
-PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
-                                           metal::MetalBuffer queries, const metal::MetalBuffer &partials,
-                                           const metal::MetalBuffer &statistics,
-                                           std::span<const kv::ChunkedPrefillParams> sequences,
-                                           std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+namespace {
+
+PreparedInput encodeAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
+                               const metal::MetalBuffer &queries, const metal::MetalBuffer &partials,
+                               const metal::MetalBuffer &statistics,
+                               std::span<const kv::ChunkedPrefillParams> sequences,
+                               std::span<const AttentionHistory> histories, const AttentionRows &rows,
+                               const AttentionOutputRows &output, const metal::MetalBuffer &sinks, auto beforeReduce) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -547,6 +549,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (plan.sinks) reduce.push_back(sinks);
     graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
               plan.splitGroups(dispatch), plan.splitThreads());
+    beforeReduce();
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };
@@ -581,6 +584,29 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
   }
   return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
+}
+
+} // namespace
+
+PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
+                                           metal::MetalBuffer queries, const metal::MetalBuffer &partials,
+                                           const metal::MetalBuffer &statistics,
+                                           std::span<const kv::ChunkedPrefillParams> sequences,
+                                           std::span<const AttentionHistory> histories, const AttentionRows &rows,
+                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+  return encodeAttention(graph, plan, queries, partials, statistics, sequences, histories, rows, output, sinks, [] {});
+}
+
+PreparedInput PagedAttention::addAttentionWithGateJoin(
+    metal::CommandGraph &graph, const AttentionPlan &plan, metal::MetalBuffer queries,
+    const metal::MetalBuffer &partials, const metal::MetalBuffer &statistics,
+    std::span<const kv::ChunkedPrefillParams> sequences, std::span<const AttentionHistory> histories,
+    const AttentionRows &rows, const AttentionOutputRows &output, metal::MetalBuffer sinks,
+    const std::function<void()> &join) {
+  return encodeAttention(graph, plan, queries, partials, statistics, sequences, histories, rows, output, sinks,
+                         [&join, joined = false]() mutable {
+                           if (!std::exchange(joined, true)) join();
+                         });
 }
 
 void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,

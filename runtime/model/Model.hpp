@@ -886,6 +886,14 @@ struct ModelMemoryActual final {
   uint64_t stateStagingBytes = 0;
 };
 
+// The prefill mixer's Neural Engine work is independent of a dense FFN split.
+struct AneMixerSnapshot final {
+  std::string_view state = "off";
+  std::string reason;
+  uint64_t commands = 0, evaluations = 0, allocatedBytes = 0;
+  double milliseconds = 0;
+};
+
 struct ModelTelemetry final {
   uint64_t stateAllocatedBytes = 0;
   // Pooled state buffers no lane holds: GDN parity cells, the cached cells
@@ -916,9 +924,10 @@ struct ModelTelemetry final {
   uint64_t imageRowsBytes = 0;
   uint64_t constrainedMaskOverlapBatches = 0;
   uint64_t constrainedMaskOverlapRequests = 0;
-  // Prefill chunks the GPU ran again alone once the Neural Engine split's
-  // work for them failed (Runtime::prefillAsync).
+  // Prefill chunks the GPU ran again alone after a Neural Engine failure
+  // in the FFN split or the mixer (Runtime::prefillAsync).
   uint64_t aneFfnReruns = 0;
+  uint64_t aneMixerReruns = 0;
   // Whether decode cycles' rows follow the step costs and the verify
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.

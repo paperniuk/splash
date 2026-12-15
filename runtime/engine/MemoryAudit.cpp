@@ -61,7 +61,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
   // counted but have no bound of their own. A buffer a loader does not report
   // is unclassified backend memory, which the pipeline and runtime reserves
   // bound; only the arenas, KV storage, the readers of spilled KV and their
-  // tables, the disk tier's state staging, the Neural Engine split and the
+  // tables, the disk tier's state staging, the Neural Engine surfaces and the
   // streamed table have planned category bounds.
   uint64_t categorized = 0;
   for (const uint64_t weights : {actual.targetWeightsBytes,
@@ -86,6 +86,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
       {"spilled KV readers' tables", actual.spilledKvTableBytes, budget.kvSpill.tableBytes},
       {"state staging", actual.stateStagingBytes, budget.stateStagingBytes},
       {"Neural Engine split", actual.aneFfnBytes, budget.aneFfnBytes},
+      {"Neural Engine mixer", actual.aneMixerBytes, budget.aneMixerBytes},
   };
   for (const Category &category : categories) {
     if (category.actual > category.planned) {

@@ -2220,6 +2220,79 @@ runtime has prefilled a full chunk on the GPU alone, which must not be
 unavailable, and whose automatic context must be what the plan holds with the
 split it runs.
 
+### FP16 mixer offload on Apple7 and Apple8
+
+On M1 and M2, `SPLASH_ANE_MIXER=1` opts in to a prefill split for compatible
+GGUF hybrid targets such as Qwen4-35B-A3B. The engine checks the GPU family
+before reading the setting. A dense FFN split takes priority, and
+`--disable-ane` disables both. Startup skips the mixer if its surfaces would
+leave too little room for the required context.
+
+In split mode, the Neural Engine projects V and z in GDN layers, Q and the
+output gate in attention layers. Metal projects the remaining columns.
+`SPLASH_ANE_MIXER_SPLIT=0` leaves V and Q on the GPU. The 35B uses about
+1,320 MiB of extra Metal memory in split mode and half that for gates alone.
+The engine keeps chunks below 640 rows on the GPU. At those sizes, packing,
+padding and launching up to 80 evaluations can outweigh the work saved.
+`SPLASH_ANE_MIXER_MIN_ROWS` overrides the cutoff within 256–2,048 rows.
+This cutoff applies to each scheduled chunk, including a prompt's tail.
+The program only includes sizes reachable at the selected cutoff. Sizes
+are spaced 128 rows apart to limit padding even on large chunks. With the
+mixer on a sparse MoE, the scheduler keeps the last few rows in the same
+command. This saves a pass over the layers and keeps a small tail from
+lowering the scheduler's estimate of the next command's throughput. Partial
+layer passes stay on the GPU so a retry always starts from the embeddings.
+
+After the GPU packs the input, a host step signals the first evaluation
+and waits for its completion report alongside independent Metal work.
+The first evaluation signals the second. Each consumer starts in a new
+command buffer after the corresponding host join. A missing report times
+out after two seconds. A failed or skipped join leaves its output unread.
+After a failed evaluation or a nonfinite result the runtime discards the
+chunk, replays it on the GPU and retires the mixer. The persistent prefix
+cache separates modes and cutoffs, and a GPU fallback changes the block
+keys so the engine cannot restore an accelerated prefix after retirement.
+
+On Apple7/8 the residency heartbeat normally pauses during a command.
+With a host join, Metal has little time to wire the next layer's expert
+weights. During a mixer prefill with all MoE experts loaded, the runtime
+allows the heartbeat to renew the set if physical memory is at least
+64 GiB and Metal allocations use at most 75% of the recommended working
+set. It checks the larger of the backend and device byte counts at each
+submission, so the optimization stops as the KV cache grows past that
+limit. Streamed experts, GPU-only commands and decode keep the usual pause.
+The backend never attaches the whole set to the command queue.
+
+The `ane_mixer` object in `/status` reports the selected mode, cutoff, state,
+allocated bytes, commands, evaluations, elapsed ANE time and GPU reruns.
+Idle release drops the bindings and FP16 surfaces. Restore requests memory
+from the governor and rebuilds the weights from the restored model images.
+
+To compare the projections and next-token distributions with a GPU run,
+build `build/engine-tests/backend-benchmark` and run
+`python -m dev.benchmarks.mixer_compare MODEL_ROOT NEW_OUTPUT_DIRECTORY`.
+The test feeds identical synthetic bf16 rows to every layer and compares
+the full vocabulary after six cold prefixes of three repository documents.
+It needs the Python packages `numpy` and `tokenizers`.
+
+On a 32-core GPU M1 Max with Qwen4-35B-A3B UD-Q8_K_XL, automatic weights
+and int8 KV, the default split gave the following errors relative to the
+GPU across all 40 layers. The inputs were 2,048 synthetic rows of unit
+variance before rounding to bf16. Relative L2 divides the norm of the
+difference by that of the GPU output.
+
+| Projection | Relative L2 | RMSE | Largest absolute difference |
+| --- | ---: | ---: | ---: |
+| GDN V | 0.1263% | 0.001526 | 0.0625 |
+| GDN z | 0.1262% | 0.001532 | 0.0625 |
+| Attention Q | 0.1264% | 0.001522 | 0.0625 |
+| Attention output gate | 0.1306% | 0.001377 | 0.0625 |
+
+With `--prefixes 3072 3200 3712 4608`, the mean KL divergence from GPU
+to mixer was 0.01331 nats and the largest was 0.05458. The top token agreed
+on 11 of 12 prefixes. It differed after 3,712 tokens of `internals.md`.
+This sample measures rounding effects on these prompts only.
+
 ## Host steps
 
 A command can run CPU work between its GPU work. A host step

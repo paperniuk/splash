@@ -522,6 +522,23 @@ uint64_t minimumBytes(const RuntimeResourcesConfig &config) {
       .value();
 }
 
+void testMixerEligibility() {
+  const char *const saved = std::getenv("SPLASH_ANE_MIXER");
+  const std::string original = saved ? saved : "";
+  ::setenv("SPLASH_ANE_MIXER", "1", 1);
+  DeviceCapabilities device;
+  for (uint32_t family : {0u, 6u, 7u, 8u, 9u, 10u}) {
+    device.appleGpuFamily = family;
+    require(model::AneMixerSetting::configured(device, true).has_value() == (family == 7 || family == 8) &&
+                !model::AneMixerSetting::configured(device, false),
+            "the mixer ignored its family or --disable-ane");
+  }
+  ::setenv("SPLASH_ANE_MIXER", "off", 1);
+  device.appleGpuFamily = 7;
+  require(!model::AneMixerSetting::configured(device, true), "the mixer ignored its opt-in");
+  saved ? ::setenv("SPLASH_ANE_MIXER", original.c_str(), 1) : ::unsetenv("SPLASH_ANE_MIXER");
+}
+
 // A persistent cache's directory is named for what its copies hold: the same
 // models and layouts name the same one under any build, and a change to any
 // of them, or to the RoPE scaling its keys went through, names another.
@@ -540,6 +557,15 @@ void testPersistentCacheNamespace() {
       persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout);
   require(name.size() == 32 && name.find_first_not_of("0123456789abcdef") == std::string::npos,
           "a cache namespace is not 32 lowercase hex digits");
+  auto mixer = identity('a', "build", kv::Format::Int8);
+  mixer.mixer = model::AneMixerSetting{true, 256};
+  const auto split = persistentCacheNamespace(mixer, model.stateLayout);
+  mixer.mixer->split = false;
+  const auto gates = persistentCacheNamespace(mixer, model.stateLayout);
+  mixer.mixer->minimumRows = 512;
+  require(split != name && gates != name && split != gates &&
+              gates != persistentCacheNamespace(mixer, model.stateLayout),
+          "a mixer mode or row threshold shared a cache namespace");
   require(persistentCacheNamespace(identity('a', "another build", kv::Format::Int8),
                                    model.stateLayout) == name,
           "the build changed the cache namespace");
@@ -2738,6 +2764,7 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "expected metallib path");
       testLoadedVisionIsRequiredOnlyWithVision();
+      testMixerEligibility();
       testPersistentCacheNamespace();
       testArenasArePlannedFromTheFiles(argv[1]);
       testWeightBudgetBeforeLoading(argv[1]);
