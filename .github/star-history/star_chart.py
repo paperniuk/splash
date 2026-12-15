@@ -19,6 +19,9 @@ LABELS = {
     "1.7.6-m1": "Qwen4-35B-A3B",
     "1.8.1-m1": "LoRA adapters",
 }
+# Labels kept left of their dot, raised above any label there: to the right
+# they would reach into the next month and read as a later release.
+LEFT_OF_DOT = {"1.7.3-m1"}
 WIDTH, HEIGHT = 900, 420
 LEFT, RIGHT, TOP, BOTTOM = 60, 30, 40, 50
 
@@ -117,6 +120,8 @@ def main(stars_path, releases_path, out_path):
         width = 6.4 * len(f"{LABELS[tag]} {tag}")
         anchors = ["end", "start"] if px - 6 - width >= LEFT + 4 else ["start"]
         anchors = [a for a in anchors if a == "end" or px + 6 + width <= WIDTH - RIGHT] or ["end"]
+        if tag in LEFT_OF_DOT:
+            anchors = ["end"]
         choice = next(((a, *option(a, px, py, width)) for a in anchors if not collides(*option(a, px, py, width))),
                       None)
         if choice is None:

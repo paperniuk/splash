@@ -2,6 +2,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/paperniuk/splash)](https://github.com/paperniuk/splash/releases/latest)
+[![Stars](https://img.shields.io/github/stars/paperniuk/splash)](#star-history)
 
 An unofficial port of [Inco's Splash](https://github.com/incoai/splash) to
 Macs with an M1 or M2 chip. Splash is a local inference engine that serves

@@ -57,9 +57,9 @@
 <line class="tick" x1="544.7" x2="544.7" y1="224.1" y2="189.1"/>
 <circle class="key" cx="544.7" cy="224.1" r="4.5"><title>1.6.1-m1</title></circle>
 <text class="label" x="550.7" y="185.1" text-anchor="start">Desktop app <tspan class="text">1.6.1-m1</tspan></text>
-<line class="tick" x1="669.9" x2="669.9" y1="201.7" y2="95.3"/>
+<line class="tick" x1="669.9" x2="669.9" y1="201.7" y2="165.7"/>
 <circle class="key" cx="669.9" cy="201.7" r="4.5"><title>1.7.3-m1</title></circle>
-<text class="label" x="675.9" y="91.3" text-anchor="start">Inkling-2-Mini <tspan class="text">1.7.3-m1</tspan></text>
+<text class="label" x="663.9" y="161.7" text-anchor="end">Inkling-2-Mini <tspan class="text">1.7.3-m1</tspan></text>
 <line class="tick" x1="763.8" x2="763.8" y1="164.7" y2="146.7"/>
 <circle class="key" cx="763.8" cy="164.7" r="4.5"><title>1.7.6-m1</title></circle>
 <text class="label" x="757.8" y="142.7" text-anchor="end">Qwen4-35B-A3B <tspan class="text">1.7.6-m1</tspan></text>
