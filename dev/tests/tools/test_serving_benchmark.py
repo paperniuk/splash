@@ -2266,6 +2266,28 @@ def load_sample(t, pressure="normal", **values):
     return t, clients.load_values(document)
 
 
+def level_summary(n, seconds, records, samples, after=None):
+    """A load level's summary event, as run_load emits it: LoadSummary's of
+    its load window of `seconds` over `records` and the load_values
+    `samples`, (seconds into the run, values) each, and the recovery from
+    the first sample's values to `after`, the last's if not given."""
+    totals = clients.LoadSummary(seconds)
+    for record in records:
+        totals.add(record)
+    before, after = samples[0][1], samples[-1][1] if after is None else after
+    return {
+        "kind": "summary",
+        "n": n,
+        **totals.summary(samples),
+        "recovery": {
+            "idle_s": 0.0,
+            "before": before,
+            "after": after,
+            **clients.memory_left(before, after),
+        },
+    }
+
+
 class FakeReply:
     """A whole answer, as a session takes it: a reply without a tool call."""
 
@@ -2780,11 +2802,11 @@ class LoadScenarioTests(unittest.TestCase):
             },
         )
 
-    def level(self, n, chunks_ms, middle=None, **last):
+    def level(self, n, chunks_ms, middle=None, events=(), **last):
         """Concurrency `n` of load run l: a request cut after chunks at
-        `chunks_ms`, and its server's idle before the load, a sample with the
-        /status fields `middle` if given and its last sample, with those of
-        `last` ("__" for ".")."""
+        `chunks_ms`, the `events` after it, and its server's idle before the
+        load, a sample with the /status fields `middle` if given and its last
+        sample, with those of `last` ("__" for ".")."""
         write_jsonl(
             self.directory / f"l-n{n}.events.jsonl",
             [
@@ -2797,6 +2819,7 @@ class LoadScenarioTests(unittest.TestCase):
                     "tag": f"agent{n}-t0",
                     "chunks_ms": chunks_ms,
                 },
+                *events,
                 {"kind": "end", "t": 70.0},
             ],
         )
@@ -2826,6 +2849,54 @@ class LoadScenarioTests(unittest.TestCase):
         failures = self.judged()["failures"]
         self.assertIn("G4: a client gap of 12.00 s, past 10 s", failures)
         self.assertIn("G9: 4096 bytes owed at the end of l-n16", failures)
+
+    def test_metal_held_by_nothing_must_not_rise_over_a_level(self):
+        def held(memory, charged, footprint, kv, states):
+            return load_sample(
+                0,
+                memory_actual__current_bytes=memory << 20,
+                memory_governor__charged_bytes=charged << 20,
+                memory_governor__host_telemetry__phys_footprint_bytes=footprint << 20,
+                kv__allocated_bytes=kv << 20,
+                state__allocated_bytes=states << 20,
+            )[1]
+
+        # N=8's idle after its load held 2 MiB more Metal memory than its
+        # idle before beyond its KV pool and state buffers, a buffer the
+        # governor charges, as it charges every buffer the backend tracks:
+        # its Metal memory outside the accounts did not rise. N=16's took on
+        # 300 MiB, 100 in its KV pool and 200 in its state buffers, and its
+        # footprint outside Metal memory grew 3 MiB, which is noted.
+        before = held(1000, 1100, 1500, 100, 200)
+        for n, after in (
+            (8, held(1002, 1102, 1502, 100, 200)),
+            (16, held(1300, 1400, 1803, 200, 400)),
+        ):
+            self.level(
+                n, [0.0, 100.0], events=[level_summary(n, 60, (), [(0, before)], after)]
+            )
+        result = self.judged()
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("G9")],
+            [
+                "G9: l-n8's Metal memory held by nothing rose 2.0 MiB from the idle "
+                "before its load to the idle after it"
+            ],
+        )
+        for n, metal, footprint, host in ((8, 2, 2, 0), (16, 0, 3, 3)):
+            (line,) = [x for x in result["notes"] if x.startswith(f"load n={n} memory")]
+            self.assertTrue(
+                line.startswith(
+                    f"load n={n} memory beyond the idle before the load: held by "
+                    f"nothing, Metal {metal}.0 MiB, footprint {footprint}.0 MiB; "
+                )
+            )
+            self.assertTrue(
+                line.endswith(
+                    "Metal outside the accounts 0.0 MiB; footprint outside Metal "
+                    f"{host}.0 MiB"
+                )
+            )
 
     def test_each_levels_gap_p99_is_held_to_its_units_and_the_widths_cycle(self):
         # N=4's and N=8's servers have a G of 500 ms, which holds their

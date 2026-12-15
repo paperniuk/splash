@@ -378,10 +378,13 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     every sample, no request waits CLAIM_WAIT_MS for memory while nothing
     ahead of it makes progress (/status admission.stalled_wait_ms: how far
     into its resource wait limit the request furthest into it is), nothing is
-    owed in any server's last sample. The longest wait for memory of any cause
-    (memory_governor.claims.oldest_ms), behind progress or not, is noted. A
-    server that reports no stalled_wait_ms is held to that wait instead.
-    Returns the failures and the notes."""
+    owed in any server's last sample, and the Metal memory held by nothing,
+    less what the KV pool's allocation and the state buffers took on, did not
+    rise from the idle before a load level's load to the idle after it (its
+    summary's retained, clients.memory_left). The longest wait for memory of
+    any cause (memory_governor.claims.oldest_ms), behind progress or not, is
+    noted. A server that reports no stalled_wait_ms is held to that wait
+    instead. Returns the failures and the notes."""
     failures, notes = [], []
     for sample in run.samples:
         governor = sample["status"].get("memory_governor") or {}
@@ -423,6 +426,16 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
         owed = value(last["status"], "memory_governor.owed.bytes", 0)
         if owed:
             failures.append(f"G9: {owed} bytes owed at the end of {server}")
+    if run.meta.get("scenario") == "load":
+        for name, server in run.servers.items():
+            for summary in (e for e in server["events"] if e.get("kind") == "summary"):
+                held = summary["recovery"]["retained"]["memory_actual.current_bytes"]
+                if (held or 0) > 0:
+                    failures.append(
+                        f"G9: {name}'s Metal memory held by nothing rose "
+                        f"{mebibytes(held)} from the idle before its load to the "
+                        "idle after it"
+                    )
     return failures, notes
 
 
