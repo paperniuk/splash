@@ -86,9 +86,12 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
     throw std::invalid_argument("the decode gap target must be positive and finite");
   if (!(config_.prefillFixedShare > 0.0 && config_.prefillFixedShare <= 1.0))
     throw std::invalid_argument("the prefill fixed share must be above none and at most all");
+  if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
+    throw std::invalid_argument("the long-prompt share must be above none and at most all");
   if (!config_.limits.commandRows || !config_.limits.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
+  counters_.longPromptShare = config_.longPromptShare;
 }
 
 void Scheduler::submit(RequestSpec request) {
@@ -113,7 +116,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       served = request.spec.priority;
   const auto promote = [](Request &request) {
     request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = 0;
+    request.overtaken = 0.0;
     request.starved = 0.0;
   };
   bool promoteCommand = false;
@@ -345,7 +348,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
     count = pending.size();
     std::vector<Lane> ready = lanes;
     ready.insert(ready.end(), pending.begin(), pending.end());
-    planned = planPrefill(ready);
+    planned = planPrefill(ready, {});
     if (!planned)
       return result;
     const std::vector<BatchItem> &items = planned->plan.items;
@@ -465,7 +468,10 @@ void Scheduler::waited(double milliseconds) noexcept {
 }
 
 std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
-  std::optional<Planned> planned = planPrefill(readyLanes(in));
+  std::vector<Lane> waiting;
+  for (const PrefillAdmission &entry : in.waiting)
+    waiting.push_back(lane(get(entry.requestId), entry.cachedTokens, in));
+  std::optional<Planned> planned = planPrefill(readyLanes(in), waiting);
   // Its commit counts what planning it counted.
   lastPlanned_ = planned;
   // A command between its passes goes on before any other prefill, whose
@@ -488,10 +494,10 @@ LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
 }
 
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
-  return {.request = &request,
-          .processed = processed,
-          .shape = shapeOf(request.spec.id, in),
-          .overdue = request.overtaken >= overtakes()};
+  Lane result{.request = &request, .processed = processed, .shape = shapeOf(request.spec.id, in)};
+  result.overdue =
+      request.overtaken >= overdueAfter() && (longPromptCredit_ >= 0.0 || !longPrompt(result));
+  return result;
 }
 
 std::vector<model::PrefillLane> Scheduler::prefillLanes(std::span<const BatchItem> items,
@@ -673,7 +679,8 @@ std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
   return ready;
 }
 
-std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready) const {
+std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready,
+                                                        std::span<const Lane> waiting) const {
   if (ready.empty())
     return std::nullopt;
   std::sort(ready.begin(), ready.end(), leadsBefore);
@@ -683,8 +690,19 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
   const bool cut = !group && contended(tier);
+  // An overdue long prompt takes the unit from the long-prompt share where it
+  // leads another lane only as it is overdue: a ready lane, or a start left
+  // waiting with a lane free for it or a lower priority's to take. Alone, or
+  // beside starts that wait for a lane to end, as at one lane, it takes none.
+  Lane plain = leader;
+  plain.overdue = false;
+  const auto passed = [&](const Lane &other) { return leadsBefore(other, plain) && !leadsBefore(other, leader); };
   Planned result;
-  result.unit = {.cause = group ? UnitCause::GroupPass : UnitCause::Uncontended, .overdue = leader.overdue};
+  result.unit = {.cause = group ? UnitCause::GroupPass : UnitCause::Uncontended,
+                 .overdue = leader.overdue,
+                 .longPrompt = leader.overdue && longPrompt(leader) &&
+                               (std::ranges::any_of(std::span(ready).subspan(1), passed) ||
+                                std::ranges::any_of(waiting, passed))};
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
@@ -821,24 +839,6 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
       counters_.indexPageConflicts += lastPlanned_->indexPageConflicts;
     }
     unit_ = planned ? lastPlanned_->unit : Unit{};
-    // A command, its passes one, serves its lanes, joiners too: each starts
-    // its count again. It overtakes the other requests of its priority
-    // submitted before a lane it serves, with a lane or waiting for one: one
-    // overtaken overtakes() times in a row is overdue until a command serves
-    // it. Lanes the command is planned without are blocked, not passed over.
-    uint64_t youngestServed = 0;
-    for (const BatchItem &item : plan.items)
-      youngestServed = std::max(youngestServed, get(item.requestId).order);
-    for (auto &[id, request] : requests_) {
-      if (request.spec.priority != priority || request.suspended || listed(in.excluded, id) ||
-          (request.phase != Phase::Queued && request.phase != Phase::WaitingResources &&
-           request.phase != Phase::WaitingPrefix && request.phase != Phase::Prefill))
-        continue;
-      if (holds(plan.items, id))
-        request.overtaken = 0;
-      else if (request.order < youngestServed && request.overtaken < overtakes())
-        ++request.overtaken;
-    }
   } else if (!prefill) {
     const uint64_t dispatchOrder = ++decodeDispatchOrder_;
     for (const BatchItem &item : plan.items)
@@ -939,6 +939,10 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
         costs_[command_.rows >= config_.limits.minimumUnitRows].observe(command_.rows, command_.attentionPairs,
                                                                         command_.milliseconds);
     }
+    // Whether or not it sizes anything, a command whose rows took a finite
+    // time above none took it from the requests it passed over (overtake).
+    if (plan.pass + 1 == plan.passes && std::isfinite(command_.milliseconds) && command_.milliseconds > 0.0)
+      overtake(plan, priority);
     if (timed && activeContended_)
       contendedPrefill_.add(static_cast<uint64_t>(wallMilliseconds * 1e6));
     if (timed) {
@@ -984,13 +988,40 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       request.starved = 0.0;
       if (request.spec.priority != request.own) {
         request.spec.priority = request.own;
-        request.overtaken = 0;
+        request.overtaken = 0.0;
       }
     }
   }
   dropStaleDecodeDebt();
   excluded_.clear();
   active_.reset();
+}
+
+void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
+  // The command, its passes one, took its time from the other requests of its
+  // priority submitted before a lane it served, with a lane or waiting for
+  // one; each lane it served, a joiner too, gets back its rows' share of it.
+  // Lanes it was planned without were blocked, not passed over. The credit
+  // gains the long-prompt share of its time and, where an overdue long prompt
+  // took the unit from that share, loses all of it, never rising above none;
+  // /status counts what it lost.
+  const double milliseconds = command_.milliseconds;
+  uint64_t youngestServed = 0;
+  for (const BatchItem &item : plan.items)
+    youngestServed = std::max(youngestServed, get(item.requestId).order);
+  for (auto &[id, request] : requests_) {
+    if (request.spec.priority != priority || request.suspended || listed(excluded_, id) ||
+        (request.phase != Phase::Queued && request.phase != Phase::WaitingResources &&
+         request.phase != Phase::WaitingPrefix && request.phase != Phase::Prefill))
+      continue;
+    if (const auto item = std::ranges::find(plan.items, id, &BatchItem::requestId); item != plan.items.end())
+      request.overtaken = std::max(0.0, request.overtaken - milliseconds * item->tokenCount / command_.rows);
+    else if (request.order < youngestServed)
+      request.overtaken += milliseconds;
+  }
+  const double taken = unit_.longPrompt ? milliseconds : 0.0;
+  longPromptCredit_ = std::min(0.0, longPromptCredit_ + config_.longPromptShare * milliseconds - taken);
+  counters_.units[static_cast<size_t>(unit_.cause)].longPromptMilliseconds += taken;
 }
 
 void Scheduler::abandoned(const PassProgress &command, bool superseded) {
@@ -1009,7 +1040,7 @@ void Scheduler::abandoned(const PassProgress &command, bool superseded) {
 }
 
 void Scheduler::promptCompleted(Request &request) noexcept {
-  request.overtaken = 0;
+  request.overtaken = 0.0;
 }
 
 void Scheduler::dropStaleDecodeDebt() noexcept {

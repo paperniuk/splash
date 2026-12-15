@@ -1169,6 +1169,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--prefill-fixed-share"),
     ),
     ServeOption(
+        "--long-prompt-share",
+        "requests",
+        dict(
+            type=parse_share,
+            default=0.35,
+            metavar="SHARE",
+            help="the share of prefill time, above 0 and at most 1, that long "
+            "prompts kept waiting by shorter ones lead ahead of them; higher "
+            "answers long prompts sooner and short ones later (default: 0.35)",
+        ),
+        engine=EngineArgument("--long-prompt-share"),
+    ),
+    ServeOption(
         "--gpu-share",
         "requests",
         dict(

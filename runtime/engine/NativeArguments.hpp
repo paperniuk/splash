@@ -64,6 +64,8 @@ struct NativeArguments final {
   double decodeGapMilliseconds = EngineConfig{}.decodeGapMilliseconds;
   // --prefill-fixed-share SHARE: EngineConfig::prefillFixedShare.
   double prefillFixedShare = EngineConfig{}.prefillFixedShare;
+  // --long-prompt-share SHARE: EngineConfig::longPromptShare.
+  double longPromptShare = EngineConfig{}.longPromptShare;
   // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
   // work from Ready on (NativeLoopConfig::gpuSharePercent).
   uint32_t gpuSharePercent = 100;

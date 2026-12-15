@@ -671,6 +671,7 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
     });
     w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds)
         .field("prefill_unit_target_ms", scheduler.unitTargetMilliseconds)
+        .field("long_prompt_share", scheduler.longPromptShare)
         .key("contended_prefill_ms");
     writeLatency(w, scheduler.contendedPrefill);
     w.field("prefill_units", scheduler.prefillUnits)
@@ -685,7 +686,8 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         w.object(kUnitCauseNames[cause], [&] {
           w.key("ms");
           writeLatency(w, units.milliseconds);
-          w.field("rows", units.rows).field("lanes", units.lanes).field("overdue_leaders", units.overdueLeaders);
+          w.field("rows", units.rows).field("lanes", units.lanes).field("overdue_leaders", units.overdueLeaders)
+              .field("long_prompt_ms", units.longPromptMilliseconds);
         });
       }
     });

@@ -181,6 +181,7 @@ StatusInputs representativeStatus() {
   // again.
   engine.scheduler.decodeGapTargetMilliseconds = 500.0;
   engine.scheduler.unitTargetMilliseconds = 1056.0;
+  engine.scheduler.longPromptShare = 0.35;
   // Four decode gaps past the bound: three a prefill unit caused, priced at
   // 1.2 s and taking 1.5 s, and one a claim's wait caused.
   engine.decodeGapCauses.gaps[static_cast<size_t>(engine::GapCause::PrefillUnit)] = 3;
@@ -204,7 +205,7 @@ StatusInputs representativeStatus() {
         .milliseconds = {.count = count, .totalMilliseconds = count * milliseconds,
                          .maximumMilliseconds = milliseconds, .p50Milliseconds = milliseconds,
                          .p95Milliseconds = milliseconds, .p99Milliseconds = milliseconds},
-        .rows = rows, .lanes = lanes, .overdueLeaders = overdue};
+        .rows = rows, .lanes = lanes, .overdueLeaders = overdue, .longPromptMilliseconds = overdue * milliseconds};
   };
   units(engine::UnitCause::Uncontended, 2, 3400.0, 4096, 2, 0);
   units(engine::UnitCause::Cut, 2, 480.0, 592, 2, 0);

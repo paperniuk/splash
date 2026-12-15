@@ -3047,12 +3047,12 @@ Normal request now commits prompt rows or a token at least every 10 s plus
 two commands, the one under way and its own, and a Background one every 20 s
 plus two (engine-sim with prompts of 1,024 tokens, which counts new prompt
 positions and tokens: a dispatched pass can be discarded or repeat old rows).
-A promotion does not put a request at the head of its new tier: it starts
-again the request's count of the commands that passed it over
-(`Scheduler::promoteStarved`), and the tier still orders its prompts by the
-overdue ones and then the fewest remaining rows (`Scheduler::leadsBefore`).
-A long promoted prompt can therefore wait longer than that bound behind
-Foreground prompts with fewer rows left.
+A promotion does not put a request at the head of its new tier: it starts the
+request's wait behind later arrivals over (`Scheduler::promoteStarved`), and
+the tier still orders its prompts by the overdue ones and then the fewest
+remaining rows (`Scheduler::leadsBefore`). A long promoted prompt can
+therefore wait longer than that bound behind Foreground prompts with fewer
+rows left.
 
 When a higher-priority prefill directly replaces a command between passes,
 whether the prefill's memory claims took the command or it was abandoned as
@@ -3601,19 +3601,45 @@ lane retained ends at that row and its anchor begins them
 unanswered for 5 s fails that request with the retryable `mask_timeout` (HTTP
 503), so a stalled grammar cannot hold the batch's command.
 
-Prefill takes the ready lanes of the most urgent priority. Within it a
-request that its runtime's lanes less one prefill commands in a row served
-later arrivals of its priority and not it (three of the default's four lanes:
-the other lanes of a full batch, each finishing one short prompt; none at one
-lane, where every request is overdue and prompts lead in arrival order, never
-the shortest first), whether it has a lane or waits for one, is
-overdue and leads, the oldest first, until a command serves it; otherwise the
-lane of the fewest remaining rows leads, then in submission order. A command
-counts once, whatever its passes, and serves every lane it holds, a joiner
-too, which starts its count again; a lane a command is planned without is
-blocked, not passed over. Commands are counted, not rows: three commands of
-cache hits a few hundred rows each make a long uncached prompt overdue as
-three long commands do. The leader takes a chunk, or a group of the model's
+Prefill takes the ready lanes of the most urgent priority. Within it the lane
+of the fewest remaining rows leads, then in submission order, but for an
+overdue request, which leads, the oldest first. A request is overdue once
+prefill commands of its priority that served later arrivals and not it, whether
+it has a lane or waits for one, took the time of a full batch's other lanes'
+units of G from it (1.5 s at the default's four lanes and G's 500 ms; none at
+one lane, where every request is overdue and prompts start in arrival order,
+never the shortest first): each such command adds its time, and a command
+that serves it, a joiner too, takes back its rows' share of its own, so a
+join of a few rows leaves most of the wait standing. That threshold counts
+G, not the time contended units are cut to, so where the fixed share below
+makes units longer than G, fewer of them make a request overdue. It decides
+when a request passed over by later arrivals with fewer rows left leads, as an
+agent's turn passed over by chats does: that request's first token against
+the shortest-first order, which answers the later arrivals sooner. It has
+no option of its own: `--decode-gap` sets it through G, as it sets the units G
+bounds, and the long-prompt share below, not it, bounds what overdue
+long prompts take. A lane a command is planned without is blocked, not passed
+over. Time is counted, not commands: on 1.8.2 as many commands of cache hits
+a few hundred rows each made a long uncached prompt overdue as long commands
+did, so its share of prefill followed the units' sizes, 37% of the 48 GB M5
+Pro's rows at 16 clients of the serving benchmark's load scenario and 54% of
+the M6's. A long prompt, one a command of its own leaves short of its end, is
+overdue only while the units overdue long prompts lead ahead of lanes that
+would lead them otherwise stay within the long-prompt share of prefill time,
+35% unless `--long-prompt-share` sets it (`EngineConfig::longPromptShare`):
+every prefill command adds that share of the time it took to a credit, whether
+or not that time prices later commands, as a command whose completion ran the
+Neural Engine's FFN again does not, and one such unit takes all of it back.
+Such a lane is a ready one or a start admission left waiting for scheduling
+with a lane free for it or a lower priority's to take, as admission starts
+a prompt only for a command that serves it (below); one that waits for a
+lane to end loses nothing to the long prompt, so at one lane, where a prompt
+holds the only lane, a long prompt takes nothing. A long prompt is overdue
+while the credit is not below none, which it never rises above, so time no
+long prompt took is not kept for later. However many long prompts wait, they
+share it, the oldest overdue first; shorter overdue requests are not held
+to it. `scheduler.prefill_unit_causes` reports the time the credit lost
+as `long_prompt_ms`. The leader takes a chunk, or a group of the model's
 command rows (four chunks), evenly split, where its command runs in passes
 over the model's layers: on a target whose weights stream
 (`CommandLimits::streamsWeights`), or for a lane whose history has Index

@@ -79,6 +79,10 @@ struct EngineConfig final {
   // its commands' fixed part may take: where it would take more of G, the
   // unit takes the time it takes this share of.
   double prefillFixedShare = 0.125;
+  // The most of prefill time, above none and at most all of it, that overdue
+  // long prompts may take leading lanes that would lead them otherwise,
+  // however many wait (Scheduler).
+  double longPromptShare = 0.35;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -1496,6 +1500,10 @@ private:
     double since = 0.0, until = 0.0;
   };
   std::optional<UnitWait> unitWait_;
+  // The starts the tick's admission left waiting with a lane free for them or
+  // a lower priority's to take (admitQueued): an overdue long prompt leads
+  // them only within the long-prompt share (PlanInputs::waiting).
+  std::vector<PrefillAdmission> waitingStarts_;
   // The lanes admit() has obtained so far, including those it gave back when
   // the attempt's pages were refused (Request::admission).
   uint64_t admissions_ = 0;

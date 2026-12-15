@@ -740,6 +740,11 @@ extension LaunchOption {
             section: .requests,
             kind: .choice(standard: "0.125", choices: [], custom: Value(prompt: "0.25", message: "A number above 0, at most 1.", parse: share))),
         LaunchOption(
+            flag: "--long-prompt-share", title: "Long prompt share",
+            help: "The share of prompt processing time long prompts that have waited take ahead of shorter ones. Higher answers long prompts sooner and short ones later.",
+            section: .requests,
+            kind: .choice(standard: "0.35", choices: [], custom: Value(prompt: "0.5", message: "A number above 0, at most 1.", parse: share))),
+        LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),

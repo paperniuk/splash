@@ -165,6 +165,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.decodeGapMilliseconds = milliseconds;
     } else if (option == "--prefill-fixed-share") {
       result.prefillFixedShare = parseShare(option, value);
+    } else if (option == "--long-prompt-share") {
+      result.longPromptShare = parseShare(option, value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
     } else if (option == "--persistent-cache") {

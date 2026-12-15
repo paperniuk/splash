@@ -94,17 +94,22 @@ CLAIM_WAIT_MS = 30_000
 # oscillation: a store that changes this fast pays reads for nothing.
 STORE_HORIZON_S = 60
 # A churn request's first token waits at most for the prefill of the work
-# the scheduler may put ahead of it: the requests in flight when it was
-# sent, later arrivals and its own prompt, each by its tokens the cache did
-# not hold. The scheduler lets at most its lanes less one prefill commands
-# in a row (memory_plan.budget.maximum_batch_width) serve later arrivals and
-# not a waiting request, each of at most COMMAND_ROWS (a group of four
-# 2,048-row chunks, the most a model's command holds).
-COMMAND_ROWS = 4 * 2048
+# the scheduler may put ahead of it: the requests in flight when it was sent
+# and its own prompt, each by its tokens the cache did not hold, and the
+# units of G later arrivals' prefill may take from it. The scheduler lets
+# later arrivals' prefill commands take a full batch's other lanes' units of
+# G from a waiting request before it leads: its lanes
+# (memory_plan.budget.maximum_batch_width) less one. A long prompt, of more
+# uncached tokens than a chunk, leads shorter ones only within the run's
+# long-prompt share of prefill time, which all long prompts share, the
+# oldest first: a long request's own prompt and the long ones in flight
+# prefill at that share of the rate.
+CHUNK_TOKENS = 2048
 # A first token later than this many times that work's prefill time at the
 # run's own rate starved: of 247 churn runs on four Macs none waited more
-# than 1.93 times it, and a 226 s wait put into the 11-04 pressure run is
-# 2.35 times it or more.
+# than 1.93 times the work 1.8.2's count of commands let ahead of it (three
+# commands of at most 8,192 rows), and a 226 s wait put into the 11-04
+# pressure run is 2.35 times that or more.
 FIRST_TOKEN_MARGIN = 2
 THERMAL_HOT = ("serious", "critical")
 # The scenarios whose runs end in clients.write_summary's summary.
@@ -665,17 +670,28 @@ def store_churn(run: Run) -> dict:
     }
 
 
+def long_prompt_share(status: dict) -> float:
+    """The share of prefill time overdue long prompts lead, as a server
+    reports it in a /status document. A run whose server reports none is
+    judged at a share of 1, as if long prompts were not held to one, and as
+    if later arrivals took its lanes less one units of G from a waiting
+    request at most: one whose server let them take more can read as
+    starved."""
+    return value(status, "scheduler.long_prompt_share", 1)
+
+
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     """Each answered request with the prefill time of the work ahead of it
-    (its server's lanes less one commands of COMMAND_ROWS overtaking it) at
-    the run's own rate: the tokens its answered requests prefilled (prompt
-    less cached) over the time from the first one's send to the last one's
-    end."""
+    at the run's own rate, a long request's own prompt and the long ones in
+    flight at the run's long-prompt share of it, and its server's lanes less
+    one units of its G: the rate is the tokens its answered requests
+    prefilled (prompt less cached) over the time from the first one's send
+    to the last one's end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
-    lanes = value(run.samples[0]["status"], "memory_plan.budget.maximum_batch_width")
-    overtaking = (lanes - 1) * COMMAND_ROWS
+    status = run.samples[0]["status"]
+    lanes = value(status, "memory_plan.budget.maximum_batch_width")
 
     def prefilled(record):
         return record["prompt"] - (record.get("cached") or 0)
@@ -683,21 +699,29 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     def client(record):
         return record["tag"].split("-")[0]
 
+    def long(record):
+        return prefilled(record) > CHUNK_TOKENS
+
     span = max(r["t"] for r in served) - min(r["start"] for r in served)
     rate = sum(prefilled(r) for r in served) / span
+    overtake, share = (lanes - 1) * gap_target(status), long_prompt_share(status)
     waits = []
     for record in served:
         # A churn client sends its next request once its last is answered,
         # so its own requests are never in flight beside it, whatever the
         # rounding of a send (0.1 s) against an answer (0.01 s) says.
-        in_flight = sum(
-            prefilled(other)
+        ahead = [record] + [
+            other
             for other in served
             if client(other) != client(record)
             and other["start"] <= record["start"] < other["t"]
+        ]
+        shares = long(record)
+        work = sum(
+            prefilled(other) / (share if shares and long(other) else 1)
+            for other in ahead
         )
-        work = in_flight + overtaking + prefilled(record)
-        waits.append((record, work / rate))
+        waits.append((record, work / rate + overtake))
     return waits
 
 
