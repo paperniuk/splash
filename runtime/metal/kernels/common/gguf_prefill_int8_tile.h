@@ -111,8 +111,8 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   if constexpr (BITS == 8) {
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
-    // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the quantizer's order holds at
-    // 32h + 8x + 4 (t & 1) (prefill_int8_position). Q8_0's codes are int8, and each 32-group's int32 sums fold into
+    // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the codes' order holds at
+    // 32h + 8x + 4 (t & 1) (gguf_int8_rows_position). Q8_0's codes are int8, and each 32-group's int32 sums fold into
     // fp32 with its half d; af8g64's are unsigned, run as q - 128 (their top bit flipped), and the group's four steps
     // sum before its affine fold.
     device const uchar *wq = w0 + record0 * 32 + 8 * cx;

@@ -1562,9 +1562,9 @@ instead of the bf16 tile (`ProjectionCalibration::prefillInt8`; Apple9, whose in
 (`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64 (`af4g64`, `af5g64`,
 `af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
 bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` writes each 64-input
-group of each row as int8 codes with its own scale, by the int8-activation rule
-(`kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
-(`LinearInput::PrefillInt8`) rather than quantizing the same rows again; the GEMM
+group of each row as int8 codes with its own scale, by the int8-activation rule (`Int8Rows`,
+`kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
+(`LinearInput::Int8`) rather than quantizing the same rows again; the GEMM
 (`gguf_prefill_int8_<format>_<e>`, one dispatch per segment) feeds the weights' 4- or 5-bit codes
 straight from the planes into int8 `matmul2d` fragments and folds each
 group's affine correction, `(sa s) sum(qa q) + z (sa sum(qa))`, once in fp32. Q8_0's codes are int8
@@ -1598,8 +1598,8 @@ UD-Q4_K_M 3.8% at 512 and 4.1% at 4K (fused GPU time, 20-core M5 Pro, three alte
 With its `af8g64` projections on the tile, Inkling-2-Mini's 8-bit MLX pack prefills 4.4% faster at 8K
 tokens and 5-8% at 2K: its projections take 25% less time, the quantization included, and the tile
 alone 1.42x less than the bf16 tile at 2,048 rows (16-core M5 Pro, ABBA rounds).
-The quantizer stores each 32-input group's codes in the GEMM's
-fragment order (`prefill_int8_position`): the four inputs a lane takes in a fragment step, in the
+`Int8Rows` stores each 32-input group's codes in the GEMM's
+fragment order (`gguf_int8_rows_position`): the four inputs a lane takes in a fragment step, in the
 planes' slot order, are one word. The codes and scales are the prefill arena's
 `LinearTable` and `LinearSums`, sized for a full chunk of the target's widest projection whose
 formats the tile takes (`ProjectionShape::prefillInt8Formats`; 40 MB on Qwen3.8-27B MLX 4-bit, its

@@ -17,11 +17,12 @@
 // THIRD_PARTY_NOTICES): in fragment step t (0-3) of a group, lane column x (coord.x / 4) supplies inputs
 // 16x + 4t .. 16x + 4t + 3, 32-group x >> 1, chunk 2 (x & 1) + (t >> 1) of the planes (each weight column's 16 codes
 // of the lane are one uint2 of its 4-bit plane), nibbles (word >> 4 (t & 1)) & 0x0f0f0f0f: chunk slots {0, 4, 1, 5}
-// or {2, 6, 3, 7} (metal/abi/QuantFormat.h). The quantizer writes each 32-group in that order. Q8_0's tile reads the
-// same codes in another schedule, so that a fused projection of both quantizes its rows once: steps 2h and 2h + 1
-// take 32-group h alone, lane column x the inputs at 32h + 8x + 4 (t & 1) .. +3, chunk x of the 32-group's plane
-// record (one uint2 of its bytes, chunk slots {0, 4, 1, 5} from it in the even step, {2, 6, 3, 7} in the odd one).
-// af8g64 keeps its codes in Q8_0's planes and takes Q8_0's schedule, its group's four steps summed before its fold.
+// or {2, 6, 3, 7} (metal/abi/QuantFormat.h). The codes hold each 32-group in that order (gguf_int8_rows_position).
+// Q8_0's tile reads the same codes in another schedule, so that a fused projection of both quantizes its rows once:
+// steps 2h and 2h + 1 take 32-group h alone, lane column x the inputs at 32h + 8x + 4 (t & 1) .. +3, chunk x of the
+// 32-group's plane record (one uint2 of its bytes, chunk slots {0, 4, 1, 5} from it in the even step, {2, 6, 3, 7} in
+// the odd one). af8g64 keeps its codes in Q8_0's planes and takes Q8_0's schedule, its group's four steps summed before
+// its fold.
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -31,17 +32,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
-// c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
-inline uint prefill_int8_position(uint slot) {
-  const uint c = slot >> 3, u = slot & 7;
-  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
-}
-
-// grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) quantizes group
-// b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row by the int8-activation rule
-// (kernels/common/int8_activations.h), lane l its inputs l and 32 + l, and stores the group's scale and the scale
-// times its codes' sum.
+// grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) writes group
+// b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row (Int8Rows).
 kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]], device char *codes [[buffer(1)]],
                                        device float2 *scales [[buffer(2)]],
                                        constant GgufPrefillInt8QuantizeParams &p [[buffer(3)]],
@@ -50,19 +42,8 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
                                        ushort simd_group [[simdgroup_index_in_threadgroup]]) {
   const uint g = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group, row = tid.y;
   if (g >= p.input_size / GGUF_PREFILL_INT8_GROUP || row >= p.rows) return;
-  const ulong at = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
-  const bfloat b0 = input[at + lane], b1 = input[at + 32 + lane];
-  const float x0 = float(b0), x1 = float(b1);
-  const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
-  const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
-  const uint position = prefill_int8_position(quant_slot(lane));
-  codes[at + position] = char(q0);
-  codes[at + 32 + position] = char(q1);
-  const int sum = simd_sum(q0 + q1);
-  const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
-  if (lane != 0) return;
-  ((device uint2 *)scales)[ulong(g) * p.storage_rows + row] =
-      uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  device const bfloat *x = input + ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP + 2 * lane;
+  Int8Rows::write(codes, scales, p.input_size, p.storage_rows, g, row, lane, x[0], x[1]);
 }
 
 // The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:
