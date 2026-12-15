@@ -29,7 +29,8 @@ client's records:
   machine was in use, and for a run that did not complete why (error) and
   whose failure that was (failure: server or request for the server's own,
   client for a client's own, else the refusal's kind);
-- LABEL.server.log (one per server: LABEL-nN for each concurrency of ttft).
+- LABEL.server.log (one per server: LABEL-nN for each concurrency of ttft
+  and load).
 
 No output goes under ~/.cache/huggingface or an install/models directory,
 whatever symlinks lead there.
@@ -56,7 +57,11 @@ from dev.benchmarks.serving import clients
 
 # The test Macs, and any other (a release gate runner).
 MACHINES = ("studio", "m5", "m6", "mini", "other")
-SCENARIOS = ("churn", "ttft", "serve1", "warm", "agent", "edit")
+SCENARIOS = ("churn", "ttft", "serve1", "warm", "agent", "edit", "load")
+# The scenarios that run for --minutes, and those that run a fresh server
+# for each concurrency of --n.
+TIMED_SCENARIOS = ("churn", "load")
+LEVEL_SCENARIOS = ("ttft", "load")
 READY_TIMEOUT_SECONDS = 900
 # A server that ignores SIGINT this long gets SIGTERM, then SIGKILL (a server
 # under memory pressure once ignored SIGINT), and a process it started, its
@@ -511,7 +516,7 @@ def parse_args(argv=None):
         "--order", default="2,0,1", help="churn: the first requests' arrival order"
     )
     parser.add_argument(
-        "--minutes", type=float, default=15.0, help="churn: the load window"
+        "--minutes", type=float, default=15.0, help="churn, load: the load window"
     )
     parser.add_argument(
         "--request-seconds",
@@ -520,7 +525,9 @@ def parse_args(argv=None):
         help="how long a request may take from its send (plan: twice the machine's longest recorded)",
     )
     parser.add_argument(
-        "--n", default="1,2,4", help="ttft: concurrency levels, a fresh server each"
+        "--n",
+        default="1,2,4",
+        help="ttft, load: concurrency levels, a fresh server each",
     )
     parser.add_argument("--rounds", type=int, default=3, help="ttft: rounds per level")
     parser.add_argument(
@@ -544,19 +551,22 @@ def parse_args(argv=None):
         "--turns",
         type=int,
         help="agent: each conversation's turns; edit: those a conversation is "
-        f"built over ({clients.AGENT_TURNS}, {clients.EDIT_TURNS})",
+        "built over; load: each agent session's "
+        f"({clients.AGENT_TURNS}, {clients.EDIT_TURNS}, {clients.LOAD_AGENT_TURNS})",
     )
     parser.add_argument(
         "--turn-tokens",
         type=int,
-        help="agent: the tokens of each tool result; edit: of each user message "
-        f"({clients.TURN_TOKENS})",
+        help="agent, load: the tokens of each tool result; edit: of each user "
+        f"message ({clients.TURN_TOKENS})",
     )
     parser.add_argument(
         "--gap",
         type=float,
-        help="agent, edit: seconds from a turn's last reply to the next turn "
-        f"({clients.AGENT_GAP_SECONDS:g}, {clients.EDIT_GAP_SECONDS:g})",
+        help="agent, edit: seconds from a turn's last reply to the next turn; "
+        "load: a client's mean wait after an answer "
+        f"({clients.AGENT_GAP_SECONDS:g}, {clients.EDIT_GAP_SECONDS:g}, "
+        f"{clients.AGENT_GAP_SECONDS:g})",
     )
     parser.add_argument(
         "--gpu-idle-percent",
@@ -593,6 +603,8 @@ def parse_args(argv=None):
         args.environment[key] = int(value)
     args.levels = [int(x) for x in args.n.split(",")]
     args.size_list = [int(x) for x in args.sizes.split(",")]
+    if args.scenario == "load" and args.conversations is not None:
+        parser.error("--conversations is agent's and edit's: load takes --n")
     # The conversation scenarios' own options: those left out take the
     # scenario's defaults.
     args.conversation_options = {
@@ -637,11 +649,11 @@ def main(argv=None) -> int:
         "server_args": args.server_args,
         "scenario": args.scenario,
         "order": args.order_list if args.scenario == "churn" else None,
-        "minutes": args.minutes if args.scenario == "churn" else None,
+        "minutes": args.minutes if args.scenario in TIMED_SCENARIOS else None,
         "repeat": args.repeat,
         "env": args.environment,
         "conversation_options": args.conversation_options
-        if args.scenario in ("agent", "edit")
+        if args.scenario in ("agent", "edit", "load")
         else None,
         "client_python": sys.version.split()[0],
         "tools_root": str(Path(__file__).resolve().parents[3]),
@@ -679,7 +691,7 @@ def main(argv=None) -> int:
             threading.Thread(target=sample_idle, daemon=True).start()
         server_args = shlex.split(args.server_args)
         parts = meta["parts"] = []
-        levels = args.levels if args.scenario == "ttft" else [None]
+        levels = args.levels if args.scenario in LEVEL_SCENARIOS else [None]
         for index, level in enumerate(levels):
             part = args.label if level is None else f"{args.label}-n{level}"
             server = Server(
@@ -705,12 +717,14 @@ def main(argv=None) -> int:
                 # its processes are among this run's.
                 if index == 0:
                     snapshots.append(ps_snapshot(ours))
-                if args.scenario == "churn":
-                    middle = threading.Timer(
-                        args.minutes * 30, lambda: snapshots.append(ps_snapshot(ours))
-                    )
-                    middle.daemon = True
+                # A timed scenario's snapshot half its window in.
+                middle = threading.Timer(
+                    args.minutes * 30, lambda: snapshots.append(ps_snapshot(ours))
+                )
+                middle.daemon = True
+                if args.scenario in TIMED_SCENARIOS:
                     middle.start()
+                if args.scenario == "churn":
                     clients.run_churn(
                         args.port,
                         str(out),
@@ -725,7 +739,17 @@ def main(argv=None) -> int:
                         ),
                         timeout=args.request_seconds,
                     )
-                    middle.cancel()
+                elif args.scenario == "load":
+                    summary = clients.run_load(
+                        args.port,
+                        str(out),
+                        part,
+                        level,
+                        args.minutes,
+                        timeout=args.request_seconds,
+                        **args.conversation_options,
+                    )
+                    note(f"{part} summary {json.dumps(summary)}")
                 elif args.scenario == "ttft":
                     summary = clients.run_ttft(
                         args.port,
@@ -770,6 +794,7 @@ def main(argv=None) -> int:
                         args.trial,
                         timeout=args.request_seconds,
                     )
+                middle.cancel()
                 # A server gone by the scenario's end failed the run, also
                 # where its clients carried on (a churn client stops at the
                 # first request the server no longer answers).

@@ -1,6 +1,6 @@
 """The serving benchmark's clients: what they send, what they record.
 
-Six scenarios drive a running server over HTTP, stdlib only, so that they
+Seven scenarios drive a running server over HTTP, stdlib only, so that they
 measure every tree the same way (1.5.0, main and the candidate serve the same
 OpenAI API but different /status documents):
 
@@ -29,6 +29,15 @@ OpenAI API but different /status documents):
   its counters' changes, and the summary the bytes written a turn and per
   1,000 prompt tokens by cause, the prefix reuse rate and the time to first
   token of each kind of turn.
+- load: N clients of mixed traffic for a fixed time, their first requests
+  spread over a ramp and each next one after a random wait: agent sessions
+  that grow turn by turn toward long histories (agent's), short chats and
+  long cold prompts, a few requests given up mid-stream. Each request records
+  its queueing, its first token and every output chunk's arrival; the summary
+  gives time to first token and inter-token latency at p50, p95 and p99,
+  output tokens a second, errors and refusals by kind, memory, spill and
+  cache over the run, and how the server came back to idle. /status every
+  5 s.
 
 Every request timestamps each content chunk of its stream, so a request's
 gaps, the intervals between consecutive chunks after its first, are measured
@@ -37,8 +46,11 @@ by the client whatever the tree reports.
 
 from __future__ import annotations
 
+import bisect
+import collections
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -52,6 +64,11 @@ API_KEY = "splash-local"
 HEADERS = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
 # Gaps of at least this long are listed one by one in a request's record.
 LONG_GAP_SECONDS = 1.0
+# Content chunks closer than this are one token event's: the server sends
+# each token of an event as its own chunk, back to back, and a lane's next
+# event comes a decode command later, the shortest measured being 17.3 ms.
+# Half of that is the split farthest from both.
+TOKEN_EVENT_MS = 17.3 / 2
 # Log2 buckets of gap milliseconds: [0, 2), [2, 4), ..., [2^20, inf).
 GAP_BUCKETS = 21
 # How long a request may take from its send before it is one the server did
@@ -111,6 +128,25 @@ def served_model(port: int) -> str:
     return get_json(port, "/v1/models")["data"][0]["id"]
 
 
+def error_code(text: str):
+    """The `error.code` of an error response's JSON body, or None."""
+    try:
+        return dig(json.loads(text), "error.code")
+    except ValueError:
+        return None
+
+
+def nearest_rank(point: float, count: int) -> int:
+    """The rank, from 1, of the `point` percentile of `count` values by
+    nearest rank: the first at or below which `point` % of them lie."""
+    return max(1, math.ceil(point * count / 100))
+
+
+def percentile(ordered: list[float], point: float) -> float:
+    """The `point` percentile of the sorted values by nearest rank."""
+    return ordered[nearest_rank(point, len(ordered)) - 1]
+
+
 def gap_summary(chunks: list[float], run_start: float) -> dict:
     """A request's gaps from the clock times of its content chunks: count,
     max, p99, log2 histogram in milliseconds and every gap of at least
@@ -125,9 +161,7 @@ def gap_summary(chunks: list[float], run_start: float) -> dict:
     return {
         "n": len(gaps),
         "max_s": round(ordered[-1], 3) if gaps else 0,
-        "p99_s": round(ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))], 3)
-        if gaps
-        else 0,
+        "p99_s": round(percentile(ordered, 99), 3) if gaps else 0,
         "hist_ms_log2": histogram,
         "long": [
             [round(end - run_start, 2), round(end - start, 3)]
@@ -139,18 +173,23 @@ def gap_summary(chunks: list[float], run_start: float) -> dict:
 
 class Stream:
     """One streamed chat completion: its HTTP status, content chunk times
-    (appended to `chunks` as they arrive), text, reasoning and tool calls,
-    when the first of any of them came (`began`), usage and the server's own
-    metrics, and why the server failed it: the body of an HTTP error, or the
-    error event of a stream it had begun, which keeps status 200 (the server
-    sends it, then [DONE], when the request fails after its first event).
-    With a barrier the request is sent once every sender has connected, and
-    its clock starts after the connection; without one, before it. A request
-    still streaming `timeout` seconds after its send raises Deadline; the
-    socket's own timeout, as long, ends one the server went silent on. A
-    stream that ends before its `data: [DONE]` without an error event raises
-    ConnectionError, as http.client does for a connection the server closed
-    before its response."""
+    (appended to `chunks` as they arrive), the times of every chunk that
+    carried output of any kind (`arrivals`, likewise; the first is when the
+    reply `began`), text, reasoning and tool calls, usage and the server's
+    own metrics, and why the server failed it: the body of an HTTP error, or
+    the error event of a stream it had begun, which keeps status 200 (the
+    server sends it, then [DONE], when the request fails after its first
+    event), with its error code, and the seconds an HTTP error's Retry-After
+    asks the client to wait. With a barrier the request is sent once every
+    sender has connected, and its clock starts after the connection; without
+    one, before it. A request still streaming `timeout` seconds after its
+    send raises Deadline; the socket's own timeout, as long, ends one the
+    server went silent on. A stream that ends before its `data: [DONE]`
+    without an error event raises ConnectionError, as http.client does for a
+    connection the server closed before its response. With `cut`, the client
+    closes the connection once that many chunks carried output, at the
+    stream's first line for 0, as a client that gives up does, and the
+    stream is `cut`."""
 
     def __init__(
         self,
@@ -159,15 +198,20 @@ class Stream:
         timeout: float = REQUEST_SECONDS,
         barrier=None,
         chunks=None,
+        arrivals=None,
+        cut: int | None = None,
     ):
         self.chunks: list[float] = [] if chunks is None else chunks
+        self.arrivals: list[float] = [] if arrivals is None else arrivals
         self.text: list[str] = []
         self.reasoning: list[str] = []
         self.calls: list[dict] = []
-        self.began: float | None = None
         self.usage: dict = {}
         self.metrics: dict = {}
         self.error_body = ""
+        self.error_code = None
+        self.retry_after = 0.0
+        self.cut = False
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
             if barrier is None:
@@ -181,7 +225,9 @@ class Stream:
             response = connection.getresponse()
             self.status = response.status
             if response.status != 200:
-                self.error_body = response.read().decode(errors="replace")[:200]
+                text = response.read().decode(errors="replace")
+                self.error_body, self.error_code = text[:200], error_code(text)
+                self.retry_after = float(response.getheader("Retry-After") or 0)
                 return
             finished = False
             for line in response:
@@ -189,12 +235,17 @@ class Stream:
                     raise Deadline(
                         f"a request still streaming {timeout:g} s after its send"
                     )
+                if cut is not None and len(self.arrivals) >= cut:
+                    self.cut = True
+                    response.close()
+                    return
                 finished = finished or line.startswith(b"data: [DONE]")
                 if not line.startswith(b"data: {"):
                     continue
                 event = json.loads(line[6:])
                 if "error" in event:
                     self.error_body = json.dumps(event["error"])[:200]
+                    self.error_code = event["error"].get("code")
                 self.usage = event.get("usage") or self.usage
                 self.metrics = event.get("metrics") or self.metrics
                 for choice in event.get("choices", []):
@@ -208,7 +259,7 @@ class Stream:
                     # whose first delta is content began when that chunk came.
                     now = time.time()
                     if piece or thought or calls:
-                        self.began = self.began or now
+                        self.arrivals.append(now)
                     if piece:
                         self.chunks.append(now)
                         self.text.append(piece)
@@ -243,6 +294,10 @@ class Stream:
     @property
     def first(self) -> float | None:
         return self.chunks[0] if self.chunks else None
+
+    @property
+    def began(self) -> float | None:
+        return self.arrivals[0] if self.arrivals else None
 
     def message(self) -> dict:
         """The reply as an OpenAI client sends it back in the conversation:
@@ -1543,3 +1598,555 @@ def run_edit(
         return run.finish()
     finally:
         run.close()
+
+
+# ----------------------------------------------------------------- load
+
+
+# Each client's traffic, by its index: of every five clients two run agent
+# sessions, two chat and one sends long cold prompts.
+LOAD_MIX = ("agent", "chat", "cold", "agent", "chat")
+# An agent session's turns before its client starts another (--turns): a
+# history of some 40K tokens at TURN_TOKENS a turn.
+LOAD_AGENT_TURNS = 32
+# A chat's turns, each a user message of about LOAD_CHAT_TOKENS tokens of
+# source and a reply of at most EDIT_OUTPUT_TOKENS.
+LOAD_CHAT_TURNS = 4
+LOAD_CHAT_TOKENS = 256
+# A cold prompt's tokens: a document no request sent before (serve1's),
+# answered with at most SERVE1_OUTPUT_TOKENS.
+LOAD_COLD_TOKENS = 16384
+# The clients' first requests are spread evenly over this many seconds.
+LOAD_RAMP_SECONDS = 10.0
+# The share of requests whose client gives up on them, after a number of
+# output chunks uniform below LOAD_CUT_CHUNKS: at 0 before the first, a
+# cancel while the request waits or prefills.
+LOAD_CUT_SHARE = 0.05
+LOAD_CUT_CHUNKS = 64
+# A level's session numbers start at N x LOAD_LEVEL_SESSIONS, so that no
+# level sends an earlier level's conversation or cold prompt again, which a
+# persistent cache would still hold: a level starts far fewer sessions.
+LOAD_LEVEL_SESSIONS = 10**6
+# A soak of hours keeps its /status samples to some thousands.
+LOAD_POLL_SECONDS = 5.0
+# The equal windows the summary splits the load window into.
+LOAD_WINDOWS = 12
+# The /status values each sample keeps: gauges, whose least and largest each
+# window reports, memory pressure among them as its index in PRESSURE_LEVELS,
+# and counters, whose rise each window reports.
+PRESSURE_LEVELS = ("normal", "warning", "critical")
+LOAD_GAUGES = (
+    "memory_pressure",
+    "memory_actual.current_bytes",
+    "memory_governor.host_telemetry.phys_footprint_bytes",
+    "kv.active_bytes",
+    "kv.allocated_bytes",
+    "kv.pages_cache",
+    "state.bytes",
+    "disk.used_bytes",
+    "scheduler.queued",
+    "scheduler.decoding",
+    "memory_governor.claims.waiting",
+)
+LOAD_COUNTERS = (
+    "requests.cancelled",
+    "cache.prompt_tokens",
+    "cache.reused_tokens",
+    "disk.written_bytes",
+    "disk.read_bytes",
+    "kv_spill.write_through.bytes",
+)
+# The server's request counters, whose rise from the idle before the load to
+# the idle after it the summary reports.
+REQUEST_COUNTERS = (
+    "requests.submitted",
+    "requests.completed",
+    "requests.cancelled",
+    "requests.timed_out",
+    "requests.failed",
+)
+# The memory the summary reports the idle after the load holding beyond the
+# idle before it, less what the caches took on: the KV pool's allocation,
+# which keeps the extents it emptied until a reclaim, and the cached states.
+# What is left the load left that no cache holds.
+LOAD_MEMORY = (
+    "memory_actual.current_bytes",
+    "memory_governor.host_telemetry.phys_footprint_bytes",
+)
+LOAD_CACHES = ("kv.allocated_bytes", "state.bytes")
+# A load request's outcomes: answered, whole (done) or given up by its client
+# (cut); refused past the server's capacity, a 503 of OVERLOADED, which asks
+# the client to come back; failed by the server, an HTTP error or an error
+# event; or unanswered (Stream's own failures).
+OVERLOADED = "frontend_overloaded"
+SERVED = ("done", "cut")
+FAILED = ("http_error", "unanswered")
+
+
+def load_roles(n: int) -> list[str]:
+    """The roles of `n` clients, by index."""
+    return [LOAD_MIX[index % len(LOAD_MIX)] for index in range(n)]
+
+
+def agent_session(model, text, guide, session, turns, turn_tokens):
+    """An agent session's requests, (tag, body) each: run_agent's
+    conversation `session` over `turns` turns. A whole answer, sent in,
+    takes it to its next turn; None sends the turn again."""
+    chat = agent_conversation(guide, session)
+    turn = 0
+    while turn < turns:
+        stream = yield f"agent{session}-t{turn}", agent_body(model, chat)
+        if stream is not None:
+            part = material(text, 1 + session * turns + turn, turn_tokens)
+            chat += agent_step(stream, session, turn, part)
+            turn += 1
+
+
+def chat_session(model, text, session):
+    """A chat's requests, as agent_session's: LOAD_CHAT_TURNS user messages
+    of about LOAD_CHAT_TOKENS tokens (edit's), each after the turns before."""
+    messages, turn = [], 0
+    while turn < LOAD_CHAT_TURNS:
+        part = material(text, session * LOAD_CHAT_TURNS + turn, LOAD_CHAT_TOKENS)
+        asked = messages + [edit_user(session, turn, part, revised=False)]
+        stream = yield (
+            f"chat{session}-t{turn}",
+            ttft_body(model, asked, EDIT_OUTPUT_TOKENS),
+        )
+        if stream is not None:
+            messages = asked + [stream.message()]
+            turn += 1
+
+
+def cold_session(model, session):
+    """One cold prompt of about LOAD_COLD_TOKENS tokens, serve1's, sent once
+    whatever its answer: sent again, it would be cached."""
+    messages = serve1_messages(LOAD_COLD_TOKENS, session)
+    yield f"cold{session}", ttft_body(model, messages, SERVE1_OUTPUT_TOKENS)
+
+
+def next_request(session, answer):
+    """The session's next request after `answer`, or None once it ended."""
+    try:
+        return session.send(answer)
+    except StopIteration:
+        return None
+
+
+def load_values(status: dict) -> dict:
+    """A /status document's LOAD_GAUGES and LOAD_COUNTERS."""
+    values = {path: dig(status, path) for path in LOAD_GAUGES + LOAD_COUNTERS}
+    pressure = values["memory_pressure"]
+    values["memory_pressure"] = (
+        PRESSURE_LEVELS.index(pressure) if pressure in PRESSURE_LEVELS else None
+    )
+    return values
+
+
+def retained(before: dict, after: dict) -> dict:
+    """How much more of each of LOAD_MEMORY the idle `after` a load held
+    than the idle `before` it, less how much more LOAD_CACHES held, from
+    their load_values: what the load left that no cache holds, a leak's
+    measure; None where a value is missing."""
+
+    def uncached(values, path):
+        held = [values[p] for p in (path, *LOAD_CACHES)]
+        return None if None in held else held[0] - sum(held[1:])
+
+    rises = {}
+    for path in LOAD_MEMORY:
+        low, high = uncached(before, path), uncached(after, path)
+        rises[path] = None if low is None or high is None else high - low
+    return rises
+
+
+def milliseconds_since(times: list[float], start: float) -> list[float]:
+    return [round((at - start) * 1000, 1) for at in times]
+
+
+def load_request_record(stream: Stream, recorder: Recorder) -> dict:
+    """An answered load request's record: when it was sent, in seconds into
+    the run (`start`), how long the server queued it (`queue_ms`, which only
+    a whole answer reports), its first output's milliseconds (`ttft_ms`,
+    None for a request given up before it), its usage, and each output
+    chunk's arrival in milliseconds since its send (`chunks_ms`)."""
+    return {
+        "start": recorder.seconds(stream.sent),
+        "queue_ms": dig(stream.metrics, "request_latency.queue_to_start_ms"),
+        "ttft_ms": round((stream.began - stream.sent) * 1000, 1)
+        if stream.arrivals
+        else None,
+        "prompt": stream.usage.get("prompt_tokens"),
+        "cached": dig(stream.usage, "prompt_tokens_details.cached_tokens"),
+        "out": token_count(stream.usage.get("completion_tokens")),
+        "chunks_ms": milliseconds_since(stream.arrivals, stream.sent),
+    }
+
+
+def percentiles(counts: collections.Counter, points=(50, 95, 99)) -> dict:
+    """How many values `counts` counts, by value, their percentiles at
+    `points` by nearest rank and their largest; the count alone of none."""
+    ordered = sorted(counts.items())
+    ranks = list(itertools.accumulate(count for _, count in ordered))
+    if not ranks:
+        return {"n": 0}
+    return {
+        "n": ranks[-1],
+        **{
+            f"p{point}": ordered[
+                bisect.bisect_left(ranks, nearest_rank(point, ranks[-1]))
+            ][0]
+            for point in points
+        },
+        "max": ordered[-1][0],
+    }
+
+
+def decode_intervals(
+    chunks_ms: list[float], whole: bool = True
+) -> tuple[list[float], list[float]]:
+    """A request's decode gaps and inter-token latencies in milliseconds,
+    from its output chunks' arrivals, a chunk a token: chunks closer than
+    TOKEN_EVENT_MS are one token event's, a gap is the wait from an event's
+    last chunk to the next one's first, and each token of an event after the
+    first waited its gap over the event's tokens, as /status metrics.itl_ms
+    divides a decode gap (there one sample an event, here one a token). The
+    last event of a request not answered `whole`, which its end may have cut
+    short, times no token."""
+    gaps, tokens = [], []
+    for earlier, later in zip(chunks_ms, chunks_ms[1:]):
+        if later - earlier >= TOKEN_EVENT_MS:
+            gaps.append(later - earlier)
+            tokens.append(1)
+        elif tokens:
+            tokens[-1] += 1
+    timed = zip(gaps, tokens if whole else tokens[:-1])
+    return gaps, [gap / count for gap, count in timed for _ in range(count)]
+
+
+def error_kind(record: dict) -> str:
+    """A request that was not answered, by its outcome and what ended it: an
+    HTTP error's status and code, or the exception that ended its stream."""
+    if record["kind"] == "unanswered":
+        return f"unanswered {record['error'].partition(':')[0]}"
+    return f"{record['kind']} {record['code']} {record['error']}"
+
+
+def extent(samples: list[dict], path: str) -> list | None:
+    """A gauge's least and largest value over load_values samples, or None."""
+    known = [values[path] for values in samples if values[path] is not None]
+    return [min(known), max(known)] if known else None
+
+
+class LoadMeasures:
+    """What a set of load requests measured: their outcomes; their time to
+    first token, queueing, inter-token latencies and decode gaps
+    (decode_intervals), each counted by its value to 0.1 ms, which keeps
+    their order and holds a soak's millions in some thousands of counts; and
+    the tokens after a request's first that no interval timed, and the
+    requests of more than one token none did (`untimed`)."""
+
+    def __init__(self):
+        self.outcomes = collections.Counter()
+        self.counts = {
+            name: collections.Counter()
+            for name in ("ttft_ms", "queue_ms", "itl_ms", "gap_ms")
+        }
+        self.untimed = {"requests": 0, "tokens": 0}
+
+    def add(self, record: dict, gaps: list[float], latencies: list[float]) -> None:
+        self.outcomes[record["kind"]] += 1
+        for name in ("ttft_ms", "queue_ms"):
+            if record.get(name) is not None:
+                self.counts[name][round(record[name], 1)] += 1
+        self.counts["itl_ms"].update(round(latency, 1) for latency in latencies)
+        self.counts["gap_ms"].update(round(gap, 1) for gap in gaps)
+        untimed = len(record.get("chunks_ms") or []) - 1 - len(latencies)
+        if untimed > 0:
+            self.untimed["tokens"] += untimed
+            self.untimed["requests"] += not latencies
+
+    def summary(self, points) -> dict:
+        return {
+            "requests": sum(self.outcomes.values()),
+            "outcomes": dict(sorted(self.outcomes.items())),
+            **{name: percentiles(c, points) for name, c in self.counts.items()},
+            "untimed": self.untimed,
+        }
+
+
+class LoadSummary:
+    """What a load run measured over its load window of `seconds`, summed
+    request by request as each ends (add), so that a soak of hours holds no
+    request's record, and read out with the run's /status samples (summary).
+    A record has its `kind`, `role`, the `start` of its send in seconds into
+    the run and, as it has them, `ttft_ms`, `queue_ms`, `out` and
+    `chunks_ms`, as load_request_record makes them."""
+
+    def __init__(self, seconds: float, windows: int = LOAD_WINDOWS):
+        self.seconds, self.width = seconds, seconds / windows
+        self.overall, self.roles = LoadMeasures(), collections.defaultdict(LoadMeasures)
+        self.periods = [LoadMeasures() for _ in range(windows)]
+        self.output = [0.0] * windows
+        self.rates, self.errors = collections.Counter(), collections.Counter()
+
+    def window(self, seconds: float) -> int | None:
+        """The window `seconds` into the run fall in, None past the last."""
+        window = int(seconds // self.width)
+        return window if window < len(self.periods) else None
+
+    def add(self, record: dict) -> None:
+        chunks = record.get("chunks_ms") or []
+        gaps, latencies = decode_intervals(chunks, record["kind"] == "done")
+        groups = [self.overall, self.roles[record["role"]]]
+        sent = self.window(record["start"])
+        if sent is not None:
+            groups.append(self.periods[sent])
+        for measures in groups:
+            measures.add(record, gaps, latencies)
+        if record["kind"] not in SERVED:
+            self.errors[error_kind(record)] += 1
+        tokens = record.get("out") or len(chunks)
+        for at in chunks:
+            arrived = self.window(record["start"] + at / 1000)
+            if arrived is not None:
+                self.output[arrived] += tokens / len(chunks)
+        if len(chunks) > 1 and chunks[-1] > chunks[0]:
+            self.rates[round((tokens - 1) * 1000 / (chunks[-1] - chunks[0]), 1)] += 1
+
+    def summary(self, samples: list) -> dict:
+        """The summary, with the /status samples ((seconds into the run,
+        load_values)): the LoadMeasures of all requests and of each role's,
+        at p50, p95 and p99, and those not answered by error_kind; the output
+        tokens that arrived in the window, a second, a whole answer's tokens
+        by its usage spread evenly over its chunks (a tool call's arguments
+        come in fewer chunks than tokens) and other chunks a token each, and
+        each request's from its first chunk to its last (the median
+        request's, and the slowest 5 % and 1 %); each gauge's least and
+        largest over the samples; and the load window in its equal windows,
+        each with the LoadMeasures at p50 and p99 of the requests it sent,
+        its output tokens a second, its gauges' least and largest and its
+        counters' rise."""
+
+        def value_at(at, path):
+            """A counter's value in the last sample at or before `at`."""
+            known = [values[path] for t, values in samples if t <= at]
+            return known[-1] if known else None
+
+        rows = []
+        for window, measures in enumerate(self.periods):
+            start, end = window * self.width, (window + 1) * self.width
+            inside = [values for t, values in samples if start <= t < end]
+            row = {
+                "t": [round(start, 1), round(end, 1)],
+                **measures.summary((50, 99)),
+                "tokens_per_second": round(self.output[window] / self.width, 1),
+                **{path: extent(inside, path) for path in LOAD_GAUGES},
+            }
+            for path in LOAD_COUNTERS:
+                low, high = value_at(start, path), value_at(end, path)
+                row[path] = None if low is None or high is None else high - low
+            rows.append(row)
+        produced = round(sum(self.output))
+        return {
+            "seconds": self.seconds,
+            **self.overall.summary((50, 95, 99)),
+            "errors": dict(sorted(self.errors.items())),
+            "output_tokens": produced,
+            "tokens_per_second": round(produced / self.seconds, 1),
+            "request_tokens_per_second": percentiles(self.rates, (50, 5, 1)),
+            "roles": {
+                role: measures.summary((50, 95, 99))
+                for role, measures in sorted(self.roles.items())
+            },
+            "gauges": {
+                path: extent([values for _, values in samples], path)
+                for path in LOAD_GAUGES
+            },
+            "windows": rows,
+        }
+
+
+def run_load(
+    port: int,
+    directory: str,
+    label: str,
+    n: int,
+    minutes: float,
+    turns: int = LOAD_AGENT_TURNS,
+    turn_tokens: int = TURN_TOKENS,
+    gap: float = AGENT_GAP_SECONDS,
+    text: str | None = None,
+    poll_seconds: float = LOAD_POLL_SECONDS,
+    timeout: float = REQUEST_SECONDS,
+) -> dict:
+    """One concurrency of the load scenario against a fresh server: `n`
+    clients, each with the traffic of LOAD_MIX's role by its index, sending
+    one request at a time until `minutes` have passed and finishing the one
+    it has in flight. Their first requests go LOAD_RAMP_SECONDS / n apart;
+    after each answer a client waits `gap` seconds on average, exponentially
+    distributed, or what a refusal's Retry-After asks if that is longer,
+    within the load window. An agent client runs agent sessions of `turns`
+    turns, each adding the model's reply and a tool result of about
+    `turn_tokens` tokens, a chat client short chats and a cold client long
+    cold prompts (agent_session, chat_session, cold_session), the level's
+    sessions numbered from n x LOAD_LEVEL_SESSIONS. A client gives up on
+    LOAD_CUT_SHARE of its requests. A session goes on from a whole answer,
+    sends a request its client gave up on or the server refused again, and
+    ends at one the server failed or left unanswered, its client starting
+    the next. Each request ends in one record: done, cut, refused,
+    http_error or unanswered (SERVED, FAILED). Once the clients are done the
+    run waits for the server to go idle, and the summary (LoadSummary) adds
+    its recovery: how long that took, the rise of the server's request
+    counters from the idle before the load, both idles' /status values and
+    the memory the load left that no cache holds (retained). Records
+    LABEL.events.jsonl (start, the requests, summary, end) and
+    LABEL.status.jsonl (the idle before, /status every `poll_seconds`, the
+    idle after). Each request may take `timeout` seconds (Stream)."""
+    text = ttft_corpus() if text is None else text
+    model = served_model(port)
+    before = wait_idle(port, 0)
+    recorder = Recorder(directory, label)
+    end = recorder.start + minutes * 60
+    roles = load_roles(n)
+    guide = material(text, 0, turn_tokens)
+    sessions = {
+        "agent": lambda number: agent_session(
+            model, text, guide, number, turns, turn_tokens
+        ),
+        "chat": lambda number: chat_session(model, text, number),
+        "cold": lambda number: cold_session(model, number),
+    }
+    totals, tally = LoadSummary(minutes * 60), threading.Lock()
+    samples = [(0.0, load_values(before))]
+    # The exceptions of the clients' own that ended them.
+    failures: list[Exception] = []
+
+    def send(index, tag, body, cut):
+        """Sends one request and records how it ended; returns its outcome
+        and its stream, None for one unanswered. Only the stream's own
+        failures are unanswered."""
+        fields = {"client": index, "role": roles[index], "tag": tag}
+        arrivals: list[float] = []
+        sent = time.time()
+        try:
+            stream = Stream(port, body, timeout, arrivals=arrivals, cut=cut)
+        except Exception as error:
+            kind, stream = "unanswered", None
+            fields.update(
+                start=recorder.seconds(sent),
+                chunks_ms=milliseconds_since(arrivals, sent),
+                error=f"{type(error).__name__}: {error}",
+            )
+        else:
+            if stream.ok:
+                kind = "cut" if stream.cut else "done"
+                fields.update(load_request_record(stream, recorder))
+            else:
+                kind = "refused" if stream.error_code == OVERLOADED else "http_error"
+                fields.update(
+                    start=recorder.seconds(stream.sent),
+                    code=stream.status,
+                    error=stream.error_code,
+                    body=stream.error_body,
+                )
+        recorder.emit(kind, **fields)
+        with tally:
+            totals.add({"kind": kind, **fields})
+        return kind, stream
+
+    def client(index):
+        rng = random.Random(index)
+        numbers = itertools.count(n * LOAD_LEVEL_SESSIONS + index, n)
+        session = sessions[roles[index]](next(numbers))
+        request = next(session)
+        time.sleep(index * LOAD_RAMP_SECONDS / n)
+        while time.time() < end:
+            cut = (
+                rng.randrange(LOAD_CUT_CHUNKS)
+                if rng.random() < LOAD_CUT_SHARE
+                else None
+            )
+            kind, stream = send(index, *request, cut)
+            request = (
+                None
+                if kind in FAILED
+                else next_request(session, stream if kind == "done" else None)
+            )
+            if request is None:
+                session = sessions[roles[index]](next(numbers))
+                request = next(session)
+            wait = max(
+                stream.retry_after if kind == "refused" else 0,
+                gap * rng.expovariate(1),
+            )
+            time.sleep(max(0.0, min(wait, end - time.time())))
+
+    def run_client(index):
+        try:
+            client(index)
+        except Exception as error:
+            failures.append(error)
+            raise  # threading prints its traceback
+
+    def observe(status):
+        samples.append((recorder.seconds(), load_values(status)))
+
+    done = threading.Event()
+    poller = threading.Thread(
+        target=poll_status,
+        args=(port, recorder, done.is_set, poll_seconds, observe),
+        daemon=True,
+    )
+    recorder.sample(before)
+    poller.start()
+    try:
+        recorder.emit(
+            "start",
+            scenario="load",
+            n=n,
+            minutes=minutes,
+            model=model,
+            python=sys.version.split()[0],
+            roles=roles,
+            turns=turns,
+            turn_tokens=turn_tokens,
+            gap=gap,
+        )
+        threads = [
+            threading.Thread(target=run_client, args=(index,), daemon=True)
+            for index in range(n)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if failures:
+            error = failures[0]
+            raise ClientError(
+                f"a load client failed: {type(error).__name__}: {error}"
+            ) from error
+        finished = time.time()
+        after = wait_idle(port, 0)
+        recovery = {
+            "idle_s": round(time.time() - finished, 2),
+            "requests": counter_deltas(before, after, REQUEST_COUNTERS, ()),
+            "before": load_values(before),
+            "after": load_values(after),
+        }
+        recovery["retained"] = retained(recovery["before"], recovery["after"])
+        done.set()
+        poller.join(timeout=poll_seconds + 35)
+        recorder.sample(after, recovery=True)
+        summary = {
+            "n": n,
+            **totals.summary(samples),
+            "recovery": recovery,
+        }
+        recorder.emit("summary", **summary)
+        recorder.emit("end")
+        return summary
+    finally:
+        done.set()
+        poller.join(timeout=poll_seconds + 35)
+        recorder.close()

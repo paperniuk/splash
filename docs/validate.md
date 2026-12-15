@@ -504,6 +504,7 @@ schema, and the client times what a user sees.
 | `warm` | per cached depth of `--sizes`, a fresh cold prefix, then 2 discarded and 8 measured ~300-token suffixes after it: the server's prompt time of each (`--trial` picks the texts, the same for every tree); `/status` as `serve1` |
 | `agent` | `--conversations` (4) coding-agent tool loops of `--turns` (12) turns that only grow: every turn all of them send, at the same instant, their conversation with the model's own last reply as an OpenAI client sends it back (its reasoning, its text and its tool call) and the tool's result after it, about `--turn-tokens` (1,000) tokens of source; they share their system prompt, with a guide of as many tokens, and their tool. The next turn starts `--gap` (0.5) seconds after the last reply, a tool that returns at once; `/status` at each turn's start and after the last turn's writes |
 | `edit` | `--conversations` (2) chats, one request at a time, each a turn, the chats taking turns, `--gap` (8) seconds after each reply, a user's pace: built over `--turns` (8) turns of a user message of about `--turn-tokens` tokens and the model's reply (`build`); then, at the turns a quarter, half and three quarters in, the conversation up to that turn's message sent again (`regenerate`), sent with another message in its place (`edit`), the edited branch taken a turn further (`follow`) and the original conversation, whole, a turn further (`return`); `/status` as `agent` |
+| `load` | for each N of `--n`, on a fresh server: N clients for `--minutes`, of every five two running agent sessions (`agent`'s conversations, one at a time, of `--turns` (32) turns, each adding the model's reply and a tool result of about `--turn-tokens` tokens), two short chats (four user messages of about 256 tokens of source, replies of at most 128) and one long cold prompts (a document of about 16K tokens no request sent before, answers of at most 256); their first requests spread evenly over 10 s, each next one after an exponential wait of `--gap` (0.5) seconds on average, or a refusal's Retry-After where that is longer; 5 % of the requests given up after 0 to 63 output chunks; `/status` every 5 s |
 
 Every request timestamps each content chunk of its stream; its gaps are the
 intervals between consecutive chunks after the first. Each request may take
@@ -515,6 +516,52 @@ fails or closes before the stream's `data: [DONE]`. It ends `serve1`, `warm`,
 `agent` and `edit`, ends `ttft` as one of its warm-ups and fails its round
 otherwise; in `churn` its client records it, with its chunk times and why, and
 stops.
+
+`load` measures what users of a server see under concurrent mixed traffic.
+A session goes on from a whole answer; a request its client gave up on, or
+that the server refused past its capacity (a 503 `frontend_overloaded`,
+which asks the client to come back), is sent again; one the server failed or
+left unanswered ends its session, and its client starts the next; a cold
+prompt is never sent twice. Each N numbers its sessions apart from the
+others', so that no level sends an earlier one's conversations or cold
+prompts again, which a `--persistent-cache` the levels' servers share would
+still hold. Requests past the server's lanes wait in its queue, and past its
+`--queue-size` it refuses them: give the server a `--queue-size` of at least
+the largest N, such as `--server-args '--queue-size 64'` (the default is 32),
+so that a run measures queueing and not refusals, as a refused request's time
+to first token counts from its last send. Each request records when it was
+sent, how long the server queued it (`queue_to_start_ms`), its first output
+of any kind and every output chunk's arrival, and ends as `done`, `cut`
+(given up), `refused`, `http_error` or `unanswered`. Once the load window is
+over the clients finish the requests they have in flight and the run waits
+for the server to go idle. The summary, which `run.py` notes in `LABEL.out`
+for each concurrency and `check.py run` reads out, gives over the load
+window the requests by outcome and those not answered by kind and code; time
+to first token, queueing, inter-token latency and decode gaps at p50, p95 and
+p99 by nearest rank and their largest, of all requests and of each role's,
+where chunks less than half the shortest decode command apart are one token
+event's and each token of an event waited the gap before it over the event's
+tokens, as `/status` `metrics.itl_ms` divides a gap, leaving out the last
+event of a request not answered whole, which its end may have cut short; the
+tokens after a request's first that no interval timed and the requests of
+more than one token none did (`untimed`); output tokens a second, of the
+server and of each request from its first chunk to its last, a whole
+answer's tokens by its usage, as a tool call's arguments come in fewer
+chunks than tokens; the least and largest of memory pressure, Metal memory,
+the engine's footprint, active KV, KV allocated, cached KV pages, cached
+states, the SSD cache's use, the queue, the decoding lanes and the requests
+waiting for memory; the load window in twelve equal windows, each with those at
+their least and largest, the rise of cancellations, prompt and reused
+tokens, SSD writes and reads and spilled KV, and its requests' outcomes,
+latencies and output tokens a second; and the recovery: how long the server
+took to go idle, the rise of its request counters, the `/status` values of
+the idle before the load and after it, and how much more Metal memory and
+footprint the idle after held than the idle before, less what the KV pool's
+allocation and the cached states took on (`retained`), the memory the load
+left that no cache holds, which a leak grows. A soak is a long load run at
+one concurrency under server options that admit every client and keep it
+short of memory, such as
+`--n 64 --minutes 240 --server-args '--queue-size 64 --max-memory SIZE'`.
 
 `agent` and `edit` measure what the SSD cache writes for the prefixes requests
 reuse; run them with the cache options to measure, such as
@@ -620,22 +667,22 @@ these do not excuse, notes them.
 
 | Gate | Rule |
 | --- | --- |
-| G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; an unanswered request counts its open gap, up to when the client stopped waiting): the largest at most 10 s, the p99 at most 5 s; every gap past 2.5 s is listed |
-| G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded`, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
-| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed at the end; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
+| G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, the p99 at most 5 s; every gap past 2.5 s is listed |
+| G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
+| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its load); the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
-G8 applies to every scenario, the conversation gate to `agent` and `edit`
-runs, the others to churn runs, and the check of an `agent` or `edit` run
-notes what it measured. The check also counts
-the client gaps past the decode gap target of 500 ms by cause, each taking the
-first of these that the `/status` samples from 2 s before it to 2 s after it
-show: a claim waiting for memory, the experts' size changing, a compaction, a
-replan, a history-stream wait, a committed prefill command; else it is
-unattributed.
+G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
+conversation gate to `agent` and `edit` runs, the others to churn runs, and
+the check of an `agent`, `edit` or `load` run notes what it measured. The
+check also counts the client gaps past the decode gap target of 500 ms by
+cause, each taking the first of these that the `/status` samples from 2 s
+before it to 2 s after it show: a claim waiting for memory, the experts' size
+changing, a compaction, a replan, a history-stream wait, a committed prefill
+command; else it is unattributed.
 
 Copy a tree to another Mac by content (`rsync --checksum`): `git archive`
 leaves `dev/tests` and `dev/benchmarks` out (`.gitattributes`), and a copy

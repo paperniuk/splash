@@ -23,13 +23,12 @@ from pathlib import Path
 
 from dev.benchmarks import abba
 from dev.benchmarks.serving import clients
-from dev.benchmarks.serving.run import IDLE_SAMPLE_SECONDS, SERVER_FAILURES
+from dev.benchmarks.serving.run import (
+    IDLE_SAMPLE_SECONDS,
+    SERVER_FAILURES,
+    TIMED_SCENARIOS,
+)
 
-# Content chunks closer than this are one token event's: the server sends
-# each token of an event as its own chunk, back to back, and a lane's next
-# event comes a decode command later, the shortest measured being 17.3 ms.
-# Half of that is the split farthest from both.
-TOKEN_EVENT_MS = 17.3 / 2
 # G4: a decode that stops this long is a freeze, not a slow step: the
 # freezes 1.5.0 showed under memory pressure lasted 110 s and more.
 GAP_MAX_S = 10.0
@@ -185,31 +184,32 @@ class Run:
             if "context_length_exceeded" not in failure
         ]
         self.end = next((e for e in self.events if e.get("kind") == "end"), None)
-        self.samples = [
-            s
-            for path in run_files(self.directory, label, "status")
-            for s in read_jsonl(path)
-            if "status" in s
-        ]
+        # Every server's samples, and its last by the server's label: a
+        # load server's, its idle after the load.
+        self.samples, self.ends = [], {}
+        for path in run_files(self.directory, label, "status"):
+            samples = [s for s in read_jsonl(path) if "status" in s]
+            self.samples += samples
+            if samples:
+                self.ends[path.name.removesuffix(".status.jsonl")] = samples[-1]
         self.idle = read_jsonl(self.directory / f"{label}.idle.jsonl")
-
-    @property
-    def last(self) -> dict:
-        return self.samples[-1]["status"] if self.samples else {}
 
     def gaps(self) -> list[tuple[float, float]]:
         """Every client gap between token events, as (seconds, seconds into
-        the run at its end): those of each answered request, and of each
-        unanswered one up to when the client stopped waiting for it."""
+        the run at its end): those of each request answered, whole or until
+        its client gave up on it, and of each unanswered one up to when the
+        client stopped waiting for it."""
         found = []
-        for record in [*self.done, *self.unanswered]:
+        for record in self.events:
+            if record.get("kind") not in ("done", "cut", "unanswered"):
+                continue
             chunks = record.get("chunks_ms") or []
             if record["kind"] == "unanswered":
                 chunks = [*chunks, (record["t"] - record["start"]) * 1000]
             found += [
                 ((later - earlier) / 1000, record["start"] + later / 1000)
                 for earlier, later in zip(chunks, chunks[1:])
-                if later - earlier >= TOKEN_EVENT_MS
+                if later - earlier >= clients.TOKEN_EVENT_MS
             ]
         return found
 
@@ -348,7 +348,7 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     every sample, no request waits CLAIM_WAIT_MS for memory while nothing
     ahead of it makes progress (/status admission.stalled_wait_ms: how far
     into its resource wait limit the request furthest into it is), nothing is
-    owed at the end. The longest wait for memory of any cause
+    owed in any server's last sample. The longest wait for memory of any cause
     (memory_governor.claims.oldest_ms), behind progress or not, is noted. A
     server that reports no stalled_wait_ms is held to that wait instead.
     Returns the failures and the notes."""
@@ -389,14 +389,11 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
         )
         if oldest >= CLAIM_WAIT_MS:
             failures.append(f"G9: a request waited {oldest:.0f} ms for memory")
-    owed = value(run.last, "memory_governor.owed.bytes", 0)
-    if owed:
-        failures.append(f"G9: {owed} bytes owed at the end")
+    for server, last in run.ends.items():
+        owed = value(last["status"], "memory_governor.owed.bytes", 0)
+        if owed:
+            failures.append(f"G9: {owed} bytes owed at the end of {server}")
     return failures, notes
-
-
-def quantile(ordered: list[float], q: float) -> float:
-    return ordered[min(len(ordered) - 1, int(q * len(ordered)))] if ordered else 0.0
 
 
 def g4(run: Run) -> tuple[list[str], list[str]]:
@@ -404,7 +401,9 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
     most GAP_P99_S; each gap past GAP_REPORT_S is noted."""
     gaps = run.gaps()
     lengths = sorted(length for length, _ in gaps)
-    largest, p99 = (lengths[-1] if lengths else 0.0), quantile(lengths, 0.99)
+    largest, p99 = (
+        (lengths[-1], clients.percentile(lengths, 99)) if lengths else (0.0, 0.0)
+    )
     failures, notes = [], []
     if largest > GAP_MAX_S:
         failures.append(f"G4: a client gap of {largest:.2f} s, past {GAP_MAX_S:g} s")
@@ -563,7 +562,7 @@ def conversation_failures(run: Run) -> list[str]:
     paces = sorted(t["ttft_ms"] / t["new"] for t in turns.values() if t["new"] > 0)
     if not paces:
         return failures
-    pace = quantile(paces, 0.5)
+    pace = clients.percentile(paces, 50)
     for index, turn in sorted(turns.items()):
         allowed = GROWING_TTFT_MARGIN * pace * turn["new"]
         if turn["ttft_ms"] > max(allowed, GROWING_TTFT_FLOOR_S * 1000):
@@ -628,6 +627,31 @@ def write_notes(run: Run) -> list[str]:
     return notes
 
 
+def load_notes(run: Run) -> list[str]:
+    """A load run's readouts, a line for each concurrency's summary
+    (clients.LoadSummary): its time to first token and inter-token latency
+    at p50 and p99, its output tokens a second, its requests by outcome and
+    those not answered by kind, how long the server took to go idle after
+    its load and the memory the load left that no cache holds."""
+    notes = []
+    for summary in (e for e in run.events if e.get("kind") == "summary"):
+        ttft, itl = summary["ttft_ms"], summary["itl_ms"]
+        recovery = summary["recovery"]
+        retained = ", ".join(
+            f"{path} {rise if rise is None else mebibytes(rise)}"
+            for path, rise in recovery["retained"].items()
+        )
+        notes.append(
+            f"load n={summary['n']}: first token p50 {ttft.get('p50')} ms, p99 "
+            f"{ttft.get('p99')} ms; inter-token p50 {itl.get('p50')} ms, p99 "
+            f"{itl.get('p99')} ms; {summary['tokens_per_second']:g} tokens/s; "
+            f"requests {summary['outcomes']}, not answered "
+            f"{summary['errors'] or 'none'}; idle {recovery['idle_s']:g} s "
+            f"after its load, retaining outside the caches {retained}"
+        )
+    return notes
+
+
 def check_run(
     run: Run,
     minutes: float | None = None,
@@ -635,13 +659,14 @@ def check_run(
     build: str | None = None,
 ) -> dict:
     """One run on its own: `invalid` reasons, `failures` and `notes`, among
-    them why its machine was not quiet. Every run is judged on G8; a churn
-    run also on its load window, every client served, G4, G9, the store
-    line and its first tokens' waits (FIRST_TOKEN_MARGIN). An agent or edit
-    run also on its conversations (conversation_failures), and notes what it
-    measured (write_notes); one with no request, or with an answer that
-    lacks its prompt length or a cached token count of at most that length,
-    is invalid instead."""
+    them why its machine was not quiet. Every run is judged on G8; a timed
+    run, churn or load, also on G4 and G9; a churn run also on its load
+    window, every client served, the store line and its first tokens' waits
+    (FIRST_TOKEN_MARGIN). An agent or edit run also on its conversations
+    (conversation_failures), and notes what it measured (write_notes); one
+    with no request, or with an answer that lacks its prompt length or a
+    cached token count of at most that length, is invalid instead. A load
+    run's check notes its summaries (load_notes)."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
@@ -663,6 +688,13 @@ def check_run(
             return result
         result["failures"] += conversation_failures(run)
         result["notes"] += write_notes(run)
+    if scenario == "load":
+        result["notes"] += load_notes(run)
+    if scenario in TIMED_SCENARIOS:
+        for gate in (g4, g9):
+            gate_failures, gate_notes = gate(run)
+            result["failures"] += gate_failures
+            result["notes"] += gate_notes
     if scenario != "churn":
         return result
     failures, notes = result["failures"], result["notes"]
@@ -674,10 +706,6 @@ def check_run(
     missing = [f"w{w}" for w in range(clients.CHURN_WORKERS) if f"w{w}" not in workers]
     if missing:
         failures.append(f"workers that completed no request: {missing}")
-    gap_failures, gap_notes = g4(run)
-    memory_failures, memory_notes = g9(run)
-    failures += gap_failures + memory_failures
-    notes += gap_notes + memory_notes
     causes = gap_causes(run)
     if causes:
         notes.append(f"gaps past {GAP_TARGET_S:g} s by cause: {causes}")
@@ -718,7 +746,7 @@ def metrics(run: Run) -> dict[str, list[float]]:
         # Keep a missing required measurement visible to the comparison.
         found.setdefault(name, []).append(sample)
 
-    for record in run.done:
+    for record in run.done if scenario == "churn" else ():
         add("churn_ttft_s", record.get("ttft"))
         add("churn_latency_s", record["t"] - record["start"])
         # With fewer than two output tokens there is no decode interval.
