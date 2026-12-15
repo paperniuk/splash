@@ -772,6 +772,7 @@ off` loads every expert, as a SIZE that holds them all does.
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
   with a tensor scale, FP8 with block scales, integer codes with zero points,
+  affine codes with F16 scales and biases, which load rounded to bf16,
   16-bit rows loaded in another format, rows the image permutes) are
   built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an

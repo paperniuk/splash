@@ -146,8 +146,11 @@ values are exactly MXFP8's load as MXFP8 instead, losslessly, as a GGUF's do. Th
 beta and the token table load unquantized as stored, an F32 router or message
 gate of BF16's values as BF16 ([GGUF targets](#gguf-targets)). An affine weight is
 `s * q + z` for its group's bf16 `.scales` and `.biases` and its code `q`,
-packed little-endian in `.weight`'s 32-bit words at every width; an mxfp4
-weight is an E2M1 code times
+packed little-endian in `.weight`'s 32-bit words at every width; F16 scales
+and biases, which MLX writes where it quantized F16 weights
+(`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`'s), load rounded to the nearest bf16,
+as the checkpoint with them cast to BF16 loads, each moved by less than 2^-8
+of itself; an mxfp4 weight is an E2M1 code times
 its group's power of two, a uint8 scale, which is GGUF's MXFP4; an mxfp8 weight
 is an E4M3 value, a byte of `.weight`, times its group's power of two, the
 same scale; an nvfp4 weight is an E2M1 code times its 16 elements' E4M3 scale,
