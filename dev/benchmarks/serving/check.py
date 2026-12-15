@@ -42,6 +42,12 @@ GAP_REPORT_S = 2.5
 # (scheduler.decode_gap_target_ms): a churn run's gaps past G are attributed
 # to a cause.
 GAP_TARGET_S = 0.5
+# G4: a load run's contended prefill units at p99, in G: a unit takes the
+# rows the server's cost line puts within G, and a rest within a tenth past
+# it runs whole, and the line's p99 error was 5 % (on the 48 GB M5 Pro the
+# units it sized within G took 519 to 527 ms at p99, its rests 562 to 564).
+# A lane's gap holds at most such a unit and the decode command after it.
+UNIT_G = 1.15
 # The causes a server counts the decode gaps past its G by
 # (metrics.decode_gap_causes), which a load run's check reads.
 SERVER_GAP_CAUSES = (
@@ -420,20 +426,28 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     return failures, notes
 
 
-def gap_bound(first: dict, last: dict) -> tuple[float, float]:
+def gap_bound(samples: list[dict]) -> tuple[float, float]:
     """A server's decode gap target G (scheduler.decode_gap_target_ms, else
-    GAP_TARGET_S) and its mean decode cycle between two of its /status
-    documents (metrics.decode_cycle_ms over scheduler.decode_batches), in
-    milliseconds: a lane waits for its next token event at most a prefill
+    GAP_TARGET_S) and the decode cycle at the width its lanes decoded at, in
+    milliseconds, from its /status documents: the p99 by nearest rank of the
+    mean cycle (metrics.decode_cycle_ms over scheduler.decode_batches)
+    between each two that a decode command ran between, which its widest
+    decoding sets. A lane waits for its next token event at most a prefill
     unit, which the scheduler sizes to G, and the decode command after it."""
-    commands = value(last, "scheduler.decode_batches", 0) - value(
-        first, "scheduler.decode_batches", 0
+    cycles = sorted(
+        (
+            value(later, "metrics.decode_cycle_ms", 0)
+            - value(earlier, "metrics.decode_cycle_ms", 0)
+        )
+        / commands
+        for earlier, later in zip(samples, samples[1:])
+        if (
+            commands := value(later, "scheduler.decode_batches", 0)
+            - value(earlier, "scheduler.decode_batches", 0)
+        )
     )
-    cycles = value(last, "metrics.decode_cycle_ms", 0) - value(
-        first, "metrics.decode_cycle_ms", 0
-    )
-    target = value(last, "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000)
-    return target, cycles / commands if commands else 0.0
+    target = value(samples[-1], "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000)
+    return target, clients.percentile(cycles, 99) if cycles else 0.0
 
 
 def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
@@ -452,10 +466,12 @@ def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
 
 def g4(run: Run) -> tuple[list[str], list[str]]:
     """G4 on the client gaps: the largest at most GAP_MAX_S; the p99 at most
-    GAP_P99_S, and in a load run each server's at most G and a decode cycle
-    (gap_bound) from its idle before the load to its last sample, which notes
-    the gaps past G by cause as the server counted them (server_gap_causes);
-    each gap past GAP_REPORT_S is noted."""
+    GAP_P99_S, and in a load run each server's at most UNIT_G times G and a
+    decode cycle (gap_bound) from its idle before the load to its last
+    sample, which notes the gaps past G by cause as the server counted them
+    (server_gap_causes), and its contended prefill units' p99
+    (scheduler.contended_prefill_ms), where the server reports them, at most
+    UNIT_G times G; each gap past GAP_REPORT_S is noted."""
     gaps, load = run.gaps(), run.meta.get("scenario") == "load"
     lengths = sorted(length for length, _ in gaps)
     largest, p99 = (
@@ -472,19 +488,27 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
             ordered = sorted(length * 1000 for length, _ in run.gaps(name))
             if not ordered or not server["status"]:
                 continue
-            first, last = server["status"][0]["status"], server["status"][-1]["status"]
-            target, cycle = gap_bound(first, last)
+            statuses = [sample["status"] for sample in server["status"]]
+            target, cycle = gap_bound(statuses)
+            unit = UNIT_G * target
+            units = value(statuses[-1], "scheduler.contended_prefill_ms.p99")
             level_p99 = clients.percentile(ordered, 99)
-            if level_p99 > target + cycle:
+            if level_p99 > unit + cycle:
                 failures.append(
-                    f"G4: {name}'s client gap p99 {level_p99:.1f} ms, past G "
-                    f"{target:g} ms and a decode cycle of {cycle:.1f} ms"
+                    f"G4: {name}'s client gap p99 {level_p99:.1f} ms, past "
+                    f"{unit:g} ms, {UNIT_G:g} G, and a decode cycle of {cycle:.1f} ms"
+                )
+            if units is not None and units > unit:
+                failures.append(
+                    f"G4: {name}'s contended prefill units' p99 "
+                    f"{milliseconds(units)}, past {unit:g} ms, {UNIT_G:g} G"
                 )
             notes.append(
                 f"{name}: client gaps {len(ordered)}, p99 {level_p99:.1f} ms, max "
-                f"{ordered[-1]:.1f} ms, against G {target:g} ms and a decode cycle "
-                f"of {cycle:.1f} ms; past G by cause "
-                f"{server_gap_causes(first, last) or 'none'}"
+                f"{ordered[-1]:.1f} ms, against {unit:g} ms, {UNIT_G:g} G, and a "
+                f"decode cycle of {cycle:.1f} ms; contended prefill units' p99 "
+                f"{milliseconds(units)}; past G by cause "
+                f"{server_gap_causes(statuses[0], statuses[-1]) or 'none'}"
             )
     notes += [
         f"gap of {length:.2f} s ending at {end:.1f} s"
@@ -653,6 +677,10 @@ def conversation_failures(run: Run) -> list[str]:
 
 def mebibytes(count: float) -> str:
     return f"{count / (1 << 20):,.1f} MiB"
+
+
+def milliseconds(count: float | None) -> str:
+    return "unknown" if count is None else f"{count:g} ms"
 
 
 def write_notes(run: Run) -> list[str]:

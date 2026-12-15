@@ -584,10 +584,12 @@ states and KV to the SSD cache, which lengthens each level. A soak is a long
 load run at one concurrency under server options that admit every client and
 keep it short of memory, such as `--n 64 --minutes 240 --server-args
 '--queue-size 64 --max-memory SIZE'`. G4 holds a soak's gaps to the same
-bound as any load's: decoding lanes held up by memory pressure, a claim
-waiting for memory or a decode command reading from the SSD, count against
-it as those a prefill unit holds up do, each noted by the cause its server
-counted.
+bound as any load's: decoding lanes held up by memory pressure or a claim
+waiting for memory count against it as those a prefill unit holds up do. A
+decode command reading from the SSD lengthens the decode cycle of the span
+between the two samples it ran between, so that once more than one span in
+a hundred holds one, its read widens the bound and does not count against
+it. Each gap past G is noted by the cause its server counted.
 
 `agent` and `edit` measure what the SSD cache writes for the prefixes requests
 reuse; run them with the cache options to measure, such as
@@ -693,7 +695,7 @@ these do not excuse, notes them.
 
 | Gate | Rule |
 | --- | --- |
-| G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s; the p99 at most 5 s, and a `load` run's, a soak's too, at each concurrency at most G, the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and its mean decode cycle over the load (`metrics.decode_cycle_ms` over `scheduler.decode_batches`), as a lane waits at most for a prefill unit and the decode command after it; every gap past 2.5 s is listed |
+| G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s; the p99 at most 5 s, and a `load` run's, a soak's too, at each concurrency at most 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and at each concurrency the contended units' p99 (`scheduler.contended_prefill_ms`) at most 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; every gap past 2.5 s is listed |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its load, or after its release with `--release`); the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
