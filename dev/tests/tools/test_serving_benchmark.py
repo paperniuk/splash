@@ -2341,9 +2341,12 @@ class LoadScenarioTests(unittest.TestCase):
             .read_text()
             .splitlines()
         ]
-        requests = [e for e in events if e["kind"] in clients.SERVED + ("refused",)]
-        requests += [e for e in events if e["kind"] in clients.FAILED]
-        requests.sort(key=lambda e: (e["client"], e["start"]))
+        requests = [
+            e
+            for e in events
+            if e["kind"] in clients.SERVED + clients.FAILED + ("refused",)
+        ]
+        requests.sort(key=lambda e: e["client"])
         (summary,) = [e for e in events if e["kind"] == "summary"]
         self.assertEqual(outcome[1]["outcomes"], summary["outcomes"])
         return requests, summary, check.check_run(check.Run(self.directory, label))
@@ -2512,11 +2515,9 @@ class LoadScenarioTests(unittest.TestCase):
             requests, summary, result = self.load(answer, "f", 3.0, refused=refuse)
 
         def following(record):
-            return next(
-                r
-                for r in requests
-                if r["client"] == record["client"] and r["start"] > record["start"]
-            )
+            after = requests[requests.index(record) + 1]
+            self.assertEqual(after["client"], record["client"])
+            return after
 
         (no,) = [r for r in requests if r["kind"] == "refused"]
         self.assertEqual(
