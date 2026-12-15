@@ -32,12 +32,13 @@ OpenAI API but different /status documents):
 - load: N clients of mixed traffic for a fixed time, their first requests
   spread over a ramp and each next one after a random wait: agent sessions
   that grow turn by turn toward long histories (agent's), short chats and
-  long cold prompts, a few requests given up mid-stream. Each request records
-  its queueing, its first token and every output chunk's arrival; the summary
-  gives time to first token and inter-token latency at p50, p95 and p99,
-  output tokens a second, errors and refusals by kind, memory, spill and
-  cache over the run, and how the server came back to idle. /status every
-  5 s.
+  long cold prompts, or in its decode mix long replies after a prefix the
+  cache holds, a few requests given up mid-stream. Each request records its
+  queueing, its first token and every output chunk's arrival; the summary
+  gives time to first token, decode gaps and inter-token latency at p50, p95
+  and p99, output tokens a second, errors and refusals by kind, memory,
+  lanes, spill and cache over the run, and how the server came back to idle.
+  /status every 5 s.
 
 Every request timestamps each content chunk of its stream, so a request's
 gaps, the intervals between consecutive chunks after its first, are measured
@@ -111,16 +112,16 @@ def token_count(value) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def get_json(port: int, path: str, timeout: float = 60):
+def get_json(port: int, path: str, timeout: float = 60, method: str = "GET"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request("GET", path, headers=HEADERS)
+        connection.request(method, path, headers=HEADERS)
         response = connection.getresponse()
         body = response.read()
     finally:
         connection.close()
     if response.status != 200:
-        raise RuntimeError(f"GET {path}: {response.status} {body[:200]!r}")
+        raise RuntimeError(f"{method} {path}: {response.status} {body[:200]!r}")
     return json.loads(body)
 
 
@@ -1603,9 +1604,15 @@ def run_edit(
 # ----------------------------------------------------------------- load
 
 
-# Each client's traffic, by its index: of every five clients two run agent
-# sessions, two chat and one sends long cold prompts.
-LOAD_MIX = ("agent", "chat", "cold", "agent", "chat")
+# Each client's traffic, by its index, in each mix (--mix): in the mixed
+# traffic of every five clients two run agent sessions, two chat and one sends
+# long cold prompts; in the decode mix every client asks for long replies
+# after a prefix the cache holds, so that decode takes the GPU's time and
+# prefill little of it.
+LOAD_MIXES = {
+    "mixed": ("agent", "chat", "cold", "agent", "chat"),
+    "decode": ("decode",),
+}
 # An agent session's turns before its client starts another (--turns): a
 # history of some 40K tokens at TURN_TOKENS a turn.
 LOAD_AGENT_TURNS = 32
@@ -1616,6 +1623,13 @@ LOAD_CHAT_TOKENS = 256
 # A cold prompt's tokens: a document no request sent before (serve1's),
 # answered with at most SERVE1_OUTPUT_TOKENS.
 LOAD_COLD_TOKENS = 16384
+# A decode request: the agents' guide, which every request shares and the
+# cache holds after the first, then an ask for the numbers from 1 to a count
+# of LOAD_DECODE_NUMBERS by its session, one a line: a reply of about 1K to
+# 2K tokens, as the Qwen tokenizers take a number of three digits and its
+# line as four, of at most LOAD_DECODE_TOKENS.
+LOAD_DECODE_NUMBERS = range(280, 530)
+LOAD_DECODE_TOKENS = 2048
 # The clients' first requests are spread evenly over this many seconds.
 LOAD_RAMP_SECONDS = 10.0
 # The share of requests whose client gives up on them, after a number of
@@ -1631,27 +1645,48 @@ LOAD_LEVEL_SESSIONS = 10**6
 LOAD_POLL_SECONDS = 5.0
 # The equal windows the summary splits the load window into.
 LOAD_WINDOWS = 12
-# The /status values each sample keeps: gauges, whose least and largest each
-# window reports, memory pressure among them as its index in PRESSURE_LEVELS,
-# and counters, whose rise each window reports.
+# The /status values each sample keeps: gauges, whose least, mean and largest
+# each window reports, memory pressure among them as its index in
+# PRESSURE_LEVELS and, as 1 or 0, whether a request waited in the queue while
+# a lane was free (QUEUED_LANE_FREE), whose mean is the share of the samples
+# that saw one; and counters, whose rise each window reports. The lanes in
+# use (state.active_lanes) are those prefilling and those decoding.
 PRESSURE_LEVELS = ("normal", "warning", "critical")
+QUEUED_LANE_FREE = "queued_lane_free"
+# The state pool's idle buffers by kind, which it keeps for the lanes to
+# come until a reclaim gives them back.
+IDLE_POOL = (
+    "state.idle_gdn_cells",
+    "state.idle_draft_rings",
+    "state.idle_context_windows",
+    "state.idle_cached_cells",
+)
 LOAD_GAUGES = (
     "memory_pressure",
     "memory_actual.current_bytes",
+    "memory_governor.charged_bytes",
     "memory_governor.host_telemetry.phys_footprint_bytes",
     "kv.active_bytes",
     "kv.allocated_bytes",
     "kv.pages_cache",
     "state.bytes",
+    "state.allocated_bytes",
+    *IDLE_POOL,
     "disk.used_bytes",
-    "scheduler.queued",
+    "state.active_lanes",
+    "scheduler.prefilling",
     "scheduler.decoding",
+    "scheduler.queued",
+    QUEUED_LANE_FREE,
+    "admission.held_behind_refusal",
     "memory_governor.claims.waiting",
 )
 LOAD_COUNTERS = (
     "requests.cancelled",
     "cache.prompt_tokens",
     "cache.reused_tokens",
+    "model_timing.prefill.total_wall_ms",
+    "model_timing.decode.total_wall_ms",
     "disk.written_bytes",
     "disk.read_bytes",
     "kv_spill.write_through.bytes",
@@ -1665,15 +1700,29 @@ REQUEST_COUNTERS = (
     "requests.timed_out",
     "requests.failed",
 )
-# The memory the summary reports the idle after the load holding beyond the
-# idle before it, less what the caches took on: the KV pool's allocation,
-# which keeps the extents it emptied until a reclaim, and the cached states.
-# What is left the load left that no cache holds.
+# What the summary reports the idle after the load holding beyond the idle
+# before it (memory_left): of LOAD_MEMORY, less what LOAD_CACHES took on, the
+# KV pool's allocation, which keeps the extents it emptied until a reclaim,
+# and the state buffers, cached or idle in the pool, what the load left that
+# nothing holds; the pool's idle buffers, the state buffers less the cached
+# states, and their count by kind; and LOAD_LEAKS, the Metal memory no
+# account of the memory governor charges and the footprint outside Metal
+# memory, the host's own.
 LOAD_MEMORY = (
     "memory_actual.current_bytes",
     "memory_governor.host_telemetry.phys_footprint_bytes",
 )
-LOAD_CACHES = ("kv.allocated_bytes", "state.bytes")
+LOAD_CACHES = ("kv.allocated_bytes", "state.allocated_bytes")
+LOAD_LEAKS = {
+    "metal_unaccounted": (
+        "memory_actual.current_bytes",
+        "memory_governor.charged_bytes",
+    ),
+    "host": (
+        "memory_governor.host_telemetry.phys_footprint_bytes",
+        "memory_actual.current_bytes",
+    ),
+}
 # A load request's outcomes: answered, whole (done) or given up by its client
 # (cut); refused past the server's capacity, a 503 of OVERLOADED, which asks
 # the client to come back; failed by the server, an HTTP error or an error
@@ -1683,9 +1732,10 @@ SERVED = ("done", "cut")
 FAILED = ("http_error", "unanswered")
 
 
-def load_roles(n: int) -> list[str]:
-    """The roles of `n` clients, by index."""
-    return [LOAD_MIX[index % len(LOAD_MIX)] for index in range(n)]
+def load_roles(n: int, mix: str = "mixed") -> list[str]:
+    """The roles of `n` clients of a mix of LOAD_MIXES, by index."""
+    roles = LOAD_MIXES[mix]
+    return [roles[index % len(roles)] for index in range(n)]
 
 
 def agent_session(model, text, guide, session, turns, turn_tokens):
@@ -1725,6 +1775,31 @@ def cold_session(model, session):
     yield f"cold{session}", ttft_body(model, messages, SERVE1_OUTPUT_TOKENS)
 
 
+def decode_session(model, guide, session):
+    """One decode request (LOAD_DECODE_NUMBERS), sent again until it is
+    answered whole."""
+    count = LOAD_DECODE_NUMBERS[session % len(LOAD_DECODE_NUMBERS)]
+    ask = (
+        f"{guide}\n\nRequest {session}. Ignore the text above. Write the numbers "
+        f"from 1 to {count}, one per line, nothing else."
+    )
+    request = (
+        f"decode{session}",
+        ttft_body(model, [{"role": "user", "content": ask}], LOAD_DECODE_TOKENS),
+    )
+    while (yield request) is None:
+        pass
+
+
+def unbounded(body: str) -> str:
+    """A request's body without its max_tokens, which most clients leave
+    out: the context bounds its reply, and its start reserves the KV of the
+    engine's projected output (4,096 tokens) beside its prompt's."""
+    return json.dumps(
+        {key: value for key, value in json.loads(body).items() if key != "max_tokens"}
+    )
+
+
 def next_request(session, answer):
     """The session's next request after `answer`, or None once it ended."""
     try:
@@ -1740,24 +1815,60 @@ def load_values(status: dict) -> dict:
     values["memory_pressure"] = (
         PRESSURE_LEVELS.index(pressure) if pressure in PRESSURE_LEVELS else None
     )
+    lanes, queued, used = (
+        dig(status, "memory_plan.budget.maximum_batch_width"),
+        values["scheduler.queued"],
+        values["state.active_lanes"],
+    )
+    values[QUEUED_LANE_FREE] = (
+        None if None in (lanes, queued, used) else int(queued > 0 and used < lanes)
+    )
     return values
 
 
-def retained(before: dict, after: dict) -> dict:
-    """How much more of each of LOAD_MEMORY the idle `after` a load held
-    than the idle `before` it, less how much more LOAD_CACHES held, from
-    their load_values: what the load left that no cache holds, a leak's
-    measure; None where a value is missing."""
+def rise(before: dict, after: dict, path: str, *less: str):
+    """How much more `path` less `less` held in the load_values `after` than
+    in `before`; None where a value is missing."""
 
-    def uncached(values, path):
-        held = [values[p] for p in (path, *LOAD_CACHES)]
-        return None if None in held else held[0] - sum(held[1:])
+    def held(values):
+        known = [values[p] for p in (path, *less)]
+        return None if None in known else known[0] - sum(known[1:])
 
-    rises = {}
-    for path in LOAD_MEMORY:
-        low, high = uncached(before, path), uncached(after, path)
-        rises[path] = None if low is None or high is None else high - low
-    return rises
+    low, high = held(before), held(after)
+    return None if low is None or high is None else high - low
+
+
+def memory_left(before: dict, after: dict) -> dict:
+    """What the idle `after` a load held beyond the idle `before` it, from
+    their load_values, each a rise: of each of LOAD_MEMORY less what
+    LOAD_CACHES took on, what the load left that nothing holds (`retained`);
+    the state pool's idle buffers, their bytes and their count by kind
+    (`idle_pool`); and LOAD_LEAKS (`leaks`)."""
+    return {
+        "retained": {
+            path: rise(before, after, path, *LOAD_CACHES) for path in LOAD_MEMORY
+        },
+        "idle_pool": {
+            "bytes": rise(before, after, "state.allocated_bytes", "state.bytes"),
+            **{path: rise(before, after, path) for path in IDLE_POOL},
+        },
+        "leaks": {
+            name: rise(before, after, *paths) for name, paths in LOAD_LEAKS.items()
+        },
+    }
+
+
+def release_memory(port: int, timeout: float = 600) -> dict:
+    """Asks the idle server to release its memory (POST /v1/memory/release),
+    as its idle release does, and returns /status once its cached states are
+    gone, written to the SSD cache or dropped."""
+    get_json(port, "/v1/memory/release", method="POST")
+    deadline = time.time() + timeout
+    while dig(status := get_json(port, "/status"), "state.bytes") != 0:
+        if time.time() > deadline:
+            raise RuntimeError("the server kept cached states after its release")
+        time.sleep(0.25)
+    return status
 
 
 def milliseconds_since(times: list[float], start: float) -> list[float]:
@@ -1833,18 +1944,23 @@ def error_kind(record: dict) -> str:
 
 
 def extent(samples: list[dict], path: str) -> list | None:
-    """A gauge's least and largest value over load_values samples, or None."""
+    """A gauge's least, mean and largest value over load_values samples, or
+    None."""
     known = [values[path] for values in samples if values[path] is not None]
-    return [min(known), max(known)] if known else None
+    if not known:
+        return None
+    return [min(known), round(statistics.fmean(known), 2), max(known)]
 
 
 class LoadMeasures:
     """What a set of load requests measured: their outcomes; their time to
     first token, queueing, inter-token latencies and decode gaps
     (decode_intervals), each counted by its value to 0.1 ms, which keeps
-    their order and holds a soak's millions in some thousands of counts; and
-    the tokens after a request's first that no interval timed, and the
-    requests of more than one token none did (`untimed`)."""
+    their order and holds a soak's millions in some thousands of counts; the
+    tokens after a request's first that no interval timed, and the requests
+    of more than one token none did (`untimed`); and the tokens the server
+    prefilled, the prompt tokens of the answers whose usage counts them less
+    those it found cached (`prefilled`)."""
 
     def __init__(self):
         self.outcomes = collections.Counter()
@@ -1853,6 +1969,7 @@ class LoadMeasures:
             for name in ("ttft_ms", "queue_ms", "itl_ms", "gap_ms")
         }
         self.untimed = {"requests": 0, "tokens": 0}
+        self.prefilled = 0
 
     def add(self, record: dict, gaps: list[float], latencies: list[float]) -> None:
         self.outcomes[record["kind"]] += 1
@@ -1865,6 +1982,8 @@ class LoadMeasures:
         if untimed > 0:
             self.untimed["tokens"] += untimed
             self.untimed["requests"] += not latencies
+        if record.get("prompt") is not None:
+            self.prefilled += record["prompt"] - (record.get("cached") or 0)
 
     def summary(self, points) -> dict:
         return {
@@ -1872,6 +1991,7 @@ class LoadMeasures:
             "outcomes": dict(sorted(self.outcomes.items())),
             **{name: percentiles(c, points) for name, c in self.counts.items()},
             "untimed": self.untimed,
+            "prefilled": self.prefilled,
         }
 
 
@@ -1917,21 +2037,26 @@ class LoadSummary:
     def summary(self, samples: list) -> dict:
         """The summary, with the /status samples ((seconds into the run,
         load_values)): the LoadMeasures of all requests and of each role's,
-        at p50, p95 and p99, and those not answered by error_kind; the output
-        tokens that arrived in the window, a second, a whole answer's tokens
-        by its usage spread evenly over its chunks (a tool call's arguments
-        come in fewer chunks than tokens) and other chunks a token each, and
-        each request's from its first chunk to its last (the median
-        request's, and the slowest 5 % and 1 %); each gauge's least and
-        largest over the samples; and the load window in its equal windows,
-        each with the LoadMeasures at p50 and p99 of the requests it sent,
-        its output tokens a second, its gauges' least and largest and its
-        counters' rise."""
+        at p50, p95 and p99, with each role's share of the prefilled tokens,
+        and those not answered by error_kind; the output tokens that arrived
+        in the window, a second, a whole answer's tokens by its usage spread
+        evenly over its chunks (a tool call's arguments come in fewer chunks
+        than tokens) and other chunks a token each, and each request's from
+        its first chunk to its last (the median request's, and the slowest
+        5 % and 1 %); each gauge's least, mean and largest over the samples;
+        and the load window in its equal windows, each with the LoadMeasures
+        at p50 and p99 of the requests it sent, its output tokens a second,
+        its gauges' least, mean and largest and its counters' rise."""
 
         def value_at(at, path):
             """A counter's value in the last sample at or before `at`."""
             known = [values[path] for t, values in samples if t <= at]
             return known[-1] if known else None
+
+        def share(measures):
+            """A role's share of all requests' prefilled tokens."""
+            total = self.overall.prefilled
+            return round(measures.prefilled / total, 3) if total else None
 
         rows = []
         for window, measures in enumerate(self.periods):
@@ -1956,7 +2081,10 @@ class LoadSummary:
             "tokens_per_second": round(produced / self.seconds, 1),
             "request_tokens_per_second": percentiles(self.rates, (50, 5, 1)),
             "roles": {
-                role: measures.summary((50, 95, 99))
+                role: {
+                    **measures.summary((50, 95, 99)),
+                    "prefill_share": share(measures),
+                }
                 for role, measures in sorted(self.roles.items())
             },
             "gauges": {
@@ -1979,36 +2107,44 @@ def run_load(
     text: str | None = None,
     poll_seconds: float = LOAD_POLL_SECONDS,
     timeout: float = REQUEST_SECONDS,
+    mix: str = "mixed",
+    max_tokens: bool = True,
+    release: bool = False,
 ) -> dict:
     """One concurrency of the load scenario against a fresh server: `n`
-    clients, each with the traffic of LOAD_MIX's role by its index, sending
-    one request at a time until `minutes` have passed and finishing the one
-    it has in flight. Their first requests go LOAD_RAMP_SECONDS / n apart;
-    after each answer a client waits `gap` seconds on average, exponentially
-    distributed, or what a refusal's Retry-After asks if that is longer,
-    within the load window. An agent client runs agent sessions of `turns`
-    turns, each adding the model's reply and a tool result of about
-    `turn_tokens` tokens, a chat client short chats and a cold client long
-    cold prompts (agent_session, chat_session, cold_session), the level's
-    sessions numbered from n x LOAD_LEVEL_SESSIONS. A client gives up on
-    LOAD_CUT_SHARE of its requests. A session goes on from a whole answer,
-    sends a request its client gave up on or the server refused again, and
-    ends at one the server failed or left unanswered, its client starting
-    the next. Each request ends in one record: done, cut, refused,
-    http_error or unanswered (SERVED, FAILED). Once the clients are done the
-    run waits for the server to go idle, and the summary (LoadSummary) adds
-    its recovery: how long that took, the rise of the server's request
-    counters from the idle before the load, both idles' /status values and
-    the memory the load left that no cache holds (retained). Records
-    LABEL.events.jsonl (start, the requests, summary, end) and
-    LABEL.status.jsonl (the idle before, /status every `poll_seconds`, the
-    idle after). Each request may take `timeout` seconds (Stream)."""
+    clients, each with the traffic of its role by its index in `mix`
+    (LOAD_MIXES), sending one request at a time until `minutes` have passed
+    and finishing the one it has in flight. Their first requests go
+    LOAD_RAMP_SECONDS / n apart; after each answer a client waits `gap`
+    seconds on average, exponentially distributed, or what a refusal's
+    Retry-After asks if that is longer, within the load window. An agent
+    client runs agent sessions of `turns` turns, each adding the model's
+    reply and a tool result of about `turn_tokens` tokens, a chat client
+    short chats, a cold client long cold prompts and a decode client long
+    replies after the agents' guide (agent_session, chat_session,
+    cold_session, decode_session), the level's sessions numbered from n x
+    LOAD_LEVEL_SESSIONS; without `max_tokens` no request sets one
+    (unbounded). A client gives up on LOAD_CUT_SHARE of its requests. A
+    session goes on from a whole answer, sends a request its client gave up
+    on or the server refused again, and ends at one the server failed or
+    left unanswered, its client starting the next. Each request ends in one
+    record: done, cut, refused, http_error or unanswered (SERVED, FAILED).
+    Once the clients are done the run waits for the server to go idle, and
+    the summary (LoadSummary) adds its recovery: how long that took, the
+    rise of the server's request counters from the idle before the load,
+    both idles' /status values and what the idle after held beyond the idle
+    before (memory_left); with `release`, then the /status values once a
+    release gave the server's cached states up (release_memory), and how
+    long that took. Records LABEL.events.jsonl (start, the requests,
+    summary, end) and LABEL.status.jsonl (the idle before, /status every
+    `poll_seconds`, the idle after and the release's). Each request may
+    take `timeout` seconds (Stream)."""
     text = ttft_corpus() if text is None else text
     model = served_model(port)
     before = wait_idle(port, 0)
     recorder = Recorder(directory, label)
     end = recorder.start + minutes * 60
-    roles = load_roles(n)
+    roles = load_roles(n, mix)
     guide = material(text, 0, turn_tokens)
     sessions = {
         "agent": lambda number: agent_session(
@@ -2016,6 +2152,7 @@ def run_load(
         ),
         "chat": lambda number: chat_session(model, text, number),
         "cold": lambda number: cold_session(model, number),
+        "decode": lambda number: decode_session(model, guide, number),
     }
     totals, tally = LoadSummary(minutes * 60), threading.Lock()
     samples = [(0.0, load_values(before))]
@@ -2067,7 +2204,9 @@ def run_load(
                 if rng.random() < LOAD_CUT_SHARE
                 else None
             )
-            kind, stream = send(index, *request, cut)
+            tag, body = request
+            body = body if max_tokens else unbounded(body)
+            kind, stream = send(index, tag, body, cut)
             request = (
                 None
                 if kind in FAILED
@@ -2108,10 +2247,13 @@ def run_load(
             minutes=minutes,
             model=model,
             python=sys.version.split()[0],
+            mix=mix,
             roles=roles,
             turns=turns,
             turn_tokens=turn_tokens,
             gap=gap,
+            max_tokens=max_tokens,
+            release=release,
         )
         threads = [
             threading.Thread(target=run_client, args=(index,), daemon=True)
@@ -2134,10 +2276,16 @@ def run_load(
             "before": load_values(before),
             "after": load_values(after),
         }
-        recovery["retained"] = retained(recovery["before"], recovery["after"])
+        recovery.update(memory_left(recovery["before"], recovery["after"]))
         done.set()
         poller.join(timeout=poll_seconds + 35)
         recorder.sample(after, recovery=True)
+        if release:
+            asked = time.time()
+            released = release_memory(port)
+            recovery["release_s"] = round(time.time() - asked, 2)
+            recovery["released"] = load_values(released)
+            recorder.sample(released, released=True)
         summary = {
             "n": n,
             **totals.summary(samples),

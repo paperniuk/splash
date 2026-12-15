@@ -569,6 +569,25 @@ def parse_args(argv=None):
         f"{clients.AGENT_GAP_SECONDS:g})",
     )
     parser.add_argument(
+        "--mix",
+        choices=tuple(clients.LOAD_MIXES),
+        help="load: the clients' traffic, mixed or long replies after a cached "
+        "prefix (decode) (mixed)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        action=argparse.BooleanOptionalAction,
+        help="load: whether requests set max_tokens; without, each start "
+        "reserves the engine's projected output (yes)",
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        default=None,
+        help="load: after each level's idle, release the server's memory and "
+        "record /status once its cached states are gone",
+    )
+    parser.add_argument(
         "--gpu-idle-percent",
         type=int,
         help="wait until the GPU is this idle before the run (the machine's recorded idle level)",
@@ -617,6 +636,16 @@ def parse_args(argv=None):
         )
         if value is not None
     }
+    # The load scenario's own, likewise.
+    args.load_options = {
+        name: value
+        for name, value in (
+            ("mix", args.mix),
+            ("max_tokens", args.max_tokens),
+            ("release", args.release),
+        )
+        if value is not None
+    }
     return args
 
 
@@ -655,6 +684,7 @@ def main(argv=None) -> int:
         "conversation_options": args.conversation_options
         if args.scenario in ("agent", "edit", "load")
         else None,
+        "load_options": args.load_options if args.scenario == "load" else None,
         "client_python": sys.version.split()[0],
         "tools_root": str(Path(__file__).resolve().parents[3]),
         "started": time.time(),
@@ -748,6 +778,7 @@ def main(argv=None) -> int:
                         args.minutes,
                         timeout=args.request_seconds,
                         **args.conversation_options,
+                        **args.load_options,
                     )
                     note(f"{part} summary {json.dumps(summary)}")
                 elif args.scenario == "ttft":

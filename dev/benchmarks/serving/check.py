@@ -33,12 +33,25 @@ from dev.benchmarks.serving.run import (
 # freezes 1.5.0 showed under memory pressure lasted 110 s and more.
 GAP_MAX_S = 10.0
 # G4: the p99 client gap, so that repeated multi-second stalls fail even when
-# none reaches GAP_MAX_S.
+# none reaches GAP_MAX_S. A load run's p99 is held to its servers' own
+# bounds (gap_bound).
 GAP_P99_S = 5.0
 # Gaps past this are listed one by one: five times the decode gap target.
 GAP_REPORT_S = 2.5
-# The decode gap target G: gaps past it are attributed to a cause.
+# The decode gap target G of a server that does not report its own
+# (scheduler.decode_gap_target_ms): a churn run's gaps past G are attributed
+# to a cause.
 GAP_TARGET_S = 0.5
+# The causes a server counts the decode gaps past its G by
+# (metrics.decode_gap_causes), which a load run's check reads.
+SERVER_GAP_CAUSES = (
+    "prefill_unit",
+    "claim_wait",
+    "ssd_read",
+    "pool_release",
+    "replan",
+    "other",
+)
 # G8: supervision's GPU wait limit; a loop tick that long is a hang.
 MAX_TICK_MS = 5000
 # G8: a server stops on SIGINT, as on Ctrl+C, exits 0 and leaves none of the
@@ -161,11 +174,21 @@ class Run:
             ),
             None,
         )
-        self.events = [
-            e
-            for path in run_files(self.directory, label, "events")
-            for e in read_jsonl(path)
-        ]
+        # Each server's client events and /status samples, by its label: a
+        # ttft or load run's LABEL-nN each.
+        self.servers: dict[str, dict[str, list]] = {}
+        for kind in ("events", "status"):
+            for path in run_files(self.directory, label, kind):
+                server = self.servers.setdefault(
+                    path.name.removesuffix(f".{kind}.jsonl"),
+                    {"events": [], "status": []},
+                )
+                server[kind] = [
+                    record
+                    for record in read_jsonl(path)
+                    if kind == "events" or "status" in record
+                ]
+        self.events = [e for server in self.servers.values() for e in server["events"]]
         self.done = [e for e in self.events if e.get("kind") == "done"]
         # Requests the client got no whole answer to (clients.run_churn).
         self.unanswered = [e for e in self.events if e.get("kind") == "unanswered"]
@@ -185,22 +208,23 @@ class Run:
         ]
         self.end = next((e for e in self.events if e.get("kind") == "end"), None)
         # Every server's samples, and its last by the server's label: a
-        # load server's, its idle after the load.
-        self.samples, self.ends = [], {}
-        for path in run_files(self.directory, label, "status"):
-            samples = [s for s in read_jsonl(path) if "status" in s]
-            self.samples += samples
-            if samples:
-                self.ends[path.name.removesuffix(".status.jsonl")] = samples[-1]
+        # load server's, its idle after the load or its release.
+        self.samples = [s for server in self.servers.values() for s in server["status"]]
+        self.ends = {
+            name: server["status"][-1]
+            for name, server in self.servers.items()
+            if server["status"]
+        }
         self.idle = read_jsonl(self.directory / f"{label}.idle.jsonl")
 
-    def gaps(self) -> list[tuple[float, float]]:
-        """Every client gap between token events, as (seconds, seconds into
-        the run at its end): those of each request answered, whole or until
-        its client gave up on it, and of each unanswered one up to when the
-        client stopped waiting for it."""
+    def gaps(self, server: str | None = None) -> list[tuple[float, float]]:
+        """Every client gap between token events of the run, or of one of
+        its servers, as (seconds, seconds into the run at its end): those of
+        each request answered, whole or until its client gave up on it, and
+        of each unanswered one up to when the client stopped waiting for
+        it."""
         found = []
-        for record in self.events:
+        for record in self.events if server is None else self.servers[server]["events"]:
             if record.get("kind") not in ("done", "cut", "unanswered"):
                 continue
             chunks = record.get("chunks_ms") or []
@@ -396,10 +420,43 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     return failures, notes
 
 
+def gap_bound(first: dict, last: dict) -> tuple[float, float]:
+    """A server's decode gap target G (scheduler.decode_gap_target_ms, else
+    GAP_TARGET_S) and its mean decode cycle between two of its /status
+    documents (metrics.decode_cycle_ms over scheduler.decode_batches), in
+    milliseconds: a lane waits for its next token event at most a prefill
+    unit, which the scheduler sizes to G, and the decode command after it."""
+    commands = value(last, "scheduler.decode_batches", 0) - value(
+        first, "scheduler.decode_batches", 0
+    )
+    cycles = value(last, "metrics.decode_cycle_ms", 0) - value(
+        first, "metrics.decode_cycle_ms", 0
+    )
+    target = value(last, "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000)
+    return target, cycles / commands if commands else 0.0
+
+
+def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
+    """The decode gaps past its G a server counted between two of its /status
+    documents by their cause (SERVER_GAP_CAUSES): each cause's gaps and their
+    seconds, those of no gap left out."""
+    causes = {}
+    for cause in SERVER_GAP_CAUSES:
+        path = f"metrics.decode_gap_causes.{cause}"
+        gaps = value(last, f"{path}.gaps", 0) - value(first, f"{path}.gaps", 0)
+        if gaps:
+            ms = value(last, f"{path}.ms", 0) - value(first, f"{path}.ms", 0)
+            causes[cause] = [gaps, round(ms / 1000, 1)]
+    return causes
+
+
 def g4(run: Run) -> tuple[list[str], list[str]]:
-    """G4 on the client gaps: the largest at most GAP_MAX_S and the p99 at
-    most GAP_P99_S; each gap past GAP_REPORT_S is noted."""
-    gaps = run.gaps()
+    """G4 on the client gaps: the largest at most GAP_MAX_S; the p99 at most
+    GAP_P99_S, and in a load run each server's at most G and a decode cycle
+    (gap_bound) from its idle before the load to its last sample, which notes
+    the gaps past G by cause as the server counted them (server_gap_causes);
+    each gap past GAP_REPORT_S is noted."""
+    gaps, load = run.gaps(), run.meta.get("scenario") == "load"
     lengths = sorted(length for length, _ in gaps)
     largest, p99 = (
         (lengths[-1], clients.percentile(lengths, 99)) if lengths else (0.0, 0.0)
@@ -407,9 +464,28 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
     failures, notes = [], []
     if largest > GAP_MAX_S:
         failures.append(f"G4: a client gap of {largest:.2f} s, past {GAP_MAX_S:g} s")
-    if p99 > GAP_P99_S:
+    if not load and p99 > GAP_P99_S:
         failures.append(f"G4: client gap p99 {p99:.2f} s, past {GAP_P99_S:g} s")
     notes.append(f"client gaps: {len(lengths)}, max {largest:.2f} s, p99 {p99:.3f} s")
+    if load:
+        for name, server in run.servers.items():
+            ordered = sorted(length * 1000 for length, _ in run.gaps(name))
+            if not ordered or not server["status"]:
+                continue
+            first, last = server["status"][0]["status"], server["status"][-1]["status"]
+            target, cycle = gap_bound(first, last)
+            level_p99 = clients.percentile(ordered, 99)
+            if level_p99 > target + cycle:
+                failures.append(
+                    f"G4: {name}'s client gap p99 {level_p99:.1f} ms, past G "
+                    f"{target:g} ms and a decode cycle of {cycle:.1f} ms"
+                )
+            notes.append(
+                f"{name}: client gaps {len(ordered)}, p99 {level_p99:.1f} ms, max "
+                f"{ordered[-1]:.1f} ms, against G {target:g} ms and a decode cycle "
+                f"of {cycle:.1f} ms; past G by cause "
+                f"{server_gap_causes(first, last) or 'none'}"
+            )
     notes += [
         f"gap of {length:.2f} s ending at {end:.1f} s"
         for length, end in sorted(gaps, key=lambda gap: gap[1])
@@ -628,26 +704,66 @@ def write_notes(run: Run) -> list[str]:
 
 
 def load_notes(run: Run) -> list[str]:
-    """A load run's readouts, a line for each concurrency's summary
-    (clients.LoadSummary): its time to first token and inter-token latency
-    at p50 and p99, its output tokens a second, its requests by outcome and
-    those not answered by kind, how long the server took to go idle after
-    its load and the memory the load left that no cache holds."""
+    """A load run's readouts, three lines for each concurrency's summary
+    (clients.LoadSummary): its time to first token and decode gaps at p50
+    and p99, its output tokens a second, its requests by outcome and those
+    not answered by kind, and how long the server took to go idle after its
+    load; what that idle held beyond the idle before the load
+    (clients.memory_left), and what a release left; and the lanes in use
+    on average, the share of the samples with a request queued while a lane
+    was free, the requests held behind a refusal on average, and each role's
+    share of the prefilled tokens."""
+
+    def size(count):
+        return "unknown" if count is None else mebibytes(count)
+
     notes = []
     for summary in (e for e in run.events if e.get("kind") == "summary"):
-        ttft, itl = summary["ttft_ms"], summary["itl_ms"]
-        recovery = summary["recovery"]
-        retained = ", ".join(
-            f"{path} {rise if rise is None else mebibytes(rise)}"
-            for path, rise in recovery["retained"].items()
-        )
+        level, recovery = f"load n={summary['n']}", summary["recovery"]
+        ttft, gaps = summary["ttft_ms"], summary["gap_ms"]
         notes.append(
-            f"load n={summary['n']}: first token p50 {ttft.get('p50')} ms, p99 "
-            f"{ttft.get('p99')} ms; inter-token p50 {itl.get('p50')} ms, p99 "
-            f"{itl.get('p99')} ms; {summary['tokens_per_second']:g} tokens/s; "
-            f"requests {summary['outcomes']}, not answered "
-            f"{summary['errors'] or 'none'}; idle {recovery['idle_s']:g} s "
-            f"after its load, retaining outside the caches {retained}"
+            f"{level}: first token p50 {ttft.get('p50')} ms, p99 {ttft.get('p99')} "
+            f"ms; decode gaps p50 {gaps.get('p50')} ms, p99 {gaps.get('p99')} ms; "
+            f"{summary['tokens_per_second']:g} tokens/s; requests "
+            f"{summary['outcomes']}, not answered {summary['errors'] or 'none'}; "
+            f"idle {recovery['idle_s']:g} s after its load"
+        )
+        retained, pool, leaks = (
+            recovery[k] for k in ("retained", "idle_pool", "leaks")
+        )
+        line = (
+            f"{level} memory beyond the idle before the load: held by nothing, "
+            f"Metal {size(retained['memory_actual.current_bytes'])}, footprint "
+            f"{size(retained['memory_governor.host_telemetry.phys_footprint_bytes'])}; "
+            f"idle in the state pool {size(pool['bytes'])} ("
+            + ", ".join(
+                f"{path.removeprefix('state.idle_')} {pool[path]}"
+                for path in clients.IDLE_POOL
+            )
+            + f"); Metal outside the accounts {size(leaks['metal_unaccounted'])}; "
+            f"footprint outside Metal {size(leaks['host'])}"
+        )
+        if "released" in recovery:
+            released = recovery["released"]
+            line += (
+                f"; {recovery['release_s']:g} s after a release: Metal "
+                f"{size(released['memory_actual.current_bytes'])}, state buffers "
+                f"{size(released['state.allocated_bytes'])} (cached "
+                f"{size(released['state.bytes'])}), KV "
+                f"{size(released['kv.allocated_bytes'])}"
+            )
+        notes.append(line)
+        means = {
+            path: extent and extent[1] for path, extent in summary["gauges"].items()
+        }
+        shares = {role: m["prefill_share"] for role, m in summary["roles"].items()}
+        notes.append(
+            f"{level} lanes: in use {means['state.active_lanes']} (prefilling "
+            f"{means['scheduler.prefilling']}, decoding "
+            f"{means['scheduler.decoding']}) on average; a request queued while a "
+            f"lane was free in {means[clients.QUEUED_LANE_FREE]} of the samples; "
+            f"{means['admission.held_behind_refusal']} held behind a refusal on "
+            f"average; prefill shares {shares}"
         )
     return notes
 

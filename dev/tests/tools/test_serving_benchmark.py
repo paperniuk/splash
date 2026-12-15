@@ -181,7 +181,7 @@ class StreamingServer:
     one for whose body refused(body) gives an error code a 503 of that code
     with Retry-After 1, as server.py answers a request past its capacity
     (frontend_overloaded) or one its engine could not take; /status what
-    status() returns, idle."""
+    status() returns, idle; POST /v1/memory/release what release() returns."""
 
     def __init__(
         self,
@@ -189,6 +189,7 @@ class StreamingServer:
         status=dict,
         dropped=lambda body: False,
         refused=lambda body: None,
+        release=dict,
     ):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -198,17 +199,22 @@ class StreamingServer:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.close_connection = True
 
-            def do_GET(self):
-                models = {"data": [{"id": "m"}]}
-                document = models if self.path == "/v1/models" else status()
+            def send_json(self, document):
                 data = json.dumps(document).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
+            def do_GET(self):
+                models = {"data": [{"id": "m"}]}
+                self.send_json(models if self.path == "/v1/models" else status())
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                if self.path == "/v1/memory/release":
+                    self.send_json(release())
+                    return
                 if dropped(body):
                     self.close()
                     return
@@ -2222,10 +2228,25 @@ class ConversationScenarioTests(unittest.TestCase):
             ran("edit", "--turn-tokens", "500", "--gap", "0.5").kwargs,
             {"timeout": clients.REQUEST_SECONDS, "turn_tokens": 500, "gap": 0.5},
         )
-        # A load run takes each concurrency and its window, on a server each.
-        load = ran("load", "--n", "8", "--minutes", "3", "--turns", "6", part="s-n8")
+        # A load run takes each concurrency and its window, on a server each,
+        # and its own options.
+        load = ran(
+            "load",
+            *("--n", "8", "--minutes", "3", "--turns", "6", "--mix", "decode"),
+            *("--no-max-tokens", "--release"),
+            part="s-n8",
+        )
         self.assertEqual(load.args[3:], (8, 3.0))
-        self.assertEqual(load.kwargs, {"timeout": clients.REQUEST_SECONDS, "turns": 6})
+        self.assertEqual(
+            load.kwargs,
+            {
+                "timeout": clients.REQUEST_SECONDS,
+                "turns": 6,
+                "mix": "decode",
+                "max_tokens": False,
+                "release": True,
+            },
+        )
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             run.parse_args(
                 ["--tree", ".", "--machine", "m6", "--model", "m", "--label", "l"]
@@ -2266,10 +2287,10 @@ class LoadScenarioTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def load(self, answer, label, seconds, n=5, **server):
-        """A load run of `n` clients for `seconds` against
-        StreamingServer(answer, **server), completed as run.py completes
-        one: its requests, its summary and its check."""
+    def load(self, answer, label, seconds, n=5, options=None, **server):
+        """A load run of `n` clients for `seconds`, with run_load's
+        `options`, against StreamingServer(answer, **server), completed as
+        run.py completes one: its requests, its summary and its check."""
         with StreamingServer(answer, **server) as fake:
             outcome = finished(
                 lambda: clients.run_load(
@@ -2283,6 +2304,7 @@ class LoadScenarioTests(unittest.TestCase):
                     gap=0.05,
                     text=synthetic_corpus(),
                     poll_seconds=0.1,
+                    **(options or {}),
                 )
             )
         self.assertEqual(outcome[0], "returned", outcome)
@@ -2429,9 +2451,17 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertEqual((samples[0]["t"], samples[-1].get("recovery")), (0, True))
         self.assertGreater(len(samples), 10)
         self.assertEqual(result["invalid"] + result["failures"], [])
-        (note,) = [n for n in result["notes"] if n.startswith("load ")]
+        (note,) = [n for n in result["notes"] if n.startswith("load n=5: ")]
         self.assertTrue(note.startswith("load n=5: first token p50 "), note)
         self.assertIn(f"requests {summary['outcomes']}, not answered none", note)
+        # Every answer's usage counts a prompt of 1,000 tokens a message past
+        # the first, all but the last 1,000 cached.
+        self.assertEqual(
+            summary["prefilled"], 1000 * sum(r["kind"] == "done" for r in requests)
+        )
+        self.assertAlmostEqual(
+            sum(m["prefill_share"] for m in summary["roles"].values()), 1, places=2
+        )
 
     def test_refused_requests_are_sent_again_and_failed_ones_end_their_session(self):
         # The first agent turn after a tool result is refused once past the
@@ -2542,6 +2572,8 @@ class LoadScenarioTests(unittest.TestCase):
                 "start": 1.0,
                 "ttft_ms": 100.0,
                 "queue_ms": 10.0,
+                "prompt": 1000,
+                "cached": 800,
                 "out": 9,
                 "chunks_ms": [100.0, 150.0, 151.0, 152.0, 250.0],
             },
@@ -2573,6 +2605,8 @@ class LoadScenarioTests(unittest.TestCase):
                 "start": 31.0,
                 "ttft_ms": 300.0,
                 "queue_ms": 0.0,
+                "prompt": 300,
+                "cached": None,
                 "chunks_ms": [300.0, 340.0, 380.0],
             },
         ]
@@ -2635,15 +2669,19 @@ class LoadScenarioTests(unittest.TestCase):
             summary["request_tokens_per_second"],
             {"n": 3, "p50": 25.0, "p5": 10.0, "p1": 10.0, "max": 53.3},
         )
+        # The tokens prefilled, prompt less cached, of the answers whose
+        # usage counts them, and each role's share of them.
         self.assertEqual(
             {
-                role: (m["requests"], m["ttft_ms"]["n"])
+                role: (m["requests"], m["ttft_ms"]["n"], m["prefill_share"])
                 for role, m in summary["roles"].items()
             },
-            {"agent": (1, 1), "chat": (3, 1), "cold": (1, 0)},
+            {"agent": (1, 1, 0.4), "chat": (3, 1, 0.6), "cold": (1, 0, 0.0)},
         )
-        self.assertEqual(summary["gauges"]["kv.active_bytes"], [0, 7])
-        self.assertEqual(summary["gauges"]["memory_pressure"], [0, 1])
+        self.assertEqual(summary["prefilled"], 500)
+        # Gauges at their least, mean and largest.
+        self.assertEqual(summary["gauges"]["kv.active_bytes"], [0, 3.0, 7])
+        self.assertEqual(summary["gauges"]["memory_pressure"], [0, 0.2, 1])
         first, second = summary["windows"]
         self.assertEqual(
             {key: first[key] for key in ("t", "outcomes", "tokens_per_second")},
@@ -2660,67 +2698,264 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertEqual(
             (first["ttft_ms"]["p50"], second["ttft_ms"]["p99"]), (100.0, 300.0)
         )
-        # Gauges at their least and largest in the window, counters by their
-        # rise.
+        # Gauges at their least, mean and largest in the window, counters by
+        # their rise.
         self.assertEqual(
             [
                 (w["kv.active_bytes"], w["memory_pressure"], w["disk.written_bytes"])
                 for w in (first, second)
             ],
-            [([0, 7], [0, 1], 250), ([3, 3], [0, 0], 150)],
+            [([0, 4.0, 7], [0, 0.33, 1], 250), ([3, 3.0, 3], [0, 0.0, 0], 150)],
         )
         self.assertEqual(first["kv_spill.write_through.bytes"], None)
 
-    def test_the_recovery_reports_memory_no_cache_holds(self):
-        def values(memory, allocated, states):
+    def test_the_samples_tell_the_lanes_in_use_and_the_gpu_time(self):
+        def lanes(used, queued, **values):
+            return load_sample(
+                0,
+                memory_plan__budget__maximum_batch_width=8,
+                state__active_lanes=used,
+                scheduler__queued=queued,
+                **values,
+            )[1]
+
+        # A request waited in the queue while a lane was free, or did not.
+        self.assertEqual(lanes(5, 2)[clients.QUEUED_LANE_FREE], 1)
+        self.assertEqual(lanes(8, 2)[clients.QUEUED_LANE_FREE], 0)
+        self.assertEqual(lanes(5, 0)[clients.QUEUED_LANE_FREE], 0)
+        self.assertIsNone(load_sample(0)[1][clients.QUEUED_LANE_FREE])
+        samples = [
+            (0, lanes(0, 0, model_timing__prefill__total_wall_ms=100.0)),
+            (10, lanes(6, 3, admission__held_behind_refusal=1)),
+            (20, lanes(8, 1)),
+            (25, lanes(4, 1, model_timing__prefill__total_wall_ms=7600.0)),
+        ]
+        summary = clients.LoadSummary(30, windows=1).summary(samples)
+        # The mean of the samples' 1 and 0 is the share that saw one.
+        self.assertEqual(summary["gauges"][clients.QUEUED_LANE_FREE], [0, 0.5, 1])
+        self.assertEqual(summary["gauges"]["state.active_lanes"], [0, 4.5, 8])
+        (window,) = summary["windows"]
+        self.assertEqual(window["admission.held_behind_refusal"], [1, 1.0, 1])
+        self.assertEqual(window["model_timing.prefill.total_wall_ms"], 7500.0)
+
+    def test_the_recovery_reports_what_nothing_holds_the_pool_and_leaks(self):
+        def values(memory, charged, footprint, kv, states, cached, cells):
             return load_sample(
                 0,
                 memory_actual__current_bytes=memory,
-                kv__allocated_bytes=allocated,
-                state__bytes=states,
+                memory_governor__charged_bytes=charged,
+                memory_governor__host_telemetry__phys_footprint_bytes=footprint,
+                kv__allocated_bytes=kv,
+                state__allocated_bytes=states,
+                state__bytes=cached,
+                state__idle_gdn_cells=cells,
+                state__idle_draft_rings=cells // 2,
+                state__idle_context_windows=1,
             )[1]
 
-        # 500 more bytes after the load, of which the KV pool took on 300
-        # and the cached states 70; the footprint went unreported.
+        # 900 more bytes of Metal memory after the load: the KV pool took
+        # on 300 and the state buffers 500, 200 of them cached states and
+        # 300 idle in the pool, 4 cells and 2 draft rings more, which leaves
+        # 100 that nothing holds, 60 outside the governor's accounts; the
+        # footprint grew 40 more than Metal memory. The pool's cached cells
+        # went unreported.
         self.assertEqual(
-            clients.retained(values(1000, 100, 50), values(1500, 400, 120)),
+            clients.memory_left(
+                values(1000, 950, 1200, 100, 400, 300, 2),
+                values(1900, 1790, 2140, 400, 900, 500, 6),
+            ),
             {
-                "memory_actual.current_bytes": 130,
-                "memory_governor.host_telemetry.phys_footprint_bytes": None,
+                "retained": {
+                    "memory_actual.current_bytes": 100,
+                    "memory_governor.host_telemetry.phys_footprint_bytes": 140,
+                },
+                "idle_pool": {
+                    "bytes": 300,
+                    "state.idle_gdn_cells": 4,
+                    "state.idle_draft_rings": 2,
+                    "state.idle_context_windows": 0,
+                    "state.idle_cached_cells": None,
+                },
+                "leaks": {"metal_unaccounted": 60, "host": 40},
             },
         )
+
+    def level(self, n, chunks_ms, **last):
+        """Concurrency `n` of load run l: a request cut after chunks at
+        `chunks_ms`, and its server's idle before the load and its last
+        sample, with the /status fields `last` ("__" for ".")."""
+        write_jsonl(
+            self.directory / f"l-n{n}.events.jsonl",
+            [
+                {
+                    "kind": "cut",
+                    "t": 30.0,
+                    "start": 1.0,
+                    "client": 0,
+                    "role": "agent",
+                    "tag": f"agent{n}-t0",
+                    "chunks_ms": chunks_ms,
+                },
+                {"kind": "end", "t": 70.0},
+            ],
+        )
+        write_jsonl(
+            self.directory / f"l-n{n}.status.jsonl", [status(0), status(70, **last)]
+        )
+
+    def judged(self):
+        """Load run l's check, the run complete."""
+        (self.directory / "l.out").write_text("DONE\n")
+        (self.directory / "l.meta.json").write_text(
+            json.dumps({"scenario": "load", "build_id": "b1"})
+        )
+        return check.check_run(check.Run(self.directory, "l"))
 
     def test_a_load_run_is_judged_on_freezes_and_each_servers_end(self):
         # At N=8 a request froze 12 s before its client gave up on it; at
         # N=16 the server still owed bytes at its idle after the load,
         # though N=8's server, whose samples are read after, did not.
-        def level(n, chunks_ms, owed):
-            write_jsonl(
-                self.directory / f"l-n{n}.events.jsonl",
-                [
-                    {
-                        "kind": "cut",
-                        "t": 30.0,
-                        "start": 1.0,
-                        "client": 0,
-                        "role": "agent",
-                        "tag": f"agent{n}-t0",
-                        "chunks_ms": chunks_ms,
-                    },
-                    {"kind": "end", "t": 70.0},
-                ],
-            )
-            write_jsonl(
-                self.directory / f"l-n{n}.status.jsonl",
-                [status(0), status(70, memory_governor__owed__bytes=owed)],
-            )
-
-        level(8, [100.0, 150.0, 12150.0], 0)
-        level(16, [100.0, 150.0, 200.0], 4096)
-        (self.directory / "l.out").write_text("DONE\n")
-        (self.directory / "l.meta.json").write_text(
-            json.dumps({"scenario": "load", "build_id": "b1"})
-        )
-        failures = check.check_run(check.Run(self.directory, "l"))["failures"]
+        self.level(8, [100.0, 150.0, 12150.0])
+        self.level(16, [100.0, 150.0, 200.0], memory_governor__owed__bytes=4096)
+        failures = self.judged()["failures"]
         self.assertIn("G4: a client gap of 12.00 s, past 10 s", failures)
         self.assertIn("G9: 4096 bytes owed at the end of l-n16", failures)
+
+    def test_each_levels_gap_p99_is_held_to_g_and_a_decode_cycle(self):
+        # N=4's and N=8's servers took 8,000 ms over 100 decode commands
+        # from their idle before the load to their last sample, a cycle of
+        # 80 ms beside their G of 500 ms, and counted two gaps past G, of
+        # prefill units: N=4's p99 gap of 600 ms is past 580, N=8's of 550 ms
+        # is not. N=2's server reports neither its G nor its decode cycle:
+        # its G is GAP_TARGET_S, and its 550 ms is past it.
+        served = {
+            "scheduler__decode_gap_target_ms": 500,
+            "scheduler__decode_batches": 100,
+            "metrics__decode_cycle_ms": 8000.0,
+            "metrics__decode_gap_causes__prefill_unit__gaps": 2,
+            "metrics__decode_gap_causes__prefill_unit__ms": 1200.0,
+        }
+        self.level(2, [0.0, 100.0, 650.0])
+        self.level(4, [0.0, 100.0, 700.0], **served)
+        self.level(8, [0.0, 100.0, 650.0], **served)
+        result = self.judged()
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("G4")],
+            [
+                "G4: l-n2's client gap p99 550.0 ms, past G 500 ms and a decode "
+                "cycle of 0.0 ms",
+                "G4: l-n4's client gap p99 600.0 ms, past G 500 ms and a decode "
+                "cycle of 80.0 ms",
+            ],
+        )
+        self.assertIn(
+            "l-n8: client gaps 2, p99 550.0 ms, max 550.0 ms, against G 500 ms "
+            "and a decode cycle of 80.0 ms; past G by cause "
+            "{'prefill_unit': [2, 1.2]}",
+            result["notes"],
+        )
+        self.assertIn(
+            "l-n2: client gaps 2, p99 550.0 ms, max 550.0 ms, against G 500 ms "
+            "and a decode cycle of 0.0 ms; past G by cause none",
+            result["notes"],
+        )
+
+    def test_a_release_after_the_load_reports_what_it_gave_back(self):
+        # The server holds its cached states until the second /status read
+        # after the release asked for, as while it writes them to the SSD.
+        released = []
+
+        def status():
+            if released:
+                released[0] -= 1
+            held = 0 if released and released[0] <= 0 else 4096
+            return {"state": {"bytes": held, "allocated_bytes": held + 1024}}
+
+        def release():
+            released.append(2)
+            return {"released": True}
+
+        with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
+            requests, summary, result = self.load(
+                FakeCachingServer().answer,
+                "r",
+                1.0,
+                options={"release": True},
+                status=status,
+                release=release,
+            )
+        self.assertEqual(len(released), 1)
+        recovery = summary["recovery"]
+        self.assertEqual(
+            (
+                recovery["after"]["state.bytes"],
+                recovery["released"]["state.bytes"],
+                recovery["released"]["state.allocated_bytes"],
+            ),
+            (4096, 0, 1024),
+        )
+        self.assertGreaterEqual(recovery["release_s"], 0.25)
+        # The release's /status is the run's last sample, after the idle's.
+        samples = [
+            json.loads(line)
+            for line in (self.directory / "r.status.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual(
+            [(s.get("recovery"), s.get("released")) for s in samples[-2:]],
+            [(True, None), (None, True)],
+        )
+        self.assertEqual(result["invalid"] + result["failures"], [])
+        (memory,) = [n for n in result["notes"] if n.startswith("load n=5 memory")]
+        self.assertIn(
+            "s after a release: Metal unknown, state buffers 0.0 MiB (cached "
+            "0.0 MiB), KV unknown",
+            memory,
+        )
+
+    def test_the_decode_mix_asks_for_long_replies_after_a_cached_prefix(self):
+        guide = clients.material(synthetic_corpus(), 0, 200)
+        self.assertEqual(clients.load_roles(3, "decode"), ["decode"] * 3)
+        session = clients.decode_session("m", guide, 7)
+        tag, body = next(session)
+        asked = json.loads(body)
+        self.assertEqual(
+            (tag, asked["max_tokens"]), ("decode7", clients.LOAD_DECODE_TOKENS)
+        )
+        (message,) = asked["messages"]
+        self.assertTrue(message["content"].startswith(f"{guide}\n\nRequest 7. "))
+        self.assertTrue(
+            message["content"].endswith(
+                f"from 1 to {clients.LOAD_DECODE_NUMBERS[7]}, one per line, "
+                "nothing else."
+            )
+        )
+        # Given up on or refused, it is sent again; answered whole, it ends.
+        self.assertEqual(clients.next_request(session, None), (tag, body))
+        self.assertIsNone(clients.next_request(session, FakeReply()))
+        # The longest reply, a number of three digits and its line four
+        # tokens, within its max_tokens.
+        self.assertLessEqual(
+            4 * clients.LOAD_DECODE_NUMBERS[-1] - 108, clients.LOAD_DECODE_TOKENS
+        )
+
+    def test_a_run_without_max_tokens_sends_none(self):
+        fake = FakeCachingServer(calls=False)
+        with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
+            requests, summary, result = self.load(
+                fake.answer,
+                "d",
+                1.0,
+                n=3,
+                options={"mix": "decode", "max_tokens": False},
+            )
+        self.assertEqual(set(summary["roles"]), {"decode"})
+        self.assertTrue(fake.bodies)
+        self.assertFalse(any("max_tokens" in body for body in fake.bodies))
+        self.assertTrue(all(body["temperature"] == 0 for body in fake.bodies))
+        # Each answered whole, a client starts its next session.
+        level = 3 * clients.LOAD_LEVEL_SESSIONS
+        self.assertEqual(
+            [r["tag"] for r in requests if r["client"] == 0][:2],
+            [f"decode{level}", f"decode{level + 3}"],
+        )
+        self.assertEqual(result["invalid"] + result["failures"], [])
