@@ -29,10 +29,13 @@ enum class Phase : uint8_t {
 
 // What the scheduler plans with: decode's share of contended prefill time,
 // the time G a prefill unit may take while lanes of its priority or a higher
-// one decode, and what one prefill command of the model may hold.
+// one decode, the most of a contended unit's time its commands' fixed part
+// may take (unitMilliseconds), and what one prefill command of the model may
+// hold.
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
+  double prefillFixedShare = 0.125;
   model::CommandLimits limits;
 };
 
@@ -189,10 +192,11 @@ private:
 // pass before any command was measured. Any other command runs whole: a chunk,
 // or while a lane of its priority or a higher one decodes (contended), the
 // leader's rows its commands' cost line puts within G at its depth, or
-// within the longer time its fixed part takes an eighth of, with the Neural
-// Engine FFN split never fewer than its least rows, or the rest of its
-// prompt (cutRows). A promoted lane leads or joins with at most a
-// chunk while a request of a higher own priority waits to prefill (bounded).
+// within the longer time its fixed part takes the fixed share of
+// (SchedulerConfig::prefillFixedShare), with the Neural Engine FFN split
+// never fewer than its least rows, or the rest of its prompt (cutRows). A
+// promoted lane leads or joins with at most a chunk while a request of a
+// higher own priority waits to prefill (bounded).
 // A lane joins with the rows that spare it a command of its own where the
 // command's rows, those its chunks end with empty included, its time where it
 // is contended, lanes past a chunk, Index-page lanes and attention pairs
@@ -426,7 +430,9 @@ private:
   // where no tile fits.
   [[nodiscard]] uint32_t rowsWithin(model::PrefillLane lane, double milliseconds, uint32_t most) const;
   // The time a contended unit is cut to: G, or where its line's fixed part
-  // would take more than kFixedShare of G, the time it takes that share of.
+  // would take more than the fixed share of G, the time it takes that share
+  // of, so that the part a prompt pays with each unit stays a bounded share of
+  // its prefill.
   [[nodiscard]] double unitMilliseconds() const;
   // A contended unit's rows for `leader`, of at most `most` (its own rows,
   // which the pair bound may halve), and what sized them: the rest of its

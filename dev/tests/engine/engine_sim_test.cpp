@@ -42,10 +42,9 @@ using test::require;
 
 constexpr uint64_t kSlotBytes = 1'382'400;  // a Flash-Next expert as the store streams it
 constexpr uint32_t kTokensPerCommand = 8;   // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
-// A contended unit takes G, or where a command's fixed part would take more
-// than this share of G the time it takes this share of; a rest within this
-// many of that time runs whole (Scheduler.cpp).
-constexpr double kFixedShare = 0.125, kWholeRest = 1.1;
+// A contended rest within this many of a unit's time runs whole
+// (Scheduler.cpp).
+constexpr double kWholeRest = 1.1;
 
 // --- The machine ----------------------------------------------------------------------------------------------
 
@@ -666,7 +665,8 @@ void testLongPromptBesideTwoDecoders() {
     served.submit(3, prompt(3, 65'536), kTokensPerCommand);
     served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
     const double unit = std::max(served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds,
-                                 (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / kFixedShare);
+                                 (profile.turnaroundMilliseconds + profile.chunkMilliseconds) /
+                                     engine::EngineConfig{}.prefillFixedShare);
     double decode = 0.0, longest = 0.0;
     uint32_t units = 0;
     for (size_t index = first; index < served.harness.commands().size(); ++index) {

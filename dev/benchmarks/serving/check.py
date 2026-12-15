@@ -46,11 +46,11 @@ GAP_MAX_S = 10.0
 # level's p99 against the level's target (gap_bound, unit_bound) without
 # judging it.
 GAP_P99_S = 5.0
-# Gaps past this are listed one by one: five times the decode gap target.
+# Gaps past this are listed one by one: five times the default decode gap
+# target.
 GAP_REPORT_S = 2.5
 # The decode gap target G of a server that does not report its own
-# (scheduler.decode_gap_target_ms): a churn run's gaps past G are attributed
-# to a cause.
+# (scheduler.decode_gap_target_ms), wherever the check reads G (gap_target).
 GAP_TARGET_S = 0.5
 # The target G4 notes a load run's contended prefill units' p99 against, in
 # G: a unit takes the rows the server's cost line puts within G, and a rest
@@ -485,14 +485,26 @@ def g9(run: Run) -> tuple[list[str], list[str]]:
     return failures, notes
 
 
+def gap_target(status: dict) -> float:
+    """G, the decode gap target a server reports in a /status document
+    (scheduler.decode_gap_target_ms), in seconds: GAP_TARGET_S where it
+    reports none."""
+    return value(status, "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000) / 1000
+
+
+def run_gap_target(run: Run) -> float:
+    """A run's G (gap_target) as its first /status sample reports it."""
+    return gap_target(run.samples[0]["status"] if run.samples else {})
+
+
 def gap_bound(samples: list[dict]) -> tuple[float, float]:
-    """A server's decode gap target G (scheduler.decode_gap_target_ms, else
-    GAP_TARGET_S) and the decode cycle at the width its lanes decoded at, in
-    milliseconds, from its /status documents: the p99 by nearest rank of the
-    mean cycle (metrics.decode_cycle_ms over scheduler.decode_batches)
-    between each two that a decode command ran between, which its widest
-    decoding sets. A lane waits for its next token event at most a prefill
-    unit, which the scheduler sizes to G, and the decode command after it."""
+    """A server's decode gap target G (gap_target) and the decode cycle at
+    the width its lanes decoded at, in milliseconds, from its /status
+    documents: the p99 by nearest rank of the mean cycle
+    (metrics.decode_cycle_ms over scheduler.decode_batches) between each two
+    that a decode command ran between, which its widest decoding sets. A
+    lane waits for its next token event at most a prefill unit, which the
+    scheduler sizes to G, and the decode command after it."""
     cycles = sorted(
         (
             value(later, "metrics.decode_cycle_ms", 0)
@@ -505,7 +517,7 @@ def gap_bound(samples: list[dict]) -> tuple[float, float]:
             - value(earlier, "scheduler.decode_batches", 0)
         )
     )
-    target = value(samples[-1], "scheduler.decode_gap_target_ms", GAP_TARGET_S * 1000)
+    target = gap_target(samples[-1]) * 1000
     return target, clients.percentile(cycles, 99) if cycles else 0.0
 
 
@@ -607,12 +619,13 @@ GAP_CAUSES = (
 
 
 def gap_causes(run: Run) -> dict[str, int]:
-    """Every client gap past GAP_TARGET_S, counted by the first cause in
-    GAP_CAUSES that the samples from 2 s before it to 2 s after it show,
-    else as unattributed."""
+    """Every client gap past its server's G (gap_target), counted by the
+    first cause in GAP_CAUSES that the samples from 2 s before it to 2 s
+    after it show, else as unattributed."""
     causes: dict[str, int] = {}
+    target = run_gap_target(run)
     for length, end in run.gaps():
-        if length <= GAP_TARGET_S:
+        if length <= target:
             continue
         around = [
             s["status"] for s in run.samples if end - length - 2 <= s["t"] <= end + 2
@@ -1093,7 +1106,7 @@ def check_run(
         failures.append(f"workers that completed no request: {missing}")
     causes = gap_causes(run)
     if causes:
-        notes.append(f"gaps past {GAP_TARGET_S:g} s by cause: {causes}")
+        notes.append(f"gaps past {run_gap_target(run):g} s by cause: {causes}")
     store = store_churn(run)
     if store["oscillations"]:
         failures.append(

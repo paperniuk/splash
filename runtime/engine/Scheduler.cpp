@@ -14,10 +14,6 @@ constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 constexpr uint32_t kMinimumPrefillRows = 64;
 // The rows G holds before any command was measured (Scheduler::lineOf).
 constexpr uint32_t kUnmeasuredRows = 512;
-// The most of a contended unit's time its line's fixed part takes: a unit
-// takes G, or where longer the time that part takes this share of, so that
-// the part a prompt pays with each unit stays a bounded share of its prefill.
-constexpr double kFixedShare = 0.125;
 // A contended rest the line puts within a tenth past a unit's time runs
 // whole: in two halves its prompt's first token would wait out a decode
 // command and the first half's debt more, and the second half another fixed
@@ -88,6 +84,8 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
     : config_(config), work_(work), decodeShare_(config.decodeShare) {
   if (!std::isfinite(config_.decodeGapMilliseconds) || config_.decodeGapMilliseconds <= 0.0)
     throw std::invalid_argument("the decode gap target must be positive and finite");
+  if (!(config_.prefillFixedShare > 0.0 && config_.prefillFixedShare <= 1.0))
+    throw std::invalid_argument("the prefill fixed share must be above none and at most all");
   if (!config_.limits.commandRows || !config_.limits.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
@@ -638,7 +636,8 @@ uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uin
 }
 
 double Scheduler::unitMilliseconds() const {
-  return std::max(config_.decodeGapMilliseconds, lineOf(config_.limits.minimumUnitRows).fixed / kFixedShare);
+  return std::max(config_.decodeGapMilliseconds,
+                  lineOf(config_.limits.minimumUnitRows).fixed / config_.prefillFixedShare);
 }
 
 std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {

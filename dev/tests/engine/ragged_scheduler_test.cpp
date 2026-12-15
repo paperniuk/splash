@@ -45,17 +45,16 @@ constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
 constexpr uint32_t kOvertakes = model::ExecutionLimits::defaultLanes - 1;
 constexpr double kGap = 500.0;
 // A contended unit's least rows, its rows before any command was measured,
-// the most of its time a command's fixed part takes, and the rest within
-// this many of that time that runs whole (Scheduler.cpp).
+// and the rest within this many of its time that runs whole (Scheduler.cpp).
 constexpr uint32_t kMinimumPrefillRows = 64, kUnmeasuredRows = 512;
-constexpr double kFixedShare = 0.125, kWholeRest = 1.1;
+constexpr double kWholeRest = 1.1;
 
 uint32_t wholeTiles(uint32_t rows) { return (rows + kTileRows - 1) / kTileRows * kTileRows; }
 
 // A contended unit's time on the profile: G, or where longer the time a
-// command's fixed part, its turnaround and a chunk's, takes kFixedShare of.
-double unitTime(const test::TimingProfile &profile) {
-  return std::max(kGap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / kFixedShare);
+// command's fixed part, its turnaround and a chunk's, takes `fixedShare` of.
+double unitTime(const test::TimingProfile &profile, double fixedShare = SchedulerConfig{}.prefillFixedShare) {
+  return std::max(kGap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / fixedShare);
 }
 
 model::CommandLimits limits(uint32_t commandRows = kChunk, uint32_t passes = 1, uint32_t indexPageLanes = 1,
@@ -119,9 +118,14 @@ std::string at(const test::TimingProfile &profile) {
 class Sim {
 public:
   explicit Sim(const test::TimingProfile &profile, model::CommandLimits commandLimits = limits(),
-               double decodeShare = 0.5, std::function<double()> residentShare = {})
+               double decodeShare = 0.5, std::function<double()> residentShare = {}, double gap = kGap,
+               double fixedShare = SchedulerConfig{}.prefillFixedShare)
       : work(profile, std::move(residentShare)), commandLimits(reported(profile, commandLimits)),
-        scheduler({.decodeShare = decodeShare, .decodeGapMilliseconds = kGap, .limits = this->commandLimits}, work) {}
+        scheduler({.decodeShare = decodeShare,
+                   .decodeGapMilliseconds = gap,
+                   .prefillFixedShare = fixedShare,
+                   .limits = this->commandLimits},
+                  work) {}
 
   test::TimedWork work;
   model::CommandLimits commandLimits;
@@ -903,15 +907,18 @@ void testAPrefillCostCountsAStallAtTwiceItsPrice() {
 // Dense and resident-expert commands never run in passes. Contended, a unit
 // holds kUnmeasuredRows before any command ran, then the most whole tiles
 // its commands' cost line puts within its time, G, or on the 27B, whose 132
-// ms a command would take more than an eighth of G, eight times that: past
-// the first three units every unit but the prompt's last takes half of that
-// time to a tenth past it, and of the time /status gives units are cut to, G
-// before any command ran.
+// ms a command would take more than the fixed share of G, the time that
+// takes the share of: eight times it at the default eighth, four times at a
+// quarter (--prefill-fixed-share). Past the first three units every unit but
+// the prompt's last takes half of that time to a tenth past it, and of the
+// time /status gives units are cut to, G before any command ran.
 void testContendedCutsApproachG() {
-  for (const test::TimingProfile *profile : {&test::kDense27B, &test::kStoreLessSpillFlashNext}) {
-    Sim sim(*profile, limits(kChunk, profile->layers));
-    const std::string of = std::string(profile->name) + ": ";
-    const double time = unitTime(*profile);
+  const double eighth = SchedulerConfig{}.prefillFixedShare;
+  for (const auto &[profile, share] : {std::pair{&test::kDense27B, eighth}, std::pair{&test::kDense27B, 0.25},
+                                       std::pair{&test::kStoreLessSpillFlashNext, eighth}}) {
+    Sim sim(*profile, limits(kChunk, profile->layers), 0.5, {}, kGap, share);
+    const std::string of = std::string(profile->name) + " at a fixed share of " + std::to_string(share) + ": ";
+    const double time = unitTime(*profile, share);
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
     require(sim.scheduler.snapshot().unitTargetMilliseconds == kGap,
@@ -1063,6 +1070,17 @@ void testADeepPromptsUnitsTakeAboutG() {
   }
 }
 
+// Runs prompts of 2048, 600 and 300 rows alone, a command each, so that the
+// cost line has measured a prompt's start.
+void measure(Sim &sim) {
+  for (const uint32_t rows : {2048u, 600u, 300u}) {
+    sim.lane(rows, 0, rows);
+    sim.step();
+    sim.scheduler.cancel(rows);
+    sim.scheduler.remove(rows);
+  }
+}
+
 // A contended rest the line puts within a tenth past G runs whole, one past
 // that which two units within G hold in two even halves of whole tiles: on
 // the 48 GB M5 Pro's 27B with its split off, measured, G holds 296 rows of a
@@ -1080,12 +1098,7 @@ void testARestRunsInTwoEvenHalves() {
   const auto rests = [](const std::string &of, const test::TimingProfile &profile,
                         std::initializer_list<std::pair<uint32_t, std::vector<uint32_t>>> cases) {
     Sim sim(profile);
-    for (const uint32_t rows : {2048u, 600u, 300u}) {
-      sim.lane(rows, 0, rows);
-      sim.step();
-      sim.scheduler.cancel(rows);
-      sim.scheduler.remove(rows);
-    }
+    measure(sim);
     sim.decoder(1);
     for (const auto &[rest, units] : cases) {
       sim.lane(2, 0, rest);
@@ -1113,6 +1126,34 @@ void testARestRunsInTwoEvenHalves() {
   faster.megapairMilliseconds = 0.0;
   rests("where G holds more than the split's least rows", faster,
         {{1100, {552, 548}}, {1500, {608, 892}}, {1700, {608, 552, 540}}, {1000, {1000}}});
+}
+
+// G sizes contended units (--decode-gap): on the 48 GB M5 Pro's 27B with its split off, measured, a 4K prompt
+// beside a decoder starts with a unit of 296 rows at G 500 ms and of 144 at 250 ms, and each of its units takes
+// at most a tenth past its G.
+void testASmallerGapCutsSmallerUnits() {
+  const test::TimingProfile gpu = withoutSplit(test::k48G27B);
+  std::vector<uint32_t> first;
+  for (const double gap : {kGap, kGap / 2}) {
+    Sim sim(gpu, limits(), 0.5, {}, gap);
+    measure(sim);
+    sim.decoder(1);
+    sim.lane(2, 0, 4096);
+    const size_t before = first.size();
+    while (sim.scheduler.phase(2) == Phase::Prefill) {
+      const BatchPlan plan = sim.plan();
+      const double wall = sim.run(plan);
+      if (plan.kind != WorkKind::Prefill)
+        continue;
+      if (first.size() == before)
+        first.push_back(plan.items[0].tokenCount);
+      require(wall <= kWholeRest * gap, "at G " + std::to_string(gap) + " ms a unit of " +
+                                            std::to_string(plan.items[0].tokenCount) + " rows took " +
+                                            std::to_string(wall) + " ms");
+    }
+  }
+  require(first == std::vector<uint32_t>{296, 144}, "the first units held " + std::to_string(first[0]) + " and " +
+                                                      std::to_string(first[1]) + " rows");
 }
 
 // The units by what sized them, on the 48 GB 27B with its split off: two
@@ -2483,6 +2524,7 @@ constexpr test::TestCase kTests[] = {
     {"testA48GUnitsTakeTheSplit", testA48GUnitsTakeTheSplit},
     {"testADeepPromptsUnitsTakeAboutG", testADeepPromptsUnitsTakeAboutG},
     {"testARestRunsInTwoEvenHalves", testARestRunsInTwoEvenHalves},
+    {"testASmallerGapCutsSmallerUnits", testASmallerGapCutsSmallerUnits},
     {"testUnitsCountByWhatSizedThem", testUnitsCountByWhatSizedThem},
     {"testADeeperGroupRunsMorePasses", testADeeperGroupRunsMorePasses},
     {"testAGroupRunsItsTimeOverGPasses", testAGroupRunsItsTimeOverGPasses},

@@ -973,11 +973,24 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(check.check_run(run)["failures"], [])
 
     def test_gaps_past_the_target_take_their_cause(self):
-        # The 1 s gap ends 11.05 s into the run, while a claim waits.
-        samples = [status(t) for t in (0, 8, 10, 12, 960)]
-        samples[2]["status"]["memory_governor"] = {"claims": {"waiting": 1}}
-        run = self.served("cause", gaps=(0.05, 1.0), samples=samples)
-        self.assertEqual(check.gap_causes(run), {"claim wait": clients.CHURN_WORKERS})
+        # The gap ends 10.35 s into the run, or 10.65 s, while a claim waits:
+        # 0.3 s is past a G of 250 ms and within one of 500, and 0.6 s past
+        # the 500 ms of a server that reports none.
+        claim = {"claim wait": clients.CHURN_WORKERS}
+        for target, gap, causes in (
+            (250, 0.3, claim),
+            (500, 0.3, {}),
+            (None, 0.6, claim),
+        ):
+            fields = {"scheduler__decode_gap_target_ms": target} if target else {}
+            samples = [status(t, **fields) for t in (0, 8, 10, 12, 960)]
+            samples[2]["status"]["memory_governor"] = {"claims": {"waiting": 1}}
+            run = self.served(f"cause{target}", gaps=(0.05, gap), samples=samples)
+            self.assertEqual(check.gap_causes(run), causes)
+        # The last run's note names the 0.5 s it counted past.
+        self.assertIn(
+            f"gaps past 0.5 s by cause: {claim}", check.check_run(run)["notes"]
+        )
 
     def test_runs_that_measured_nothing_are_invalid(self):
         other = self.served("build", meta={"build_id": "b2"})

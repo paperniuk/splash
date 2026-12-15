@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "Supervision.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -71,6 +72,14 @@ double parseDecodeShare(std::string_view value) {
   double result = 0.0;
   if (!parseFinite(value, result) || result < 0.0)
     throw UsageError("--decode-share requires a nonnegative number");
+  return result;
+}
+
+// A share of a time, above none and at most all.
+double parseShare(std::string_view option, std::string_view value) {
+  double result = 0.0;
+  if (!parseFinite(value, result) || result <= 0.0 || result > 1.0)
+    throw UsageError(std::string(option) + " requires a number in (0, 1]");
   return result;
 }
 
@@ -148,6 +157,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
+    } else if (option == "--decode-gap") {
+      uint32_t milliseconds = 0;
+      if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
+        throw UsageError("--decode-gap requires whole milliseconds in [1, " +
+                         std::to_string(supervision::kLoopStall.count()) + "]");
+      result.decodeGapMilliseconds = milliseconds;
+    } else if (option == "--prefill-fixed-share") {
+      result.prefillFixedShare = parseShare(option, value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
     } else if (option == "--persistent-cache") {

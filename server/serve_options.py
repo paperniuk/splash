@@ -18,7 +18,12 @@ from pathlib import Path
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
-from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+from .protocol import (
+    LEAST_GPU_SHARE_PERCENT,
+    MAX_THINKING_END_TOKENS,
+    SAMPLING_FIELDS,
+    SUPERVISION,
+)
 
 # The most context --max-context takes: the most any family serves
 # (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
@@ -377,6 +382,35 @@ def parse_decode_share(value):
         share = math.nan
     if not math.isfinite(share) or share < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative number such as 0.5")
+    return share
+
+
+# The longest G --decode-gap takes, in milliseconds, as the engine takes it:
+# its loop-stall budget, past which the server takes a silent engine for hung,
+# as a client would a stream held silent as long.
+MAX_DECODE_GAP_MS = SUPERVISION.loop_stall_ms
+
+
+def parse_decode_gap(value):
+    try:
+        milliseconds = int(value)
+    except ValueError:
+        milliseconds = 0
+    if not 1 <= milliseconds <= MAX_DECODE_GAP_MS:
+        raise argparse.ArgumentTypeError(
+            f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+        )
+    return milliseconds
+
+
+def parse_share(value):
+    """A share of a time, above 0 and at most 1."""
+    try:
+        share = float(value)
+    except ValueError:
+        share = math.nan
+    if not 0 < share <= 1:
+        raise argparse.ArgumentTypeError("must be a number above 0, at most 1")
     return share
 
 
@@ -1102,6 +1136,37 @@ SERVE_OPTIONS = (
             "decode (default: 0.5; 0 alternates one command each)",
         ),
         engine=EngineArgument("--decode-share"),
+    ),
+    ServeOption(
+        "--decode-gap",
+        "requests",
+        dict(
+            type=parse_decode_gap,
+            default=500,
+            metavar="MS",
+            help="the longest a prompt's prefill runs at once while other "
+            f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
+            "their wait between tokens stays within about it and one decode "
+            "cycle; lower keeps their output smoother and slows that prompt "
+            "(default: 500)",
+        ),
+        engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--prefill-fixed-share",
+        "requests",
+        dict(
+            type=parse_share,
+            default=0.125,
+            metavar="SHARE",
+            help="the most of a prompt's prefill unit's time beside other "
+            "requests' decode that its commands' fixed part may take, above 0 "
+            "and at most 1: where that part would take more of --decode-gap, "
+            "units grow to keep it to this share; lower prefills such prompts "
+            "faster and lets their units hold other requests' output longer "
+            "(default: 0.125)",
+        ),
+        engine=EngineArgument("--prefill-fixed-share"),
     ),
     ServeOption(
         "--gpu-share",

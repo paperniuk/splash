@@ -3610,9 +3610,10 @@ command rows (four chunks), evenly split, where its command runs in passes
 over the model's layers: on a target whose weights stream
 (`CommandLimits::streamsWeights`), or for a lane whose history has Index
 pages or may gain them, which a group reads once. A group runs in passes contended or not, each of no more layers than fit
-in G, the decode gap of 500 ms (`EngineConfig::decodeGapMilliseconds`), at the
-time a layer of the last command's heaviest pass took, scaled up where the
-group has more rows or its heaviest layer more attention pairs, never down: a
+in G, the decode gap target, 500 ms unless `--decode-gap` sets it
+(`EngineConfig::decodeGapMilliseconds`), at the time a layer of the
+last command's heaviest pass took, scaled up where the group has
+more rows or its heaviest layer more attention pairs, never down: a
 command's fixed part, its experts' reads, does not shrink with its rows.
 Before any command is measured a group runs a pass a layer. Once a pass of a
 group ran its heaviest attention layer, the layers left are split again the
@@ -3633,15 +3634,17 @@ shrunk toward none as five commands would pull them, so that commands
 whose rows barely vary, as a split's units at its least rows, are priced
 through their mean at about no fixed part, a command counted at most twice the
 larger of its price and the mean. Commands below the least rows of the Neural
-Engine split, whose FFN runs on the GPU alone, and those from them have lines
-of their own, each priced by the other's until it has a command; before any
-command was timed a row costs G over 512 rows, 1.8.2's floor. A unit's time
-is G, or where the line's fixed part would take more than an eighth of G,
-eight times that part (`Scheduler::unitMilliseconds`), so that the fixed part a
-prompt pays with each of its units takes about an eighth of its prefill. As a
-prompt deepens the fit puts that part lower, which cuts deep units shorter, so
-that the part takes more than an eighth of them: on the M6's dense 27B below,
-the fit puts it at 0.86 of its 132 ms at 40K, where the 132 ms take about 14.6%
+Engine split, whose FFN runs on the GPU alone, and those from them have
+lines of their own, each priced by the other's until it has a command;
+before any command was timed a row costs G over 512 rows, 1.8.2's floor.
+A unit's time is G, or where the line's fixed part would take more than
+the fixed share of G, an eighth unless `--prefill-fixed-share` sets it
+(`EngineConfig::prefillFixedShare`), the time that part takes that share of
+(`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
+of its units takes about that share of its prefill. As a prompt deepens the fit
+puts that part lower, which cuts deep units shorter, so that the part takes
+more of them than that share: on the M6's dense 27B below, the fit puts it at
+0.86 of its 132 ms at 40K, where at the default the 132 ms take about 14.6%
 of each unit. Cut within G, a runtime whose fixed part dominates pays it as
 often as G makes units: in engine-sim the M6's dense 27B with its split off,
 132 ms a command, prefilled a 64K prompt beside two decoders in units of 72-120
@@ -3683,6 +3686,12 @@ Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
 engine reads the model's limits once, as the start sets the split up, so
 its units keep the split's least rows on the GPU alone. `--disable-ane`
 leaves the FFN to the GPU alone and the cuts within the unit's time.
+A request that decodes beside a prompt of its priority or a lower one so
+waits between two of its token events at most about G and one decode cycle,
+a unit and the decode command after it, unless a unit passes G as above or
+the gap has another of the causes `metrics.decode_gap_causes` counts. A
+smaller G keeps those gaps shorter and prefills the prompt slower: its units
+pay their commands' fixed part, or its passes their turnaround, more often.
 `scheduler.bound_cuts` counts the plans whose leader such a cut, or a
 promotion's bound to one chunk, gave fewer rows than it would run alone,
 and `scheduler.prefill_unit_causes` each unit by what sized it. A command

@@ -293,6 +293,18 @@ struct ServeSettingsTests {
         #expect(Int(least.1) == GpuShare.least)
     }
 
+    /// The app takes the decode gaps `splash serve` takes: whole milliseconds up to the server's
+    /// SUPERVISION.loop_stall_ms.
+    @Test func theAppTakesTheDecodeGapsSplashServeTakes() throws {
+        let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
+        let source = try String(contentsOf: protocolSource, encoding: .utf8)
+        let most = try #require(source.firstMatch(of: /(?m)^    loop_stall_ms=([\d_]+),$/))
+        #expect(Int(most.1.replacing("_", with: "")) == DecodeGap.most)
+        let option = try #require(LaunchOption.all.first { $0.flag == "--decode-gap" })
+        #expect(["1", "250", "30000"].allSatisfy(option.accepts))
+        #expect(["0", "-250", "30001", "37.5", "1e300", "1e-300", "5e-324", "250ms", ""].allSatisfy { !option.accepts($0) })
+    }
+
     @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {
         let supported = ModelFamily(unusable: [])
         let main = LaunchOptions.options(.main, for: supported).map(\.flag)
