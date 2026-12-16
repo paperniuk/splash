@@ -496,10 +496,15 @@ class UnansweredTests(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()]
 
     def churn(self, label, answer, dropped=lambda body: False, timeout=30):
-        """A churn run of 0.01 min against StreamingServer(answer, dropped),
-        completed as run.py completes one, and its check."""
+        """A churn run of 0.01 min against StreamingServer(answer, dropped)
+        serving four lanes, completed as run.py completes one, and its
+        check."""
+
+        def status():
+            return {"memory_plan": {"budget": {"maximum_batch_width": 4}}}
+
         with (
-            StreamingServer(answer, dropped=dropped) as fake,
+            StreamingServer(answer, status=status, dropped=dropped) as fake,
             mock.patch.object(clients, "CHURN_STAGGER_SECONDS", 0),
         ):
             outcome = finished(
@@ -845,35 +850,43 @@ class CheckTests(unittest.TestCase):
     def test_a_clients_own_last_request_is_not_in_flight(self):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
-        # 90.04 s; the work ahead of it is still only the 24,576 rows of
-        # later arrivals and its own 9,000.
-        run = churn_run(
-            self.directory,
-            "own",
-            [
-                {
-                    "tag": "w0-r1",
-                    "start": 0.0,
-                    "t": 90.04,
-                    "ttft": 15.0,
-                    "prompt": 9000,
-                    "cached": 0,
-                },
-                {
-                    "tag": "w0-r2",
-                    "start": 90.0,
-                    "t": 180.0,
-                    "ttft": 15.0,
-                    "prompt": 9000,
-                    "cached": 0,
-                },
-            ],
-            [status(t) for t in range(0, 181, 60)],
-        )
-        waits = dict(
-            (record["tag"], seconds) for record, seconds in check.first_token_waits(run)
-        )
-        self.assertAlmostEqual(waits["w0-r2"], (24576 + 9000) / (18000 / 180.0))
+        # 90.04 s; the work ahead of it is still only the 8,192-row commands
+        # of later arrivals of its server's lanes less one, 24,576 rows at
+        # four lanes and 57,344 at eight, and its own 9,000.
+        for lanes, overtaking in ((4, 24576), (8, 57344)):
+            run = churn_run(
+                self.directory,
+                f"own{lanes}",
+                [
+                    {
+                        "tag": "w0-r1",
+                        "start": 0.0,
+                        "t": 90.04,
+                        "ttft": 15.0,
+                        "prompt": 9000,
+                        "cached": 0,
+                    },
+                    {
+                        "tag": "w0-r2",
+                        "start": 90.0,
+                        "t": 180.0,
+                        "ttft": 15.0,
+                        "prompt": 9000,
+                        "cached": 0,
+                    },
+                ],
+                [
+                    status(t, memory_plan__budget__maximum_batch_width=lanes)
+                    for t in range(0, 181, 60)
+                ],
+            )
+            waits = dict(
+                (record["tag"], seconds)
+                for record, seconds in check.first_token_waits(run)
+            )
+            self.assertAlmostEqual(
+                waits["w0-r2"], (overtaking + 9000) / (18000 / 180.0)
+            )
 
     def test_a_starved_first_token_fails(self):
         # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
@@ -927,7 +940,10 @@ class CheckTests(unittest.TestCase):
                     self.directory,
                     name,
                     requests(ttft, prompt, cached),
-                    [status(t) for t in range(0, 961, 60)],
+                    [
+                        status(t, memory_plan__budget__maximum_batch_width=4)
+                        for t in range(0, 961, 60)
+                    ],
                 )
                 result = check.check_run(run, minutes=15, build="b1")
                 self.assertIn(

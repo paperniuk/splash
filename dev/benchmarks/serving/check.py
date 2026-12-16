@@ -84,12 +84,12 @@ CLAIM_WAIT_MS = 30_000
 STORE_HORIZON_S = 60
 # A churn request's first token waits at most for the prefill of the work
 # the scheduler may put ahead of it: the requests in flight when it was
-# sent, later arrivals for OVERTAKE_ROWS and its own prompt, each by its
-# tokens the cache did not hold. The scheduler lets at most three prefill
-# commands in a row serve later arrivals and not a waiting request (the
-# batch width, 4, less one), each of at most 8,192 rows (a group of four
+# sent, later arrivals and its own prompt, each by its tokens the cache did
+# not hold. The scheduler lets at most its lanes less one prefill commands
+# in a row (memory_plan.budget.maximum_batch_width) serve later arrivals and
+# not a waiting request, each of at most COMMAND_ROWS (a group of four
 # 2,048-row chunks, the most a model's command holds).
-OVERTAKE_ROWS = 3 * 4 * 2048
+COMMAND_ROWS = 4 * 2048
 # A first token later than this many times that work's prefill time at the
 # run's own rate starved: of 247 churn runs on four Macs none waited more
 # than 1.93 times it, and a 226 s wait put into the 11-04 pressure run is
@@ -640,12 +640,15 @@ def store_churn(run: Run) -> dict:
 
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     """Each answered request with the prefill time of the work ahead of it
-    (OVERTAKE_ROWS) at the run's own rate: the tokens its answered requests
-    prefilled (prompt less cached) over the time from the first one's send
-    to the last one's end."""
+    (its server's lanes less one commands of COMMAND_ROWS overtaking it) at
+    the run's own rate: the tokens its answered requests prefilled (prompt
+    less cached) over the time from the first one's send to the last one's
+    end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
+    lanes = value(run.samples[0]["status"], "memory_plan.budget.maximum_batch_width")
+    overtaking = (lanes - 1) * COMMAND_ROWS
 
     def prefilled(record):
         return record["prompt"] - (record.get("cached") or 0)
@@ -666,7 +669,7 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
             if client(other) != client(record)
             and other["start"] <= record["start"] < other["t"]
         )
-        work = in_flight + OVERTAKE_ROWS + prefilled(record)
+        work = in_flight + overtaking + prefilled(record)
         waits.append((record, work / rate))
     return waits
 
