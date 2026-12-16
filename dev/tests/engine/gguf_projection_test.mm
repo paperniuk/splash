@@ -687,6 +687,27 @@ void orderedColumns(MetalBackend &backend) {
       }
     }
   }
+  // On 16 cores the first segment fills the grid exactly. Only the second
+  // takes the ordered kernel, writing at column 512 in both rows.
+  {
+    device.gpuCoreCount = 16;
+    const Linear mixed(device, Int8Activations::Off, StepKind::Decode);
+    const Tensor first = tensor(backend, Q80, 2 * N, K), second = tensor(backend, Q4K, N, K);
+    const uint32_t covered = first.N + second.N;
+    const Projection down = projection({&first, &second}, covered + kPadding);
+    const auto plan = mixed.plan(down, 2, LinearEpilogue::HyperLow);
+    const auto input = storageRows(activations(Inputs::Dense, 2, K), K, 2, kLaneRows);
+    const auto apply = [&](const Linear &linear) {
+      return run(backend, linear, plan, down, nullptr, input, {}, kPoisonNaN, covered, "two HyperLow segments");
+    };
+    const Outcome expected = apply(reference), actual = apply(mixed);
+    if (expected.pipelines != std::vector<std::string>{"gguf_column_l", "gguf_column_l"})
+      fail("two HyperLow segments did not use the original grid for the reference");
+    if (actual.pipelines != std::vector<std::string>{"gguf_column_l", "gguf_column_l_ordered"})
+      fail("16 groups on 16 cores must keep the original grid and 8 groups must use the ordered grid");
+    if (expected.output != actual.output) fail("two HyperLow segments differ from the original reduction");
+    ++cases;
+  }
   // The original grid also handles incomplete lane groups, explicit K
   // partitions and Apple9+ devices, even when the projection is narrow.
   device.appleGpuFamily = 9;
