@@ -3280,6 +3280,50 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
+    def test_with_the_split_on_its_floors_units_bound_the_units_and_gaps(self):
+        # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
+        # units took 1,050 ms at p99: those its floor sized 900 ms and its
+        # rests 1,100. Where the Neural Engine split takes 517 rows and more
+        # (N=8, N=16) they are held to 1,100 ms, the gaps to 1,180: N=8's
+        # p99 gap of 1,150 ms passes, N=16's of 1,200 does not. Without the
+        # split (N=4) they are held to 575 ms, as they are with it where its
+        # floor's units took no more (N=2), whose p99 gap of 600 ms is within
+        # 575 and the cycle.
+        def served(least, floor=900, rest=1100):
+            return {
+                "ane_ffn__minimum_rows": least,
+                "scheduler__decode_gap_target_ms": 500,
+                "scheduler__decode_batches": 100,
+                "metrics__decode_cycle_ms": 8000.0,
+                "scheduler__contended_prefill_ms__p99": 1050,
+                "scheduler__prefill_unit_causes__floor__ms__p99": floor,
+                "scheduler__prefill_unit_causes__rest__ms__p99": rest,
+            }
+
+        self.level(2, [0.0, 100.0, 700.0], **served(517, 500, 560))
+        self.level(4, [0.0, 100.0, 1250.0], **served(0))
+        self.level(8, [0.0, 100.0, 1250.0], **served(517))
+        self.level(16, [0.0, 100.0, 1300.0], **served(517))
+        result = self.judged()
+        floor = "the split's 517-row floor's units at p99"
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("G4")],
+            [
+                "G4: l-n16's client gap p99 1200.0 ms, past 1100 ms, "
+                f"{floor}, and a decode cycle of 80.0 ms",
+                "G4: l-n2's contended prefill units' p99 1050 ms, past 575 ms, 1.15 G",
+                "G4: l-n4's client gap p99 1150.0 ms, past 575 ms, 1.15 G, and a "
+                "decode cycle of 80.0 ms",
+                "G4: l-n4's contended prefill units' p99 1050 ms, past 575 ms, 1.15 G",
+            ],
+        )
+        self.assertIn(
+            "l-n8: client gaps 2, p99 1150.0 ms, max 1150.0 ms, against 1100 ms, "
+            f"{floor}, and a decode cycle of 80.0 ms; contended prefill units' p99 "
+            "1050 ms; past G by cause none",
+            result["notes"],
+        )
+
     def test_a_release_after_the_load_reports_what_it_gave_back(self):
         # The server holds its cached states until the second /status read
         # after the release asked for, as while it writes them to the SSD.

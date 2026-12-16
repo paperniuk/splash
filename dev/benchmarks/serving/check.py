@@ -48,6 +48,14 @@ GAP_TARGET_S = 0.5
 # units it sized within G took 519 to 527 ms at p99, its rests 562 to 564).
 # A lane's gap holds at most such a unit and the decode command after it.
 UNIT_G = 1.15
+# G4: where the Neural Engine split is on (ane_ffn.minimum_rows, 0 without
+# it) a contended unit holds at least the split's least rows, and a rest it
+# would leave below them runs with it, which G does not bound: on the 48 GB
+# M5 Pro, whose split takes 517 rows where G holds about 300, such units
+# took 0.77 to 1.9 s on 1.8.2. Their own p99, of the units the server sized
+# by the floor and of its rests (scheduler.prefill_unit_causes), bounds its
+# units where it is past UNIT_G times G.
+SPLIT_UNIT_CAUSES = ("floor", "rest")
 # The causes a server counts the decode gaps past its G by
 # (metrics.decode_gap_causes), which a load run's check reads.
 SERVER_GAP_CAUSES = (
@@ -492,14 +500,29 @@ def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
     return causes
 
 
+def unit_bound(status: dict, target: float) -> tuple[float, str]:
+    """The most a server's contended prefill units take at p99, from its
+    last /status document and its G (`target`), in milliseconds, and what
+    bounds them: UNIT_G times G, or where the Neural Engine split is on, if
+    longer, the p99 of its units of SPLIT_UNIT_CAUSES."""
+    least = value(status, "ane_ffn.minimum_rows", 0)
+    split = [
+        value(status, f"scheduler.prefill_unit_causes.{cause}.ms.p99", 0)
+        for cause in SPLIT_UNIT_CAUSES
+    ]
+    if least and max(split) > UNIT_G * target:
+        return max(split), f"the split's {least}-row floor's units at p99"
+    return UNIT_G * target, f"{UNIT_G:g} G"
+
+
 def g4(run: Run) -> tuple[list[str], list[str]]:
     """G4 on the client gaps: the largest at most GAP_MAX_S; the p99 at most
-    GAP_P99_S, and in a load run each server's at most UNIT_G times G and a
-    decode cycle (gap_bound) from its idle before the load to its last
-    sample, which notes the gaps past G by cause as the server counted them
-    (server_gap_causes), and its contended prefill units' p99
-    (scheduler.contended_prefill_ms), where the server reports them, at most
-    UNIT_G times G; each gap past GAP_REPORT_S is noted."""
+    GAP_P99_S, and in a load run each server's at most its contended units'
+    bound (unit_bound) and a decode cycle (gap_bound) from its idle before
+    the load to its last sample, which notes the gaps past G by cause as the
+    server counted them (server_gap_causes), and its contended prefill
+    units' p99 (scheduler.contended_prefill_ms), where the server reports
+    them, at most that bound; each gap past GAP_REPORT_S is noted."""
     gaps, load = run.gaps(), run.meta.get("scenario") == "load"
     lengths = sorted(length for length, _ in gaps)
     largest, p99 = (
@@ -518,22 +541,22 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
                 continue
             statuses = [sample["status"] for sample in server["status"]]
             target, cycle = gap_bound(statuses)
-            unit = UNIT_G * target
+            unit, bound = unit_bound(statuses[-1], target)
             units = value(statuses[-1], "scheduler.contended_prefill_ms.p99")
             level_p99 = clients.percentile(ordered, 99)
             if level_p99 > unit + cycle:
                 failures.append(
                     f"G4: {name}'s client gap p99 {level_p99:.1f} ms, past "
-                    f"{unit:g} ms, {UNIT_G:g} G, and a decode cycle of {cycle:.1f} ms"
+                    f"{unit:g} ms, {bound}, and a decode cycle of {cycle:.1f} ms"
                 )
             if units is not None and units > unit:
                 failures.append(
                     f"G4: {name}'s contended prefill units' p99 "
-                    f"{milliseconds(units)}, past {unit:g} ms, {UNIT_G:g} G"
+                    f"{milliseconds(units)}, past {unit:g} ms, {bound}"
                 )
             notes.append(
                 f"{name}: client gaps {len(ordered)}, p99 {level_p99:.1f} ms, max "
-                f"{ordered[-1]:.1f} ms, against {unit:g} ms, {UNIT_G:g} G, and a "
+                f"{ordered[-1]:.1f} ms, against {unit:g} ms, {bound}, and a "
                 f"decode cycle of {cycle:.1f} ms; contended prefill units' p99 "
                 f"{milliseconds(units)}; past G by cause "
                 f"{server_gap_causes(statuses[0], statuses[-1]) or 'none'}"
