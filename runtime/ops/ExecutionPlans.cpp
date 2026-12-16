@@ -163,9 +163,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // A step's rows pick its projections' tile and height as a chunk's do
 // (prefillRowClasses), and past the decode tiles' 128 rows each tile of the
 // prefill tile's GGUF_PREFILL_ROWS starts a class, which reads the weights
-// once more (from 129, 257 and 385 rows), or where its projections take the
-// int8 decode tiles each of their row groups of 32 (from 129, 161 and so on),
-// which up to 128 rows start no class the staged tile's heights do not; a
+// once more (from 129, 257 and 385 rows), on Apple9 after the staged tile's row
+// groups (stagedRowGroups: from 129, 145, 161 and 193), or where its
+// projections take the int8 decode tiles each of their row groups of 32 (from
+// 129, 161 and so on), which up to 128 rows start no class the staged tile's
+// heights do not; a
 // float projection's tile, which a step's rows move at the accelerator tile's
 // fewest rows and at the 64-row tile whose grid first holds the
 // accelerator's, the sooner the more columns the projection has
@@ -196,7 +198,10 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   std::vector<uint32_t> first;
   std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, uint32_t, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
-    const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
+    // Past the staged tile's rows a projection of two threadgroups a core, whose tile changes wherever a narrower one's
+    // does (bf16Projection).
+    const uint32_t columns = rows > kMaximumStagedRows ? 2 * calibration().cores * GGUF_TILE_COLUMNS : GGUF_TILE_COLUMNS;
+    const LinearPlan plan = decodeLinear_.plan({{columns, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
     const bool named = tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister ||
                        tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill;

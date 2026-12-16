@@ -188,10 +188,11 @@ bool registers(const RegisterBoundary &boundary, FormatClass formatClass, uint32
 // The staged tile's configuration of `rows` rows. A plan of two row groups
 // (stagedRowGroups) splits as the tile of a group's rows over twice its
 // columns: its grid's threadgroups, each storing its group's partials, which
-// the laws count.
+// the laws count. Past those the int8 decode tiles alone take it, at its
+// most rows' configuration.
 LinearConfig staged(const ProjectionCalibration &p, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                     uint32_t cores, Passes passes) {
-  const StagedRowGroups groups = stagedRowGroups(rows);
+  const StagedRowGroups groups = stagedRowGroups(std::min(rows, kMaximumStagedRows));
   const SplitChoice choice = splitsFor(p.stagedSplits, groups.groups * n, k, groups.groups > 1 ? groups.rows : rows,
                                        bits16, cores, passes);
   return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass};
@@ -248,10 +249,14 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   return config;
 }
 
-// A dense GGUF projection's configuration in bf16 activations. A plan of
-// more rows than `step`'s decode tiles hold (decodeTileRows) runs the
-// prefill tile unsplit. On the decode tiles, a plan runs the column tile at up
-// to GGUF_COLUMN_ROWS rows; else the matrix tile where the device's row has it
+// A dense GGUF projection's configuration in bf16 activations. A plan of more
+// rows than `step`'s decode tiles hold (decodeTileRows) runs the prefill tile
+// unsplit, but for a decode step's on a device without the matrix tile
+// (Apple9): up to kMaximumStagedDecodeRows it runs the staged tile's row
+// groups, unsplit too, whose rows are the prefill tile's bits, but past
+// kNarrowStagedDecodeRows only where they are two threadgroups a core or more.
+// On the decode tiles, a plan runs the column tile at up to GGUF_COLUMN_ROWS
+// rows; else the matrix tile where the device's row has it
 // (ProjectionCalibration::matrixSplits), K holds a group for each of its
 // simdgroups and the unit takes no int8 decode tile, in its row groups
 // (matrixRowGroups), a gate/up pair in two passes, splitting by its law; else
@@ -262,7 +267,12 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(p, step)) return {.tile = LinearTile::GgufPrefill};
+  if (w.rows > decodeTileRows(p, step)) {
+    const bool staged = step == StepKind::Decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
+                        (w.rows <= kNarrowStagedDecodeRows ||
+                         n / GGUF_TILE_COLUMNS * stagedRowGroups(w.rows).groups >= 2 * cores);
+    return {.tile = staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill};
+  }
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
   // them alone, a gate/up pair of one format in one pass: the staged and

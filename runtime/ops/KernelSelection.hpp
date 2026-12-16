@@ -64,7 +64,8 @@ struct SplitChoice final {
 
 // The most rows `step`'s plans run on the decode tiles on the device row `p`
 // (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
-// prefill tiles.
+// prefill tiles, but a decode step's on Apple9 up to kMaximumStagedDecodeRows
+// the staged tile's row groups (KernelSelection.cpp, bf16Projection).
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
 // rotation blocks, and whole 128-input PQ2_0 blocks per partition.

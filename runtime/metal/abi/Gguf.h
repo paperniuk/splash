@@ -18,8 +18,9 @@
 // GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike: two
 // simdgroups, each staging its own GGUF_STAGED_COLUMNS columns
 // GGUF_STAGED_STEP inputs at a time over 8, 16, 32, 48 or 64 rows
-// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs two row groups of the tile of
-// half its rows in one dispatch, grid.z (ops::stagedRowGroups).
+// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs row groups of one height in
+// one dispatch, grid.z: two of half its rows, and Apple9's decode step's of
+// more than GGUF_STAGED_ROWS three to five (ops::stagedRowGroups).
 #define GGUF_ROW_GROUP_ROWS 64u
 #define GGUF_STAGED_ROWS (2u * GGUF_ROW_GROUP_ROWS)
 #define GGUF_STAGED_COLUMNS 32u
@@ -202,8 +203,7 @@ inline constexpr uint32_t gguf_int8_rows_position(uint32_t k) {
 // Decode tiles: the register tile, of plans of up to 32 rows where the
 // device's calibration takes it (RegisterBoundary, ops/KernelCalibration.hpp),
 // and the staged tile, of the other plans of up to 64 rows, a decode step's
-// or a prompt chunk's, and of a decode step's of 65 to 128 rows in two row
-// groups (ops::stagedRowGroups). One tensor per dispatch, over the dispatch's
+// or a prompt chunk's, and of more in row groups (ops::stagedRowGroups). One tensor per dispatch, over the dispatch's
 // tiles (grid.x), K partitions (grid.y) and row groups (grid.z).
 struct GgufDecodeParams {
   uint32_t input_size;  // K

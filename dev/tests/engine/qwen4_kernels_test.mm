@@ -664,8 +664,12 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
 // gguf_prefill_u) against its plain up projection and hyper_connection_mix
 // apart: the same bf16 rows, bit for bit (`exact`), for both Qwen4 families' up
 // projections in Q8_0, affine 4-bit and BF16 (Flash-Next GSQ's) at 1 to 128
-// rows on the column and matrix tiles, and on the prefill tile at a chunk of
-// one tile, one past it, and chunks ending inside a tile's simdgroups.
+// rows on the column and matrix tiles, on the prefill tile at a chunk of one
+// tile, one past it, and chunks ending inside a tile's simdgroups, and on the
+// tile a decode step of 129 to 512 rows mixes on (Linear::hyperMixPlan), this
+// device's and Apple9's, whose plans run on any. There such a step of up to 160
+// rows runs its up projection on the staged tile and the mix apart, which must
+// be the rows of the prefill tile's mix, as the staged plan's must past them.
 void hyperMixUpTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(23);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
@@ -673,13 +677,25 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
-  constexpr uint32_t kMostPrefillRows = (333 + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
-  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's.
-  std::vector<std::pair<uint32_t, ops::LinearConfig>> cases;
+  constexpr std::array<uint32_t, 7> kStepRows{129, 144, 160, 192, 200, 333, SPLASH_MAXIMUM_STEP_ROWS};
+  constexpr uint32_t kMostPrefillRows = SPLASH_MAXIMUM_STEP_ROWS;
+  splash::DeviceCapabilities m4;
+  m4.appleGpuFamily = 9;
+  m4.gpuCoreCount = 10;
+  m4.memoryBytesPerSecond = 120'000'000'000;
+  const ops::Linear apple9(m4, ops::Int8Activations::Off, ops::StepKind::Decode);
+  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's; and where it is another
+  // tile, the plain projection's beside it.
+  struct MixCase final {
+    uint32_t rows;
+    ops::LinearConfig mix;
+    std::optional<ops::LinearConfig> plain{};
+  };
+  std::vector<MixCase> cases;
   const auto planned = [&](const ops::Linear &policy, const ops::Projection &up, uint32_t rows) {
     std::vector<ops::LinearConfig> configs;
-    const ops::LinearPlan plan = policy.plan(up, rows);
-    if (ops::Linear::takesHyperMix(plan, up)) configs.push_back(plan.configuration());
+    if (const std::optional<ops::LinearPlan> plan = policy.hyperMixPlan(up, rows))
+      configs.push_back(plan->configuration());
     return configs;
   };
   const auto zeroed = [&](uint64_t bytes) {
@@ -687,8 +703,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
     std::memset(buffer.contents(), 0, buffer.sizeBytes());
     return buffer;
   };
-  bool ok = true;
-  uint32_t runs = 0, prefillRuns = 0;
+  bool ok = true, stepsMix = true;
+  uint32_t runs = 0, prefillRuns = 0, stagedSteps = 0;
   for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
     for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
       const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
@@ -715,10 +731,20 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         for (const ops::LinearConfig &config : planned(prefill, up, rows)) cases.emplace_back(rows, config);
         cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
       }
-      for (const auto &[rows, config] : cases) {
+      for (const ops::Linear *policy : {&linear, &apple9})
+        for (const uint32_t rows : kStepRows) {
+          const std::vector<ops::LinearConfig> step = planned(*policy, up, rows);
+          const ops::LinearConfig own = policy->plan(up, rows).configuration();
+          const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kNarrowStagedDecodeRows;
+          stepsMix &= step.size() == (apart ? 0 : 1);
+          stagedSteps += staged;
+          if (apart) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill}, own);
+          for (const ops::LinearConfig &config : step) cases.emplace_back(rows, config, own);
+        }
+      for (const auto &[rows, config, beside] : cases) {
         const ops::LinearMatrix matrix{width, rank};
-        const ops::LinearPlan plain =
-            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearPlan plain = ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None},
+                                                        beside.value_or(config), ops::FloatOutput::BFloat16);
         const ops::LinearPlan fused =
             ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
         const ops::LinearScratchSize size = plain.scratchSize();
@@ -748,6 +774,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
                   << ")\n";
       }
     }
+  check(stepsMix && stagedSteps, "hyper mix: a decode step of 129 to 512 rows mixes in its up projection's dispatch, "
+                                 "Apple9's staged one of up to 160 rows apart");
   check(ok && prefillRuns, "hyper mix fused into the up projection: rows " +
                                std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
                                std::to_string(runs) + " plans, " + std::to_string(prefillRuns) +

@@ -192,30 +192,54 @@ void apple9StagesPastTheRegisterTile() {
 // A decode step's plans of 65 to 128 rows run row groups at its rows, Apple9's
 // two of the staged tile (stagedRowGroups) and Apple10's and Apple11's of 32
 // rows of the matrix tile (matrixRowGroups), unsplit or split by the device's law, and
-// past 128 rows the prefill tile. A prefill chunk's plans of those rows are the
+// past 128 rows the prefill tile, but Apple9's of up to 192 unsplit row groups of the
+// staged tile, whose rows are its bits, and past 160 the prefill tile where those are fewer than two threadgroups a
+// core (kNarrowStagedDecodeRows). A prefill chunk's plans of 65 to 128 rows are the
 // step's where the device row's prefillDecodeTileRows holds them (Apple9's
 // 128), and Apple10's and Apple11's (64) the prefill tile.
 void decodeStepsRunRowGroups() {
-  const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1);
+  const Projection down = blockProjection(5120, 17408, 1), gdn = blockProjection(16640, 5120, 1),
+                   mixDown = blockProjection(320, 10240, 1);
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
-    for (const Projection *p : {&down, &gdn})
-      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U}) {
+    for (const Projection *p : {&down, &gdn, &mixDown})
+      for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U, 144U, 145U, 160U, 161U, 192U, 193U}) {
         const LinearWorkload w{{p->outputSize, p->inputSize}, rows, LinearEpilogue::Residual};
         const LinearPlan step = gpu(family, cores, StepKind::Decode).plan(w, *p),
                          chunk = gpu(family, cores).plan(w, *p);
         // Apple9's step runs the staged tile's row groups, Apple10's and Apple11's the matrix tile's.
-        const bool groups = rows <= kMaximumStagedRows, matrix = family >= 10;
+        const bool matrix = family >= 10, few = p == &mixDown;
+        const bool groups = rows <= (matrix ? kMaximumStagedRows : few ? kNarrowStagedDecodeRows : kMaximumStagedDecodeRows);
         const LinearTile tile =
             !groups ? LinearTile::GgufPrefill : matrix ? LinearTile::GgufMatrix : LinearTile::GgufStaged;
         if (step.configuration().tile != tile ||
             (groups && step.storageRows() != (matrix ? matrixStorageRows(rows) : stagedTileRows(rows))) ||
-            (groups && !matrix ? chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows()
-                               : chunk.configuration().tile != LinearTile::GgufPrefill))
+            (rows > kMaximumStagedRows && step.configuration().splits != 1) ||
+            (!matrix && rows <= kMaximumStagedRows
+                 ? chunk.configuration() != step.configuration() || chunk.storageRows() != step.storageRows()
+                 : chunk.configuration().tile != LinearTile::GgufPrefill))
           broke("decode step row groups", family, cores, w);
       }
+  // A mix's up projection applies the mix on the tile its plain plan runs where that takes it, Apple9's decode step's past
+  // 160 rows on the prefill tile in place of the staged one, and none on the staged tile (Linear::hyperMixPlan).
+  const Projection mixUp = blockProjection(10240, 320, 1, GGUF_FMT_Q80);
+  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
+    for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
+      const Linear step = gpu(family, cores, StepKind::Decode);
+      const LinearConfig plain = step.plan(mixUp, rows).configuration();
+      const std::optional<LinearPlan> mix = step.hyperMixPlan(mixUp, rows);
+      const bool staged = plain.tile == LinearTile::GgufStaged || plain.tile == LinearTile::GgufRegister,
+                 replaced = staged && rows > kNarrowStagedDecodeRows;
+      if (mix.has_value() != (!staged || replaced) ||
+          (mix && (mix->workload().epilogue != LinearEpilogue::HyperMix ||
+                   mix->configuration() != (replaced ? LinearConfig{.tile = LinearTile::GgufPrefill} : plain))))
+        broke("hyper-connection mix", family, cores, {{mixUp.outputSize, mixUp.inputSize}, rows, LinearEpilogue::HyperMix});
+    }
   static_assert(stagedTileRows(65) == 96 && stagedTileRows(96) == 96 && stagedTileRows(97) == 128 &&
                     stagedTileRows(128) == 128,
                 "row groups of 48 rows at 65-96, of 64 at 97-128");
+  static_assert(stagedTileRows(129) == 144 && stagedTileRows(145) == 160 && stagedTileRows(161) == 192 &&
+                    stagedTileRows(192) == 192 && stagedRowGroups(160).groups == 5,
+                "three row groups of 48 rows at 129-144, five of 32 at 145-160, three of 64 at 161-192");
   // The matrix tile's hold the fragments the rows fill, in groups of two: no plan of 49 rows or more holds three or four
   // accumulators a simdgroup, or computes a whole fragment of padding.
   static_assert(matrixStorageRows(65) == 80 && matrixStorageRows(80) == 80 && matrixStorageRows(81) == 96 &&
@@ -582,10 +606,13 @@ void ggufPlans() {
                 prefill.configuration().splits == 1 && prefill.scratchSize().partials == 0,
             "GGUF tile rows and splits");
   }
-  // The staged and matrix tiles run plans of at most 128 rows.
+  // The staged and matrix tiles run plans of at most 128 rows, the staged tile unsplit of at most 192.
   const LinearWorkload longPrefill{{5120, 17408}, 129, LinearEpilogue::None};
-  rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16); },
-          "the staged block tile runs plans of up to 128 rows", "the staged tile took a plan past 128 rows");
+  for (const auto [rows, splits] : {std::pair{129U, 2U}, {kMaximumStagedDecodeRows + 1, 1U}})
+    rejects([&] { (void)Linear::plan({{5120, 17408}, rows, LinearEpilogue::None},
+                                     {.tile = LinearTile::GgufStaged, .splits = splits}, FloatOutput::BFloat16); },
+            "the staged block tile runs plans of up to 128 rows, unsplit of up to 192",
+            "the staged tile took " + std::to_string(rows) + " rows in " + std::to_string(splits) + " splits");
   rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufMatrix}, FloatOutput::BFloat16); },
           "the matrix block tile takes up to 128 rows, a group per simdgroup, a gate/up in two passes",
           "the matrix tile took a plan past 128 rows");
@@ -909,7 +936,7 @@ void ggufPlans() {
   for (const auto &[w, config, expected] :
        {std::tuple{LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
                    LinearConfig{.tile = LinearTile::GgufRegister, .decodeInt8 = true}, "runs int8 activations"},
-        {LinearWorkload{down.matrix, kMaximumStagedRows + 1, LinearEpilogue::Residual},
+        {LinearWorkload{down.matrix, kMaximumStagedDecodeRows + 1, LinearEpilogue::Residual},
          LinearConfig{.tile = LinearTile::GgufStaged}, "plans of up to 128 rows"},
         {LinearWorkload{{5120, 5120}, 16, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufStaged, .splits = 16, .decodeInt8 = true}, "runs int8 activations"}})

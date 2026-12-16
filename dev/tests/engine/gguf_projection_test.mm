@@ -1078,7 +1078,8 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // unwritten. Chunks of up to 32 rows run the decode tiles, whose rows equal the 128-row tiles' bitwise without K
 // splits and lie within fp64 with them; chunks of 33-64 rows run the 48- and 64-row tiles, alike, and also at eight
 // partitions, which the split law takes for some shapes, where K takes them, and chunks of 65-128 rows the tiles' two
-// row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike. Every chunk's last 1 and 4 rows, on its
+// row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike, and of 129-168 rows its three to five
+// unsplit, the 128-row tiles' bits (stagedRowGroups). Every chunk's last 1 and 4 rows, on its
 // tile and splits at their own height, equal its rows bitwise. A plain chunk, where K takes the narrow prefill tile's
 // steps, runs that tile as a 40-core Apple10 picks it for so few threadgroups and the 64-column tile as Apple9 does,
 // bitwise alike. Each of `formats` ([1024, K]) at each epilogue, and a fused projection at its segments' column
@@ -1170,10 +1171,12 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
           fail(name + ": the narrow tile's rows differ from the 64-column tile's");
       }
     }
-    for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u})
+    for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u, 129u, 144u, 160u, 168u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
         if (splits == 8 && (rows <= 32 || (K / 32) % 8))
           continue;
+        // Past 128 rows a decode step of Apple9's runs three to five row groups, unsplit.
+        if (splits != 1 && rows > kMaximumStagedRows) continue;
         const LinearWorkload chunk{{columns, K}, rows, epilogue};
         const LinearPlan plan =
             Linear::plan(chunk, config(LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
@@ -1224,7 +1227,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
-          "8-128 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
+          "8-168 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") + ", 1 past 128" +
           ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
           "chunk's last rows alone bitwise the chunk's" +
           (K % GGUF_PREFILL_NARROW_STEP ? "" : "; a plain chunk on the narrow tile bitwise the 64-column tile's"));

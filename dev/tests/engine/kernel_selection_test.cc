@@ -1526,14 +1526,19 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
                               staged = plans.decodeRowClasses(kMaximumStagedRows, std::nullopt);
   // Past the decode tiles' rows, up to a step's most, each of the prefill
   // tile's tiles starts a class, and on a device of the accelerator tile each
-  // 64-row tile a float projection's grid fills; the classes up to them stay
-  // as they are.
+  // 64-row tile a float projection's grid fills; on Apple9, whose step of up
+  // to kMaximumStagedDecodeRows runs the staged tile's row groups, each rows
+  // those store (stagedRowGroups), and the prefill tile's second tile after
+  // them. The classes up to them stay as they are.
   std::vector<uint32_t> wide = staged;
-  for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; rows += 64)
-    if (rows % GGUF_PREFILL_ROWS == 1 || plans.calibration().floatTile.neuralAccelerator) wide.push_back(rows);
+  const bool accelerator = plans.calibration().floatTile.neuralAccelerator;
+  for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
+    if (rows % GGUF_PREFILL_ROWS == 1 ||
+        (accelerator ? rows % 64 == 1 : rows == 145 || rows == 161 || rows == kMaximumStagedDecodeRows + 1))
+      wide.push_back(rows);
   if (dense != wide)
     misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each "
-                            "prefill tile and float tile");
+                            "prefill tile, float tile and staged row groups");
   const Linear &linear = plans.decodeLinear();
   // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
   // (matrixRowGroups), whose count alone grows with the plan's past them.
@@ -1560,6 +1565,9 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       check("projection " + set.name + " e" + std::to_string(unsigned(epilogue)), dense,
             [&](uint32_t rows) { return tile(linear.plan(*p, rows, epilogue)); });
+    // One of few columns, whose tile changes at fewer rows (kNarrowStagedDecodeRows).
+    const Projection few = projection({"few-columns", 320, 10240, 1}, set);
+    check("few columns " + set.name, dense, [&](uint32_t rows) { return tile(linear.plan(few, rows)); });
   }
   for (const uint32_t format : kFloatFormats)
     for (const uint32_t columns : kFloatColumns)

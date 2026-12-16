@@ -534,8 +534,9 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
       require(storage(geometry, rows) <= held, "the decode arena does not hold the storage of a step of " +
                                                    std::to_string(lanes) + " lanes' plans on Apple" +
                                                    std::to_string(family));
-      // Past the decode tiles' rows, up to a step's most, the plans run the
-      // prefill tile, whose whole tiles stepStorageRows holds.
+      // Past the staged tile's two row groups, up to a step's most, the plans
+      // store at most the prefill tile's whole tiles, which stepStorageRows
+      // holds.
       if (lanes == model::kLaneCount)
         for (uint32_t most = ops::kMaximumStagedRows + 1; most <= model::ExecutionLimits::maximumStepRows; ++most)
           require(storage(geometry, most) <= model::stepStorageRows(most),

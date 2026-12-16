@@ -95,8 +95,9 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, each
 // simdgroup staging its own columns, with optional K splits; a plan of 65 to
 // 128 rows, a decode step's or, on Apple9, a prefill chunk's, in two row
-// groups of it (stagedRowGroups). GgufPrefill: the 128-row shared-stage
-// prefill tile.
+// groups of it, and Apple9's decode step's of up to 192 in three to five,
+// unsplit (stagedRowGroups). GgufPrefill: the 128-row shared-stage prefill
+// tile.
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
 // (Apple9), over an activation table, all the plan's rows in one threadgroup,
 // up to kMaximumRegisterRows, optional K splits.
@@ -118,11 +119,12 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
 // One staged tile's most rows, and the register and column tiles' (the decode
 // tiles): a plan of more runs a decode step's row groups of the matrix tile
-// (matrixRowGroups), or the staged tile's two, up to kMaximumStagedRows, a
-// step of eight lanes, and a prefill chunk's the staged tile's up to its
-// device row's prefillDecodeTileRows (Apple9's kMaximumStagedRows), past them
-// the prefill tiles, the int8 one where its paths take it (selectProjection);
-// a gate/up pair of more runs as a gate plan and an up plan (LinearEpilogue).
+// (matrixRowGroups) up to kMaximumStagedRows, a step of eight lanes, or of the
+// staged tile (stagedRowGroups), on Apple9 up to kMaximumStagedDecodeRows, and
+// a prefill chunk's the staged tile's two up to its device row's
+// prefillDecodeTileRows (Apple9's kMaximumStagedRows), past them the prefill
+// tiles, the int8 one where its paths take it (selectProjection); a gate/up
+// pair of more runs as a gate plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
@@ -207,15 +209,29 @@ inline constexpr uint32_t kMaximumInt8Rows = 32;
 // 128 (on a 12-core M6 the 27B's [16640 x 5120] af4g64 projection took 0.71
 // against 0.80 ms at 65-80 rows, 1.00 against 1.12 at 97-112), but their
 // pipelines added 3-6 s to every eight-lane start's decode warmups, uncached
-// (M6, Qwen3.6-35B-A3B Q2, two starts).
+// (M6, Qwen3.6-35B-A3B Q2, two starts). A decode step of 129 to 192 rows on
+// Apple9 runs the groups of one height that compute the fewest rows, three of
+// 48, five of 32 or three of 64, unsplit, where the prefill tile computes a
+// second tile of 128.
+inline constexpr uint32_t kMaximumStagedDecodeRows = 3 * kMaximumDecodeTileRows;
+// The rows up to which those row groups also run a projection of few columns
+// (KernelSelection.cpp) or a hyper-connection mix's up projection in place of
+// its one dispatch with the mix (Linear::hyperMixPlan). Past them, on a
+// 10-core M4, the down projections of the mixes (320 x 10240 and 256 x 8192:
+// five and four column tiles) took 3-11% more time than on the prefill tile
+// at 192 rows, where they took 25-46% less at 144 and 160, and the up
+// projections with the mix after them 9-10% more and 5-16% less.
+inline constexpr uint32_t kNarrowStagedDecodeRows = 5 * 32;
 struct StagedRowGroups final {
   uint32_t rows = 0, groups = 0;
 };
 [[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows) noexcept {
+  if (rows > kMaximumStagedRows)
+    return rows <= 3 * 48 ? StagedRowGroups{48, 3} : rows <= 5 * 32 ? StagedRowGroups{32, 5} : StagedRowGroups{64, 3};
   return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
                                         : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
 }
-// The rows of the staged tile, or of its two row groups, that hold `rows`.
+// The rows of the staged tile, or of its row groups, that hold `rows`.
 [[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {
   const StagedRowGroups groups = stagedRowGroups(rows);
   return groups.rows * groups.groups;
@@ -532,6 +548,12 @@ public:
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
+  // The plan of a hyper-connection mix's up projection of `rows` rows with the
+  // stream average as its epilogue (HyperMix), where a tile takes it: the
+  // policy's of the plain projection, but the prefill tile's where that runs
+  // the staged tile past kNarrowStagedDecodeRows (Apple9's decode step's),
+  // whose rows are the same bits and whose mix takes a dispatch of its own.
+  [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows) const;
   // Returns what the scratch table describes after the dispatch. For an
   // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
   // before applying the epilogue and rounding once.

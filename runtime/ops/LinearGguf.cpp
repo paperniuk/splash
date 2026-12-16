@@ -283,8 +283,10 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || (k / 32) % c.splits)
     throw std::invalid_argument("staged block splits take whole 32-input groups");
-  if (workload_.rows > kMaximumStagedRows && !c.decodeInt8)
-    throw std::invalid_argument("the staged block tile runs plans of up to 128 rows, the int8 tiles of any");
+  if (workload_.rows > kMaximumStagedRows && !c.decodeInt8 &&
+      (workload_.rows > kMaximumStagedDecodeRows || c.splits != 1))
+    throw std::invalid_argument(
+        "the staged block tile runs plans of up to 128 rows, unsplit of up to 192, the int8 tiles of any");
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
@@ -456,10 +458,10 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   }
 }
 
-// The staged tiles, for plans of up to kMaximumStagedRows rows: every row
-// of the plan's storage in each threadgroup's tile, grid
-// (64-column tiles, K splits), or past one tile's rows its two row groups,
-// grid (row groups, 64-column tiles, K splits). A gate/up runs as two passes, or, where
+// The staged tiles, for plans of up to kMaximumStagedRows rows, a decode
+// step's of up to kMaximumStagedDecodeRows: every row of the plan's storage in
+// each threadgroup's tile, grid (64-column tiles, K splits), or past one
+// tile's rows its row groups, grid (64-column tiles, K splits, row groups). A gate/up runs as two passes, or, where
 // selectProjection sets LinearConfig::oneGateUpPass, as one pass over
 // 32-column threadgroups of one simdgroup each. In int8 activations
 // (LinearConfig::decodeInt8) the same dispatches run the int8 tiles of the
@@ -475,8 +477,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t rows = plan.storageRows(), splits = config.splits;
   const auto [partials, counters] = splitScratch(b, splits);
   // The grid over `columns` columns, its row groups in z, and the height its
-  // kernels are named by: past one tile's rows two of the tile of half of
-  // them (stagedRowGroups), on the int8 tiles groups of 16 or 32 rows
+  // kernels are named by: past one tile's rows those of stagedRowGroups, on
+  // the int8 tiles groups of 16 or 32 rows
   // (int8RowGroups).
   const uint32_t groups = config.decodeInt8 ? int8RowGroups(rows).groups : stagedRowGroups(w.rows).groups;
   const uint32_t height = rows / groups;
@@ -545,8 +547,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
 }
 
-// The prefill tile, which runs plans of more than kMaximumStagedRows rows
-// over 128-row tiles: a plain projection in one dispatch per format
+// The prefill tile, which runs plans of more rows than the decode tiles hold
+// (KernelSelection.cpp) over 128-row tiles: a plain projection in one dispatch per format
 // (prefillSegments), 32-column tiles where 64-column ones leave cores idle
 // (prefillColumns), a projection with an epilogue in one dispatch per
 // segment, a hyper-connection mix's up projection with the mix (HyperMix)
@@ -896,6 +898,15 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
+}
+
+std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows) const {
+  const LinearMatrix matrix{up.outputSize, up.inputSize};
+  LinearPlan plain = plan(up, rows);
+  if (rows > kNarrowStagedDecodeRows && plain.configuration().tile == LinearTile::GgufStaged)
+    plain = plan({matrix, rows, LinearEpilogue::None}, {.tile = LinearTile::GgufPrefill}, up.destination);
+  if (!takesHyperMix(plain, up)) return std::nullopt;
+  return plan({matrix, rows, LinearEpilogue::HyperMix}, plain.configuration(), up.destination);
 }
 
 bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept {
