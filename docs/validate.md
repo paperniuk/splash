@@ -543,19 +543,20 @@ of any kind and every output chunk's arrival, and ends as `done`, `cut`
 over the clients finish the requests they have in flight and the run waits
 for the server to go idle. The summary, which `run.py` notes in `LABEL.out`
 for each concurrency and `check.py run` reads out, gives over the load
-window the requests by outcome and those not answered by kind and code; time
-to first token, queueing, inter-token latency and decode gaps at p50, p95 and
-p99 by nearest rank and their largest, of all requests and of each role's,
-where chunks less than half the shortest decode command apart are one token
-event's and each token of an event waited the gap before it over the event's
-tokens, as `/status` `metrics.itl_ms` divides a gap, leaving out the last
-event of a request not answered whole, which its end may have cut short; the
-tokens after a request's first that no interval timed and the requests of
-more than one token none did (`untimed`); the tokens prefilled, the answers'
-prompt tokens less those cached as their usage counts them, and each role's
-share of them; output tokens a second, of the server and of each request
-from its first chunk to its last, a whole answer's tokens by its usage, as a
-tool call's arguments come in fewer chunks than tokens; the least, mean and
+window the requests by outcome and those not answered by kind and code;
+time to first token, queueing, time per output token after the first (TPOT)
+of each whole answer, from its first chunk to its last over its tokens less
+one, by its usage, as a tool call's arguments come in fewer chunks than
+tokens, else a chunk a token, inter-token latency and decode gaps at p50,
+p95 and p99 by nearest rank and their largest, of all requests and of each
+role's, where chunks less than half the shortest decode command apart are
+one token event's and each token of an event waited the gap before it over
+the event's tokens, as `/status` `metrics.itl_ms` divides a gap, leaving out
+the last event of a request not answered whole, which its end may have cut
+short; the tokens after a request's first that no interval timed and the
+requests of more than one token none did (`untimed`); the tokens prefilled,
+the answers' prompt tokens less those cached as their usage counts them, and
+each role's share of them; output tokens a second; the least, mean and
 largest of memory pressure, Metal memory, what the memory governor charges,
 the engine's footprint, active KV, KV allocated, cached KV pages, cached
 states, their count, their share of the bytes cached states and cached KV
@@ -712,6 +713,22 @@ directory.
   and decode per size, warm's prompt time per depth, agent's and edit's TTFT
   per kind of turn) must pass the release check's speed rule
   (`dev/benchmarks/abba.py`).
+- `scorecard BASELINE RUN [RUN ...]`, each a `load` run as `RESULTS/LABEL`,
+  puts each level the baseline shares with a run in a markdown table, a row a
+  measure and a column a run: output tokens a second, then of all requests
+  and of each role's the whole answers, the time to first token, TPOT,
+  inter-token latency and decode gaps at p50, p95 and p99, and the decode
+  gaps' largest, each run's value with its change against the baseline's.
+  Nothing in it passes or fails: a server trades latency against
+  throughput, and the trade is weighed whole. Each level is summarized again
+  from its requests' records, so a baseline recorded by an earlier harness
+  is measured as the runs are. A run whose clients sent other work than the
+  baseline's at a level they share (machine, model, load window, roles,
+  agent turns and tool results, gap, `max_tokens`, or the client's Python,
+  whose standard library is the prompts' text) refuses the whole card: it
+  prints an INVALID line naming what differs, no table, and exits 1. A
+  machine that was not quiet is noted. Each run's own check judges its
+  correctness and stability.
 
 Use four distinct run labels or directories with the same machine, model
 revision, draft, server arguments and client settings. Each run may use
@@ -742,7 +759,7 @@ these do not excuse, notes them.
 
 | Gate | Rule |
 | --- | --- |
-| G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; where the Neural Engine split is on (`ane_ffn.minimum_rows`), a contended unit holds at least its least rows and a rest below them runs with it, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
+| G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, which `scorecard` weighs beside a baseline's, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; where the Neural Engine split is on (`ane_ffn.minimum_rows`), a contended unit holds at least its least rows and a rest below them runs with it, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |

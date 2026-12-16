@@ -1,16 +1,23 @@
-"""Checks of serving benchmark runs: one run on its own, or two builds
-compared on four runs in ABBA order.
+"""Checks of serving benchmark runs: one run on its own, two builds
+compared on four runs in ABBA order, or load runs beside a baseline's.
 
     python3 -m dev.benchmarks.serving.check run RUN_DIR LABEL \\
         [--minutes N] [--streamed] [--build BUILD_ID]
     python3 -m dev.benchmarks.serving.check compare A1 B1 B2 A2
+    python3 -m dev.benchmarks.serving.check scorecard BASELINE RUN [RUN ...]
 
 `run` prints a FAIL line per failure, an INVALID line per reason the run
 measured nothing (repeat it) and a NOTE line per readout, and exits 1 on any
 FAIL or INVALID. `compare` takes each run as RUN_DIR/LABEL, baseline build A
 first and last, checks each on its own and that its machine was quiet
 (not_quiet), then compares their per-request metrics by
-abba.compare_samples, and exits 1 unless every metric passes.
+abba.compare_samples, and exits 1 unless every metric passes. `scorecard`
+takes each load run as RUN_DIR/LABEL and prints a table for each level the
+baseline shares with a run, each run's measures beside the baseline's with
+their change, none judged. A run that is not a load run, no level shared, or
+a run whose clients sent other work than the baseline's at a level they
+share refuses the whole card: it prints an INVALID line for each, naming
+what differs, and exits 1.
 """
 
 from __future__ import annotations
@@ -129,6 +136,17 @@ FOREIGN_CPU_PERCENT = 24
 # filling; each of SOAK_MEASURES of its last at most this share worse than
 # of its second.
 SOAK_DRIFT = 0.1
+# A load scorecard's rows (scorecard): a level's output tokens a second, then
+# of all its requests and of each role's, its whole answers and each of
+# SCORE_LATENCIES at its points, as its LoadSummary has them: the decode
+# gaps' largest too, the stall a p99 leaves out.
+SCORE_POINTS = ("p50", "p95", "p99")
+SCORE_LATENCIES = (
+    ("first token", "ttft_ms", SCORE_POINTS),
+    ("TPOT", "tpot_ms", SCORE_POINTS),
+    ("ITL", "itl_ms", SCORE_POINTS),
+    ("event gap", "gap_ms", (*SCORE_POINTS, "max")),
+)
 # What a soak's drift is judged on, of a third's LoadSummary window: (name,
 # path, unit, 1 where a rise is worse and -1 where a fall is), a gauge by its
 # mean in MiB. The footprint outside Metal memory is the host's own, which a
@@ -817,8 +835,8 @@ def write_notes(run: Run) -> list[str]:
 
 def load_notes(run: Run) -> list[str]:
     """A load run's readouts, five lines for each concurrency's summary
-    (clients.LoadSummary): its time to first token and decode gaps at p50
-    and p99, its output tokens a second, its requests by outcome and those
+    (clients.LoadSummary): its time to first token, TPOT and decode gaps at
+    p50 and p99, its output tokens a second, its requests by outcome and those
     not answered by kind, and how long the server took to go idle after its
     load; what that idle held beyond the idle before the load
     (clients.memory_left), and what a release left; the start waits and
@@ -847,10 +865,11 @@ def load_notes(run: Run) -> list[str]:
     notes = []
     for summary in (e for e in run.events if e.get("kind") == "summary"):
         level, recovery = f"load n={summary['n']}", summary["recovery"]
-        ttft, gaps = summary["ttft_ms"], summary["gap_ms"]
+        ttft, tpot, gaps = (summary[k] for k in ("ttft_ms", "tpot_ms", "gap_ms"))
         notes.append(
             f"{level}: first token p50 {ttft.get('p50')} ms, p99 {ttft.get('p99')} "
-            f"ms; decode gaps p50 {gaps.get('p50')} ms, p99 {gaps.get('p99')} ms; "
+            f"ms; TPOT p50 {tpot.get('p50')} ms, p99 {tpot.get('p99')} ms; decode "
+            f"gaps p50 {gaps.get('p50')} ms, p99 {gaps.get('p99')} ms; "
             f"{summary['tokens_per_second']:g} tokens/s; requests "
             f"{summary['outcomes']}, not answered {summary['errors'] or 'none'}; "
             f"idle {recovery['idle_s']:g} s after its load"
@@ -957,6 +976,18 @@ def soak_window(name: str, row: dict) -> str:
     )
 
 
+def summarized(events: list[dict], seconds: float, windows: int, samples=()) -> dict:
+    """A load level's requests, its records among `events`, summarized again
+    over its load window of `seconds` in `windows` (clients.LoadSummary),
+    with its load_values `samples`: by this harness's measures, whichever
+    recorded them."""
+    totals = clients.LoadSummary(seconds, windows)
+    for record in events:
+        if record.get("kind") in clients.SERVED + clients.FAILED + ("refused",):
+            totals.add(record)
+    return totals.summary(list(samples))
+
+
 def soak(run: Run) -> tuple[list[str], list[str]]:
     """Soak, on each level of a load run with --soak: its windows read out
     (its summary's, soak_window), and its load window in thirds, its
@@ -976,12 +1007,8 @@ def soak(run: Run) -> tuple[list[str], list[str]]:
         if not start.get("soak") or summary is None:
             continue
         notes += [soak_window(name, row) for row in summary["windows"]]
-        thirds = clients.LoadSummary(summary["seconds"], windows=3)
-        for record in events:
-            if record.get("kind") in clients.SERVED + clients.FAILED + ("refused",):
-                thirds.add(record)
         samples = [(s["t"], clients.load_values(s["status"])) for s in server["status"]]
-        _, second, last = thirds.summary(samples)["windows"]
+        _, second, last = summarized(events, summary["seconds"], 3, samples)["windows"]
         compared = []
         for label, path, unit, worse in SOAK_MEASURES:
             before, after = measure(second, path), measure(last, path)
@@ -1220,6 +1247,130 @@ def compare(runs: list[Run]) -> tuple[list[str], list[str]]:
     return problems, lines
 
 
+def load_levels(run: Run) -> dict[int, dict]:
+    """A load run's levels that ran to their summary, by their N: each with
+    its start, which says what its clients sent, and its requests summarized
+    again (summarized)."""
+    levels = {}
+    for server in run.servers.values():
+        events = server["events"]
+        start = next((e for e in events if e.get("kind") == "start"), None)
+        summary = next((e for e in events if e.get("kind") == "summary"), None)
+        if start and summary:
+            levels[start["n"]] = {
+                "start": start,
+                "summary": summarized(events, summary["seconds"], 1),
+            }
+    return levels
+
+
+def load_work(run: Run, start: dict) -> dict:
+    """What a load level's clients sent, by the name its run's meta or its
+    start gives it: the machine and model, the load window (minutes), the
+    clients' roles (their N and mix), the agent sessions' turns and tool
+    results (turn_tokens), the mean wait between requests (gap), whether
+    they set max_tokens, as every request did before --no-max-tokens, and
+    the client's Python, whose standard library's sources are the prompts'
+    text (clients.ttft_corpus)."""
+    return {
+        "machine": run.meta.get("machine"),
+        "model": run.meta.get("model"),
+        **{
+            key: start[key]
+            for key in ("minutes", "roles", "turns", "turn_tokens", "gap")
+        },
+        "max_tokens": start.get("max_tokens", True),
+        "python": start["python"],
+    }
+
+
+def score(summary: dict) -> dict[str, float | None]:
+    """A load level's scorecard rows by name, from its LoadSummary: its
+    output tokens a second, then of all requests and of each role's its
+    whole answers and each of SCORE_LATENCIES at its points, in ms."""
+    rows = {"output tokens/s": summary["tokens_per_second"]}
+    for scope, measures in (("all", summary), *summary["roles"].items()):
+        rows[f"{scope} whole answers"] = measures["outcomes"].get("done", 0)
+        for name, key, points in SCORE_LATENCIES:
+            for point in points:
+                rows[f"{scope} {name} {point} ms"] = measures[key].get(point)
+    return rows
+
+
+def scorecard(baseline: Run, runs: list[Run]) -> tuple[list[str], list[str]]:
+    """Load runs' levels beside a baseline's, a markdown table for each level
+    the baseline shares with a run: each of its rows (score) the baseline's
+    value, then each run's with its change against the baseline's, nothing
+    judged, as latency is a trade-off against throughput weighed whole; then
+    why a run's machine was not quiet (not_quiet), which voids its times.
+    Every level is summarized again from its records, so a baseline recorded
+    by an earlier harness is measured as the runs are. Returns the problems,
+    each of which refuses the whole card: a run that is not a load run, no
+    level shared, or a run whose clients sent other work (load_work) than
+    the baseline's at a level they share, named by what differs; and the
+    lines."""
+    everyone = [baseline, *runs]
+    problems = [
+        f"{run.label}: not a load run"
+        for run in everyone
+        if run.meta.get("scenario") != "load"
+    ]
+    if problems:
+        return problems, []
+    levels = [load_levels(run) for run in everyone]
+    shared = sorted(set(levels[0]) & set().union(*levels[1:]))
+    if not shared:
+        problems.append(f"no run has a level of {baseline.label}'s")
+    for n in shared:
+        work = load_work(baseline, levels[0][n]["start"])
+        for run, level in zip(runs, levels[1:]):
+            other = load_work(run, level[n]["start"]) if n in level else work
+            differ = [name for name, value in work.items() if other[name] != value]
+            if differ:
+                problems.append(
+                    f"{run.label}: its clients at n={n} sent other work than "
+                    f"{baseline.label}'s ({', '.join(differ)})"
+                )
+    if problems:
+        return problems, []
+
+    def figure(number):
+        if number is None:
+            return "-"
+        return f"{number:,}" if isinstance(number, int) else f"{number:,.1f}"
+
+    def change(number, base):
+        if number is None or not base:
+            return ""
+        return f" ({(number - base) / base * 100:+.1f} %)"
+
+    lines = []
+    for n in shared:
+        base, *others = (
+            score(level[n]["summary"]) if n in level else {} for level in levels
+        )
+        lines += [
+            f"load n={n}, changes against {baseline.label}",
+            "",
+            "| | " + " | ".join(run.label for run in everyone) + " |",
+            "| --- |" + " ---: |" * len(everyone),
+        ]
+        lines += [
+            f"| {row} | {figure(value)} | "
+            + " | ".join(
+                figure(other.get(row)) + change(other.get(row), value)
+                for other in others
+            )
+            + " |"
+            for row, value in base.items()
+        ]
+        lines.append("")
+    lines += [
+        f"{run.label}: not quiet: {why}" for run in everyone for why in not_quiet(run)
+    ]
+    return [], lines
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1236,6 +1387,13 @@ def parse_args(argv=None):
     two = commands.add_parser("compare", help="compare two builds on ABBA runs")
     two.add_argument(
         "runs", type=Path, nargs=4, metavar="RUN", help="RUN_DIR/LABEL, as A1 B1 B2 A2"
+    )
+    card = commands.add_parser(
+        "scorecard", help="put load runs' levels beside a baseline's"
+    )
+    card.add_argument("baseline", type=Path, help="RUN_DIR/LABEL, the baseline")
+    card.add_argument(
+        "runs", type=Path, nargs="+", metavar="RUN", help="RUN_DIR/LABEL, each run"
     )
     return parser.parse_args(argv)
 
@@ -1255,6 +1413,16 @@ def main(argv=None) -> int:
         bad = result["invalid"] or result["failures"]
         print("check: " + ("FAIL" if bad else "PASS"))
         return 1 if bad else 0
+    if args.command == "scorecard":
+        problems, lines = scorecard(
+            Run(args.baseline.parent, args.baseline.name),
+            [Run(path.parent, path.name) for path in args.runs],
+        )
+        for line in lines:
+            print(line)
+        for problem in problems:
+            print(f"INVALID {problem}")
+        return 1 if problems else 0
     problems, lines = compare([Run(path.parent, path.name) for path in args.runs])
     for line in lines:
         print(line)

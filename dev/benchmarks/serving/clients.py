@@ -39,9 +39,10 @@ OpenAI API but different /status documents):
   long cold prompts, or in its decode mix long replies after a prefix the
   cache holds, a few requests given up mid-stream. Each request records its
   queueing, its first token and every output chunk's arrival; the summary
-  gives time to first token, decode gaps and inter-token latency at p50, p95
-  and p99, output tokens a second, errors and refusals by kind, memory,
-  lanes, spill and cache over the run, and how the server came back to idle.
+  gives time to first token, time per output token, decode gaps and
+  inter-token latency at p50, p95 and p99, output tokens a second, errors
+  and refusals by kind, memory, lanes, spill and cache over the run, and how
+  the server came back to idle.
   /status every 5 s.
 
 Every request timestamps each content chunk of its stream, so a request's
@@ -2080,6 +2081,19 @@ def decode_intervals(
     return gaps, [gap / count for gap, count in timed for _ in range(count)]
 
 
+def time_per_output_token(record: dict) -> float | None:
+    """A whole answer's milliseconds per output token after its first
+    (TPOT): from its first chunk to its last over its tokens less one, by its
+    usage, as a tool call's arguments come in fewer chunks than tokens, else
+    a chunk a token; None for any other request, or one whose tokens did not
+    come in two chunks or more."""
+    chunks = record.get("chunks_ms") or []
+    tokens = record.get("out") or len(chunks)
+    if record["kind"] != "done" or len(chunks) < 2 or tokens < 2:
+        return None
+    return (chunks[-1] - chunks[0]) / (tokens - 1)
+
+
 def error_kind(record: dict) -> str:
     """A request that was not answered, by its outcome and what ended it: an
     HTTP error's status and code, or the exception that ended its stream."""
@@ -2099,19 +2113,20 @@ def extent(samples: list[dict], path: str) -> list | None:
 
 class LoadMeasures:
     """What a set of load requests measured: their outcomes; their time to
-    first token, queueing, inter-token latencies and decode gaps
-    (decode_intervals), each counted by its value to 0.1 ms, which keeps
-    their order and holds a soak's millions in some thousands of counts; the
-    tokens after a request's first that no interval timed, and the requests
-    of more than one token none did (`untimed`); and the tokens the server
-    prefilled, the prompt tokens of the answers whose usage counts them less
-    those it found cached (`prefilled`)."""
+    first token, queueing, time per output token (time_per_output_token),
+    inter-token latencies and decode gaps (decode_intervals), each counted by
+    its value to 0.1 ms, which keeps their order and holds a soak's millions
+    in some thousands of counts; the tokens after a request's first that no
+    interval timed, and the requests of more than one token none did
+    (`untimed`); and the tokens the server prefilled, the prompt tokens of
+    the answers whose usage counts them less those it found cached
+    (`prefilled`)."""
 
     def __init__(self):
         self.outcomes = collections.Counter()
         self.counts = {
             name: collections.Counter()
-            for name in ("ttft_ms", "queue_ms", "itl_ms", "gap_ms")
+            for name in ("ttft_ms", "queue_ms", "tpot_ms", "itl_ms", "gap_ms")
         }
         self.untimed = {"requests": 0, "tokens": 0}
         self.prefilled = 0
@@ -2121,6 +2136,9 @@ class LoadMeasures:
         for name in ("ttft_ms", "queue_ms"):
             if record.get(name) is not None:
                 self.counts[name][round(record[name], 1)] += 1
+        tpot = time_per_output_token(record)
+        if tpot is not None:
+            self.counts["tpot_ms"][round(tpot, 1)] += 1
         self.counts["itl_ms"].update(round(latency, 1) for latency in latencies)
         self.counts["gap_ms"].update(round(gap, 1) for gap in gaps)
         untimed = len(record.get("chunks_ms") or []) - 1 - len(latencies)
@@ -2153,7 +2171,7 @@ class LoadSummary:
         self.overall, self.roles = LoadMeasures(), collections.defaultdict(LoadMeasures)
         self.periods = [LoadMeasures() for _ in range(windows)]
         self.output = [0.0] * windows
-        self.rates, self.errors = collections.Counter(), collections.Counter()
+        self.errors = collections.Counter()
 
     def window(self, seconds: float) -> int | None:
         """The window `seconds` into the run fall in, None past the last."""
@@ -2176,8 +2194,6 @@ class LoadSummary:
             arrived = self.window(record["start"] + at / 1000)
             if arrived is not None:
                 self.output[arrived] += tokens / len(chunks)
-        if len(chunks) > 1 and chunks[-1] > chunks[0]:
-            self.rates[round((tokens - 1) * 1000 / (chunks[-1] - chunks[0]), 1)] += 1
 
     def summary(self, samples: list) -> dict:
         """The summary, with the /status samples ((seconds into the run,
@@ -2186,12 +2202,11 @@ class LoadSummary:
         and those not answered by error_kind; the output tokens that arrived
         in the window, a second, a whole answer's tokens by its usage spread
         evenly over its chunks (a tool call's arguments come in fewer chunks
-        than tokens) and other chunks a token each, and each request's from
-        its first chunk to its last (the median request's, and the slowest
-        5 % and 1 %); each gauge's least, mean and largest over the samples;
-        and the load window in its equal windows, each with the LoadMeasures
-        at p50 and p99 of the requests it sent, its output tokens a second,
-        its gauges' least, mean and largest and its counters' rise."""
+        than tokens) and other chunks a token each; each gauge's least, mean
+        and largest over the samples; and the load window in its equal
+        windows, each with the LoadMeasures at p50 and p99 of the requests it
+        sent, its output tokens a second, its gauges' least, mean and largest
+        and its counters' rise."""
 
         def value_at(at, path):
             """A counter's value in the last sample at or before `at`."""
@@ -2224,7 +2239,6 @@ class LoadSummary:
             "errors": dict(sorted(self.errors.items())),
             "output_tokens": produced,
             "tokens_per_second": round(produced / self.seconds, 1),
-            "request_tokens_per_second": percentiles(self.rates, (50, 5, 1)),
             "roles": {
                 role: {
                     **measures.summary((50, 95, 99)),

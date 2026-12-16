@@ -2824,15 +2824,18 @@ class LoadScenarioTests(unittest.TestCase):
         )
         # Chunks of one event time nothing.
         self.assertEqual(clients.decode_intervals([0.0, 5.0, 8.0]), ([], []))
-        # Fourteen tokens in a minute; each request's from its first chunk
-        # to its last.
+        # Fourteen tokens in a minute; each whole answer's time per output
+        # token after its first, from its first chunk to its last over its
+        # tokens by its usage (150 ms over eight) or, without, a chunk a
+        # token (80 ms over two).
         self.assertEqual(
             (summary["output_tokens"], summary["tokens_per_second"]), (14, 0.2)
         )
         self.assertEqual(
-            summary["request_tokens_per_second"],
-            {"n": 3, "p50": 25.0, "p5": 10.0, "p1": 10.0, "max": 53.3},
+            summary["tpot_ms"],
+            {"n": 2, "p50": 18.8, "p95": 40.0, "p99": 40.0, "max": 40.0},
         )
+        self.assertEqual(summary["roles"]["agent"]["tpot_ms"]["p50"], 18.8)
         # The tokens prefilled, prompt less cached, of the answers whose
         # usage counts them, and each role's share of them.
         self.assertEqual(
@@ -3442,6 +3445,152 @@ class LoadScenarioTests(unittest.TestCase):
                 result["notes"],
             )
 
+    def scored(self, label, n, requests, meta=None, **start):
+        """Load run `label`'s level `n` of a minute's tenth: its start, with
+        `start` over a mixed level's, and the requests (role, ttft_ms,
+        chunks_ms) each answered whole a token a chunk, then a summary of an
+        earlier harness, which holds none of their measures; and the run's
+        meta, with `meta`. Returns the run as it stands."""
+        records = [
+            {
+                "kind": "done",
+                "t": 2.0,
+                "client": index,
+                "role": role,
+                "tag": f"{role}{index}",
+                "start": 1.0,
+                "ttft_ms": ttft,
+                "queue_ms": 0.0,
+                "prompt": 100,
+                "cached": 0,
+                "out": len(chunks),
+                "chunks_ms": chunks,
+            }
+            for index, (role, ttft, chunks) in enumerate(requests)
+        ]
+        opening = {"minutes": 0.1, "roles": clients.load_roles(n), "python": "3.13"}
+        write_jsonl(
+            self.directory / f"{label}-n{n}.events.jsonl",
+            [
+                {"kind": "start", "t": 0.0, "scenario": "load", "n": n, **opening}
+                | {"turns": 32, "turn_tokens": 1000, "gap": 0.5, **start},
+                *records,
+                {"kind": "summary", "t": 7.0, "n": n, "seconds": 6.0},
+                {"kind": "end", "t": 8.0},
+            ],
+        )
+        (self.directory / f"{label}.meta.json").write_text(
+            json.dumps(
+                {"scenario": "load", "machine": "m5", "model": "m"} | (meta or {})
+            )
+        )
+        return check.Run(self.directory, label)
+
+    def test_a_scorecard_puts_each_level_beside_the_baselines(self):
+        # The baseline's and run q's level of four clients did the same; at
+        # eight run r answered three requests where the baseline answered
+        # two, its first tokens later at p50 and its decode faster. Its GPU
+        # was busy at its start. r's level of 16 has no baseline.
+        same = [("agent", 1000.0, [1000.0, 1100.0, 1200.0, 1300.0])]
+        before = same + [("chat", 200.0, [200.0, 250.0, 300.0])]
+        after = [
+            ("agent", 800.0, [800.0, 880.0, 960.0, 1040.0]),
+            ("chat", 300.0, [300.0, 360.0, 420.0]),
+            ("chat", 100.0, [100.0, 120.0, 140.0]),
+        ]
+        self.scored("b", 4, same)
+        baseline = self.scored("b", 8, before)
+        self.scored("r", 16, after)
+        busy = {"gpu_idle_check": {"ok": False, "max_percent": 40}}
+        r = self.scored("r", 8, after, meta=busy)
+        q = self.scored("q", 4, same)
+        problems, lines = check.scorecard(baseline, [r, q])
+        self.assertEqual(problems, [])
+        four = lines.index("load n=4, changes against b")
+        eight = lines.index("load n=8, changes against b")
+        self.assertEqual(
+            lines[four : four + 5],
+            [
+                "load n=4, changes against b",
+                "",
+                "| | b | r | q |",
+                "| --- | ---: | ---: | ---: |",
+                "| output tokens/s | 0.7 | - | 0.7 (+0.0 %) |",
+            ],
+        )
+        # Every row of all requests and of each role's, the event gaps'
+        # largest among them, none judged.
+        rows = lines[eight + 4 : lines.index("", eight + 2)]
+        self.assertEqual(len(rows), 1 + 3 * (1 + 4 * 3 + 1))
+        self.assertFalse(any("PASS" in line or "FAIL" in line for line in lines))
+        for row in (
+            "| output tokens/s | 1.2 | 1.7 (+41.7 %) | - |",
+            "| all whole answers | 2 | 3 (+50.0 %) | - |",
+            "| all first token p50 ms | 200.0 | 300.0 (+50.0 %) | - |",
+            "| all TPOT p50 ms | 50.0 | 60.0 (+20.0 %) | - |",
+            "| agent TPOT p99 ms | 100.0 | 80.0 (-20.0 %) | - |",
+            "| chat ITL p95 ms | 50.0 | 60.0 (+20.0 %) | - |",
+            "| chat event gap p50 ms | 50.0 | 20.0 (-60.0 %) | - |",
+            "| chat event gap max ms | 50.0 | 60.0 (+20.0 %) | - |",
+        ):
+            self.assertIn(row, rows)
+        self.assertNotIn("load n=16, changes against b", lines)
+        self.assertEqual(
+            lines[-1], "r: not quiet: the GPU was busy at the start (40 %)"
+        )
+        # The command prints it and exits 0.
+        with mock.patch("sys.stdout", io.StringIO()) as printed:
+            code = check.main(
+                ["scorecard", str(self.directory / "b"), str(self.directory / "r")]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("| all TPOT p50 ms | 50.0 | 60.0 (+20.0 %) |", printed.getvalue())
+
+    def test_a_scorecard_refuses_runs_of_other_work(self):
+        # Each run but s sent other work than the baseline's at n=8, which its
+        # line names; any of them refuses the whole card, s's column too.
+        requests = [("agent", 100.0, [100.0, 200.0])]
+        baseline = self.scored("b", 8, requests)
+        other = {
+            "roles": self.scored("d", 8, requests, roles=["decode"] * 8),
+            "max_tokens": self.scored("u", 8, requests, max_tokens=False),
+            "machine, model": self.scored(
+                "e", 8, requests, meta={"machine": "m6", "model": "m2"}
+            ),
+            "python": self.scored("y", 8, requests, python="3.12"),
+            "minutes": self.scored("w", 8, requests, minutes=0.2),
+            "turns, turn_tokens, gap": self.scored(
+                "t", 8, requests, turns=16, turn_tokens=500, gap=1.0
+            ),
+        }
+        same = self.scored("s", 8, requests, max_tokens=True)
+        apart = self.scored("a", 16, requests)
+        agent = self.scored("g", 8, requests, meta={"scenario": "agent"})
+        self.assertEqual(
+            check.scorecard(baseline, [*other.values(), same]),
+            (
+                [
+                    f"{run.label}: its clients at n=8 sent other work than b's "
+                    f"({names})"
+                    for names, run in other.items()
+                ],
+                [],
+            ),
+        )
+        self.assertEqual(
+            check.scorecard(baseline, [apart]), (["no run has a level of b's"], [])
+        )
+        self.assertEqual(
+            check.scorecard(baseline, [agent]), (["g: not a load run"], [])
+        )
+        with mock.patch("sys.stdout", io.StringIO()) as printed:
+            code = check.main(
+                ["scorecard", str(self.directory / "b"), str(self.directory / "a")]
+            )
+        self.assertEqual(
+            (code, printed.getvalue()), (1, "INVALID no run has a level of b's\n")
+        )
+
     def test_a_release_after_the_load_reports_what_it_gave_back(self):
         # The server holds its cached states until the second /status read
         # after the release asked for, as while it writes them to the SSD.
@@ -3530,6 +3679,12 @@ class LoadScenarioTests(unittest.TestCase):
                 options={"mix": "decode", "max_tokens": False},
             )
         self.assertEqual(set(summary["roles"]), {"decode"})
+        (line,) = [note for note in result["notes"] if note.startswith("load n=3:")]
+        self.assertIn(
+            f"; TPOT p50 {summary['tpot_ms']['p50']} ms, p99 "
+            f"{summary['tpot_ms']['p99']} ms; ",
+            line,
+        )
         self.assertTrue(fake.bodies)
         self.assertFalse(any("max_tokens" in body for body in fake.bodies))
         self.assertTrue(all(body["temperature"] == 0 for body in fake.bodies))
