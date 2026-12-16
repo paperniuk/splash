@@ -2732,7 +2732,9 @@ claim, the start's or a weights restore's, takes nothing: it is a class of the
 host's rule only (`MemoryGovernor::HostRule::admits`).
 
 **Whole or streamed** (`planParts` in
-`runtime/engine/StreamedMemoryPlan.cpp`). Under auto, the routed experts load
+`runtime/engine/StreamedMemoryPlan.cpp`). The stores are sized beside a
+context, `--max-context` or else the allowance's, whose Spill request's floors
+a spill-capable target's floors hold. Under auto, the routed experts load
 whole only where the budget leaves the floors, all of them, the KV allowance
 and the PLE table's share, and otherwise stream through what those leave. The
 PLE table streams through what the allowance leaves, up to its share, however
@@ -2741,8 +2743,16 @@ share and the budget holds it beside the allowance. The
 allowance is the KV of the first 64K tokens, or of the model's window where
 that is less, with their speculative rows, in the whole extents one request's
 capacity takes; `--max-context` replaces it where set, a spill-capable
-target's up to 64K. A larger budget therefore never serves a shorter context
-([memory and context](server.md#memory-and-context)).
+target's up to 64K, whose floors of a longer context hold the allowance in
+what they take past those of 64K tokens: the plan keeps the larger of the
+two, not their sum. A larger budget therefore never serves a shorter context
+([memory and context](server.md#memory-and-context)). `planStreamedMemory`
+then plans again with each store as it loads, as the engine's plan charges
+it, for the spill plan of the context served beside them: without
+`--max-context`, the longest the rest holds (`KvSpillPlan::memoryTokens`,
+the engine's `ContextBounds::spilled`), which leaves a `--sparse-kv-memory`
+target its room. The arenas a start plans hold sharded selection's scratch
+where `--max-context`, or the model's window without one, passes 128K tokens.
 
 **Store floor and regrowth** (`expertFloorShare` in
 `runtime/engine/StreamedMemoryPlan.hpp`, `MemoryLedger::grow`). The expert
