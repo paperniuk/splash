@@ -364,11 +364,16 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   };
   for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count) decodePlans(count);
+  // Past those the matrix tile's split partials and counters grow with a
+  // decode step's rows alone, up to its law's most of the shape's formats.
+  if (calibration_.projection.matrixSplits && step_ == StepKind::Decode && rows > kMaximumStagedRows)
+    decodePlans(std::min(rows, matrixDecodeRows(*calibration_.projection.matrixSplits, shape.decodeWork,
+                                                shape.inputSize)));
   if (rows > kMaximumStagedRows) decodePlans(rows);
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
   // prefill tiles' whole 128-row tiles, which hold the int8 decode tiles'
-  // row groups of 32 past them.
+  // row groups of 32 and the matrix tile's fragments past them.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
   const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
@@ -487,7 +492,7 @@ uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) co
   uint32_t storage = 0;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, stagedStorageRows(rows, true),
+    storage = std::max({storage, rows > kMaximumStagedRows ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
                         plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;

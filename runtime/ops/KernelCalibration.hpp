@@ -111,6 +111,12 @@ struct MatrixLaw final {
   // From this many inputs a plan whose last row group runs one fragment walks
   // its groups in blocks of two (matrixWalkGroups); kNever all in one.
   uint32_t pairedTailFromInputs;
+  // The most rows of a decode step's plan on the tile by its unit's DecodeWork
+  // (matrixDecodeRows, which holds a unit of few inputs to fewer); past them it
+  // runs the prefill tile, which decodes a weight once for 128 rows where this
+  // tile's groups decode it once for 32 each, but computes its last 128 rows
+  // whole.
+  std::array<uint32_t, kDecodeWorks> decodeRows;
 };
 
 struct ProjectionCalibration final {
@@ -381,8 +387,26 @@ inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 51
 // to 16 rows, its k (32 threadgroups) in IQ3_XXS among them (100 KB in
 // flight), where two partitions took 17% more. Partitions keep two groups a
 // simdgroup.
+//
+// A decode step's plans of Light formats stay on the tile up to 192 rows, of
+// the others up to 128: over the 27B's af4g64 projections it took 22-38% less
+// time than the bf16 prefill tile at 144 to 192 rows on a 32-core M5 Max. On a
+// 16-core M5 Pro it took 5-45% less there in af4g64 and Q8_0 and up to 40% less
+// in Q4_K, level with it only in that format's gate and up at 192 rows; at 224
+// rows 2-19% less, at 256 between 10% less and 6% more. Its Split formats have
+// no one limit: Q5_K's and Q6_K's gate and up (17408 x 5120) took 1-18% more at
+// 96 to 128 rows and 8-16% less at 144, their down (5120 x 17408) 2-15% more
+// and 13-32% less at 144 to 192. On a 12-core M6 af4g64 took 23% less at 160
+// rows and 15% at 192, and from 256 rows on it gained nothing there (Q4_K's
+// gate took 5-8% more). The M6 has a cliff past 192 rows, so a law that raises
+// its rows takes a walk in blocks first: down, its row groups walked all at
+// once, took 22% less time than the prefill tile at 192 rows, 20% more at 256
+// and 3.6 times as long at 384, and with at most 5 MB of its inputs walked at a
+// time 18% and 13% less at 256 and 384. The Split formats are unmeasured there,
+// and the Heavy ones there and on the M5 Pro.
 inline constexpr MatrixLaw kMatrixLaw{
-    .latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8, .pairedTailFromInputs = kNever};
+    .latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8, .pairedTailFromInputs = kNever,
+    .decodeRows = {192, 128, 128}};
 
 // Apple9's staged tile takes the register tile's tiers of eight partitions:
 // over the 27B and 35B dense shapes they come within 0-9% of each shape's
@@ -631,6 +655,11 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   law.wideSaturating = 4;
   row.stagedSplits = law;
   row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
+  // Past 192 rows the 32-core M5 Max's matrix tile still took less time in the
+  // Light formats up to 448 rows (the 27B's af4g64 projections 15% less at
+  // 224, 5% at 256 and 11% at 448, the same at 512), and in the Split ones up
+  // to 192 (DecodeWork).
+  row.matrixSplits->decodeRows = {448, 192, 128};
   return row;
 }();
 

@@ -1565,9 +1565,12 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       check("projection " + set.name + " e" + std::to_string(unsigned(epilogue)), dense,
             [&](uint32_t rows) { return tile(linear.plan(*p, rows, epilogue)); });
-    // One of few columns, whose tile changes at fewer rows (kNarrowStagedDecodeRows).
-    const Projection few = projection({"few-columns", 320, 10240, 1}, set);
-    check("few columns " + set.name, dense, [&](uint32_t rows) { return tile(linear.plan(few, rows)); });
+    // Ones of few columns and of few inputs, whose tiles change at fewer rows (kNarrowStagedDecodeRows, matrixDecodeRows).
+    for (const ProjectionCase &c : {ProjectionCase{"few columns", 320, 10240, 1}, {"few inputs", 10240, 320, 1},
+                                    {"1024 inputs", 1024, 1024, 1}}) {
+      const Projection few = projection(c, set);
+      check(c.name + " " + set.name, dense, [&](uint32_t rows) { return tile(linear.plan(few, rows)); });
+    }
   }
   for (const uint32_t format : kFloatFormats)
     for (const uint32_t columns : kFloatColumns)
@@ -1670,6 +1673,51 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   });
 }
 
+// ---- Decode plans past 128 rows ---------------------------------------------
+
+// Whether `need` is past `bound` in any buffer a decode plan's tile writes.
+bool exceeds(const LinearScratchSize &need, const LinearScratchSize &bound) {
+  return need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
+         need.counters > bound.counters;
+}
+
+// A decode step's plans of every row count past the decode tiles' 128 in each
+// format set, over a deep projection of few and of many columns and a shallow
+// one: each is of a tile the configurations its shape names hold
+// (decodeConfigurations), and the decode arena's bound of the shape over a
+// step of `stepRows` rows (Linear::scratchSize) holds the scratch of every
+// plan of up to those rows, the split partials and counters of the matrix tile
+// among them, which grow with the rows up to the format's most there
+// (matrixDecodeRows) and end past them. Adds each that does not to `misses`.
+void wideDecodePlansHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
+  const Linear &linear = plans.decodeLinear();
+  for (const ProjectionCase &c : {ProjectionCase{"down", 5120, 17408, 1}, {"output", 2048, 4096, 1},
+                                  {"shared down", 2048, 512, 1}, {"mix up", 10240, 320, 1}})
+    for (const FormatSet &set : formatSets()) {
+      const Projection p = projection(c, set);
+      const ProjectionShape shape = p.shape();
+      const std::string at = name + " " + c.name + " " + set.name;
+      LinearScratchSize need;
+      for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
+        for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+          const LinearPlan plan = linear.plan(p, rows, epilogue);
+          need.include(plan.scratchSize());
+          if (rows <= kMaximumStagedRows) continue;
+          const std::vector<LinearConfig> named = decodeConfigurations(
+              plans.calibration(), linear.int8Activations(), StepKind::Decode, plan.workload(), unitFormats(shape));
+          if (std::ranges::none_of(named, [&](const LinearConfig &each) { return each.tile == plan.configuration().tile; }))
+            misses.push_back(at + ": the plan of " + std::to_string(rows) + " rows runs a tile its shape does not name");
+        }
+        // The bounds at the steps about the tiles' limits; each holds the plans of any fewer rows.
+        if (rows != 144 && rows != 192 && rows != 208 && rows != 448 && rows != SPLASH_MAXIMUM_STEP_ROWS) continue;
+        const LinearScratchSize bound = linear.scratchSize(shape, rows);
+        if (exceeds(need, bound))
+          misses.push_back(at + ": the plans of up to " + std::to_string(rows) + " rows take scratch " + describe(need) +
+                           " past the bound of a step of those, " + describe(bound));
+      }
+    }
+}
+
 // ---- Rotated PQ2_0 decode ---------------------------------------------------
 
 // A rotated PQ2_0 unit's decode plans, Ternary-Bonsai's (the 27B's shapes, its
@@ -1684,10 +1732,6 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
 void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans, bool int8Tiles,
                             std::vector<std::string> &misses) {
   const FormatSet pq20{formatName(GGUF_FMT_PQ20), {GGUF_FMT_PQ20}};
-  const auto exceeds = [](const LinearScratchSize &need, const LinearScratchSize &bound) {
-    return need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
-           need.counters > bound.counters;
-  };
   for (const ProjectionCase &c : projectionCases()) {
     if (!c.name.starts_with("27b-") || !rotatedUnit(c, pq20)) continue;
     const Projection p = projection(c, pq20), gate = projection(c, pq20, 1);
@@ -1897,6 +1941,18 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 rows or more run int8 activations "
                  "on Apple10 and Apple11 alone, within the decode arena's bound, on "
               << std::size(kDevices) << " devices\n";
+    for (const auto [family, cores] : kDevices)
+      for (const auto activations : {Int8Activations::On, Int8Activations::Off})
+        wideDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
+                            ExecutionPlans(device(family, cores), activations), misses);
+    if (!misses.empty()) {
+      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
+      throw std::runtime_error(std::to_string(misses.size()) + " decode plans past 128 rows leave the decode arena's bound "
+                                                                 "or their shape's configurations");
+    }
+    std::cout << "PASS kernel selection: every decode plan of 129 to " << SPLASH_MAXIMUM_STEP_ROWS
+              << " rows is within its shape's configurations and the decode arena's bound in every format set on "
+              << std::size(kDevices) << " devices, int8 activations on and off\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL kernel selection: " << error.what() << '\n';

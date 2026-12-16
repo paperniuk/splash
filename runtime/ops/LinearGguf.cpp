@@ -264,10 +264,10 @@ void LinearPlan::requireConfiguration() const {
     // The matrix tile splits K among its simdgroups and, split, its
     // partitions, each simdgroup of a partition at least one group; a gate/up
     // runs as a gate pass and an up pass.
-    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
+    if (workload_.rows > kMaximumMatrixRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
         c.oneGateUpPass)
       throw std::invalid_argument(
-          "the matrix block tile takes up to 128 rows, a group per simdgroup, a gate/up in two passes");
+          "the matrix block tile takes up to a decode step's most rows, a group per simdgroup, a gate/up in two passes");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {

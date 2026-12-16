@@ -202,9 +202,10 @@ inline constexpr uint32_t gguf_int8_rows_position(uint32_t k) {
 
 // Decode tiles: the register tile, of plans of up to 32 rows where the
 // device's calibration takes it (RegisterBoundary, ops/KernelCalibration.hpp),
-// and the staged tile, of the other plans of up to 64 rows, a decode step's
-// or a prompt chunk's, and of more in row groups (ops::stagedRowGroups). One tensor per dispatch, over the dispatch's
-// tiles (grid.x), K partitions (grid.y) and row groups (grid.z).
+// and the staged tile, of the other plans of up to 64 rows, a decode step's or
+// a prompt chunk's, and of more in row groups (ops::stagedRowGroups). One
+// tensor per dispatch, over the dispatch's tiles (grid.x), K partitions
+// (grid.y) and row groups (grid.z).
 struct GgufDecodeParams {
   uint32_t input_size;  // K
   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction

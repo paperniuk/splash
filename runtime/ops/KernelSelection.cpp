@@ -251,24 +251,32 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
 
 // A dense GGUF projection's configuration in bf16 activations. A plan of more
 // rows than `step`'s decode tiles hold (decodeTileRows) runs the prefill tile
-// unsplit, but for a decode step's on a device without the matrix tile
-// (Apple9): up to kMaximumStagedDecodeRows it runs the staged tile's row
-// groups, unsplit too, whose rows are the prefill tile's bits, but past
-// kNarrowStagedDecodeRows only where they are two threadgroups a core or more.
-// On the decode tiles, a plan runs the column tile at up to GGUF_COLUMN_ROWS
-// rows; else the matrix tile where the device's row has it
-// (ProjectionCalibration::matrixSplits), K holds a group for each of its
-// simdgroups and the unit takes no int8 decode tile, in its row groups
-// (matrixRowGroups), a gate/up pair in two passes, splitting by its law; else
-// the register or staged tile (stagedProjection), a plan of more rows than one
-// staged tile holds the staged tile's two row groups.
+// unsplit, but for a decode step's: on the matrix tile it stays there up to
+// its law's rows of the unit's decode work and inputs (matrixDecodeRows), and
+// on a device without that tile (Apple9) it runs up to
+// kMaximumStagedDecodeRows the staged tile's row groups, unsplit too, whose
+// rows are the prefill tile's bits, but past kNarrowStagedDecodeRows only
+// where they are two threadgroups a core or more. On the decode tiles, a plan
+// runs the column tile at up to GGUF_COLUMN_ROWS rows; else the matrix tile
+// where the device's row has it (ProjectionCalibration::matrixSplits), K holds
+// a group for each of its simdgroups and the unit takes no int8 decode tile,
+// in its row groups (matrixRowGroups), a gate/up pair in two passes, splitting
+// by its law; else the register or staged tile (stagedProjection), a plan of
+// more rows than one staged tile holds the staged tile's two row groups.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                             const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(p, step)) {
-    const bool staged = step == StepKind::Decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
+  // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
+  // register tiles, which host those tiles, in either activations: the matrix
+  // tile runs bf16 activations alone, unmeasured against them.
+  const bool matrix = p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
+  const bool decode = step == StepKind::Decode;
+  const uint32_t mostRows = matrix && decode ? matrixDecodeRows(*p.matrixSplits, unit.decodeWork, k)
+                                             : decodeTileRows(p, step);
+  if (w.rows > mostRows) {
+    const bool staged = decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
                         (w.rows <= kNarrowStagedDecodeRows ||
                          n / GGUF_TILE_COLUMNS * stagedRowGroups(w.rows).groups >= 2 * cores);
     return {.tile = staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill};
@@ -284,10 +292,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};
-  // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
-  // register tiles, which host those tiles, in either activations: the matrix
-  // tile runs bf16 activations alone, unmeasured against them.
-  if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
+  if (matrix)
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
@@ -299,8 +304,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // whose row has prefillInt8 (Apple10, Apple11). A decode step's never,
 // whatever its rows: a request's decode keeps bf16 activations however many
 // requests share its step, its rows past one decode tile's 64 (five to eight
-// lanes) on the staged tile's two row groups (decodeTileRows), past 128 (more
-// than eight lanes) on the prefill tile, and on the bf16 expert passes. A
+// lanes) on the decode tiles' row groups, past those (decodeTileRows,
+// matrixDecodeRows) on the bf16 prefill tile, and on the bf16 expert passes. A
 // decode step rounds where its units take the int8 decode tiles at any of its
 // rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16 rows or
 // more (decodeInt8).
@@ -326,8 +331,10 @@ bool decodeInt8(const ProjectionCalibration &p, StepKind step, LinearWorkload w,
 
 } // namespace
 
-// A decode step's up to the staged tile's two row groups (stagedRowGroups), a
-// prefill chunk's up to its device row's prefillDecodeTileRows.
+// A decode step's up to the staged tile's two row groups (stagedRowGroups),
+// past which bf16Projection says which of its plans stay on the matrix tile
+// and on Apple9's staged tile; a prefill chunk's up to its device row's
+// prefillDecodeTileRows.
 uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept {
   return step == StepKind::Decode ? kMaximumStagedRows : p.prefillDecodeTileRows;
 }
@@ -348,6 +355,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       if (s.isFloat()) continue;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
       classes.add(s.formatId);
+      unit.decodeWork = std::max(unit.decodeWork, decodeWork(s.formatId));
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
       prefillInt8 &= quant_prefill_int8_format(s.formatId);
       quantized = true;
@@ -368,6 +376,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
 
 UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
   return {.formatClass = shape.formatClass,
+          .decodeWork = shape.decodeWork,
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
@@ -445,8 +454,11 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores, n = w.matrix.outputSize, k = w.matrix.inputSize;
-  std::vector<LinearConfig> configurations{bf16Projection(
-      calibration, step, w, {.registerTakes = unit.registerTakes, .decodeInt8Takes = unit.decodeInt8Takes}, {})};
+  std::vector<LinearConfig> configurations{bf16Projection(calibration, step, w,
+                                                          {.decodeWork = unit.decodeWork,
+                                                           .registerTakes = unit.registerTakes,
+                                                           .decodeInt8Takes = unit.decodeInt8Takes},
+                                                          {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
   // per weight; the matrix tile runs every plan it takes.
   if (configurations.front().tile == LinearTile::GgufColumn)
@@ -564,7 +576,7 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
   size_t lookups = 0;
   for (const BlockMoeWeights *block : blocks)
     for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down})
-      lookups += FormatClassifier::gridLookup(projection->routed.formatId);
+      lookups += gridLookup(projection->routed.formatId);
   return 2 * lookups > 3 * blocks.size();
 }
 

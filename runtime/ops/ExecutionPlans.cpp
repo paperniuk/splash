@@ -185,6 +185,14 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's
 // cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
+// The matrix tile's time steps at every 16 rows past 64 inside these classes,
+// which start none for it: a class is priced at its last row, so 80 rows of a
+// 27B's 24 lanes at 96's 171 ms, not their 158 (32-core M5 Max), but a row
+// group's second fragment costs so much less than its first that a cycle takes
+// whole groups either way. Over 240 logged cycles of 8, 16 and 24 lanes,
+// classes of 16 rows moved no choice at 8 and 16 lanes and two of 80 at 24, for
+// 0.05% more tokens a second (0.04% at a 12-core M6's times), and took a first
+// start 6 to 18 s longer; a line between the classes' ends took 0.7% fewer.
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes) const {

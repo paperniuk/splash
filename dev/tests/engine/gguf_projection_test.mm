@@ -588,7 +588,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
   }
   constexpr uint32_t N = 512, columns = N + kPadding;
   // The staged and matrix tiles round their weights to half; the staged tile holds the decode tiles' 64 rows, the
-  // matrix tile a decode step's 128 in row groups of 32.
+  // matrix tile here a step of eight lanes of 16 in row groups of 32 (matrixWalks runs it past them).
   const bool staged = tile == LinearTile::GgufStaged, matrix = tile == LinearTile::GgufMatrix,
              halfWeights = staged || matrix;
   const uint32_t mostLanes = matrix ? kMaximumStagedRows / kLaneRows : staged ? kMaximumStagedLanes : kMaximumLanes,
@@ -717,7 +717,7 @@ void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_
       }
     }
   };
-  for (const Fmt f : {fmtNamed("af4g64"), Q4K}) {
+  for (const Fmt f : {fmtNamed("af4g64"), Q4K, Q80}) {
     const Tensor t = tensor(backend, f, N, K);
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       walked({&t}, epilogue, std::string(fmtName(f)) + " K=" + std::to_string(K) + " " + epilogueName(epilogue));
@@ -729,15 +729,15 @@ void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_
           ", S 1 and 4, plain, residual, up-with-gate and fused, within fp64 and every row its 64-row plan's bits");
 }
 // The walks of both laws the families have, on this device: a 12-core Apple11's pairs of groups, where a deep K's last
-// group runs one fragment, and its groups all at once.
+// group runs one fragment, and its groups all at once, up to a decode step's most rows.
 void matrixWalks(MetalBackend &backend) {
   DeviceCapabilities device;
   device.appleGpuFamily = 11;
   device.gpuCoreCount = 12;
   device.memoryBytesPerSecond = 162'000'000'000;
   const Linear m6(device, Int8Activations::On, StepKind::Decode);
-  matrixWalk(backend, m6, 128, 8192, {80, 112}, 2);
-  matrixWalk(backend, m6, 512, 2048, {40, 80, 96, 112}, 0);
+  matrixWalk(backend, m6, 128, 8192, {80, 112, 144, 176}, 2);
+  matrixWalk(backend, m6, 512, 2048, {40, 80, 112, 129, 144, 200, 264, kMaximumMatrixRows}, 0);
 }
 
 // A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors

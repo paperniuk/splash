@@ -18,6 +18,8 @@ namespace splash::ops {
 // projection or a gate/up pair's two.
 struct UnitFormats final {
   FormatClass formatClass = FormatClass::FourBitsOrMore;
+  // The most work a quantized segment's weights take to decode (DecodeWork).
+  DecodeWork decodeWork = DecodeWork::Light;
   // The register tile takes every quantized segment (quant_register_tensor).
   bool registerTakes = true;
   // Their bits per weight in sixteenths (a pair's two projections' mean); 0
@@ -64,8 +66,9 @@ struct SplitChoice final {
 
 // The most rows `step`'s plans run on the decode tiles on the device row `p`
 // (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
-// prefill tiles, but a decode step's on Apple9 up to kMaximumStagedDecodeRows
-// the staged tile's row groups (KernelSelection.cpp, bf16Projection).
+// prefill tiles, but a decode step's up to its law's rows the matrix tile
+// (matrixDecodeRows) and on Apple9 up to kMaximumStagedDecodeRows the staged
+// tile's row groups (KernelSelection.cpp, bf16Projection).
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
 // rotation blocks, and whole 128-input PQ2_0 blocks per partition.

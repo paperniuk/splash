@@ -819,8 +819,9 @@ The rules:
 
 1. *Projection, past the decode tiles.* A plan's rows and its command, a
    prefill chunk's or a decode step's (`ops::StepKind`), pick its tile. A
-   plan of more rows than the decode tiles hold for its command (128 for a
-   decode step, 192 on Apple9, row groups of the staged tile, rule 2; for a prefill
+   plan of more rows than the decode tiles hold for its command (for a
+   decode step 128, on Apple9 192 in row groups of the staged tile and on the
+   matrix tile 128 to 448 by its format, rule 2; for a prefill
    chunk the device row's `prefillDecodeTileRows`, 128 on Apple9 and 64 on
    Apple10 and Apple11) runs the 128-row prefill tile, unsplit, but for a
    decode step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs a
@@ -870,24 +871,38 @@ The rules:
    rows on the staged tile's heights, past them on two row groups of the tile
    of half the rows in one dispatch (`ops::stagedRowGroups`: two of 48 rows
    at 65-96, two of 64 at 97-128), each group with its own split partials, so
-   a row is the bits of its row on any staged height at the plan's split and,
-   unsplit, of the prefill tile. On a 12-core M6 the 27B's [16640 x 5120]
-   af4g64 projection takes 0.80 and 1.12 ms there against 1.07 and 1.32 on
-   the prefill tile, and a projection of several segments runs them in one
-   dispatch up to 64 rows and in one each past them; a decode step's
+   a row is the bits of its row on any staged height at the plan's split
+   and, unsplit, of the prefill tile. On a 12-core M6 the 27B's [16640 x
+   5120] af4g64 projection takes 0.80 and 1.12 ms there against 1.07 and
+   1.32 on the prefill tile, and a projection of several segments runs them
+   in one dispatch up to 64 rows and in one each past them; a decode step's
    vocabulary head, and the draft's over its blocks, runs passes of 64 rows
    at 65-128 rows off the matrix tile and one plan past them
-   (`ops::headPassRows`). On Apple9 a
-   decode step of 129 to 192 rows runs three to five row groups of the
-   staged tile, unsplit (`kMaximumStagedDecodeRows`; past 160 rows where they
-   are two threadgroups a core or more), not the prefill tile, which
-   computes whole tiles of 128 rows and whose bits they are. On Apple10 and
-   Apple11 the matrix tile takes these plans in row groups of 32 rows, of
-   16 up to 16 rows (`ops::matrixRowGroups`), which walk beside each column
-   tile and read its weights from memory once for all of them, or on Apple11
-   from 8192 inputs, at 65-80 and 97-112 rows, whose last group runs one
-   fragment, once for every two (`ops::matrixWalkGroups`). A plan costs the
-   16-row fragments its rows fill, and a head runs one plan.
+   (`ops::headPassRows`). On Apple9 a decode step of 129 to 192 rows runs
+   three to five row groups of the staged tile, unsplit
+   (`kMaximumStagedDecodeRows`; past 160 rows where they are two
+   threadgroups a core or more), not the prefill tile, which computes whole
+   tiles of 128 rows and whose bits they are. On Apple10 and Apple11 the
+   matrix tile takes these plans in row groups of 32 rows, of 16 up to 16
+   rows (`ops::matrixRowGroups`), which walk beside each column tile and
+   read its weights from memory once for all of them, or on Apple11 from
+   8192 inputs, at 65-80, 97-112, 129-144 and 161-176 rows, whose last
+   group runs one fragment, once for every two (`ops::matrixWalkGroups`). A
+   plan costs the 16-row fragments its rows fill, and a head runs one plan. A
+   decode step stays on it past 128 rows as long as it takes less time than
+   the prefill tile, which computes its last 128-row tile whole but decodes a
+   weight once for 128 rows where a row group decodes it once for 32: up to
+   192 rows, or 448 on Apple10 GPUs of 32 cores or more, in the formats whose
+   weights decode cheapest (`ops::DecodeWork`, `MatrixLaw::decodeRows`); up
+   to 192 there and 128 elsewhere in the split ones (Q5_K, Q6_K, Q2_K, MLX
+   6-bit, 16-bit values); up to 128 in the grid lookups and Q3_K. A
+   projection of fewer than 2048 inputs stays up to 192 at most, and of
+   fewer than 512 up to 128 (`ops::matrixDecodeRows`). The draft's block
+   runs a prefill chunk's plans (`ExecutionPlans::draftLinear`), on these
+   GPUs the prefill tile past 64 rows, whatever the step. A row's sums do
+   not depend on its step's rows on either tile, but the two accumulate in
+   different orders, so a lane's projections change bits where its step
+   crosses such a limit, and from the column tile's two rows to three.
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows

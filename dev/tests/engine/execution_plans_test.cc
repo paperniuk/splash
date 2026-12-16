@@ -235,7 +235,7 @@ void draftPlans() {
 }
 
 // A decode step's plans take no int8 prefill path whatever its rows
-// (StepKind): at 65, 96 and 128 rows, five to eight lanes, a 27B-shaped
+// (StepKind): at 65, 96, 128 and 192 rows, five lanes or more, a 27B-shaped
 // af4g64 projection runs the matrix tile's row groups in bf16 activations in
 // each epilogue where a prefill chunk of those rows runs the int8 prefill tile
 // on Apple10 and Apple11, and a
@@ -250,7 +250,7 @@ void decodeStepsRoundNoActivations() {
   const UnitFormats rotated{.registerTakes = false, .weightBits16 = 34, .decodeInt8Takes = true};
   for (uint32_t family : {10U, 11U}) {
     const ExecutionPlans plans(device(family), Int8Activations::On);
-    for (const uint32_t rows : {65U, 96U, 128U}) {
+    for (const uint32_t rows : {65U, 96U, 128U, 192U}) {
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         require(plans.linear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
                     plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
