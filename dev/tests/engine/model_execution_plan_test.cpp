@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
+#include "TestLanes.hpp"
 #include "TestModel.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
@@ -31,6 +32,7 @@ constexpr uint64_t kBytesPerSecondPerCore = 13'500'000'000;
 
 using namespace splash;
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -200,9 +202,9 @@ void checkGateUpLayers() {
                   containsHead(geometry.target.decodeProjections),
               "vocabulary head must reserve workspace only in decode");
       const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
-      for (uint32_t lanes = 1; lanes <= runtimeLanes; ++lanes) {
-        // A step's rows, a verify block a lane: a gate/up pair on the decode
-        // tiles, past them the up-with-gate pass after the gate's
+      for (const uint32_t lanes : checkedLanes(runtimeLanes)) {
+        // A step's rows (ExecutionLimits::stepRows): a gate/up pair on the
+        // decode tiles, past them the up-with-gate pass after the gate's
         // (Linear::addSwiGlu), each the plan it runs.
         const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
         const auto plan = plans.decodeLinear().plan({{up.outputSize, up.inputSize}, rows,
@@ -291,11 +293,11 @@ void checkDraftGateScratch(const model::LoadedModel &loaded) {
       device.gpuCoreCount = cores;
       device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
       const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
-      for (uint32_t runtimeLanes = 1; runtimeLanes <= model::kLaneCount; ++runtimeLanes) {
+      for (const uint32_t runtimeLanes : checkedLanes(model::kLaneCount)) {
         const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
                                                            runtimeLanes);
         const uint64_t held = model::DecodeArena::gateScratchBytes(geometry, plans);
-        for (uint32_t lanes = 1; lanes <= runtimeLanes; ++lanes)
+        for (const uint32_t lanes : checkedLanes(runtimeLanes))
           require(held >= plans.draftLinear()
                               .plan(up, lanes * model::kDraftRows, ops::LinearEpilogue::GateUp, &up)
                               .gateScratchBytes(),
@@ -434,7 +436,7 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
       const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
       const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
       for (const auto &[matrix, laneRows] : matrices)
-        for (uint32_t lanes = 1; lanes <= runtimeLanes; ++lanes)
+        for (const uint32_t lanes : checkedLanes(runtimeLanes))
           for (auto epilogue : {ops::LinearEpilogue::None, ops::LinearEpilogue::Residual,
                                 ops::LinearEpilogue::GateUp}) {
             const uint32_t rows = std::min(lanes * laneRows, geometry.target.stepRows());
@@ -474,13 +476,13 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
   }
 }
 
-// A decode step holds a verify block a lane (ExecutionLimits::stepRows), 64 rows
-// at four lanes; past one decode tile's 64 its projections run the staged
-// tile's two row groups, which store 96 rows at five and six lanes and 128 at
-// seven and eight, so the decode arena's row tensors and its target tensors
-// hold the storage of every plan over the step's rows on a decode step's
-// plans: the target's projections, the vocabulary head and the draft's context
-// projections, on every device family.
+// A decode step holds a verify block a lane, 64 rows at four lanes, up to a
+// step's most (ExecutionLimits::stepRows); past one decode tile's 64 its
+// projections run the staged tile's two row groups, which store 96 rows at
+// five and six lanes and 128 at seven and eight, so the decode arena's row
+// tensors and its target tensors hold the storage of every plan over the
+// step's rows on a decode step's plans: the target's projections, the
+// vocabulary head and the draft's context projections, on every device family.
 void checkDecodeStepRows(const model::LoadedModel &loaded) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
   for (uint32_t family : {9U, 10U, 11U}) {
@@ -500,14 +502,15 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
         most = std::max(most, plans.draftDecodeLinear().storageRows(rows, p));
       return most;
     };
-    for (uint32_t lanes = 1; lanes <= model::kLaneCount; ++lanes) {
+    for (const uint32_t lanes : checkedLanes(model::kLaneCount)) {
       const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
                                                          lanes);
       const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
       const uint32_t held = model::decodeTargetRows(geometry, plans).rows;
       require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
                   (lanes > 4 || held == rows),
-              "a decode step of " + std::to_string(lanes) + " lanes holds other rows than its verify blocks'");
+              "a decode step of " + std::to_string(lanes) +
+                  " lanes holds other rows than its step's (ExecutionLimits::stepRows)");
       require(storage(geometry, rows) <= held, "the decode arena does not hold the storage of a step of " +
                                                    std::to_string(lanes) + " lanes' plans on Apple" +
                                                    std::to_string(family));
@@ -648,8 +651,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 
 // A runtime's arenas hold its lanes: eight lanes' more than the default's
 // four, each lane's tensors, its GDN tape and its logits most, and a step's
-// rows to a verify block a lane (ExecutionLimits::stepRows); a runtime of more
-// lanes than a step holds is refused.
+// most rows (ExecutionLimits::stepRows); a runtime of more lanes than a step
+// holds is refused.
 //
 // A default runtime's arenas are pinned to the byte: `decode`, Apple9's and
 // Apple10's (Apple11 plans as Apple10), and `prefill`, Apple9's, Apple10's
@@ -697,14 +700,14 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                 std::to_string(model::plannedDecodeBytes(four, familyPlans)) + " and " +
                 std::to_string(model::plannedPrefillBytes(four, familyPlans)) + " bytes)");
   }
-  // One to eight lanes on every device family: arenas that grow with the
+  // The checked lane counts on every device family: arenas that grow with the
   // lanes, the draft's row tensors of at least the lanes (the default's four
-  // at four), and a step of a verify block a lane.
+  // at four), and a step of its most rows (ExecutionLimits::stepRows).
   for (uint32_t family : {9U, 10U, 11U}) {
     device.appleGpuFamily = family;
     const ops::ExecutionPlans familyPlans(device, ops::Int8Activations::On);
     uint64_t fewer = 0;
-    for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+    for (const uint32_t lanes : checkedLanes(model::ExecutionLimits::maximumBatchWidth)) {
       const auto geometry =
           model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts, lanes);
       const uint64_t decode = model::plannedDecodeBytes(geometry, familyPlans);
@@ -1069,7 +1072,7 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
       device.gpuCoreCount = cores;
       device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
       const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
-      for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+      for (const uint32_t lanes : checkedLanes(model::ExecutionLimits::maximumBatchWidth)) {
         const auto planned = [&](const model::LoadedModel &loaded) {
           return model::plannedDecodeBytes(
               model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,

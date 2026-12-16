@@ -5566,6 +5566,8 @@ uint32_t RuntimeInstrumentation::lastRetainedRows(const Runtime &runtime, uint32
   return *contents<uint32_t>(runtime.impl_->decodeArena->get(lane, DecodeTensor::RetainedRows), "retained rows");
 }
 
+uint32_t RuntimeInstrumentation::mostStepRows(const Runtime &runtime) { return runtime.impl_->mostStepRows; }
+
 void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor) {
   if (rows && *rows > runtime.impl_->geometry.target.stepRows())
     throw std::invalid_argument("a forced step holds at most a step's rows");

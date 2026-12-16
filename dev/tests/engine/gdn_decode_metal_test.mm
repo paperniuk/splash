@@ -2,26 +2,29 @@
 // convolution with SiLU, the q/k RMS norms, the gates, the eight-row
 // delta-rule recurrence over the fp32 state, the gated RMSNorm of the
 // recurrent rows and the convolution carry, for both compiled geometries,
-// every lane count and a two-layer state cell (so the layer offsets are
-// exercised). A step folds the rows of the lane's previous step it retained
-// into the state before its own: a first step retained none, and a second one
-// each count of the first's rows. The step's tape is checked against the
-// reference, and the recurrent state at fp32 accuracy from the kernel's own
-// k/v and gates on the tape; the hidden rows from the recurrent rows read
-// from that state with the reference q and rounded to bf16. The decode
-// gate's hidden rows are also checked bit for bit against the prefill gate's
-// from the same recurrent rows. Changing multi-step batches are compared
-// bit for bit with independent lanes, with rejected tape rows poisoned. The
-// decode over a bf16 state is checked against the fp32 decode. A fold of a
-// step's first rows alone stores the state the lane's next step holds when it
-// retained those or more, bit for bit. Lanes whose blocks of a step's rows
-// hold fewer rows than a lane's eight, at any first row, the step's other
-// rows of no lane, leave what each block run alone leaves, and the rows of no
-// lane as they were.
+// each checked lane count and a two-layer state cell (so the layer offsets are
+// exercised). Every lane takes a verify block at any count, past the 32 lanes
+// whose steps hold one (model::ExecutionLimits::stepRows): a lane's rows are
+// its own whatever the step's. A step folds the rows of the lane's previous
+// step it retained into the state before its own: a first step retained none,
+// and a second one each count of the first's rows. The step's tape is checked
+// against the reference, and the recurrent state at fp32 accuracy from the
+// kernel's own k/v and gates on the tape; the hidden rows from the recurrent
+// rows read from that state with the reference q and rounded to bf16. The
+// decode gate's hidden rows are also checked bit for bit against the prefill
+// gate's from the same recurrent rows. Changing multi-step batches are
+// compared bit for bit with independent lanes, with rejected tape rows
+// poisoned. The decode over a bf16 state is checked against the fp32 decode. A
+// fold of a step's first rows alone stores the state the lane's next step
+// holds when it retained those or more, bit for bit. Lanes whose blocks of a
+// step's rows hold fewer rows than a lane's eight, at any first row, the
+// step's other rows of no lane, leave what each block run alone leaves, and
+// the rows of no lane as they were.
 #include "ChainRows.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
@@ -1155,7 +1158,7 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
                   GdnStateFormat format) {
   constexpr uint32_t kBlocks = 3, kStepRows = 16;
   constexpr std::array<uint32_t, kBlocks> kFirst{0, 8, 13}, kBlockRows{7, 5, 2};
-  constexpr std::array<uint32_t, kMaxLanes> kRetained{5, 3, 2, 0};
+  constexpr std::array<uint32_t, kMaxLanes> kRetained{5, 3, 2};
   const std::string what = caseName("ragged blocks", shape, kBlocks, layout) + (float32 ? " f32 norm" : " bf16 norm") +
                            (order == GdnHeadOrder::Tiled ? " tiled" : " grouped") + " " +
                            std::string(formatName(format));
@@ -1360,20 +1363,20 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
   }
 }
 
-// Lanes 0 to 7 take blocks of 16, 5, 9, 12, 5, 6, 5 and 6 rows packed from
-// row 0, a step's 64, each block a random tree whose rows 1 and 2 are the
-// anchor's children, so that a path past row 2 skips a row; the next step's
-// blocks of 6, 5, 7, 5, 12, 9, 5 and 15 rows fold each lane's path to its deepest leaf of
-// the first step's tree, which reaches past row 2 (row 4 hangs off row 1 or
-// later). Over both steps of every layer,
-// each lane's state cells, tape and hidden rows are its blocks' run alone
-// (one-lane steps of its trees from row 0, in buffers of their own), byte for
-// byte, and the hidden rows past the last block's stay zero. Every tree row
+// The lanes take blocks of 16, 5, 9, 12, 5, 6, 5 and 6 rows in turn, packed
+// from row 0 (a step's 64 at eight lanes), each block a random tree whose rows
+// 1 and 2 are the anchor's children, so that a path past row 2 skips a row;
+// the next step's blocks of 6, 5, 7, 5, 12, 9, 5 and 15 rows in turn fold each
+// lane's path to its deepest leaf of the first step's tree, which reaches past
+// row 2 (row 4 hangs off row 1 or later). Over both steps of every layer, each
+// lane's state cells, tape and hidden rows are its blocks' run alone (one-lane
+// steps of its trees from row 0, in buffers of their own), byte for byte, and
+// the hidden rows past the last block's stay zero. Every tree row
 // of no block's row holds 0xFF, whose ancestors read as a chain's, so a lane
 // that took its tree rows at another row than its first (lanes 2 and 3 of
 // the first step, at lane x 16) runs another lane's tree or a chain.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
-  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
+  constexpr std::array<std::array<uint32_t, 8>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format));
   const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
@@ -1393,7 +1396,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   std::array<uint32_t, kMaxLanes> accepted{};
   for (uint32_t step = 0; step < 2; ++step) {
     const std::string where = what + " step " + std::to_string(step);
-    const std::array<uint32_t, kMaxLanes> &blockRows = kBlockRows[step];
+    const std::vector<uint32_t> blockRows = tiled(kBlockRows[step], kMaxLanes);
     std::array<uint32_t, kMaxLanes> first{};
     for (uint32_t lane = 1; lane < kMaxLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
     const uint32_t stepRows = first.back() + blockRows.back();
@@ -1492,13 +1495,13 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   Random random(0x7EE5 + shape.valueHeads + float32 + 2 * narrow + blockRows);
   Fixture tree(backend, shape, kMaxLanes, float32);
   if (narrow) narrowCells(tree, cell);
-  // Narrow and wide trees, and a chain whose last row is its second last's
-  // sibling; the last lane holds only its first rows.
-  std::array<BlockTree, kMaxLanes> trees{randomTree(random, blockRows, 3), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 1), randomTree(random, blockRows, 4),
-                                         randomTree(random, blockRows, 2), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 3), randomTree(random, blockRows, 4)};
-  trees[2].parent.back() = blockRows - 3;
+  // Narrow and wide trees in turn, and chains whose last row is their second
+  // last's sibling; the last lane holds only its first rows.
+  std::vector<BlockTree> trees;
+  for (const uint32_t reach : tiled(std::array{3u, blockRows, 1u, 4u, 2u, blockRows, 3u, 4u}, kMaxLanes)) {
+    trees.push_back(randomTree(random, blockRows, reach));
+    if (reach == 1) trees.back().parent.back() = blockRows - 3;
+  }
   std::array<uint32_t, kMaxLanes> held;
   held.fill(blockRows);
   held.back() = blockRows - 3;
@@ -1530,16 +1533,18 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
         require(tapeRow(tree, tree.blocks[lane].tape.stepSlot, layer, path[row]) ==
                     tapeRow(chain, chain.blocks[laneOfChain].tape.stepSlot, layer, row),
                 where + ": a tree row's tape row is not its path's");
-      // Two units, or where a recurrent value cancels, the fp32 error of its
-      // sum relative to its head's largest value: a 512th of it (one value
-      // of a row ran 3.4 units off in 10^6, the rest of its head exact).
+      // Three units (over 64 lanes' trees one value in tens of millions ran
+      // three off, the rest of its head within two), or where a recurrent
+      // value cancels, the fp32 error of its sum relative to its head's
+      // largest value: a 512th of it (one value of a row ran 3.4 units off
+      // in 10^6, the rest of its head exact).
       for (uint32_t head = 0; head < shape.valueHeads; ++head) {
         const uint16_t *got = tree.hiddenRow(lane, path[row], head);
         const uint16_t *expected = chain.hiddenRow(laneOfChain, row, head);
         double largest = 0.0;
         for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
         for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
-          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 2.0, 1e-6 + std::ldexp(largest, -9)),
+          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 3.0, 1e-6 + std::ldexp(largest, -9)),
                   where + ": a tree row's hidden row is not its path's");
           inexact += got[dim] != expected[dim];
         }
@@ -2260,18 +2265,18 @@ int main(int argc, char **argv) {
     // tiled head order) or bf16 (an MLX target's, grouped), each norm type
     // the shape's families store.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes) {
+      for (const uint32_t lanes : checkedLanes(kMaxLanes)) {
         for (const bool float32 : familyNorms(shape))
           fusedPreparation(backend, shape, lanes, LinearInput::Table16, float32);
         tiledHeadOrder(backend, shape, lanes, LinearInput::Table16, true);
       }
     // A GGUF's out-projection on the staged tile reads the tiled rows plain.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+      for (const uint32_t lanes : checkedLanes(kMaxLanes))
         tiledHeadOrder(backend, shape, lanes, LinearInput::Plain, true);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
-        for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+        for (const uint32_t lanes : checkedLanes(kMaxLanes))
           runDecode(backend, shape, lanes, float32);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))

@@ -1,5 +1,6 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/GDN.hpp"
 #include "ops/LaneRows.hpp"
@@ -1400,7 +1401,7 @@ void decodeInt8Setting(metal::MetalBackend &backend) {
   rotated.rotation.signs = allocate(backend, k);
   const Linear on = gpu(10, 16), off(simulatedDevice(10, 16), Int8Activations::Off, StepKind::Prefill);
   bool int8 = false;
-  for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+  for (const uint32_t lanes : splash::test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
     LinearConfig config = on.plan(rotated, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration();
     int8 |= config.decodeInt8;
     config.decodeInt8 = false;

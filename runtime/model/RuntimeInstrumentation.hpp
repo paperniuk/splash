@@ -65,6 +65,10 @@ public:
   // a bit a row of its rows from its first (metal/abi/VerifyTree.h): a chain
   // of r rows is its first r bits; until the next command that selects.
   [[nodiscard]] static uint32_t lastRetainedRows(const Runtime &runtime, uint32_t lane);
+  // The most rows a decode step of the runtime runs in one pass
+  // (Runtime::Impl::mostStepRows), within which every step --verify-rows
+  // auto chooses and every decode warmup's stays.
+  [[nodiscard]] static uint32_t mostStepRows(const Runtime &runtime);
   // Every later decode step of a runtime takes `rows` rows, at most a verify
   // block's a lane and at least a row a lane, within a step's rows (it
   // throws past QwenTargetGeometry::stepRows), each of them verified but

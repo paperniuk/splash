@@ -20,6 +20,7 @@
 // is a draft's block a lane; a table's line recalls its costs, and a line of
 // another table's points none.
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "model/Model.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
@@ -42,6 +43,7 @@
 #include <vector>
 
 using splash::model::CostLine;
+using splash::model::ExecutionLimits;
 using splash::model::StepCosts;
 using splash::model::VerifyBudget;
 using splash::test::rejects;
@@ -51,8 +53,11 @@ namespace {
 
 constexpr uint32_t kPositions = VerifyBudget::kPositions;
 constexpr uint32_t kParameters = 1 + kPositions;
-// The lanes of the tables and cost lines below: the most a runtime runs.
-constexpr uint32_t kLanes = splash::model::ExecutionLimits::maximumBatchWidth;
+// The lanes of the tables and cost lines below, a runtime of eight lanes, a
+// draft's block each in their 64 rows: their classes and most rows are eight
+// lanes' at any ceiling. measuredWidths and pricesBetweenMeasuredWidths take
+// the widths past them.
+constexpr uint32_t kLanes = 8;
 using Parameters = std::array<double, kParameters>;
 
 double logitOf(double p) {
@@ -236,9 +241,10 @@ void fitsTheLabels() {
   Generator generator;
   generator.truth = {0.85, 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2};
   VerifyBudget budget;
+  const std::vector<uint32_t> counts = splash::test::checkedLanes(VerifyBudget::kLanes);
   // Enough cycles that the window drops the oldest labels; the last refits.
   for (uint32_t cycle = 0; cycle < 40 * VerifyBudget::kRefitCycles; ++cycle) {
-    std::vector<VerifyBudget::Lane> lanes(1 + cycle % VerifyBudget::kLanes);
+    std::vector<VerifyBudget::Lane> lanes(counts[cycle % counts.size()]);
     for (auto &lane : lanes)
       lane = generator.lane();
     budget.observe(lanes);
@@ -366,12 +372,13 @@ std::vector<std::span<const float>> spansOf(const std::vector<std::vector<float>
   return {curves.begin(), curves.end()};
 }
 
-// A table measured at every lane count, its classes rising where `rising`,
-// each point at `cost(lanes, point)` milliseconds in each of its replays.
+// A table measured at each width it measures, its classes rising where
+// `rising`, each point at `cost(lanes, point)` milliseconds in each of its
+// replays.
 template <class Cost>
 StepCosts measuredTable(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, const Cost &cost) {
   StepCosts costs(kLanes, classes, mostRows, rising);
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     std::vector<double> replay;
     for (const StepCosts::Point &point : costs.points(lanes))
       replay.push_back(cost(lanes, point));
@@ -417,7 +424,7 @@ void risingPoints() {
 // forgetting leaves every lane count unmeasured.
 void replaysMedian() {
   StepCosts costs(kLanes, kClasses, 64, false);
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     require(!costs.measured(lanes), "a table measured nothing and was measured");
     const size_t points = costs.points(lanes).size();
     std::vector<std::vector<double>> replays(StepCosts::kReplays, std::vector<double>(points));
@@ -443,7 +450,7 @@ void replaysMedian() {
     require(costs.points(lanes).front().milliseconds == 5.0, "two replays' median is not their mean");
   }
   costs.forget();
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes))
     require(!costs.measured(lanes), "a forgotten table stayed measured");
   rejects([&] { static_cast<void>(costs.level(1, std::array<double, 1>{1.0})); }, "invalid level check",
           "an unmeasured table's level was checked");
@@ -627,7 +634,7 @@ void recallsTheTable() {
     return 10.0 + lanes + 0.25 * p.last + (p.cap == StepCosts::kWideCap ? 0.125 : 0.0);
   });
   StepCosts recalled(kLanes, kClasses, 64, false);
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     recalled.recall(lanes, measured.text(lanes));
     require(recalled.measured(lanes), "a measured line did not recall its costs");
     for (size_t point = 0; point < measured.points(lanes).size(); ++point)
@@ -837,7 +844,7 @@ void cycleWithinItsTime() {
 // not; a table holds no step of more rows than it runs in one pass.
 void unmeasuredAndBounds() {
   const StepCosts unmeasured(kLanes, kClasses, 32, false);
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     const std::vector<std::vector<float>> sure(lanes, std::vector<float>(StepCosts::kWideCap - 1, 1.0F)),
         three(lanes, std::vector<float>(3, 0.5F)), none(lanes);
     const StepCosts::Choice block = unmeasured.choose(spansOf(sure));
@@ -853,7 +860,7 @@ void unmeasuredAndBounds() {
   const StepCosts measured = measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) {
     return 10.0 + p.last;
   });
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes))
     require(measured.choose(spansOf(std::vector<std::vector<float>>(lanes))).step.rows == lanes,
             "measured lanes of no chance took more than their anchors");
 }
@@ -1185,7 +1192,6 @@ void invalidSteps() {
   // pages hold four lanes of 14 points, a MoE target's most today, eight
   // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
   // row makes runs past eight lanes' and is refused.
-  using splash::model::ExecutionLimits;
   static_assert(ExecutionLimits::runwayPages(32, 1, 1) == 64 && ExecutionLimits::runwayPages(32, 4, 1) == 64 &&
                 ExecutionLimits::runwayPages(32, 8, 1) == 128 && ExecutionLimits::runwayPages(128, 5, 1) == 128);
   std::vector<uint32_t> everyRow;
@@ -1242,12 +1248,12 @@ void invalidSteps() {
 // The widths a start measures: each up to eight, then 16 and 32 below its
 // lanes, and its lanes. A runtime's tables are those widths' and no others',
 // each the table of a runtime of the most lanes at that width (so up to
-// eight lanes an eight-lane runtime's tables: risingPoints), its last point
-// the width's most rows; a MoE target's tables over classes past 128 rows,
-// from the prefill tile's 129, 257 and 385, fit the startup runway at 32 and
-// 64 lanes.
+// eight lanes 1.8.2's: risingPoints), its last point the width's most
+// rows; a MoE target's tables over classes past 128 rows, from the prefill
+// tile's 129, 257 and 385 and the accelerator float tile's 193, 321 and 449
+// (ExecutionPlans::decodeRowClasses on an Apple10 GPU), fit the startup
+// runway at 32 and 64 lanes.
 void measuredWidths() {
-  using splash::model::ExecutionLimits;
   const auto widths = [](std::initializer_list<uint32_t> each) { return std::vector<uint32_t>(each); };
   require(ExecutionLimits::measuredLanes(1) == widths({1}) && ExecutionLimits::measuredLanes(5) == widths({1, 2, 3, 4, 5}) &&
               ExecutionLimits::measuredLanes(8) == widths({1, 2, 3, 4, 5, 6, 7, 8}) &&
@@ -1257,8 +1263,9 @@ void measuredWidths() {
               ExecutionLimits::measuredLanes(33) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 33}) &&
               ExecutionLimits::measuredLanes(64) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64}),
           "a start measures other widths than each up to eight, 16 and 32 below its lanes, and its lanes");
-  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
-  const StepCosts most(kLanes, kWide, ExecutionLimits::stepRows(kLanes), true);
+  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 193, 257, 321, 385, 449};
+  constexpr uint32_t kMost = ExecutionLimits::maximumBatchWidth;
+  const StepCosts most(kMost, kWide, ExecutionLimits::stepRows(kMost), true);
   for (const uint32_t lanes : {1U, 4U, 5U, 8U, 32U, 64U}) {
     const std::vector<uint32_t> measured = ExecutionLimits::measuredLanes(lanes);
     const StepCosts costs(lanes, kWide, ExecutionLimits::stepRows(lanes), true);
@@ -1272,7 +1279,7 @@ void measuredWidths() {
       }
       const std::span<const StepCosts::Point> points = costs.points(width);
       require(points.back().last == ExecutionLimits::stepRows(width), label + "a table ends short of its rows");
-      if (width > kLanes)
+      if (width > kMost)
         continue;
       const std::span<const StepCosts::Point> those = most.points(width);
       bool same = points.size() == those.size();
@@ -1303,7 +1310,6 @@ void measuredWidths() {
 // the widest's steps, and a lane adds no less than none where the widest
 // costs less than the one before it, so that its anchors cost more than none.
 void pricesBetweenMeasuredWidths() {
-  using splash::model::ExecutionLimits;
   constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
   // `past` more at the wide cap past a draft's block a lane.
   const auto cost = [&](uint32_t lanes, const StepCosts::Point &p, double past) {

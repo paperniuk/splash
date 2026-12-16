@@ -2,6 +2,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@ namespace {
 using namespace splash;
 using namespace splash::ops;
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -31,8 +33,9 @@ constexpr std::array draftShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
-// A decode step's most rows: the most lanes of a verify block's most.
-constexpr uint32_t kStepRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// A decode step's most rows: the most lanes', a verify block a lane up to a
+// step's most.
+constexpr uint32_t kStepRows = model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH);
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{
@@ -553,12 +556,12 @@ void draftGateUpScratch() {
       const ExecutionPlans plans(value, Int8Activations::On);
       for (const auto matrix : pairs) {
         const Projection up = planes(matrix);
-        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
           const uint64_t bound = plans.gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
           // No more than the staged tile of the lanes' rows, 16 at the fewest.
           require(bound == uint64_t{stagedStorageRows(lanes * SPLASH_DRAFT_QUERY_ROWS, true)} * matrix.outputSize * 2,
                   "the gate/up workspace is not the staged tile's rows of a draft's lanes");
-          for (uint32_t step = 1; step <= lanes; ++step) {
+          for (const uint32_t step : checkedLanes(lanes)) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
             const LinearPlan pair = plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up);
             require(bound >= pair.gateScratchBytes(),

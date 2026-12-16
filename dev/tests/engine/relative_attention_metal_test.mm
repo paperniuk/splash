@@ -3,6 +3,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
@@ -165,7 +166,7 @@ struct Case final {
   bool int8Queries;
   uint32_t lanes;
   uint32_t rows;
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories;
+  std::vector<uint32_t> histories;
   HostKvExtents pool;
   SplashKvLayer layer;
   std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> pages;
@@ -204,8 +205,7 @@ uint32_t windowStart(ops::RelativeAttentionVariant variant, uint32_t position) {
 }
 
 Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::RelativeAttentionVariant variant,
-              uint32_t lanes, uint32_t rows, std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories,
-              Tiles tiles = Tiles::Apple10) {
+              uint32_t lanes, uint32_t rows, std::vector<uint32_t> histories, Tiles tiles = Tiles::Apple10) {
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageCounts{};
   uint32_t allPages = 1;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -798,7 +798,7 @@ bool checkDirectBits(metal::MetalBackend &backend, const Case &data, const Step 
 void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                   ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows,
                   std::vector<uint32_t> split = {}, Tiles tiles = Tiles::Apple10) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history, 0, 0, 0}, tiles);
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history}, tiles);
   const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
   double largest = 0;
   uint32_t direct = 0, chunks = 0;
@@ -825,9 +825,8 @@ void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Quer
 // lanes, each lane's history its own.
 void checkVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                  ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories) {
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
-  std::copy(histories.begin(), histories.end(), lanes.begin());
-  const Case data = makeCase(backend, format, int8Queries, variant, uint32_t(histories.size()), kLaneRows, lanes);
+  const Case data = makeCase(backend, format, int8Queries, variant, uint32_t(histories.size()), kLaneRows,
+                             {histories.begin(), histories.end()});
   const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens);
   run(backend, data, step, planOf(data, step));
   const std::string what = describe(data, "verify");
@@ -859,10 +858,8 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
                      ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories) {
   constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
   static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
-  std::copy(histories.begin(), histories.end(), lanes.begin());
   const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, lanes);
+  const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, {histories.begin(), histories.end()});
   const Step step = makeStep(backend, data, 0, kRows, kPageTokens, treesOf(count, kRows));
   run(backend, data, step, planOf(data, step));
   const std::string what = describe(data, "tree verify");
@@ -875,7 +872,7 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
 // encoded as addAttention encodes it with the count set.
 void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                       ops::RelativeAttentionVariant variant, uint32_t history) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history, 0, 0, 0});
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history});
   const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens);
   const ops::RelativeAttentionPlan plan = planOf(data, step);
   run(backend, data, step, plan);
@@ -962,10 +959,9 @@ void runPrepare(metal::MetalBackend &backend, const Case &data, const Step &step
 void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                  ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories, uint32_t bound,
                  std::span<const uint32_t> laneRows, bool trees, Tiles tiles = Tiles::Apple10) {
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
-  std::copy(histories.begin(), histories.end(), lanes.begin());
   const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, bound, lanes, tiles);
+  const Case data =
+      makeCase(backend, format, int8Queries, variant, count, bound, {histories.begin(), histories.end()}, tiles);
   const Step step = makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(count, bound) : std::vector<Tree>{},
                              std::vector<uint32_t>(laneRows.begin(), laneRows.end()));
   runPrepare(backend, data, step);
@@ -1027,7 +1023,7 @@ void runMultiPass(metal::MetalBackend &backend, const Case &data, const Step &st
 // output, the single pass over its block rows' poisoned slots.
 void checkDecodeBits(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                      ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows, bool trees) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history, 0, 0, 0});
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history});
   const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens,
                              trees ? treesOf(1, kLaneRows) : std::vector<Tree>{}, {rows});
   const ops::RelativeAttentionPlan plan = decodePlanOf(data, step);
@@ -1053,7 +1049,7 @@ void checkDecodeSplitCounts(metal::MetalBackend &backend, kv::Format format, boo
                             ops::RelativeAttentionVariant variant, uint32_t history, uint32_t bound,
                             Tiles tiles = Tiles::Apple10) {
   constexpr uint32_t kSplits = SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS;
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, bound, {history, 0, 0, 0}, tiles);
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, bound, {history}, tiles);
   const Step step = makeStep(backend, data, 0, bound, kPageTokens, treesOf(1, bound));
   const ops::RelativeAttentionPlan plan = decodePlanOf(data, step);
   const ops::AttentionWorkspace workspace =
@@ -1098,7 +1094,7 @@ void checkDecodeSplitCounts(metal::MetalBackend &backend, kv::Format format, boo
 // 8,192: relative_attention_log_scale).
 void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
   const auto outputs = [&](ops::RelativeAttentionVariant variant, bool verify, uint32_t lanes, uint32_t rows,
-                           std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories) {
+                           const std::vector<uint32_t> &histories) {
     const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, histories);
     const Step step = makeStep(backend, data, 0, rows, verify ? kPageTokens : (rows + 31) / 32 * 32);
     run(backend, data, step, planOf(data, step));
@@ -1106,24 +1102,25 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
     return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
   };
   constexpr ops::RelativeAttentionVariant whole{.windowTokens = 0, .positionScaled = false};
-  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{0, 31, 500, 1015, 1, 300, 700, 1008};
-  require(outputs(kSliding, true, kWithin.size(), kLaneRows, kWithin) ==
-              outputs(whole, true, kWithin.size(), kLaneRows, kWithin),
+  const std::vector<uint32_t> within =
+      test::tiled(std::array<uint32_t, 8>{0, 31, 500, 1015, 1, 300, 700, 1008}, SPLASH_MAXIMUM_BATCH_WIDTH);
+  require(outputs(kSliding, true, within.size(), kLaneRows, within) ==
+              outputs(whole, true, within.size(), kLaneRows, within),
           "a windowed verify inside its window differs from the whole history's");
   // A decode step's single pass of a batch of lanes of a verify block's
   // rows, as trees.
   const auto decoded = [&](ops::RelativeAttentionVariant variant) {
-    const Case data = makeCase(backend, format, int8Queries, variant, kWithin.size(), SPLASH_TARGET_VERIFY_ROWS,
-                               kWithin);
+    const Case data =
+        makeCase(backend, format, int8Queries, variant, within.size(), SPLASH_TARGET_VERIFY_ROWS, within);
     const Step step = makeStep(backend, data, 0, SPLASH_TARGET_VERIFY_ROWS, kPageTokens,
-                               treesOf(kWithin.size(), SPLASH_TARGET_VERIFY_ROWS));
+                               treesOf(within.size(), SPLASH_TARGET_VERIFY_ROWS));
     runDecode(backend, data, step, decodePlanOf(data, step));
     const auto *begin = contents<uint16_t>(step.output);
     return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
   };
   require(decoded(kSliding) == decoded(kFull), "a windowed decode inside its window differs from the whole history's");
-  require(outputs(kSliding, false, 1, 600, {0, 0, 0, 0}) == outputs(whole, false, 1, 600, {0, 0, 0, 0}) &&
-              outputs(kSliding, false, 1, 24, {900, 0, 0, 0}) == outputs(whole, false, 1, 24, {900, 0, 0, 0}),
+  require(outputs(kSliding, false, 1, 600, {0}) == outputs(whole, false, 1, 600, {0}) &&
+              outputs(kSliding, false, 1, 24, {900}) == outputs(whole, false, 1, 24, {900}),
           "a windowed prefill inside its window differs from the whole history's");
   std::cout << "windows within the history: " << label(format, int8Queries)
             << " bit for bit the whole history's PASS\n";
@@ -1409,8 +1406,9 @@ int main(int argc, char **argv) {
       // Decode steps' single pass, at the same histories: chains of one to
       // four lanes of the narrow cap's rows, and of a row a lane (a cycle
       // without a draft); trees of the narrow cap and of a verify block's
-      // rows, whole and of fewer rows on the device; a batch of eight
-      // lanes; each split count; and the prepare, split and reduce's bits.
+      // rows, whole and of fewer rows on the device; a full batch of lanes
+      // at the same histories in turn; each split count; and the prepare,
+      // split and reduce's bits.
       for (const auto variant : {kSliding, kFull}) {
         constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
         constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};
@@ -1427,7 +1425,8 @@ int main(int argc, char **argv) {
                     std::span(kSixteen).first(4), true);
         checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
                     std::array<uint32_t, 4>{9, 1, 16, 12}, true);
-        checkDecode(backend, format, int8Queries, variant, kWide, kLaneRows, kEight, true);
+        checkDecode(backend, format, int8Queries, variant, test::tiled(kWide, SPLASH_MAXIMUM_BATCH_WIDTH), kLaneRows,
+                    test::tiled(kEight, SPLASH_MAXIMUM_BATCH_WIDTH), true);
         for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
           checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, cap);
         // Apple9's verify blocks' lanes, which rescale every row.

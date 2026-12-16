@@ -12,6 +12,7 @@
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
@@ -102,8 +103,11 @@ constexpr uint64_t ringElementsOf(DraftAttentionShape shape) {
   return uint64_t{shape.kvHeads} * 2048 * kHeadDim;
 }
 
+using splash::test::checkedLanes;
+using splash::test::packedRows;
 using splash::test::rejects;
 using splash::test::require;
+using splash::test::tiled;
 
 class Random final {
 public:
@@ -200,7 +204,7 @@ constexpr uint64_t attentionOffset(DraftAttentionShape shape, uint32_t group, ui
 }
 
 void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
-             const std::array<uint32_t, kLanes> &cacheLengths, uint32_t splits) {
+             const std::vector<uint32_t> &cacheLengths, uint32_t splits) {
   Random random(0x5eed0000ULL + cacheLengths[0]);
   const uint64_t ringElements = ringElementsOf(shape);
   // The grouped-queries tensor is sized by the plan so the split partials
@@ -310,8 +314,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
 // the lanes past the step's untouched; and the attention over the lengths the
 // GPU wrote, bitwise the one over the host's.
 void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
-               const std::array<uint32_t, kLanes> &starts, const std::array<uint32_t, kLanes> &retained,
-               uint32_t splits) {
+               const std::vector<uint32_t> &starts, const std::vector<uint32_t> &retained, uint32_t splits) {
   constexpr uint32_t kMaskToken = 248077;
   Random random(0xa11ead00ULL + starts[0] + retained[0]);
   const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
@@ -397,9 +400,10 @@ void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
 // byte is written, and a buffer the host cannot see is refused.
 void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
   MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
-  const std::array<uint32_t, kLanes> cacheLengths{SPLASH_MAXIMUM_CONTEXT_TOKENS, 0, 2047, 2048, 6000, 1, 8191, 300};
+  const std::vector<uint32_t> cacheLengths =
+      tiled(std::array<uint32_t, 8>{SPLASH_MAXIMUM_CONTEXT_TOKENS, 0, 2047, 2048, 6000, 1, 8191, 300}, kLanes);
   const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+  for (const uint32_t lanes : checkedLanes(kLanes))
     for (const uint32_t splits : kSplitCounts) {
       std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
       DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes),
@@ -436,7 +440,7 @@ void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
 
 void planGeometry() {
   for (const auto shape : kShapes) {
-    for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+    for (const uint32_t lanes : checkedLanes(kLanes)) {
       const uint64_t rows = uint64_t{lanes} * kRows;
       for (const uint32_t splits : kSplitCounts) {
       const auto plan = DraftAttention::plan(shape, lanes, splits);
@@ -827,20 +831,21 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
 
 // Lanes whose rows of a step hold different row counts, packed one after
 // another among the context rows (5, 8, 1 and 6 rows from rows 0, 5, 13 and
-// 14), commit their retained rows (the first 4, all 8, the 1, and 9 clamped
-// to 6) as each lane does alone from row 0: the same rings, bit for bit. A
-// lane's RoPE rows are its verify block's, SPLASH_TARGET_VERIFY_ROWS a lane,
-// whichever rows it holds.
+// 14, then 3, 2, 7 and 4, in turn), commit their retained rows (the first 4,
+// all 8, the 1, and 9 clamped to 6) as each lane does alone from row 0: the
+// same rings, bit for bit. A lane's RoPE rows are its verify block's,
+// SPLASH_TARGET_VERIFY_ROWS a lane, whichever rows it holds.
 void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   const uint32_t kRowWidth = shape.qkvSize - shape.attentionSize;
   constexpr uint16_t kUntouched = 0xC2C2;
   const uint64_t ringElements = ringElementsOf(shape);
   Random random(0x7061636bULL + shape.hiddenSize + shape.qkvSize);
-  const std::array<LaneRows, kLanes> packed{{{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4}}};
-  const std::array<uint32_t, kLanes> starts{2044, 0, 4101, 300, 6140, 17, 1023, 8190},
-      retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF};
+  const std::vector<LaneRows> packed = packedRows(tiled(std::array<uint32_t, 8>{5, 8, 1, 6, 3, 2, 7, 4}, kLanes));
+  const std::vector<uint32_t> starts = tiled(std::array<uint32_t, 8>{2044, 0, 4101, 300, 6140, 17, 1023, 8190}, kLanes);
+  const std::vector<uint32_t> retained =
+      tiled(std::array<uint32_t, 8>{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF}, kLanes);
   const MetalBuffer keyNorm = randomBfloat(backend, kHeadDim, random, "draft key norm");
-  const MetalBuffer kv = randomBfloat(backend, uint64_t{36} * kRowWidth, random, "draft packed kv");
+  const MetalBuffer kv = randomBfloat(backend, rowsEnd(packed) * kRowWidth, random, "draft packed kv");
   const auto table = [&](bool sine) {
     const uint64_t count = uint64_t{kLanes} * kRopeRows * kHeadDim / 2;
     MetalBuffer result = backend.allocateBuffer(count * sizeof(float), BufferStorage::Shared, "draft rope");
@@ -865,7 +870,8 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   const std::vector<MetalBuffer> keys = rings(kLanes), values = rings(kLanes);
   CommandGraph commit;
   DraftAttention::addContextCommit(commit, kv, keyNorm, ropeCos, ropeSin, laneTable({keys, values}),
-                                   buffer(sizeof(retained), retained.data()), laneRowsBuffer(backend, packed), starts,
+                                   buffer(retained.size() * sizeof(uint32_t), retained.data()),
+                                   laneRowsBuffer(backend, packed), starts,
                                    stepOf(packed), shape);
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   const uint64_t ropeLaneBytes = uint64_t{kRopeRows} * kHeadDim / 2 * sizeof(float);
@@ -1277,7 +1283,7 @@ int main(int argc, char **argv) {
     for (const auto shape : kShapes) {
       hostLengths(backend, shape);
       bufferExtents(backend, shape);
-      for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+      for (const uint32_t lanes : checkedLanes(kLanes))
         surroundingPhases(backend, shape, lanes);
       contextWriters(backend, shape);
       packedContextCommit(backend, shape);
@@ -1285,19 +1291,21 @@ int main(int argc, char **argv) {
       contextWindowCapturedInside(backend, shape.hiddenSize);
       contextWindowCommit(backend, shape.hiddenSize);
       for (const uint32_t splits : kSplitCounts) {
-        runCase(backend, 1, shape, {0, 0, 0, 0}, splits);
-        runCase(backend, 2, shape, {2048, 2047, 0, 0}, splits);
-        runCase(backend, 3, shape, {2100, 4094, 6143, 0}, splits);
+        runCase(backend, 1, shape, {0}, splits);
+        runCase(backend, 2, shape, {2048, 2047}, splits);
+        runCase(backend, 3, shape, {2100, 4094, 6143}, splits);
         runCase(backend, 4, shape, {262137, 4094, 500, 6143}, splits);
         runCase(backend, 4, shape, {512, 513, 1024, 1536}, splits);
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
-        runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
-        runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+        runCase(backend, 2, shape, {8191, 262144}, splits);
+        runCase(backend, kLanes, shape,
+                tiled(std::array<uint32_t, 8>{262137, 4094, 500, 6143, 512, 2049, 0, 8191}, kLanes), splits);
         aheadCase(backend, 1, shape, {0}, {1}, splits);
-        aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits);
-        aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits);
-        aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
-                  splits);
+        aheadCase(backend, 2, shape, {2040, 4090}, {16, 7}, splits);
+        aheadCase(backend, 3, shape, {262120, 2047, 9}, {3, 0, 16}, splits);
+        aheadCase(backend, kLanes, shape,
+                  tiled(std::array<uint32_t, 8>{5000, 0, 2047, 2048, 4094, 300, 8190, 1}, kLanes),
+                  tiled(std::array<uint32_t, 8>{1, 2, 3, 4, 5, 6, 7, 16}, kLanes), splits);
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

@@ -14,6 +14,7 @@
 #include "Nvfp4PageFormatReference.hpp"
 #include "StagedKvStore.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 
@@ -484,8 +485,9 @@ struct Lane final {
 };
 
 // The lanes' pages are mixed over three or more extents of the pool, boundary
-// pages first; oneExtent puts the same pages in one extent, which must give
-// the same bits. `values` says how the history and rows are written.
+// pages first; oneExtent puts the same pages in one extent, of at most the
+// SPLASH_KV_PAGE_INDEX_MASK pages an entry indexes, which must give the same
+// bits. `values` says how the history and rows are written.
 Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layout, std::span<const Lane> lanes,
               bool oneExtent = false, Values values = Values::Given) {
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageCounts{};
@@ -604,13 +606,17 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
   return data;
 }
 
-// `count` lanes of `rows` rows after `history` tokens each, of data `seed`
-// on, a decode step's (8 rows) histories differing by more than a split's
-// worth of pages, so long histories give each lane its own split count.
+// `count` lanes of `rows` rows after `history` tokens each, of data `seed` on.
+// A decode step's (8 rows) first eight lanes' histories differ by more than a
+// split's worth of pages, so long histories give each its own split count, and
+// the lanes past them take those histories in turn, a page later each turn, so
+// that each lane's history is its own and one extent indexes a full batch's
+// pages (at most SPLASH_KV_PAGE_INDEX_MASK), as checkLanes attends them over
+// one extent too.
 std::vector<Lane> lanesOf(uint32_t count, uint32_t rows, uint32_t history) {
   std::vector<Lane> lanes;
   for (uint32_t lane = 0; lane < count; ++lane)
-    lanes.push_back({rows, history + (rows == kLaneRows ? lane * 649 : 0), lane});
+    lanes.push_back({rows, history + (rows == kLaneRows ? lane % 8 * 649 + lane / 8 * kv::kPageTokens : 0), lane});
   return lanes;
 }
 
@@ -2208,30 +2214,27 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
 // 3, its block across a page). Every other byte of the pool stays: the rows the path
 // leaves, lanes whose paths are chains (lane 0 the anchor alone, lane 3 every
 // row, lane 4 three rows) and the layers and heads around the moved ones. A
-// batch's lanes' blocks straddle pages of three extents, through tables of
-// scattered pages.
+// batch of the most lanes repeats these eight lanes' positions and paths
+// (test::tiled), its lanes' blocks straddling pages of three extents, through
+// tables of scattered pages.
 void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
   layout.attentionLayers = 3;
   const std::string what = std::string("KV path commit ") + std::string(kv::formatName(layout.format)) + " kv" +
                            std::to_string(layout.kvHeads) + " d" + std::to_string(layout.headDimension) +
                            (layout.valuesTokenMajor ? " token-major values" : "");
   constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH, kRows = SPLASH_TARGET_VERIFY_ROWS;
-  const std::array<uint32_t, kLanes> committed{0, 25, 63, 100, 7, 30, 130, 255};
-  const std::array<uint32_t, kLanes> paths{0b1,
-                                           0b10001101,
-                                           0b1000001000100001,
-                                           test::chainPath(kRows),
-                                           test::chainPath(3),
-                                           0b1000000000000001,
-                                           0b0101010101010101,
-                                           0b0110000000000011};
-  std::array<std::vector<uint32_t>, kLanes> pages;
+  const std::vector<uint32_t> committed = test::tiled(std::array<uint32_t, 8>{0, 25, 63, 100, 7, 30, 130, 255}, kLanes);
+  const std::vector<uint32_t> paths = test::tiled(
+      std::array<uint32_t, 8>{0b1, 0b10001101, 0b1000001000100001, test::chainPath(kRows), test::chainPath(3),
+                              0b1000000000000001, 0b0101010101010101, 0b0110000000000011},
+      kLanes);
+  std::vector<std::vector<uint32_t>> pages(kLanes);
   uint32_t total = 0;
   for (uint32_t lane = 0; lane < kLanes; ++lane) total += (committed[lane] + kRows + kv::kPageTokens - 1) / kv::kPageTokens;
   const HostKvExtents::Geometry geometry = HostKvExtents::spread(total);
   HostKvExtents pool(backend, layout, geometry.extentPages, geometry.extents);
   const std::vector<uint32_t> ids = HostKvExtents::mixedPages(geometry, total, 7);
-  std::array<metal::MetalBuffer, kLanes> tables;
+  std::vector<metal::MetalBuffer> tables(kLanes);
   for (uint32_t lane = 0, next = 0; lane < kLanes; ++lane) {
     const uint32_t count = (committed[lane] + kRows + kv::kPageTokens - 1) / kv::kPageTokens;
     pages[lane].assign(ids.begin() + next, ids.begin() + next + count);
@@ -2268,8 +2271,8 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
               *at(expected, target[byte], toPage) = *at(source, moved[byte], fromPage);
           }
     }
-  const metal::MetalBuffer pathBuffer = test::sharedBuffer(backend, sizeof(paths));
-  std::memcpy(pathBuffer.contents(), paths.data(), sizeof(paths));
+  const metal::MetalBuffer pathBuffer = test::sharedBuffer(backend, paths.size() * sizeof(uint32_t));
+  std::memcpy(pathBuffer.contents(), paths.data(), paths.size() * sizeof(uint32_t));
   metal::CommandGraph graph;
   ops::PagedAttention::addPathCommit(graph, layout, layout.pageSlots(), pool.extentPages(), ops::laneTable({tables}),
                                      committed, kRows, pathBuffer);
@@ -2637,7 +2640,7 @@ int main(int argc, char **argv) {
               std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                                 {2, 2047, 6}, {9, 64, 7}}})
           checkLastTiles(backend, heads, layout, lanesOfTails);
-        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
           checkLanes(backend, heads, layout, 0, lanes);
           checkLanes(backend, heads, layout, 1023, lanes);
         }

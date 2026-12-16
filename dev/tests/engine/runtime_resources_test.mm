@@ -1,3 +1,4 @@
+#include "BatchedLanes.hpp"
 #include "ClaimScope.hpp"
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
@@ -2118,6 +2119,41 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
               " bytes of buffers the memory plan does not count");
 }
 
+// A start of the most lanes serves them all at once with the pipelines its
+// warmups created, on synthetic dense and MoE weights hashed so that a lane's
+// tokens and state follow its prompt, every lane a draft's block a cycle
+// (--verify-rows all): distinct prompts of distinct lengths decode the same
+// tokens and commit the same states in their lanes in order and reversed
+// (test::requireBatchedLanesMatchReordered, the model oracle's check). The
+// lanes' pages are the runway's, which the start gave back, held again.
+void testTheMostLanesServeAlike(const char *metallibPath) {
+  for (const bool moe : {false, true}) {
+    const test::TemporaryDirectory root(std::string("splash-most-lanes-") + (moe ? "moe" : "dense"));
+    RuntimeResourcesConfig config =
+        moe ? moeConfig(metallibPath, root.path(), test::SyntheticFill::Hashed)
+            : loadableConfig(metallibPath, root.path(), "most-lanes-test", {}, test::SyntheticFill::Hashed);
+    config.lanes = model::ExecutionLimits::maximumBatchWidth;
+    config.verifyRows = model::VerifyRows::All;
+    std::string log;
+    const std::unique_ptr<ServingRuntime> bootstrap = bootstrapOf(config, log);
+    auto &executor = dynamic_cast<model::Runtime &>(bootstrap->modelRuntime());
+    // The lanes' requests and pages, in service outside the engine.
+    const test::ClaimScope claim(bootstrap->resources().memoryGovernor(), ClaimClass::InService);
+    KvPool &pool = bootstrap->resources().kvPool();
+    const KvPool::RunwayHold runway(pool, pool.runwayPages());
+    std::vector<uint32_t> seed(1000);
+    std::iota(seed.begin(), seed.end(), 11u);
+    test::requireBatchedLanesMatchReordered(executor, bootstrap->resources().modelContext().stateStorage, seed,
+                                            [](ModelBatchItem each) {
+                                              each.pageTableRevision = 1;
+                                              return each;
+                                            });
+    require(bootstrap->resources().backend().pipelinesCreatedWhileServing() == 0,
+            std::string(moe ? "MoE" : "dense") + ": a cycle of the start's lanes created pipelines while serving: " +
+                log);
+  }
+}
+
 // A start's decode arena holds sharded selection's scratch, 131,104 B a row,
 // only where a lane's history may pass 128K tokens, where block selection
 // shards: Flash-Next's runtime at --max-context 128K allocates 8.4 MB less
@@ -2805,6 +2841,7 @@ int main(int argc, char **argv) {
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
+      testTheMostLanesServeAlike(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);

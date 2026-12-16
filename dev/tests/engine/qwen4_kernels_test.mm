@@ -42,6 +42,7 @@
 #include "../../../runtime/ops/Sampling.hpp"
 #include "LinearInputReference.hpp"
 #include "TestBuffers.hpp"
+#include "TestLanes.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
@@ -1863,13 +1864,13 @@ void qsaCommitLayers(MetalBackend &backend) {
 }
 
 // A full batch of lanes whose verify blocks hold different row counts,
-// packed one after another (5, 8, 1, 6, 7, 3, 2 and 4 rows from rows 0, 5,
-// 13, 14, 20, 27, 30 and 32) in one dispatch of each tree kernel, around
-// the sparse budget (lane l's anchor at 2045 + 61 l), the second a tree with
-// a branch off its anchor: each lane projects, pools, selects and commits a
-// path as it does alone in a dispatch of its own from row 0, the same
-// queries, keys, block keys, scores, bitmaps, row masks, pending keys and
-// index, bit for bit.
+// packed one after another (5, 8, 1, 6, 7, 3, 2 and 4 rows in turn, from rows
+// 0, 5, 13, 14, 20, 27, 30 and 32 for the first eight) in one dispatch of
+// each tree kernel, around the sparse budget (lane l's anchor at 2045 + 61 l),
+// the second of each eight a tree with a branch off its anchor: each lane
+// projects, pools, selects and commits a path as it does alone in a dispatch
+// of its own from row 0, the same queries, keys, block keys, scores, bitmaps,
+// row masks, pending keys and index, bit for bit.
 void qsaPackedLanes(MetalBackend &backend) {
   constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, top = 512, lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   std::mt19937 rng(31);
@@ -1879,23 +1880,24 @@ void qsaPackedLanes(MetalBackend &backend) {
   std::vector<QsaLane> history;
   std::vector<MetalBuffer> indexes(lanes);
   std::vector<std::vector<uint8_t>> before;
-  const std::array<uint32_t, lanes> sizes{5, 8, 1, 6, 7, 3, 2, 4};
+  const std::vector<uint32_t> sizes = splash::test::tiled(std::array<uint32_t, 8>{5, 8, 1, 6, 7, 3, 2, 4}, lanes);
   for (uint32_t l = 0; l < lanes; ++l) {
     const uint32_t anchor = 2045 + 61 * l;
     history.push_back(qsaHistory(backend, rng, anchor, (anchor + 16 + kQsaPage - 1) / kQsaPage, indexes[l],
                                  weights.keyNorm, weights.invFreq));
     before.push_back(download<uint8_t>(indexes[l], indexes[l].sizeBytes()));
-    lane.push_back({anchor, l == 1 ? qsaTree(kBranch) : qsaChain(sizes[l]),
+    lane.push_back({anchor, l % 8 == 1 ? qsaTree(kBranch) : qsaChain(sizes[l]),
                     randoms(rng, uint64_t{sizes[l]} * H * D, 1.0f), randoms(rng, uint64_t{sizes[l]} * D, 1.0f)});
   }
   const uint32_t words = ((2045 + 61 * (lanes - 1) + 16) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1,
                  stride = words * 32;
-  // Paths that complete a block: 3 rows of the first lane, the branch's
-  // deepest row, the anchor alone, 4 rows of the fourth lane, then 3 rows, 2
-  // rows, the anchor alone and every row.
-  const std::array<uint32_t, lanes> paths{splash::test::chainPath(3), lane[1].tree[5].ancestors, 1,
-                                          splash::test::chainPath(4), splash::test::chainPath(3),
-                                          splash::test::chainPath(2), 1, splash::test::chainPath(4)};
+  // Paths that complete a block, of each eight lanes: 3 rows of the first
+  // lane, the branch's deepest row, the anchor alone, 4 rows of the fourth
+  // lane, then 3 rows, 2 rows, the anchor alone and every row.
+  const std::vector<uint32_t> paths = splash::test::tiled(
+      std::array<uint32_t, 8>{splash::test::chainPath(3), lane[1].tree[5].ancestors, 1, splash::test::chainPath(4),
+                              splash::test::chainPath(3), splash::test::chainPath(2), 1, splash::test::chainPath(4)},
+      lanes);
   std::vector<const QsaLane *> all;
   for (const QsaLane &x : history) all.push_back(&x);
   const QsaTreeResult together = qsaTreeStep(backend, lane, all, top, words, weights, paths);
@@ -2188,8 +2190,8 @@ void plePackedCommit(MetalBackend &backend) {
 }
 
 // A full batch of lanes of different row counts packed one after another
-// (5, 8, 1, 6, 3, 7, 2 and 4 rows from rows 0, 5, 13, 14, 20, 23, 30 and 32)
-// hash their rows as each lane does alone
+// (5, 8, 1, 6, 3, 7, 2 and 4 rows in turn, from rows 0, 5, 13, 14, 20, 23, 30
+// and 32 for the first eight) hash their rows as each lane does alone
 // from row 0, each from its own tokens before it, bit for bit; the step's
 // three rows of no lane after them, each holding lane 0's anchor
 // (VerifyRowsParams) and a tree row no kernel may read, take lane 0's anchor
@@ -2207,14 +2209,29 @@ void pleHashPackedLanes(MetalBackend &backend) {
     params.vocabularies[h] = 19999999 + h * 7919;
     params.offsets[h] = h * 20000000;
   }
-  const std::array<ops::LaneRows, SPLASH_MAXIMUM_BATCH_WIDTH> packed{
-      {{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 7}, {30, 2}, {32, 4}}};
+  // Eight lanes' tokens and the two before each, which the lanes past them
+  // repeat (test::tiled), and the rows of no lane, lane 0's anchor's.
+  constexpr uint32_t none = NGRAM_EMBEDDING_NONE;
+  const std::array<std::vector<uint32_t>, 8> laneTokens{{{5, 6, eos, 7, 8},
+                                                         {9, 10, 11, 1, 2, 3, 4, 5},
+                                                         {248319},
+                                                         {0, 12, eos, 13, 14, 15},
+                                                         {eos, 21, 22},
+                                                         {30, 31, 248319, 32, eos, 33, 34},
+                                                         {0, 1},
+                                                         {60, 61, 62, eos}}};
+  const std::array<std::array<uint32_t, 2>, 8> laneBefore{
+      {{40, 41}, {none, none}, {eos, 77}, {3, eos}, {none, none}, {eos, 9}, {100, 101}, {none, 4}}};
   constexpr uint32_t kNoLane = 3;
-  const std::vector<uint32_t> tokens = {5, 6, eos, 7, 8, 9, 10, 11, 1, 2, 3, 4, 5, 248319, 0, 12, eos, 13, 14, 15,
-                                        eos, 21, 22, 30, 31, 248319, 32, eos, 33, 34, 0, 1, 60, 61, 62, eos, 5, 5, 5};
-  const std::vector<uint32_t> before = {40, 41, NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 77, 3, eos,
-                                        NGRAM_EMBEDDING_NONE, NGRAM_EMBEDDING_NONE, eos, 9, 100, 101,
-                                        NGRAM_EMBEDDING_NONE, 4};
+  std::vector<uint32_t> tokens, before, rows;
+  for (const std::vector<uint32_t> &lane : splash::test::tiled(laneTokens, SPLASH_MAXIMUM_BATCH_WIDTH)) {
+    tokens.insert(tokens.end(), lane.begin(), lane.end());
+    rows.push_back(static_cast<uint32_t>(lane.size()));
+  }
+  for (const std::array<uint32_t, 2> &two : splash::test::tiled(laneBefore, SPLASH_MAXIMUM_BATCH_WIDTH))
+    before.insert(before.end(), two.begin(), two.end());
+  tokens.insert(tokens.end(), kNoLane, tokens.front());
+  const std::vector<ops::LaneRows> packed = splash::test::packedRows(rows);
   MetalBuffer indices = scratch(backend, (uint64_t{tokens.size()} + 1) * heads * 4);
   std::memset(indices.contents(), 0xff, indices.sizeBytes());
   ops::StepRows step = stepOf(packed);

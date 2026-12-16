@@ -1,4 +1,5 @@
 #include "AwakeClock.hpp"
+#include "BatchedLanes.hpp"
 #include "ChainRows.hpp"
 #include "Checked.hpp"
 #include "LinearNumerics.hpp"
@@ -53,6 +54,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -77,8 +79,16 @@ bool exactCachedStates = false;
   throw std::runtime_error(message);
 }
 
+using splash::test::bfloatContents;
+using splash::test::bytesOf;
+using splash::test::checkedLanes;
+using splash::test::checkedWidths;
+using splash::test::CommittedState;
+using splash::test::committedState;
 using splash::test::rejects;
 using splash::test::require;
+using splash::test::requireBatchedLanesMatchReordered;
+using splash::test::requireSameCommittedState;
 
 // Checks each greedy decision of a penalized request against the logits of
 // the forward that made it (RuntimeInstrumentation::captureTargetLogits):
@@ -405,14 +415,6 @@ private:
   double maximumAbsolute_ = 0.0;
 };
 
-const uint16_t *bfloatContents(const metal::MetalBuffer &buffer,
-                               const std::string &label) {
-  if (!buffer.contents() || buffer.sizeBytes() % sizeof(uint16_t)) {
-    fail(label + " is not CPU-visible BF16 storage");
-  }
-  return static_cast<const uint16_t *>(buffer.contents());
-}
-
 // Two buffers of nothing (a target without GDN layers' state halves) are
 // alike.
 Similarity compareBfloat(const metal::MetalBuffer &left,
@@ -479,75 +481,6 @@ Similarity compareFloatBytes(const std::vector<uint8_t> &left,
     accumulator.add(a, b);
   }
   return accumulator.result();
-}
-
-std::vector<uint8_t> bytesOf(const metal::MetalBuffer &buffer) {
-  if (!buffer.sizeBytes()) return {};
-  const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
-  require(bytes != nullptr, "a state buffer is not CPU-visible");
-  return {bytes, bytes + buffer.sizeBytes()};
-}
-
-// The state a decode step leaves a lane: its lengths, its GDN cell, which
-// holds the state before the step's rows, and the rows it retained, which wait
-// on its tape for the next step to fold in, and its draft rings' rows of the
-// positions they hold, each layer's keys then values; and whether its target
-// has GDN layers, whose rows wait so.
-struct CommittedState final {
-  model::QwenLogicalLengths lengths;
-  uint32_t pendingPath = 0;
-  std::vector<uint8_t> cell;
-  std::vector<uint8_t> retained;
-  std::vector<std::vector<uint16_t>> rings;
-  bool gdn = false;
-};
-
-CommittedState committedState(const model::Runtime &executor, const model::QwenStateStorage &states,
-                              uint32_t lane) {
-  const auto &metadata = states.metadata(lane);
-  // A cell of no bytes (a target without GDN layers') holds nothing.
-  CommittedState state{metadata.lengths, metadata.pendingPath, bytesOf(states.current(lane).stateBase),
-                       model::RuntimeInstrumentation::pendingGdnRows(executor, metadata.requestId), {},
-                       states.layout().target.layers != 0};
-  // A ring's keys are [head][slot][dimension] and its values [head][dimension]
-  // [slot]; position p is slot p % window.
-  const auto layout = states.layout().draft;
-  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
-  for (const auto &ring : states.draft(lane)) {
-    const uint16_t *keys = bfloatContents(ring.keys, "draft keys");
-    const uint16_t *values = bfloatContents(ring.values, "draft values");
-    std::vector<uint16_t> keyRows, valueRows;
-    for (uint32_t head = 0; head < layout.kvHeads; ++head)
-      for (uint64_t position = metadata.lengths.draftBase; position < metadata.lengths.draftEnd(); ++position)
-        for (uint32_t dimension = 0; dimension < layout.headDimension; ++dimension) {
-          const uint64_t slot = position % window;
-          keyRows.push_back(keys[(uint64_t{head} * window + slot) * layout.headDimension + dimension]);
-          valueRows.push_back(values[(uint64_t{head} * layout.headDimension + dimension) * window + slot]);
-        }
-    state.rings.push_back(std::move(keyRows));
-    state.rings.push_back(std::move(valueRows));
-  }
-  return state;
-}
-
-// Two commits of the same rows by the same target arithmetic leave the same
-// bytes: the cells, the retained counts and the retained rows must match, so
-// that the next step of either lane folds the same state, and so must the
-// draft rings. The GDN kernel tests independently check the fold of each
-// retained count against FP64. A target without GDN layers retains no rows:
-// its cells hold nothing, or an auxiliary state its commit writes after every
-// retained row (Inkling 2's convolutions').
-void requireSameCommittedState(const CommittedState &left, const CommittedState &right,
-                               const std::string &label) {
-  require(left.lengths == right.lengths && left.pendingPath && left.pendingPath == right.pendingPath,
-          label + ": the logical state differs");
-  require(left.cell == right.cell, label + ": the GDN cell differs");
-  require(left.retained.empty() != left.gdn && left.retained == right.retained,
-          label + ": the retained GDN rows differ");
-  for (size_t ring = 0; ring < left.rings.size(); ++ring)
-    require(ring < right.rings.size() && left.rings[ring] == right.rings[ring],
-            label + ": the draft " + (ring % 2 ? "values" : "keys") + " of layer " + std::to_string(ring / 2) +
-                " differ");
 }
 
 // Budgeted greedy decoding and masked verification of the same prefix must
@@ -4076,99 +4009,28 @@ void requireImageRegistryKeepsOnlyHeldRows(model::Runtime &executor) {
   std::cout << "image_registry_keeps_only_held_rows=PASS\n";
 }
 
-// A batch of distinct requests packs its lanes' rows lane by lane: each
-// request must decode the same tokens and commit the same state, bit for bit,
-// in whichever lane and state lane it sits, two cycles on, as every row
-// computes alike wherever it is packed and a step's rows take the same tiles
-// in any order (an expert's tile kind follows the routes the whole step makes
-// to it).
-void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::QwenStateStorage &states,
-                                       std::span<const uint32_t> seed) {
-  constexpr uint32_t kCycles = 2;
-  constexpr uint32_t kPromptTokens = 160;
-  // Request r's prompt, from its own offset into the seed, and its pages,
-  // wherever it sits.
-  const auto prompt = [&](uint32_t request) {
-    std::vector<uint32_t> tokens(kPromptTokens);
-    for (uint32_t index = 0; index < kPromptTokens; ++index)
-      tokens[index] = seed[(index + 11 * request) % seed.size()];
-    return tokens;
-  };
-  // Held for the check's lifetime: an item's page table is a view.
-  std::vector<std::vector<uint32_t>> pageTables;
-  for (uint32_t request = 0; request < executor.commandLimits().lanes; ++request)
-    pageTables.push_back(pageRange(40 + 6 * request, 6));
-  const auto pages = [&](uint32_t request) -> const std::vector<uint32_t> & { return pageTables[request]; };
-  // A batch's tokens per request and cycle, and each request's committed
-  // state.
-  struct Batch final {
-    std::vector<std::vector<std::vector<uint32_t>>> outputs;
-    std::vector<CommittedState> committed;
-  };
-  // Request r in lane r, or in lane width - 1 - r `reversed`, its state lane
-  // its lane.
-  const auto decodeBatch = [&](uint32_t width, bool reversed, const std::string &label) {
-    const auto laneOf = [&](uint32_t request) { return reversed ? width - 1 - request : request; };
-    for (uint32_t request = 0; request < width; ++request) {
-      EngineRequest engineRequest = makeRequest(700 + request, prompt(request), 64);
-      engineRequest.flags = RequestIgnoreEndOfSequence;
-      beginCold(executor, engineRequest, laneOf(request));
-      requireOpen(prefillChunk(executor, 700 + request, 0, engineRequest.prompt, pages(request)), "batched lanes");
-    }
-    Batch batch{std::vector<std::vector<std::vector<uint32_t>>>(width), {}};
-    std::vector<uint64_t> positions(width, kPromptTokens);
-    for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
-      BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
-      std::vector<ModelBatchItem> items(width);
-      for (uint32_t request = 0; request < width; ++request)
-        items[laneOf(request)] = withRevision({700 + request, positions[request], 0, pages(request)});
-      for (const ModelBatchItem &item : items) plan.items.push_back({item.requestId, 0});
-      const std::vector<ModelStepResult> results = executor.decode(plan, items);
-      require(results.size() == width, label + ": the batch lost a lane");
-      for (uint32_t request = 0; request < width; ++request) {
-        const ModelStepResult &result = results[laneOf(request)];
-        require(result.failure.empty() && !result.finished &&
-                    result.draftedTokens == model::ExecutionLimits::draftProposalTokens,
-                label + ": a lane did not verify the draft's block");
-        batch.outputs[request].push_back(result.outputTokens);
-        positions[request] += result.outputTokens.size() - result.outputTokensWithoutKv;
-      }
-    }
-    for (uint32_t request = 0; request < width; ++request)
-      batch.committed.push_back(committedState(executor, states, laneOf(request)));
-    for (uint32_t request = 0; request < width; ++request) executor.end(700 + request);
-    return batch;
-  };
-  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
-    const std::string label = "B" + std::to_string(width);
-    const Batch ordered = decodeBatch(width, false, label);
-    const Batch reversed = decodeBatch(width, true, label + " in reversed lanes");
-    for (uint32_t request = 0; request < width; ++request) {
-      const std::string which = label + ": request " + std::to_string(request);
-      require(ordered.outputs[request] == reversed.outputs[request], which + " decoded other tokens in another lane");
-      requireSameCommittedState(ordered.committed[request], reversed.committed[request], which + " in two lanes");
-    }
-  }
-  std::cout << "batched_lanes_reordered=PASS widths=2-" << executor.commandLimits().lanes << '\n';
-}
-
 // Lanes whose prompts end in one prefill command, as a batch's do when it
 // resumes from a cached prefix, share one LM head and one selection: each
 // lane selects its first token, and a score lane reads its logits, from its
-// own first row, which the head computes. Two, three and four lanes end one
-// prompt in a command: every lane selects lane 0's first token, and every
-// score lane reads lane 0's option logits, wherever it sits. Each width ends
-// a prompt of its own, so that no lane finds the logits of its prompt left
-// in a row by an earlier command.
+// own first row, which the head computes. Each checked width of two lanes or
+// more ends one prompt in a command: every lane selects lane 0's first token,
+// and every score lane reads lane 0's option logits, wherever it sits. Each
+// width ends a prompt of its own, so that no lane finds the logits of its
+// prompt left in a row by an earlier command. The prompt is 40 tokens, or as
+// many as hold the command under the rows the Neural Engine FFN split may
+// run in two steps (ops::AneFfn::kTwoStepRows, at most a chunk), 15 at 64
+// lanes: a lane that a step's or a chunk's end cut would compute its prompt
+// in two parts.
 void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uint32_t> seed) {
   constexpr uint32_t kPromptTokens = 40;
   const std::vector<uint32_t> options{11, 220, 1683};
   std::vector<std::vector<uint32_t>> pages;
   for (uint32_t lane = 0; lane < executor.commandLimits().lanes; ++lane) pages.push_back(pageRange(80 + 2 * lane, 2));
   uint64_t id = 780;
-  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
-    std::vector<uint32_t> prompt(kPromptTokens);
-    for (uint32_t index = 0; index < kPromptTokens; ++index) prompt[index] = seed[(index + 13 * width) % seed.size()];
+  for (const uint32_t width : checkedLanes(executor.commandLimits().lanes) | std::views::drop(1)) {
+    const uint32_t tokens = std::min(kPromptTokens, (ops::AneFfn::kTwoStepRows - 1) / width);
+    std::vector<uint32_t> prompt(tokens);
+    for (uint32_t index = 0; index < tokens; ++index) prompt[index] = seed[(index + 13 * width) % seed.size()];
     for (const bool scoring : {false, true}) {
       BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
       std::vector<ModelBatchItem> items;
@@ -4176,8 +4038,8 @@ void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uin
         EngineRequest request = makeRequest(id, prompt, scoring ? 0 : 1);
         if (scoring) request.scoreTokens = options;
         beginCold(executor, request, lane);
-        plan.items.push_back({id, kPromptTokens});
-        items.push_back(withRevision({.requestId = id, .tokenCount = kPromptTokens, .pageTable = pages[lane]}));
+        plan.items.push_back({id, tokens});
+        items.push_back(withRevision({.requestId = id, .tokenCount = tokens, .pageTable = pages[lane]}));
         items.back().inputTokens = prompt;
       }
       const std::vector<ModelStepResult> results = executor.prefill(plan, items);
@@ -4202,7 +4064,7 @@ void requirePromptEndsShareOneHead(model::Runtime &executor, std::span<const uin
       for (const ModelBatchItem &item : items) executor.end(item.requestId);
     }
   }
-  std::cout << "prompt_ends_share_one_head=PASS widths=2-" << executor.commandLimits().lanes << '\n';
+  std::cout << "prompt_ends_share_one_head=PASS widths=" << checkedWidths(executor.commandLimits().lanes) << '\n';
 }
 
 // The decoded index fixture (requireDecodedIndexMatchesPrefill): a prompt of
@@ -4815,6 +4677,15 @@ public:
   [[nodiscard]] bool captures() const noexcept { return captures_; }
   [[nodiscard]] const ops::StopTokens &stops() const noexcept { return stops_; }
 
+  // The most lanes of a branched check, whose steps force a verify block a
+  // lane: the runtime's, up to the 32 whose blocks fill a step's most rows
+  // (ExecutionLimits::maximumStepRows); a step of more lanes holds fewer rows
+  // a lane (ExecutionLimits::stepRows), and forceStepRows refuses more.
+  [[nodiscard]] static uint32_t blockLanes(const model::Runtime &executor) noexcept {
+    return std::min(executor.commandLimits().lanes,
+                    model::ExecutionLimits::maximumStepRows / model::ExecutionLimits::targetVerifyRows);
+  }
+
   // Rows' masks admitting every token but the stop tokens; row `row`'s
   // admitting `token` alone (force) or every token it admitted but `token`
   // (exclude).
@@ -5006,12 +4877,13 @@ private:
 
 // A lane whose retained path branches commits what its step stored for the
 // path's rows and what decoding its tokens one row a cycle, a chain, commits.
-// Two up to the runtime's lanes of constrained greedy lanes end their prompts
-// two tokens before a page boundary and decode a step of sixteen rows a lane:
-// each lane's masks force its selections down its tree's path through a
-// row's second child, as deep as the tree goes, so the path branches and the
-// path commit moves its rows' K/V across the boundary; each lane captures its
-// state at the boundary where the target captures in decode
+// From two up to the runtime's lanes, at most the 32 whose step holds sixteen
+// rows each (BranchedLanes::blockLanes), constrained greedy lanes end their
+// prompts two tokens before a page boundary and decode a step of sixteen rows
+// a lane: each lane's masks force its selections down its tree's path through
+// a row's second child, as deep as the tree goes, so the path branches and
+// the path commit moves its rows' K/V across the boundary; each lane captures
+// its state at the boundary where the target captures in decode
 // (Runtime::capturesInDecode).
 // The K/V, bit for bit: the path commit copies a path's rows with their int8
 // scales as stored, so the slot of each depth of the path holds what the
@@ -5127,7 +4999,7 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
   };
   double nextLeast = 1.0, nextTwinLeast = 1.0, restoredLeast = 1.0, restoredTwinLeast = 1.0;
   uint64_t comparedRows = 0, movedRows = 0;
-  for (uint32_t width = 2; width <= executor.commandLimits().lanes; ++width) {
+  for (const uint32_t width : checkedLanes(BranchedLanes::blockLanes(executor)) | std::views::drop(1)) {
     const std::string label = "branched paths B" + std::to_string(width);
     // Each lane's tree as its mask request gave it: its rows' tokens and
     // parents.
@@ -5297,7 +5169,8 @@ void requireBranchedPathsMatchChains(model::Runtime &executor, const kv::PageSto
             row + " selects a token " + std::to_string(gap) + " below its chain's best, past " +
                 std::to_string(kNearTieGap));
   }
-  std::cout << "branched_paths_match_chains=PASS widths=2-" << executor.commandLimits().lanes << (captures ? "" : " (no decode captures)")
+  std::cout << "branched_paths_match_chains=PASS widths=" << checkedWidths(BranchedLanes::blockLanes(executor))
+            << (captures ? "" : " (no decode captures)")
             << " kv_rows=" << comparedRows << " kv_moved=" << movedRows << " first_layer=" << (gdn.layers ? "gdn" : "attention")
             << " largest_gap=" << largestGap << " split=" << std::ranges::max(splits);
   for (uint32_t lane = 0; lane < splits.size(); ++lane)
@@ -5379,8 +5252,8 @@ void requirePathsIgnoreTheirSiblings(model::Runtime &executor, metal::MetalBacke
     const bool selects = boundary != kv::kPageTokens;
     const uint32_t lanePages = (boundary + model::ExecutionLimits::targetVerifyRows) / kv::kPageTokens + 1;
     const uint32_t firstPage = boundary == kv::kPageTokens ? 100 : 0;
-    const uint32_t mostLanes = boundary == kv::kPageTokens ? executor.commandLimits().lanes : 2;
-    for (uint32_t lanesWide = 2; lanesWide <= mostLanes; ++lanesWide) {
+    const uint32_t mostLanes = boundary == kv::kPageTokens ? BranchedLanes::blockLanes(executor) : 2;
+    for (const uint32_t lanesWide : checkedLanes(mostLanes) | std::views::drop(1)) {
       const std::string label = "sibling paths B" + std::to_string(lanesWide) +
                                 (boundary == kv::kPageTokens ? "" : " at " + std::to_string(lanes.promptTokens()) + " tokens");
       require(firstPage + lanePages * lanesWide <= pages.pageCount(), label + ": the KV pool cannot hold the lanes");
@@ -5560,7 +5433,7 @@ void requirePathsIgnoreTheirSiblings(model::Runtime &executor, metal::MetalBacke
       }
     }
   }
-  std::cout << "paths_ignore_siblings=PASS widths=2-" << executor.commandLimits().lanes
+  std::cout << "paths_ignore_siblings=PASS widths=" << checkedWidths(BranchedLanes::blockLanes(executor))
             << (executor.capturesInDecode() ? "" : " (no decode captures)") << " path_rows=" << pathRows
             << " replaced_rows=" << replacedRows;
   if (sparse)
@@ -6158,19 +6031,19 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
                                         bool streamed) {
   constexpr uint32_t kRows = model::ExecutionLimits::targetVerifyRows;
   constexpr uint32_t kCycles = model::VerifyBudget::kRefitCycles + 1;
+  // A warmup forces a draft's block a lane, which may pass a streamed expert
+  // store's round: it verifies no more than any step --verify-rows auto
+  // chooses.
+  const uint32_t mostRows = model::RuntimeInstrumentation::mostStepRows(executor);
   const auto warmupsStarted = std::chrono::steady_clock::now();
   for (const uint32_t width : model::ExecutionLimits::measuredLanes(executor.commandLimits().lanes)) {
     static_cast<void>(executor.warmupDecodeBatch(width));
-    // A warmup forces a draft's block a lane, which past four lanes is more
-    // than a streamed store's round: it verifies no more than the round, as
-    // every step --verify-rows auto chooses for a target whose experts
-    // stream.
     uint32_t verified = 0;
     for (uint32_t lane = 0; lane < width; ++lane)
       verified += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
-    require(!streamed || verified <= model::ExpertStore::cycleRows(),
+    require(verified <= mostRows,
             "a decode warmup of " + std::to_string(width) + " lanes verified " + std::to_string(verified) +
-                " rows, past its expert store's round");
+                " rows, past a step's most, " + std::to_string(mostRows));
   }
   const double warmupSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmupsStarted).count();
   struct Lane final {
@@ -7493,9 +7366,11 @@ int main(int argc, char **argv) {
     // (model::servedFor).
     uint32_t maxContext = 0;
     // --lanes N: the runtime's lanes, as splash serve's
-    // --max-concurrent-requests sets them, four to eight: its lane checks run
-    // every width up to them, and its other checks place requests in four
-    // state lanes.
+    // --max-concurrent-requests sets them, from four up to the ceiling
+    // (ExecutionLimits::maximumBatchWidth): its lane checks run the checked
+    // widths up to them (test::checkedLanes), those whose steps force a verify
+    // block a lane up to 32 (BranchedLanes::blockLanes), and its other checks
+    // place requests in four state lanes.
     uint32_t lanes = model::ExecutionLimits::defaultLanes;
     // The evaluation of the split's program that fails, counted from 1 as
     // ane::ProgramInstrumentation counts them; 0 for none.
@@ -8060,7 +7935,7 @@ int main(int argc, char **argv) {
     requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                         model.descriptor.hasVision());
     requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
-    requireBatchedLanesMatchReordered(executor, states, samplingSeedTokens);
+    requireBatchedLanesMatchReordered(executor, states, samplingSeedTokens, withRevision);
     requirePromptEndsShareOneHead(executor, samplingSeedTokens);
     requireConstrainedLaneSharesDecode(executor, states, model.descriptor, samplingSeedTokens);
     requireDecodedIndexMatchesPrefill(executor, pages, states, samplingSeedTokens);
