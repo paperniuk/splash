@@ -514,8 +514,9 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
           });
         line += " decode " + attempt([&] { return describe(linear.scratchSize(shape, kMaximumDecodeTileRows)); });
         line += " prefill " + attempt([&] { return describe(linear.scratchSize(shape, SPLASH_PREFILL_TOKEN_BUDGET)); });
-        line += " gate-up " +
-                attempt([&] { return std::to_string(plans.gateUpWorkspace(shape, kMaximumDecodeTileRows)); });
+        line += " gate-up " + attempt([&] {
+                  return std::to_string(plans.decodeLinear().gateUpWorkspace(shape, kMaximumDecodeTileRows));
+                });
         shapes.add(line);
       }
     }

@@ -150,10 +150,6 @@ public:
   // lanes' packed rows (moe).
   [[nodiscard]] MoeWorkspace moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
                                           StepKind step) const;
-  // The gate scratch of every gate/up plan of a decode step of 1 to
-  // `maximumRows` rows of a pair of `shape` (decodeLinear's): one
-  // whole-command buffer, not a per-lane arena field.
-  [[nodiscard]] uint64_t gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const;
 
 private:
   std::shared_ptr<Int8PathsTaken> taken_;

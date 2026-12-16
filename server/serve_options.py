@@ -39,12 +39,15 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
+# The requests admitted at once unless --queue-size says otherwise: twice the
+# requests the engine runs, so that as many wait as run, and at least these.
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
-# says otherwise (ExecutionLimits::defaultLanes), and the most it can
-# (SPLASH_MAXIMUM_BATCH_WIDTH).
+# says otherwise (SPLASH_DEFAULT_LANES), and the most it can
+# (SPLASH_MAXIMUM_BATCH_WIDTH; dev/tests/server/test_serve_options.py holds
+# both to the engine's).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 8
+MAX_CONCURRENT_REQUESTS = 64
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -352,15 +355,26 @@ def idle_release_text(seconds):
 
 
 def parse_queue_size(value):
+    """'auto' (None), or a positive number of requests."""
+    if value.strip().lower() == "auto":
+        return None
     try:
         size = int(value)
     except ValueError:
         size = 0
     if size <= 0:
         raise argparse.ArgumentTypeError(
-            "must be a positive number of requests such as 32"
+            "must be 'auto' or a positive number of requests such as 32"
         )
     return size
+
+
+def queue_size(args):
+    """The requests admitted at once: --queue-size, or for auto twice
+    --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
+    if args.queue_size is not None:
+        return args.queue_size
+    return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
 
 
 def parse_concurrent_requests(value):
@@ -1121,10 +1135,11 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_queue_size,
-            default=DEFAULT_QUEUE_SIZE,
+            default=None,
             metavar="REQUESTS",
-            help="requests admitted at once, running or waiting; more get 503 "
-            f"(default: {DEFAULT_QUEUE_SIZE})",
+            help="requests admitted at once, running or waiting, at least "
+            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),
     ServeOption(
@@ -1370,6 +1385,11 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if args.queue_size is not None and args.queue_size < args.max_concurrent_requests:
+        parser.error(
+            f"--queue-size {args.queue_size} admits fewer requests than "
+            f"--max-concurrent-requests {args.max_concurrent_requests} runs"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(

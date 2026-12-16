@@ -228,6 +228,11 @@ private:
 // passes too.
 class Scheduler final {
 public:
+  // The most lanes whose other lanes' units of G a request waits out before
+  // it is overdue (overdueAfter): 63 at 64 lanes would hold a prompt back
+  // 31.5 s at the default G.
+  static constexpr uint32_t kOvertakeLanes = 8;
+
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
   // What one prefill command may hold from the next plan on, before any
   // request: a Neural Engine split joined the model's commands
@@ -414,11 +419,11 @@ private:
   // The most rows a command of the lane alone holds: the model's command
   // rows where it groups, else a chunk.
   [[nodiscard]] uint32_t groupRows(const Lane &lane) const;
-  // A full batch's other lanes' units of G, whatever time contended units are
-  // cut to (unitMilliseconds): a request later arrivals' commands took so long
-  // from is overdue.
+  // A full batch's other lanes' units of G, of at most kOvertakeLanes lanes,
+  // whatever time contended units are cut to (unitMilliseconds): a request
+  // later arrivals' commands took so long from is overdue.
   [[nodiscard]] double overdueAfter() const noexcept {
-    return (config_.limits.lanes - 1) * config_.decodeGapMilliseconds;
+    return (std::min(config_.limits.lanes, kOvertakeLanes) - 1) * config_.decodeGapMilliseconds;
   }
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;

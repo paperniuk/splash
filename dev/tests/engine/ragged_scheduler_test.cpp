@@ -44,8 +44,11 @@ constexpr double kGap = 500.0;
 constexpr double kCycleBound = 300.0;
 // The time prefill commands serving later arrivals of a request's priority
 // and not it take from it before it is overdue (Scheduler::overdueAfter): a
-// full batch's other lanes' units of G, of a runtime of `lanes` lanes.
-constexpr double overdueAfter(uint32_t lanes = model::ExecutionLimits::defaultLanes) { return (lanes - 1) * kGap; }
+// full batch's other lanes' units of G, of a runtime of `lanes` lanes, seven
+// at most (Scheduler::kOvertakeLanes).
+constexpr double overdueAfter(uint32_t lanes = model::ExecutionLimits::defaultLanes) {
+  return (std::min(lanes, Scheduler::kOvertakeLanes) - 1) * kGap;
+}
 // A contended unit's least rows, its rows before any command was measured,
 // and the rest within this many of its time that runs whole (Scheduler.cpp).
 constexpr uint32_t kMinimumPrefillRows = 64, kUnmeasuredRows = 512;
@@ -2047,18 +2050,20 @@ void testAgingBoundsALongLaneUnderArrivals() {
 
 // A prompt waiting for a lane is overtaken as a lane is: once commands that
 // end later arrivals' short prompts, a few hundred rows each, took a full
-// batch's other lanes' units of G from it, the 30K prompt, whose rows past
-// its whole chunks do not fit beside them, is overdue and starts, ahead of the
-// next short arrival, and leads the next command; served, it is no longer,
-// and the short arrival leads. At two, four and eight lanes, and with
-// commands whose completion added work, as a Neural Engine FFN run again
-// does, whose time prices no later command and still ages the prompt; one
-// whose time is not finite or is below none ages it not at all, and the
-// timed commands that follow make it overdue as before.
+// batch's other lanes' units of G from it, seven at most
+// (Scheduler::kOvertakeLanes), the 30K prompt, whose rows past its whole
+// chunks do not fit beside them, is overdue and starts, ahead of the next
+// short arrival, and leads the next command; served, it is no longer, and the
+// short arrival leads. At two, four and eight lanes, at 32 and 64 lanes,
+// which wait out seven units as eight do, and with commands whose completion
+// added work, as a Neural Engine FFN run again does, whose time prices no
+// later command and still ages the prompt; one whose time is not finite or is
+// below none ages it not at all, and the timed commands that follow make it
+// overdue as before.
 void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
   for (const auto &[lanes, representative] :
-       {std::pair{2U, true}, std::pair{model::ExecutionLimits::defaultLanes, true},
-        std::pair{model::ExecutionLimits::maximumBatchWidth, true},
+       {std::pair{2U, true}, std::pair{model::ExecutionLimits::defaultLanes, true}, std::pair{8U, true},
+        std::pair{32U, true}, std::pair{model::ExecutionLimits::maximumBatchWidth, true},
         std::pair{model::ExecutionLimits::defaultLanes, false}}) {
     DenseSim sim(0.0, lanes);
     sim.sampled = [representative](model::CommandSample &sample, const BatchPlan &) {
@@ -2124,7 +2129,7 @@ void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
 // back, would have been overdue, where a join that started its count again left
 // it behind seven.
 void testAJoinPaysBackItsRowsShareOfTheWait() {
-  constexpr uint32_t kLanes = model::ExecutionLimits::maximumBatchWidth;
+  constexpr uint32_t kLanes = 8;
   DenseSim sim(0.0, kLanes);
   sim.scheduler.submit(request(1, 4 * kChunk + 128));
   uint64_t id = 10;

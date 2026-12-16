@@ -192,6 +192,40 @@ void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
   }
 }
 
+// At typical contexts each request holds its own tokens' KV: n requests
+// where one fits beside n - 1 others and, short of every lane, not beside n,
+// as /status reports them. Beside the automatic plan's whole context, which
+// takes its memory, one runs at a time, and at 4K more. Past the context
+// served none count: at 16K, 32K's.
+void testTypicalContextsRunTheRequestsThatFit() {
+  EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  const uint32_t width = budget.maximumBatchWidth;
+  const auto typicalHold = [&](uint32_t served) {
+    const std::string json = test::jsonOf(plan);
+    for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+      const uint32_t tokens = kTypicalContextTokens[i], fit = budget.typicalRequests[i];
+      const uint64_t other = plan.residentRequestBytes(tokens);
+      const std::string reported = "{\"context_tokens\":" + std::to_string(tokens);
+      require(tokens > served ? fit == 0 && json.find(reported) == std::string::npos
+                              : fit >= 1 && fit <= width && plan.residentTokensBeside((fit - 1) * other) >= tokens &&
+                                    (fit == width || plan.residentTokensBeside(fit * other) < tokens) &&
+                                    json.find(reported + ",\"requests\":" + std::to_string(fit) + "}") !=
+                                        std::string::npos,
+              "the requests at " + std::to_string(tokens) + " tokens of a " + std::to_string(served) +
+                  "-token context are not those that fit: " + std::to_string(fit) + " of " + std::to_string(width));
+    }
+  };
+  const uint32_t whole = plan.noteConcurrentRequests(plan.maximumContextTokens());
+  require(plan.maximumContextTokens() >= kTypicalContextTokens.back() && whole == 1 &&
+              budget.typicalRequests.front() > whole,
+          "the automatic plan's whole context did not run one request while 4K ran more: " + std::to_string(whole) +
+              ", " + std::to_string(budget.typicalRequests.front()));
+  typicalHold(plan.maximumContextTokens());
+  plan.noteConcurrentRequests(16384);
+  typicalHold(16384);
+}
+
 void testBf16BudgetAndStatus() {
   auto profile = model();
   profile.targetKvLayout.format = kv::Format::BFloat16;
@@ -1636,6 +1670,75 @@ void testEnginePlanServesTheSpilledContext() {
           "a request's KV is not its pages, Full or Index");
 }
 
+// At typical contexts a target whose KV spills places each request as
+// admission does (Engine::placement): Flash-Next's 4K, 16K and 32K pass its
+// 64 pages of history read whole, so a request whose KV no longer fits beside
+// those before it spills where its floor, its tokens' lookup index and its
+// readers hold less than its KV in memory, and else waits. Its readers, the
+// hot block cache of the 512 blocks its rows select, hold more than any of
+// them saves: on each Mac as many run as with every request's KV in memory. At
+// --max-context 64K and --expert-memory 8G on the M6 the dynamic budget is
+// 2,202,688,368 B. A 32K request's 32,783 tokens with a cycle's scratch hold
+// 713,949,984 B in memory: its lane's 276,496,384 B state and 1,025 pages of
+// 423,936 B, each with its 32 tokens' lookup index of 89 B. Beside two such,
+// the budget less a lane's state and what a spilling target holds from its
+// start leaves four 256-page extents, 32,753 tokens past the scratch, so no
+// third fits in memory. Spilled it holds its lane's state, 640 Full pages (64
+// of dense history, 64 of window, two groups of 256), the Index pages of its
+// other 385 at 24,576 B, its tokens' lookup index and the readers:
+// Flash-Next's 613,416,960 B, more than spilling saves, and two run; where its
+// rows select 64 blocks, 153,354,240 B, 713,549,111 B in all, which fits
+// beside the two, and three run.
+void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
+  for (const Mac &mac : kMacs) {
+    const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
+    EngineMemoryPlan plan = test::requireMemoryPlan(
+        deviceOf(mac), kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill));
+    plan.noteConcurrentRequests(plan.maximumContextTokens());
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const SpillGeometry geometry = plan.spillGeometry();
+    for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+      const uint32_t tokens = kTypicalContextTokens[i];
+      const uint64_t kvTokens = tokens + model::ExecutionLimits::speculativeScratchTokens;
+      const uint64_t inMemory = plan.residentRequestBytes(tokens);
+      const bool spillsLess = budget.laneStateBytes + geometry.spillFloorBytes(kvTokens) +
+                                  kvTokens * model::kLookupIndexTokenBytes + streamed.spill.readerBytes() <
+                              inMemory;
+      uint32_t resident = 0;
+      while (resident < budget.maximumBatchWidth && plan.residentTokensBeside(resident * inMemory) >= tokens)
+        ++resident;
+      const uint32_t fit = budget.typicalRequests[i];
+      require(tokens > uint64_t{streamed.spill.densePages} * kv::kPageTokens && !spillsLess && fit == resident,
+              std::string("Flash-Next on the ") + mac.name + " runs " + std::to_string(fit) + " requests of " +
+                  std::to_string(tokens) + " tokens where every one's KV in memory runs " +
+                  std::to_string(resident) + (spillsLess ? ", spilling holding less" : ""));
+    }
+  }
+  constexpr uint64_t kLane = 276'496'384, kFull = 423'936, kIndex = 24'576, kLookup = 89;
+  constexpr uint64_t kInMemory = kLane + 1'025 * (kFull + 32 * kLookup);
+  for (const auto &[blocks, readers, runs] :
+       {std::tuple{512U, uint64_t{613'416'960}, 2U}, {64U, uint64_t{153'354'240}, 3U}}) {
+    Target target = kFlashNext;
+    target.sparseKv->selectedBlocks = blocks;
+    StreamedMemoryInputs inputs = target.inputs(kM6);
+    inputs.requestedContextTokens = 65'536;
+    inputs.experts.setting = {StreamedSetting::Mode::Size, 8 * kGiB};
+    const StreamedMemoryPlan streamed = requirePlan(inputs);
+    EngineMemoryPlan plan = test::requireMemoryPlan(
+        deviceOf(kM6), target.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill));
+    plan.noteConcurrentRequests(65'536);
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const uint64_t spilled = kLane + 640 * kFull + 385 * kIndex + 32'783 * kLookup + readers;
+    require(budget.dynamicBudgetBytes == 2'202'688'368 && budget.laneStateBytes == kLane &&
+                plan.residentRequestBytes(32'768) == kInMemory && plan.residentTokensBeside(2 * kInMemory) == 32'753 &&
+                streamed.spill.readerBytes() == readers && (spilled < kInMemory) == (runs == 3) &&
+                budget.typicalRequests.back() == runs,
+            "Flash-Next whose rows select " + std::to_string(blocks) + " blocks runs " +
+                std::to_string(budget.typicalRequests.back()) + " requests of 32K tokens at a 64K context on the M6, "
+                "not " + std::to_string(runs));
+  }
+}
+
 // A target whose KV spills runs a request of a served context past its
 // resident one with that KV on the SSD cache, since no start holds it in
 // memory (Engine::placement), so the requests its plan runs at once beside one
@@ -1814,6 +1917,7 @@ int main() {
     testAContextCappedForTheScratchItLacksIsBoundByMemory();
     testAnAskedContextBoundsThePlan();
     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
+    testTypicalContextsRunTheRequestsThatFit();
     testBf16BudgetAndStatus();
     testStateFormatStatus();
     testMinimumHoldsTheWarmupRunway();
@@ -1852,6 +1956,7 @@ int main() {
     testServedPlanStagesAsTheSizedPlan();
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
+    testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem();
     testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();

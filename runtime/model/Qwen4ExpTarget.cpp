@@ -596,8 +596,7 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
   const ops::LayoutRows rows{lanes, step.rows, step.laneCap};
   const Qwen4Scratch scratch = steps_.verifyScratch(rows.rows);
   ops::NgramEmbedding::addCommit(graph, rowsOf<uint16_t>(scratch.pleConvolution, 0, rows.rows, shape.width()),
-                                 std::span(buffers.auxiliaryIn).first(lanes),
-                                 std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows, shape,
+                                 buffers.auxiliaryIn, buffers.auxiliaryOut, buffers.retainedRows, shape,
                                  buffers.laneRows, rows);
   // Each lane's blocks its accepted path completes into the index, and its
   // QSA pending keys after the path.
@@ -605,9 +604,8 @@ void Qwen4ExpTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommit
   const auto positions = steps_.verifyPositions(lanes);
   ops::BlockIndexer::addCommit(graph, {scratch.qsaKeys, scratch.qsaBlockKeys, layers, scratch.keyLayerRows,
                                        buffers.retainedRows, buffers.laneRows, std::span(positions).first(lanes),
-                                       std::span(buffers.auxiliaryIn).first(lanes),
-                                       std::span(buffers.auxiliaryOut).first(lanes), steps_.qsaPendingOffset(0),
-                                       std::span(buffers.indexTables).first(lanes), buffers.indexLayerBytes});
+                                       buffers.auxiliaryIn, buffers.auxiliaryOut, steps_.qsaPendingOffset(0),
+                                       buffers.indexTables, buffers.indexLayerBytes});
 }
 
 void Qwen4ExpTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,

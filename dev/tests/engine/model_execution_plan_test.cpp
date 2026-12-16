@@ -297,12 +297,17 @@ void checkDraftGateScratch(const model::LoadedModel &loaded) {
         const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
                                                            runtimeLanes);
         const uint64_t held = model::DecodeArena::gateScratchBytes(geometry, plans);
-        for (const uint32_t lanes : checkedLanes(runtimeLanes))
+        for (const uint32_t lanes : checkedLanes(runtimeLanes)) {
+          // A pair on the decode tiles, past them the up-with-gate pass (Linear::addGateUp).
+          const uint32_t rows = lanes * model::kDraftRows;
+          const bool pairs = rows <= ops::kMaximumDecodeTileRows;
           require(held >= plans.draftLinear()
-                              .plan(up, lanes * model::kDraftRows, ops::LinearEpilogue::GateUp, &up)
+                              .plan(up, rows, pairs ? ops::LinearEpilogue::GateUp : ops::LinearEpilogue::UpWithGate,
+                                    pairs ? &up : nullptr)
                               .gateScratchBytes(),
                   "the decode arena's gate scratch is below its draft's pair of " + std::to_string(lanes) +
                       " lanes on Apple" + std::to_string(family) + " of " + std::to_string(cores) + " cores");
+        }
       }
     }
 }

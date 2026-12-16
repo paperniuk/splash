@@ -1040,11 +1040,11 @@ public:
     // present), over a step's rows, and the always-dense DFlash draft, over
     // its block's. Sparse target FFNs use their own route-major arena tensors,
     // but must not remove the draft's scratch.
-    const uint64_t draft = operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-                                                     geometry.target.lanes * kDraftRows);
+    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
+        {geometry.draft.intermediateSize, geometry.draft.hiddenSize}, geometry.target.lanes * kDraftRows);
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
-      target = std::max(target, operators.gateUpWorkspace(p, geometry.target.stepRows()));
+      target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));
     return std::max(target, draft);
   }
 

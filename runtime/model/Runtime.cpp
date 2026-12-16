@@ -590,7 +590,7 @@ struct Runtime::Impl {
     std::shared_ptr<ImageRows> rows;
   };
   std::vector<std::weak_ptr<const HeldState>> stateHolds;
-  std::array<PageTableBinding, kLaneCount> pageTableBindings{};
+  std::vector<PageTableBinding> pageTableBindings;
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
@@ -786,12 +786,14 @@ struct Runtime::Impl {
   // (deriveDraftAhead), each lane's next position and anchor as the tail
   // derives them from what the verify left.
   struct DraftAhead final {
+    struct Lane final {
+      uint64_t request = 0;
+      uint32_t stateLane = 0;
+      uint64_t position = 0;
+      uint32_t anchor = 0;
+    };
     uint64_t follows = 0;
-    uint32_t width = 0;
-    std::array<uint64_t, kLaneCount> requests{};
-    std::array<uint32_t, kLaneCount> stateLanes{};
-    std::array<uint64_t, kLaneCount> positions{};
-    std::array<uint32_t, kLaneCount> anchors{};
+    std::vector<Lane> lanes;
     bool derived = false;
   };
   std::optional<DraftAhead> draftAhead;
@@ -874,6 +876,7 @@ struct Runtime::Impl {
       for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page)
         views.push_back(backend.view(tables, page * tableBytes, tableBytes));
     }
+    pageTableBindings.resize(geometry.target.lanes);
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
     // A decode step's classes, up to the rows a step runs in one pass: a
@@ -1504,10 +1507,10 @@ struct Runtime::Impl {
     return prefillCommandWork(geometry.target, lanes, first, passesLeft);
   }
 
-  // The blocks each lane of a command could not read
+  // The blocks each of a command's `lanes` lanes could not read
   // (ModelStepResult::unreadableKvBlocks), each once.
-  static std::array<std::vector<uint64_t>, kLaneCount> unreadableBlocks(const SpilledKvReads &reads) {
-    std::array<std::vector<uint64_t>, kLaneCount> blocks;
+  static std::vector<std::vector<uint64_t>> unreadableBlocks(const SpilledKvReads &reads, size_t lanes) {
+    std::vector<std::vector<uint64_t>> blocks(lanes);
     for (const KvReadFailure &failure : reads.failures())
       blocks.at(failure.lane).push_back(failure.block);
     for (std::vector<uint64_t> &lane : blocks) {
@@ -2151,8 +2154,7 @@ struct Runtime::Impl {
   // the command is `atEnd`. Each chunk's rows go into its slot of the arena:
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
-  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items,
-                                           std::array<Request *, kLaneCount> &entries) {
+  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, and ends after the whole attention
     // tiles of a lane's rows that run past it (model::chunkPartRows, as
@@ -2356,7 +2358,7 @@ struct Runtime::Impl {
     const auto width = static_cast<uint32_t>(entries.size());
     std::array<uint64_t, kLaneCount> positions{};
     std::array<uint32_t, kLaneCount> depths{}, retained{};
-    std::array<LaneProposals, kLaneCount> proposals{};
+    std::vector<LaneProposals> proposals(width);
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
       prepareDecodeLane(entry, items[lane], lane, {}, DraftLayers::Run);
@@ -2376,7 +2378,7 @@ struct Runtime::Impl {
       draft.prepareAlternates();
       target.prepareAlternates();
       encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
-                            std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
+                            proposals, step, 0.0F, DraftLayers::Run);
       backend.preparePipelines(draft.dispatches());
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
@@ -2396,9 +2398,7 @@ struct Runtime::Impl {
   // running one and without the lanes' own state: every lane is `entry`
   // (Runtime::prepareDecodeBatch).
   void prepareDecodeWidth(Request &entry, const ModelBatchItem &item, uint32_t width) {
-    std::array<Request *, kLaneCount> requests{};
-    requests.fill(&entry);
-    const std::span<Request *const> entries(requests.data(), width);
+    const std::vector<Request *> entries(width, &entry);
     const std::vector<ModelBatchItem> items(width, item);
     prepareDecodeSteps(entries, items, true);
     prepareLongestVerify(entries, true);
@@ -2443,12 +2443,11 @@ struct Runtime::Impl {
         }
     }
 #endif
-    std::array<DFlashPrefillSpan, kLaneCount * 2> spans{};
-    uint32_t spanCount = 0;
+    std::vector<DFlashPrefillSpan> spans;
     std::vector<DFlashWindowCapture> windowCaptures;
     for (const PrefillSequence &sequence : chunk.sequences) {
       for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
-        DFlashPrefillSpan &span = spans.at(spanCount++);
+        DFlashPrefillSpan &span = spans.emplace_back();
         span.compactRow = sequence.captureBegin + capture.compactDestinationRow;
         span.rows = capture.absoluteEnd - capture.absoluteBegin;
         span.startPosition = capture.absoluteBegin;
@@ -2470,18 +2469,17 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
-                                 std::span(spans).first(spanCount), windowCaptures);
+    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
+                                 windowCaptures);
   }
 
-  // What a prefill command leaves its completion, by lane, indexed like
-  // `entries`: its draft captures, the states it captures, and the last row
-  // of the target's final hidden it computed, which no later work in the
-  // command writes.
-  struct PrefillOutputs final {
-    std::array<std::vector<DispatchDraftCaptureSpan>, kLaneCount> captures{};
-    std::array<std::vector<PrefillStateCapture>, kLaneCount> stateCaptures{};
-    std::array<MetalBuffer, kLaneCount> lastRows{};
+  // What a prefill command leaves its completion of a lane: its draft
+  // captures, the states it captures, and the last row of the target's final
+  // hidden it computed, which no later work in the command writes.
+  struct PrefillOutput final {
+    std::vector<DispatchDraftCaptureSpan> captures;
+    std::vector<PrefillStateCapture> stateCaptures;
+    MetalBuffer lastRow;
   };
 
   // Whether every value of a BF16 row is finite.
@@ -2531,15 +2529,14 @@ struct Runtime::Impl {
   // cell, at most one lane's rows run past a chunk
   // (CommandLimits::lanesPastChunk). Each part that ends at a state it
   // captures writes the codes of its recurrent state too.
-  PrefillOutputs encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
-                                    std::span<const ModelBatchItem> items,
-                                    std::array<Request *, kLaneCount> &entries, SpilledKvReads &reads,
-                                    QwenPrefillLayers layers) {
+  std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, CommandGraph &encodes,
+                                                std::span<const ModelBatchItem> items, std::span<Request *> entries,
+                                                SpilledKvReads &reads, QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
-    std::array<std::vector<std::pair<uint32_t, uint32_t>>, kLaneCount> parts;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
     for (uint32_t c = 0; c < chunks.size(); ++c)
       for (uint32_t s = 0; s < chunks[c].sequences.size(); ++s) parts[chunks[c].sequences[s].lane].push_back({c, s});
     std::vector<std::vector<const GdnParityBuffers *>> written(chunks.size());
@@ -2585,10 +2582,10 @@ struct Runtime::Impl {
     std::vector<std::vector<QwenTargetPrefillSequence>> sequences(chunks.size());
     // Each part's states inside its rows, in their reservations' cells.
     std::vector<std::vector<QwenTargetStateCapture>> inside;
-    inside.reserve(uint64_t{chunks.size()} * kLaneCount);
+    inside.reserve(uint64_t{chunks.size()} * lanes);
     // Each part's rows of images, which a pass that begins the layers writes.
     std::vector<std::vector<QwenTargetImageRows>> imageRuns;
-    imageRuns.reserve(uint64_t{chunks.size()} * kLaneCount);
+    imageRuns.reserve(uint64_t{chunks.size()} * lanes);
     std::vector<QwenTargetPrefillChunk> modelChunks;
     modelChunks.reserve(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) {
@@ -2649,7 +2646,7 @@ struct Runtime::Impl {
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
 
-    PrefillOutputs outputs;
+    std::vector<PrefillOutput> outputs(lanes);
     std::array<InitialSelection, kLaneCount> selections{};
     uint32_t selectionCount = 0;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -2662,13 +2659,13 @@ struct Runtime::Impl {
             prefillU16(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1, geometry.target.hiddenSize);
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
-        outputs.lastRows[lane] = lastRow;
+        outputs[lane].lastRow = lastRow;
       }
       for (const auto [partChunk, partSequence] : parts[lane]) {
         const PrefillSequence &part = chunks[partChunk].sequences[partSequence];
-        outputs.captures[lane].insert(outputs.captures[lane].end(), part.captures.begin(), part.captures.end());
-        outputs.stateCaptures[lane].insert(outputs.stateCaptures[lane].end(), part.stateCaptures.begin(),
-                                           part.stateCaptures.end());
+        PrefillOutput &output = outputs[lane];
+        output.captures.insert(output.captures.end(), part.captures.begin(), part.captures.end());
+        output.stateCaptures.insert(output.stateCaptures.end(), part.stateCaptures.begin(), part.stateCaptures.end());
       }
     }
     if (selectionCount) encodeInitialSelections(graph, std::span(selections).first(selectionCount), lanes);
@@ -2997,19 +2994,19 @@ struct Runtime::Impl {
   void deriveDraftAhead(std::span<const DecodeLaneResult> lanes, std::span<const ModelBatchItem> items) {
     if (!draftAhead || draftAhead->derived)
       return;
-    if (draftAhead->width != items.size()) {
+    if (draftAhead->lanes.size() != items.size()) {
       draftAhead.reset();
       return;
     }
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const DecodeLaneResult &result = lanes[lane];
-      if (draftAhead->requests[lane] != items[lane].requestId || !result.retained ||
-          result.retained > kDecodeRows) {
+      DraftAhead::Lane &ahead = draftAhead->lanes[lane];
+      if (ahead.request != items[lane].requestId || !result.retained || result.retained > kDecodeRows) {
         draftAhead.reset();
         return;
       }
-      draftAhead->positions[lane] = items[lane].logicalPosition + result.retained;
-      draftAhead->anchors[lane] = retainedTokens(result)[result.retained - 1];
+      ahead.position = items[lane].logicalPosition + result.retained;
+      ahead.anchor = retainedTokens(result)[result.retained - 1];
     }
     draftAhead->derived = true;
   }
@@ -3025,16 +3022,17 @@ struct Runtime::Impl {
     if (plainRows)
       return false;
 #endif
-    if (!ahead || !ahead->derived || ahead->width != items.size() || backend.tailFollows() != ahead->follows)
+    if (!ahead || !ahead->derived || ahead->lanes.size() != items.size() || backend.tailFollows() != ahead->follows)
       return false;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const auto found = requests.find(items[lane].requestId);
       if (found == requests.end())
         return false;
       const Request &entry = found->second;
-      if (ahead->requests[lane] != entry.id || ahead->stateLanes[lane] != entry.stateLane || !entry.resident ||
-          items[lane].logicalPosition != ahead->positions[lane] || !entry.pendingToken ||
-          *entry.pendingToken != ahead->anchors[lane] || entry.constraint == ConstraintMode::TokenMask ||
+      const DraftAhead::Lane &derived = ahead->lanes[lane];
+      if (derived.request != entry.id || derived.stateLane != entry.stateLane || !entry.resident ||
+          items[lane].logicalPosition != derived.position || !entry.pendingToken ||
+          *entry.pendingToken != derived.anchor || entry.constraint == ConstraintMode::TokenMask ||
           entry.draftRebuild)
         return false;
     }
@@ -3308,7 +3306,7 @@ struct Runtime::Impl {
     // retained as its rings do, so that it stays current for a capture.
     DFlashContextBuffers buffers;
     for (uint32_t lane = 0; capturesInDecode() && lane < lanes; ++lane)
-      buffers.windows[lane] = states.window(entries[lane]->stateLane);
+      buffers.windows.push_back(states.window(entries[lane]->stateLane));
     buffers.linearScratch = decodeArena->linearScratch();
     buffers.capturedTargetHidden = d(DecodeTensor::CapturedTargetHidden);
     buffers.projected = d(DecodeTensor::ContextProjected);
@@ -3381,9 +3379,9 @@ struct Runtime::Impl {
     buffers.indexLayerBytes = kvPages.indexLayerBytes();
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = laneEntry(lanes, lane);
-      buffers.auxiliaryIn[lane] = states.current(entry.stateLane).auxiliary;
-      buffers.auxiliaryOut[lane] = states.next(entry.stateLane).auxiliary;
-      buffers.indexTables[lane] = laneTables(entry.stateLane).index;
+      buffers.auxiliaryIn.push_back(states.current(entry.stateLane).auxiliary);
+      buffers.auxiliaryOut.push_back(states.next(entry.stateLane).auxiliary);
+      buffers.indexTables.push_back(laneTables(entry.stateLane).index);
     }
     targetModel->addStateCommit(graph, std::move(buffers), step);
   }
@@ -3524,7 +3522,7 @@ struct Runtime::Impl {
       CommandTiming timing, SpilledKvReads &reads, const ops::StepRows &step,
       std::optional<AwakeClock::time_point> planned, bool constrained) {
     reads.end();
-    std::array<std::vector<uint64_t>, kLaneCount> unreadable = unreadableBlocks(reads);
+    std::vector<std::vector<uint64_t>> unreadable = unreadableBlocks(reads, items.size());
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       DecodeLaneResult &laneResult = lanes[lane];
       auto d = [&](DecodeTensor tensor) {
@@ -3587,7 +3585,7 @@ struct Runtime::Impl {
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
     if (verifyBudget && commits && !forcedStep) {
-      std::array<VerifyBudget::Lane, kLaneCount> observed{};
+      std::vector<VerifyBudget::Lane> observed(items.size());
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
         const uint32_t size = std::min(
@@ -3603,7 +3601,7 @@ struct Runtime::Impl {
             {contents<float>(decodeArena->get(lane, DecodeTensor::DraftTreeCaps), "draft tree caps"), size},
             {retainedTokens(laneResult), std::min(laneResult.retained, laneResult.ownSelections)});
       }
-      verifyBudget->observe(std::span(observed).first(items.size()));
+      verifyBudget->observe(observed);
     }
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
@@ -4172,9 +4170,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
   const QwenPrefillLayers layers = impl_->passLayers(plan);
   const bool begins = !layers.first, ends = layers.end == impl_->geometry.target.layers;
 
-  std::array<Impl::Request *, kLaneCount> entries{};
+  std::vector<Impl::Request *> entries(items.size());
   // Each request's draws before the chunk, which a rerun of it restores.
-  std::array<uint64_t, kLaneCount> draws{};
+  std::vector<uint64_t> draws(items.size());
   // A command's first pass forgets what the passes of one given up before
   // could not read.
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
@@ -4196,7 +4194,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // overwrite. It is copied once, before the command's first pass runs: a
   // rerun (below) would find the window the failed run wrote.
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
-    for (const Impl::PrefillStateCapture &capture : outputs.stateCaptures[lane])
+    for (const Impl::PrefillStateCapture &capture : outputs[lane].stateCaptures)
       if (!capture.atEnd)
         impl_->states.copyWindow(entries[lane]->stateLane, *capture.reservation);
   // The completion's items hold the states' reservations until the ticket
@@ -4238,7 +4236,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       ++impl->counters.aneFfnReruns;
     }
     reads->end();
-    std::array<std::vector<uint64_t>, kLaneCount> unreadable = Impl::unreadableBlocks(*reads);
+    std::vector<std::vector<uint64_t>> unreadable = Impl::unreadableBlocks(*reads, items.size());
     // A pass before the last commits nothing: the rows go on in the next,
     // and the blocks its reads could not read fail them at the last.
     if (!ends) {
@@ -4264,7 +4262,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // lane commits nothing of the chunk.
     std::array<bool, kLaneCount> finite{};
     for (uint32_t lane = 0; lane < items.size(); ++lane)
-      finite[lane] = Impl::finiteRow(outputs.lastRows[lane]);
+      finite[lane] = Impl::finiteRow(outputs[lane].lastRow);
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
@@ -4309,7 +4307,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       entry.draftRebuild.reset();
       QwenLogicalLengths lengths = impl->states.metadata(entry.stateLane).lengths;
       lengths.targetTokens = nextLength;
-      for (const DispatchDraftCaptureSpan &capture : outputs.captures[lane]) {
+      for (const DispatchDraftCaptureSpan &capture : outputs[lane].captures) {
         lengths = Impl::advanceDraftContext(lengths, nextLength,
                                             capture.absoluteBegin,
                                             capture.absoluteEnd,
@@ -4322,7 +4320,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       impl->counters.targetPrefillRows += item.tokenCount;
       impl->counters.draftContextRowsAvoided +=
-          item.tokenCount - Impl::captureRows(outputs.captures[lane]);
+          item.tokenCount - Impl::captureRows(outputs[lane].captures);
       impl->states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
       ModelStepResult result{entry.id, item.tokenCount, {}, false,
@@ -4367,7 +4365,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       if (entry.promptComplete)
         entry.replayingGeneration = false;
       if (result.failure.empty())
-        result.capturedStates = impl->sealStates(entry, outputs.stateCaptures[lane]);
+        result.capturedStates = impl->sealStates(entry, outputs[lane].stateCaptures);
       results.push_back(std::move(result));
     }
 
@@ -4472,7 +4470,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   std::array<Impl::Request *, kLaneCount> requests{};
   std::array<uint64_t, kLaneCount> logicalPositions{};
   std::array<uint32_t, kLaneCount> maximumRetained{}, depths{}, holds{};
-  std::array<Impl::LaneProposals, kLaneCount> proposals{};
+  std::vector<Impl::LaneProposals> proposals(width);
   std::vector<std::vector<float>> curves(width);
   // A cycle with a constrained lane waits for the host's masks between its
   // commands (ConstrainedDecodeTicket).
@@ -4586,7 +4584,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
 #endif
   {
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
-                                 std::span(proposals).first(width), step, choice.floor, layers);
+                                 proposals, step, choice.floor, layers);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
@@ -4658,12 +4656,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
       impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion), tailPart,
                                              layers == Impl::DraftLayers::RanAhead);
   if (const uint64_t follows = impl_->backend.tailFollows()) {
-    Impl::DraftAhead next{.follows = follows, .width = width};
-    for (uint32_t lane = 0; lane < width; ++lane) {
-      next.requests[lane] = requests[lane]->id;
-      next.stateLanes[lane] = requests[lane]->stateLane;
-    }
-    impl_->draftAhead = next;
+    Impl::DraftAhead next{.follows = follows};
+    for (const Impl::Request *entry : entries)
+      next.lanes.push_back({.request = entry->id, .stateLane = entry->stateLane});
+    impl_->draftAhead = std::move(next);
   }
   return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
 }

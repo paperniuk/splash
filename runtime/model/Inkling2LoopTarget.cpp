@@ -411,11 +411,11 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
     ops::RelativeAttention::addProjection(step.graph, layerRows, weights, staging, step.kvLayers[kvLayer], pageTables,
                                           sequences, attentionRows, geometry_.kvLayout,
                                           full ? weights_.layout.fullAttention() : weights_.layout.slidingAttention());
-    std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
+    std::vector<ops::AttentionHistory> histories(sequences.size());
     const ops::LaneTable historyTables = addPrefillHistories(step, kvLayer, histories);
     gated = ops::RelativeAttention::addAttention(step.graph, plan, staging, weights, b.attentionPartials,
-                                                 b.attentionStatistics, sequences, historyTables,
-                                                 std::span(histories).first(sequences.size()), attentionRows, output);
+                                                 b.attentionStatistics, sequences, historyTables, histories,
+                                                 attentionRows, output);
   }
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
@@ -504,9 +504,9 @@ void Inkling2LoopTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCo
                                         const ops::StepRows &step) const {
   QwenTarget::addStateCommit(graph, buffers, step);
   const uint32_t lanes = step.lanes;
-  ops::ShortConvolution::addCommit(graph, steps_.verifyScratch().tape, std::span(buffers.auxiliaryIn).first(lanes),
-                                   std::span(buffers.auxiliaryOut).first(lanes), buffers.retainedRows,
-                                   schedule_.stateColumns(), buffers.laneRows, {lanes, step.rows, step.laneCap});
+  ops::ShortConvolution::addCommit(graph, steps_.verifyScratch().tape, buffers.auxiliaryIn, buffers.auxiliaryOut,
+                                   buffers.retainedRows, schedule_.stateColumns(), buffers.laneRows,
+                                   {lanes, step.rows, step.laneCap});
 }
 
 void Inkling2LoopTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,

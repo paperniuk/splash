@@ -190,7 +190,7 @@ void testServerCommandLines(const char *path) {
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
-      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
+      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 64; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
       {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
@@ -388,9 +388,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
-  for (const char *requests : {"0", "9", "-1", "eight", ""})
+  for (const char *requests : {"0", "65", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
-            "--max-concurrent-requests requires an integer in [1, 8]");
+            "--max-concurrent-requests requires an integer in [1, 64]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   // The server passes bytes, auto or off.

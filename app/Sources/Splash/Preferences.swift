@@ -187,6 +187,21 @@ struct ServeSettings: Equatable {
     static func memoryLimits(memory: Int) -> [Int] {
         [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384].filter { $0 < memory }
     }
+
+    /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
+    /// 32 and 64 only past 36 GB. A start holds each lane's share of the decode arena whether it
+    /// runs a request or not (64 lanes of Qwen3.6-35B-A3B hold 1.8 GB of recurrent-state tape),
+    /// which on a smaller Mac leaves fewer requests running than lanes. A model running says how
+    /// many its memory runs at typical contexts (`Server.Concurrency`).
+    static func concurrencyLimits(memory: Int) -> [Int] {
+        [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
+    }
+
+    /// The requests `splash serve` runs at once by default and at the most
+    /// (`--max-concurrent-requests`), and the fewest its automatic `--queue-size` admits.
+    static let defaultConcurrentRequests = 4
+    static let mostConcurrentRequests = 64
+    static let leastQueueSize = 32
 }
 
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
@@ -488,7 +503,10 @@ extension LaunchOption {
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
-            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+            kind: .choice(standard: String(ServeSettings.defaultConcurrentRequests),
+                          choices: ServeSettings.concurrencyLimits(memory: Catalog.memory).map { (String($0), String($0)) },
+                          custom: Value(prompt: "12", message: "A whole number, 1 to \(ServeSettings.mostConcurrentRequests).",
+                                        parse: whole(upTo: ServeSettings.mostConcurrentRequests)))),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
             help: "Balanced and Power Saver use less GPU time to save power, but replies take longer. Changes apply immediately.",
@@ -710,7 +728,13 @@ extension LaunchOption {
             flag: "--queue-size", title: "Max total requests",
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
-            kind: .choice(standard: "32", choices: [], custom: Value(prompt: "64", message: "A whole number.", parse: whole()))),
+            kind: .choice(standard: "Auto", choices: [],
+                          custom: Value(prompt: "64", message: "A whole number, at least Max concurrent requests. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole())),
+            requires: [Requirement("Raise it to at least Max concurrent requests.") { settings in
+                guard let queue = settings["--queue-size"].flatMap(Int.init) else { return true }
+                return queue >= settings["--max-concurrent-requests"].flatMap(Int.init) ?? ServeSettings.defaultConcurrentRequests
+            }]),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",

@@ -337,12 +337,10 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
         attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
+    linear.addGateUp(graph, {.gate = &weights.gateProjection, .up = &weights.upProjection},
+                     {.normalized = buffers.convolved, .gateScratch = buffers.gateScratch,
+                      .intermediate = buffers.intermediate, .scratch = scratch},
+                     rows);
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -398,7 +396,7 @@ void DFlashDraft::addContextCommit(
     std::span<const uint32_t> startPositions, const ops::StepRows &step) const {
   const uint32_t lanes = static_cast<uint32_t>(startPositions.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || step.lanes != lanes ||
-      buffers.rings.size() != weights_.layout.layers)
+      buffers.rings.size() != weights_.layout.layers || (!buffers.windows.empty() && buffers.windows.size() != lanes))
     throw std::invalid_argument("invalid draft context batch");
   ops::requireStepRows(step);
   const DFlashDraftLayout &layout = weights_.layout;
@@ -417,13 +415,12 @@ void DFlashDraft::addContextCommit(
       scratch, kvPlan.input());
   // A lane holds at most the cap's rows and the step's: a one-lane step of
   // 9 to 15 rows takes the cap of 16.
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    if (buffers.windows[lane])
-      ops::DraftAttention::addWindowCommit(
-          graph, buffers.hidden, buffers.windows[lane],
-          backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
-          backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+  for (uint32_t lane = 0; lane < buffers.windows.size(); ++lane)
+    ops::DraftAttention::addWindowCommit(
+        graph, buffers.hidden, buffers.windows[lane],
+        backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
+        backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
+        std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];

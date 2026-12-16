@@ -842,7 +842,8 @@ The rules:
    activations because other requests share its step. A decode step rounds
    only on the int8 decode tiles, a rotated PQ2_0 unit's plans of 16 rows or
    more (rule 2). A gate/up pair of more than 64 rows runs as
-   a gate plan and an up plan that applies silu(gate) (`Linear::addSwiGlu`).
+   a gate plan and an up plan that applies silu(gate) (`Linear::addGateUp`),
+   the draft's past eight lanes too.
    A projection of several segments and no epilogue runs those of each format
    in one dispatch on the 128-row prefill tile; the int8 tile runs a GEMM
    dispatch per segment beside the quantization of its input, which a SwiGLU's
@@ -3646,11 +3647,13 @@ of the fewest remaining rows leads, then in submission order, but for an
 overdue request, which leads, the oldest first. A request is overdue once
 prefill commands of its priority that served later arrivals and not it, whether
 it has a lane or waits for one, took the time of a full batch's other lanes'
-units of G from it (1.5 s at the default's four lanes and G's 500 ms; none at
-one lane, where every request is overdue and prompts start in arrival order,
-never the shortest first): each such command adds its time, and a command
-that serves it, a joiner too, takes back its rows' share of its own, so a
-join of a few rows leaves most of the wait standing. That threshold counts
+units of G from it, seven at most (`Scheduler::kOvertakeLanes`): 1.5 s at the
+default's four lanes and G's 500 ms, 3.5 s from eight lanes on, where 64
+lanes' 63 would hold a prompt back 31.5 s, and none at one lane, where every
+request is overdue and prompts start in arrival order, never the shortest
+first. Each such command adds its time, and a command that serves it, a
+joiner too, takes back its rows' share of its own, so a join of a few rows
+leaves most of the wait standing. That threshold counts
 G, not the time contended units are cut to, so where the fixed share below
 makes units longer than G, fewer of them make a request overdue. It decides
 when a request passed over by later arrivals with fewer rows left leads, as an

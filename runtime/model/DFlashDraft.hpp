@@ -183,9 +183,9 @@ struct DFlashContextBuffers final {
   // writes (DFlashDecodeBuffers::rings).
   std::vector<ops::LaneTable> rings;
   // Each lane's context window, which keeps the rows the lane retained as
-  // its rings do; none for a lane whose decode leaves its window behind
+  // its rings do; none where decode leaves the windows behind
   // (Model::capturesInDecode).
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> windows;
+  std::vector<metal::MetalBuffer> windows;
 };
 
 struct DFlashPrefillSpan final {

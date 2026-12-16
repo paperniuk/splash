@@ -137,10 +137,9 @@ void QwenTarget::addStateCommit(metal::CommandGraph &, QwenTargetCommitBuffers b
                                 const ops::StepRows &step) const {
   if (!step.lanes || step.lanes > ExecutionLimits::maximumBatchWidth)
     throw std::invalid_argument("invalid Qwen state commit batch");
-  if (geometry_.stateLayout.auxiliaryBytes)
-    for (uint32_t lane = 0; lane < step.lanes; ++lane)
-      if (!buffers.auxiliaryIn[lane] || !buffers.auxiliaryOut[lane])
-        throw std::invalid_argument("Qwen state commit lane without its auxiliary state");
+  if (geometry_.stateLayout.auxiliaryBytes &&
+      (buffers.auxiliaryIn.size() != step.lanes || buffers.auxiliaryOut.size() != step.lanes))
+    throw std::invalid_argument("Qwen state commit lane without its auxiliary state");
 }
 
 bool QwenTarget::foldsState() const noexcept { return !geometry_.stateLayout.auxiliaryBytes; }
@@ -368,11 +367,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
                                      b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
                                      geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
-  std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
+  std::vector<ops::AttentionHistory> histories(sequences.size());
   ops::LaneTable historyTables = pageTables;
   if (step.decode) {
-    std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
-    std::copy(blocks.begin(), blocks.end(), attended.begin());
+    std::vector<ops::AttentionBlocks> attended(sequences.size());
+    std::ranges::copy(blocks, attended.begin());
     // The lists' located blocks resolve from spilled history pages, which
     // the projection's stores into the step's own slots do not touch.
     if (step.spilled.active()) {
@@ -405,7 +404,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
-      b.attentionStatistics, sequences, historyTables, std::span(histories).first(sequences.size()), rows,
+      b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);

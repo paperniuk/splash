@@ -856,10 +856,10 @@ class CheckTests(unittest.TestCase):
         # request reads as sent at 90.0 s, before its first was answered at
         # 90.04 s; the work ahead of it is still only its own 9,000 at the
         # run's long-prompt share and later arrivals' units of its G, its
-        # server's lanes less one: 0.35 and 1.5 s by default at four lanes
-        # and 3.5 s at eight, 0.5 and 0.75 s where the server reports a share
-        # of a half and a G of 250 ms, and all of it where it reports no
-        # share.
+        # server's lanes less one, seven at most: 0.35 and 1.5 s by default
+        # at four lanes and 3.5 s at eight and at 64, 0.5 and 0.75 s where
+        # the server reports a share of a half and a G of 250 ms, and all of
+        # it where it reports no share.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -872,6 +872,7 @@ class CheckTests(unittest.TestCase):
         for name, observed, share, overtake in (
             ("default", samples(4), 0.35, 1.5),
             ("eight", samples(8), 0.35, 3.5),
+            ("sixty-four", samples(64), 0.35, 3.5),
             (
                 "set",
                 samples(

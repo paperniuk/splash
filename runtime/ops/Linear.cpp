@@ -467,9 +467,28 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
-void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
-                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
-                       PreparedInput normalized) const {
+// The gate scratch of addGateUp over each rows: the pair's up to one row
+// group's rows, past them the up-with-gate plan's, whose gate rows a plan of
+// their own writes, on these plans' tiles: a draft's plans, a prompt chunk's
+// in bf16, take the prefill tile past one row group on Apple10, where a decode
+// step's take the staged tile's two. The shape names no formats, and a pair's
+// tile follows its tensors' own (bf16Projection): the scratch holds the rows
+// of any tile the device may run the plan on, as scratchSize bounds a plan's.
+// A draft's pair of 8 rows, one lane's, stores 16 where it runs two passes on
+// the 16-row tile (Apple10: Inkling-2-Mini's draft on 8 to 14 GPU cores,
+// Ornith's on 16), which the shape's own plan never takes.
+uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
+  uint32_t storage = 0;
+  for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
+    const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
+    storage = std::max({storage, stagedStorageRows(rows, true),
+                        plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
+  }
+  return uint64_t{storage} * shape.outputSize * 2;
+}
+
+void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                       uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
   if (pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
@@ -484,6 +503,12 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
   }
+}
+
+void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
+                       PreparedInput normalized) const {
+  addGateUp(graph, ffn, b, rows, chunkRows, normalized);
   addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
 }
 

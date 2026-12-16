@@ -481,6 +481,10 @@ public:
   // the most storageRows of its plans, a one-pass gate/up pair's among them,
   // and with a LoRA update a pair's up plan of its own (addSwiGlu).
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
+  // The gate scratch of every gate/up of 1 to `maximumRows` rows of a pair of
+  // `shape` on these plans (addGateUp), the target's decode plans or the
+  // draft's: one whole-command buffer, not a per-lane arena field.
+  [[nodiscard]] uint64_t gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
   // register tile's table and the split partials and counters of the decode
@@ -542,11 +546,14 @@ public:
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
-  // output = residual + down(silu(gate x) * up x) of `rows` normalized rows:
-  // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
+  // intermediate = silu(gate x) * up x of `rows` normalized rows: one
+  // gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
   // scratch table; `normalized` describes what its producer wrote of the
   // first plan's input (swiGluInput). An updated gate or up runs separately.
+  void addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
+                 uint32_t rows, uint32_t chunkRows = 0, PreparedInput normalized = {}) const;
+  // output = residual + down(addGateUp's intermediate).
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
                  PreparedInput normalized = {}) const;

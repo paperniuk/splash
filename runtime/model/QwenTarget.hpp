@@ -414,9 +414,9 @@ struct QwenTargetCommitBuffers final {
   // device holds them (SplashLaneRows).
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryIn;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryOut;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
+  std::vector<metal::MetalBuffer> auxiliaryIn;
+  std::vector<metal::MetalBuffer> auxiliaryOut;
+  std::vector<metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
 };
 

@@ -147,6 +147,14 @@ struct ServeSettingsTests {
         #expect(ane.serveArguments(model: "a/b").last == "--recalibrate-ane")
         ane["--disable-ane"] = "true"
         #expect(ane.serveArguments(model: "a/b") == ServeSettings(values: ["--disable-ane": "true"]).serveArguments(model: "a/b"))
+        // A total below the requests run at once, which `splash serve` refuses, as 1.8.2 kept at
+        // four lanes, leaves Auto: at least as many as the default's four or those set.
+        let queue = LaunchOption.all.first { $0.flag == "--queue-size" }
+        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4"])) == true)
+        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "3"])) == false)
+        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"])) == false)
+        #expect(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"]).serveArguments(model: "a/b")
+            == ServeSettings(values: ["--max-concurrent-requests": "8"]).serveArguments(model: "a/b"))
     }
 
     /// An option the others leave no effect says what it lacks.
@@ -271,6 +279,22 @@ struct ServeSettingsTests {
         let source = try String(contentsOf: options, encoding: .utf8)
         let bound = try #require(source.firstMatch(of: /(?m)^MAX_CONTEXT_TOKENS = ([\d_]+)$/))
         #expect(Int(bound.1.replacing("_", with: "")) == ContextLength.ceiling)
+    }
+
+    /// The app takes the concurrency limits `splash serve` takes: the server's
+    /// DEFAULT_CONCURRENT_REQUESTS, its menu's default, MAX_CONCURRENT_REQUESTS and
+    /// DEFAULT_QUEUE_SIZE, the fewest its automatic queue admits.
+    @Test func theAppTakesTheConcurrencySplashServeTakes() throws {
+        let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
+        let source = try String(contentsOf: options, encoding: .utf8)
+        let standard = try #require(source.firstMatch(of: /(?m)^DEFAULT_CONCURRENT_REQUESTS = (\d+)$/))
+        let most = try #require(source.firstMatch(of: /(?m)^MAX_CONCURRENT_REQUESTS = (\d+)$/))
+        let queue = try #require(source.firstMatch(of: /(?m)^DEFAULT_QUEUE_SIZE = (\d+)$/))
+        let option = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
+        #expect(Int(standard.1) == ServeSettings.defaultConcurrentRequests)
+        #expect(option.standard(for: .unknown) == String(ServeSettings.defaultConcurrentRequests))
+        #expect(Int(most.1) == ServeSettings.mostConcurrentRequests)
+        #expect(Int(queue.1) == ServeSettings.leastQueueSize)
     }
 
     /// The app’s Checkpoint interval starts at, and takes no spacing below, those of `splash serve`:
@@ -487,6 +511,16 @@ struct ServeSettingsTests {
 
     @Test func offersMemoryLimitsBelowTheMacs() {
         #expect(ServeSettings.memoryLimits(memory: 36) == [8, 12, 16, 24, 32])
+    }
+
+    @Test func offersManyConcurrentRequestsPast36GB() throws {
+        #expect(ServeSettings.concurrencyLimits(memory: 24) == [1, 2, 8, 16])
+        #expect(ServeSettings.concurrencyLimits(memory: 36) == [1, 2, 8, 16])
+        #expect(ServeSettings.concurrencyLimits(memory: 48) == [1, 2, 8, 16, 32, 64])
+        // Any count up to the engine's 64 may be typed, as counts the menu offered before were.
+        let option = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
+        #expect(["3", "7", "12", "64"].allSatisfy(option.accepts))
+        #expect(!["0", "65", "many"].contains(where: option.accepts))
     }
 
     @Test func wordsAStartFailureByItsClass() {
@@ -1260,6 +1294,12 @@ struct ServerTests {
         #expect(report.lanesCost == nil)
         let lanes = Server.report(Data(#"{"capabilities": {"max_context_tokens": 180224}, "memory_plan": {"maximum_context_tokens": 196608, "budget": {"maximum_batch_width": 8, "default_lanes_context_tokens": 262144}}}"#.utf8))
         #expect(lanes?.lanesCost == Server.LanesCost(lanes: 8, context: 180224, defaultContext: 262144))
+        // Memory that runs fewer requests than the lanes at a typical context says how many at each;
+        // the golden's run all four.
+        #expect(report.concurrency == nil)
+        let fewer = Server.report(Data(#"{"memory_plan": {"budget": {"maximum_batch_width": 16, "typical_requests": [{"context_tokens": 4096, "requests": 16}, {"context_tokens": 16384, "requests": 9}, {"context_tokens": 32768, "requests": 5}]}}}"#.utf8))
+        #expect(fewer?.concurrency == Server.Concurrency(lanes: 16, typical: [.init(context: 4096, requests: 16), .init(context: 16384, requests: 9),
+                                                                            .init(context: 32768, requests: 5)]))
     }
 
     /// What a running request does, as the engine's phase gives it, and when it came; one without
