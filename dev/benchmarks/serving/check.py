@@ -1269,9 +1269,11 @@ def load_work(run: Run, start: dict) -> dict:
     start gives it: the machine and model, the load window (minutes), the
     clients' roles (their N and mix), the agent sessions' turns and tool
     results (turn_tokens), the mean wait between requests (gap), whether
-    they set max_tokens, as every request did before --no-max-tokens, and
-    the client's Python, whose standard library's sources are the prompts'
-    text (clients.ttft_corpus)."""
+    they set max_tokens, as every request did before --no-max-tokens, the
+    client's Python, whose standard library's sources are the prompts' text
+    (clients.ttft_corpus), and the decode clients' ask and max_tokens
+    (decode_ask, decode_tokens), which a start before the current ones does
+    not record."""
     return {
         "machine": run.meta.get("machine"),
         "model": run.meta.get("model"),
@@ -1281,6 +1283,8 @@ def load_work(run: Run, start: dict) -> dict:
         },
         "max_tokens": start.get("max_tokens", True),
         "python": start["python"],
+        "decode_ask": start.get("decode_ask"),
+        "decode_tokens": start.get("decode_tokens"),
     }
 
 

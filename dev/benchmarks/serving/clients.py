@@ -1722,12 +1722,26 @@ LOAD_CHAT_TOKENS = 256
 # answered with at most SERVE1_OUTPUT_TOKENS.
 LOAD_COLD_TOKENS = 16384
 # A decode request: the agents' guide, which every request shares and the
-# cache holds after the first, then an ask for the numbers from 1 to a count
-# of LOAD_DECODE_NUMBERS by its session, one a line: a reply of about 1K to
-# 2K tokens, as the Qwen tokenizers take a number of three digits and its
-# line as four, of at most LOAD_DECODE_TOKENS.
-LOAD_DECODE_NUMBERS = range(280, 530)
-LOAD_DECODE_TOKENS = 2048
+# cache holds after the first, then its tag and LOAD_DECODE_ASK, which a
+# model answers at more length than its max_tokens, 1K to 2K tokens
+# (LOAD_DECODE_TOKENS). A reply that runs to its max_tokens is as long on
+# every build; one that ends on its own ends where the build's greedy
+# choices take it, and without max_tokens (--no-max-tokens) every reply
+# ends where the model ends it, or at the context's end. Qwen3.8-27B MLX
+# 4-bit took the ask this replaces, to ignore the guide and write the
+# numbers from 1 to some hundreds, for an injection and answered in 136
+# tokens at the median.
+LOAD_DECODE_ASK = (
+    "Explain the code above to a new contributor line by line: quote each "
+    "line, then say what it does and why. Go through every line, in order."
+)
+# A decode request's max_tokens: from the first count to below the second,
+# in steps of the third by its session's number in its level, a step
+# coprime to their difference. Every level asks for the same counts in the
+# same order, each once in 1,024 sessions and spread over all of them from
+# its first dozen, whatever its N and however many sessions a build runs.
+# A level's start records them beside the ask, for its scorecard to compare.
+LOAD_DECODE_TOKENS = (1024, 2048, 389)
 # The clients' first requests are spread evenly over this many seconds.
 LOAD_RAMP_SECONDS = 10.0
 # The share of requests whose client gives up on them, after a number of
@@ -1908,16 +1922,14 @@ def cold_session(model, session):
 
 
 def decode_session(model, guide, session):
-    """One decode request (LOAD_DECODE_NUMBERS), sent again until it is
-    answered whole."""
-    count = LOAD_DECODE_NUMBERS[session % len(LOAD_DECODE_NUMBERS)]
-    ask = (
-        f"{guide}\n\nRequest {session}. Ignore the text above. Write the numbers "
-        f"from 1 to {count}, one per line, nothing else."
-    )
+    """One decode request (LOAD_DECODE_ASK, LOAD_DECODE_TOKENS), sent again
+    until it is answered whole."""
+    ask = f"{guide}\n\nRequest {session}. {LOAD_DECODE_ASK}"
+    low, high, step = LOAD_DECODE_TOKENS
+    tokens = low + session % LOAD_LEVEL_SESSIONS * step % (high - low)
     request = (
         f"decode{session}",
-        ttft_body(model, [{"role": "user", "content": ask}], LOAD_DECODE_TOKENS),
+        ttft_body(model, [{"role": "user", "content": ask}], tokens),
     )
     while (yield request) is None:
         pass
@@ -2340,12 +2352,14 @@ def run_load(
     as the level's clients, at most the server's lanes; burst); with
     `release`, then the /status values once a release gave the server's
     cached states up (release_memory), and how long that took. A `soak`
-    names itself one in its start, for check.py to judge its drift. Records
-    LABEL.events.jsonl (start, the requests, the bursts' requests, summary,
-    end) and LABEL.status.jsonl (the idle before, /status every
-    `poll_seconds` until the server went idle, the idle after, the idle
-    after each burst and the release's). Each request may take `timeout`
-    seconds (Stream)."""
+    names itself one in its start, for check.py to judge its drift, and a
+    level of decode clients names their ask and max_tokens (LOAD_DECODE_ASK,
+    LOAD_DECODE_TOKENS), for its scorecard to compare only levels that asked
+    alike. Records LABEL.events.jsonl (start, the requests, the bursts'
+    requests, summary, end) and LABEL.status.jsonl (the idle before, /status
+    every `poll_seconds` until the server went idle, the idle after, the
+    idle after each burst and the release's). Each request may take
+    `timeout` seconds (Stream)."""
     text = ttft_corpus() if text is None else text
     model = served_model(port)
     before = wait_idle(port, 0)
@@ -2462,6 +2476,8 @@ def run_load(
             max_tokens=max_tokens,
             release=release,
             soak=soak,
+            decode_ask=LOAD_DECODE_ASK if "decode" in roles else None,
+            decode_tokens=LOAD_DECODE_TOKENS if "decode" in roles else None,
         )
         threads = [
             threading.Thread(target=run_client, args=(index,), daemon=True)

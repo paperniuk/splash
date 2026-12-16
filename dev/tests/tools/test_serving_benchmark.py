@@ -3362,7 +3362,12 @@ class LoadScenarioTests(unittest.TestCase):
             for line in (self.directory / "s.events.jsonl").read_text().splitlines()
             if '"kind": "start"' in line
         ]
-        self.assertTrue(start["soak"])
+        # A soak names itself one; of mixed clients, its start names no
+        # decode ask or max_tokens.
+        self.assertEqual(
+            (start["soak"], start["decode_ask"], start["decode_tokens"]),
+            (True, None, None),
+        )
         # Each sample's leak lines, which each window reports.
         self.assertEqual(
             (summary["gauges"]["metal_unaccounted"], summary["gauges"]["host"]),
@@ -3592,6 +3597,21 @@ class LoadScenarioTests(unittest.TestCase):
             ),
         }
         same = self.scored("s", 8, requests, max_tokens=True)
+        # A decode level recorded before the current ask and max_tokens, whose
+        # start names neither, as 1.8.2's first decode baselines were, and one
+        # of other max_tokens are refused beside one that names them; a mixed
+        # level, which names none, compares as before.
+        decode = {"roles": ["decode"] * 8}
+        before = self.scored("o", 8, requests, **decode)
+        decode |= {
+            "decode_ask": clients.LOAD_DECODE_ASK,
+            "decode_tokens": clients.LOAD_DECODE_TOKENS,
+        }
+        now = self.scored("n", 8, requests, **decode)
+        longer = self.scored(
+            "l", 8, requests, **(decode | {"decode_tokens": [2048, 4096, 389]})
+        )
+        mixed = self.scored("m", 8, requests, decode_ask=None, decode_tokens=None)
         apart = self.scored("a", 16, requests)
         agent = self.scored("g", 8, requests, meta={"scenario": "agent"})
         self.assertEqual(
@@ -3605,6 +3625,15 @@ class LoadScenarioTests(unittest.TestCase):
                 [],
             ),
         )
+        self.assertEqual(
+            check.scorecard(now, [before, longer])[0],
+            [
+                "o: its clients at n=8 sent other work than n's "
+                "(decode_ask, decode_tokens)",
+                "l: its clients at n=8 sent other work than n's (decode_tokens)",
+            ],
+        )
+        self.assertEqual(check.scorecard(baseline, [mixed])[0], [])
         self.assertEqual(
             check.scorecard(baseline, [apart]), (["no run has a level of b's"], [])
         )
@@ -3676,25 +3705,31 @@ class LoadScenarioTests(unittest.TestCase):
         session = clients.decode_session("m", guide, 7)
         tag, body = next(session)
         asked = json.loads(body)
-        self.assertEqual(
-            (tag, asked["max_tokens"]), ("decode7", clients.LOAD_DECODE_TOKENS)
-        )
+        # Its tag and the ask after the guide.
+        self.assertEqual(tag, "decode7")
         (message,) = asked["messages"]
-        self.assertTrue(message["content"].startswith(f"{guide}\n\nRequest 7. "))
-        self.assertTrue(
-            message["content"].endswith(
-                f"from 1 to {clients.LOAD_DECODE_NUMBERS[7]}, one per line, "
-                "nothing else."
-            )
+        self.assertEqual(
+            message["content"], f"{guide}\n\nRequest 7. {clients.LOAD_DECODE_ASK}"
+        )
+
+        def tokens(n, place):
+            number = n * clients.LOAD_LEVEL_SESSIONS + place
+            _, request = next(clients.decode_session("m", guide, number))
+            return json.loads(request)["max_tokens"]
+
+        # Its max_tokens by its session's number in its level, the same at
+        # every N: from 1,024 in steps of 389 below 2,048, each once in 1,024
+        # sessions.
+        self.assertEqual(
+            [tokens(n, place) for n in (2, 16) for place in range(4)],
+            [1024, 1413, 1802, 1167] * 2,
+        )
+        self.assertEqual(
+            sorted(tokens(8, place) for place in range(1024)), list(range(1024, 2048))
         )
         # Given up on or refused, it is sent again; answered whole, it ends.
         self.assertEqual(clients.next_request(session, None), (tag, body))
         self.assertIsNone(clients.next_request(session, FakeReply()))
-        # The longest reply, a number of three digits and its line four
-        # tokens, within its max_tokens.
-        self.assertLessEqual(
-            4 * clients.LOAD_DECODE_NUMBERS[-1] - 108, clients.LOAD_DECODE_TOKENS
-        )
 
     def test_a_run_without_max_tokens_sends_none(self):
         fake = FakeCachingServer(calls=False)
@@ -3707,6 +3742,15 @@ class LoadScenarioTests(unittest.TestCase):
                 options={"mix": "decode", "max_tokens": False},
             )
         self.assertEqual(set(summary["roles"]), {"decode"})
+        (start,) = [
+            json.loads(line)
+            for line in (self.directory / "d.events.jsonl").read_text().splitlines()
+            if '"kind": "start"' in line
+        ]
+        self.assertEqual(
+            (start["decode_ask"], start["decode_tokens"]),
+            (clients.LOAD_DECODE_ASK, list(clients.LOAD_DECODE_TOKENS)),
+        )
         (line,) = [note for note in result["notes"] if note.startswith("load n=3:")]
         self.assertIn(
             f"; TPOT p50 {summary['tpot_ms']['p50']} ms, p99 "
