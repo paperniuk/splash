@@ -336,6 +336,10 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer fullQueries;
   metal::MetalBuffer attentionPartials;
   metal::MetalBuffer attentionStatistics;
+  // Where a decode step's device lists the splits of the whole history's layers
+  // and of the sliding window's (TargetTensor::AttentionSplits).
+  metal::MetalBuffer attentionSplits;
+  metal::MetalBuffer windowedAttentionSplits;
   metal::MetalBuffer attentionHidden;
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
@@ -672,6 +676,11 @@ protected:
     // which the sliding layers run instead (planAttention).
     std::optional<ops::AttentionPlan> attention{};
     std::optional<ops::AttentionPlan> windowedAttention{};
+    // The step's rows as a layer's attention reads them, whole or windowed.
+    [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {
+      return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
+              windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
+    }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
@@ -786,7 +795,8 @@ protected:
   // layer of a target that attends through it runs, and with a sliding window
   // (kv::Layout::windowTokens) the windowed plan its sliding layers run
   // (PrefillStep::attention, windowedAttention): each such target plans each
-  // of its steps after prefillSteps.
+  // of its steps after prefillSteps. The device lists the splits of a decode
+  // step's several dense lanes here, before the step's layers.
   void planAttention(PrefillStep &step) const;
   // The histories a prompt chunk's sequences attend in attention layer
   // `layer`, as the step's reads of spilled K/V give them

@@ -231,12 +231,17 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
 void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
+  const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace,
+                                              geometry_.kvLayout, workspace, kind,
                                               {.selectedBlocks = geometry_.indexerTopBlocks}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                                        geometry_.kvLayout, workspace, {.windowTokens = window}));
+                                                        geometry_.kvLayout, workspace, kind,
+                                                        {.windowTokens = window}));
+  for (const auto *plan : {&step.attention, &step.windowedAttention})
+    if (*plan && (*plan)->stepSplits())
+      ops::PagedAttention::addStepSplits(step.graph, **plan, step.attentionRows(plan == &step.windowedAttention));
 }
 
 ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer,
@@ -358,7 +363,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   if (!step.readRows.empty() && !output.residual)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
-  const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
+  const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
   linear.add(step.graph,
              {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,

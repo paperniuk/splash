@@ -1002,14 +1002,37 @@ The rules:
    `AttentionCalibration::pagesPerSplit` pages its rows read (32, and
    64 on Apple9 GPUs of 10 cores or fewer, where 32 made one measured case
    slower than the shared splits), at least 32 shared out over the
-   sequence's tiles and at most 32, nor 256 over its tiles (`PagedAttention.cpp`
-   `attentionSplits`): as many as a tile alone takes made sequences of two to
-   four tiles slower. A sparse sequence of more than one tile reads its
-   lists' blocks and keeps the shared splits. With int8
-   activations on, over INT8 pages a dense split scores INT8 queries (`q8q`)
-   from `AttentionCalibration::int8QueriesFromPages` pages a split of the
-   command's longest tile reads (8 on Apple10; never on Apple9, whose matrix
-   operations share the FP32 pipe); a command's sequences share the choice.
+   sequence's tiles and at most 32, nor 256 over its tiles
+   (`AttentionPlanning.hpp` `attentionSplits`): as many as a tile alone takes
+   made sequences of two to four tiles slower. A sparse sequence of more than one tile reads its
+   lists' blocks and keeps the shared splits. A prompt chunk's sequences so
+   attend as each does alone, whatever its batch, and so does a lane alone in
+   its decode step. The several dense lanes of a step share the device's
+   cores, and the draft's selector gives each its rows on the device, of which
+   the host knows the cap alone: a lane of 5 rows at a cap of 16 leaves its
+   second tile empty. So the device picks their splits, once a step for every
+   layer (`ops::PagedAttention::addStepSplits`,
+   `kernels/shared/attention_splits.metal`): as many pages a split for every
+   lane, those of the least modeled time over the tiles that hold rows, or the
+   parts of them that do where a tile runs in two (`ops::DecodeTileCosts`),
+   which fill the tile's threadgroups the GPU keeps resident, three a core on
+   Apple10 and Apple11, once or a few whole times and leave no last wave of a
+   few. A lane so sums its rows in a partition that follows its step's lanes.
+   A dense split runs a list of splits and no others (`SplashAttentionSplits`),
+   the device's, whose grid it writes too, or a host's where it knows the rows
+   (`ops::listSplits`), so that a short history, or a tile of no rows, leaves
+   no threadgroup idle beside the others. Against each lane's own splits a
+   layer's attention takes 34% less time on a 32-core M5 Max, 32% on a 12-core
+   M6 and 15% on a 10-core M4 over 164 steps of 2 to 64 lanes that fill their
+   tiles after 1,024 to 32,768 tokens, of one history and of their own, and 32%
+   on a 16-core M5 Pro over 84; and over 28 steps of 2 to 24 lanes of 1 to 16
+   rows at a cap of 16, after 2,048 and 16,384 tokens, 22%, 24%, 8% and 14%,
+   none of them longer. The list takes the GPU 11 to 33 us a step of 2 to 24
+   lanes. With int8 activations on, over INT8 pages a dense split scores INT8
+   queries (`q8q`) from `AttentionCalibration::int8QueriesFromPages` pages a
+   split of the command's longest tile would read at its own splits (8 on
+   Apple10; never on Apple9, whose matrix operations share the FP32 pipe); a
+   command's sequences share the choice.
 
 The register-against-staged boundaries are measured table entries, not a
 cost model: the wave law, which describes the Apple10 staged tiles, does not
@@ -1562,9 +1585,10 @@ Target attention runs once a layer for every sequence of a command, a decode ste
 prompt chunk's sequences (`ops::PagedAttention`, `SplashAttentionSequence`): one q/k projection
 over all their rows, each sequence's queries staged after the one before it, and a split and a
 reduce for each run of sequences whose tiles' splits fit the workspace (`ops::AttentionPlan`),
-each sequence's split count its own bound's and history's. A decode step's workspace holds up to
-eight lanes' tiles at the most splits (`model::kAttentionLanes`), which the lanes of a wider step
-take in turn at the splits their plan gives them. Every kernel
+each sequence's split count its own bound's and history's, or, of a decode step's dense lanes, the
+one the device lists for it. A decode step's workspace holds up to eight lanes' tiles at the most
+splits (`model::kAttentionLanes`), which the lanes of a wider step that reads block lists take in
+turn at the splits their plan gives them. Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's
 as its selector writes them on the device (`DecodeTensor::LaneLayout`), each within its bound, its
@@ -1600,12 +1624,17 @@ a table (`…_table16`), the table and its sums too. No attention row is staged,
 The RoPE tables are of the target geometry's pairs (`rope_build_tables`, or
 `rope_build_tables_p64` for 64; a decode cycle's `rope_build_tree_tables*`). `make test-engine-metal`
 runs `attention-variants`, every
-variant through the production encoders against fp64, and
+variant through the production encoders against fp64, and `paged-attention-plan`, the 256-wide
+geometries against a scalar reference and the splits the device lists of a decode step against a
+host's, which takes minutes a geometry: with a section's name after its library (`kernels`, or a
+geometry in a format, `24x4-dense-int8`) it runs that section alone, in one hold of a shared GPU.
 `make benchmark-attention-sweep ATTENTION_SWEEP_ARGS='--shapes flint-window,flint-full'` times
 Flint's two kinds of layers with their sinks: a window of 512 keys with RoPE, and the whole
 history without; `--shapes inkling-window,inkling-full` times Inkling-2-Mini's relative attention
 (`ops::RelativeAttention`) as the model plans and encodes it: a prompt chunk's prepare and direct
-kernel (or split and reduce), a decode step's single pass of 8 or 16 rows a lane.
+kernel (or split and reduce), a decode step's single pass of 8 or 16 rows a lane. A decode step's
+lanes fill its cap (`--verify-rows`), or hold the rows `--lane-rows` gives them (`16,6,5,5`), as a
+served step's do: timed full alone, a step hides what its empty tiles cost.
 
 ### Int8-activation prefill
 

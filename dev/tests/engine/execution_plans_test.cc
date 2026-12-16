@@ -117,21 +117,30 @@ void baselinePlans() {
       for (uint32_t rows = 1; rows <= 2048; ++rows)
         for (const uint32_t history : {0U, 32768U, 1'000'000U}) {
           const std::array sequence{sequenceOf(history, rows)};
-          covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk).workspace(), 1, attentionFields);
+          covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk, StepKind::Prefill).workspace(), 1,
+                 attentionFields);
         }
       const auto stride = plans.laneAttentionWorkspace(queryHeads, kvLayout);
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const std::array<uint32_t, 4> histories{0, 31, 2048, 8192};
         const auto chunks = lanesAfter(std::span(histories).first(lanes));
-        const auto selected = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes));
-        require(std::ranges::all_of(selected.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
-                    selected.dispatches().size() == 1,
-                "a decode step's lanes no longer attend in one dispatch of 32 splits");
-        covers(stride, selected.workspace(), lanes, attentionFields);
+        // A prompt chunk's sequences split as each does alone, as do a decode
+        // step's dense lanes at most, which the device then splits by the rows
+        // they hold (checkListedSplits of paged-attention-plan).
+        const auto apart = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes), StepKind::Prefill);
+        require(std::ranges::all_of(apart.sequences(), [](const auto &one) { return one.splits == 32; }) &&
+                    apart.dispatches().size() == 1,
+                "a chunk's short sequences no longer attend in one dispatch of 32 splits each");
+        const auto step = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes), StepKind::Decode);
+        require(std::ranges::all_of(step.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
+                    step.stepSplits().has_value() == (lanes > 1) && step.dispatches().size() == 1,
+                "a decode step's lanes do not share the device in one dispatch");
+        covers(stride, apart.workspace(), lanes, attentionFields);
+        covers(stride, step.workspace(), lanes, attentionFields);
       }
       {
         const std::array<uint32_t, 1> deep{131072};
-        const auto scaled = plans.attention(lanesAfter(deep), queryHeads, kvLayout, stride);
+        const auto scaled = plans.attention(lanesAfter(deep), queryHeads, kvLayout, stride, StepKind::Decode);
         require(scaled.sequences()[0].splits == kv::kAttentionMaximumSplits,
                 "a decode lane's splits did not scale with history");
         covers(stride, scaled.workspace(), 1, attentionFields);
@@ -198,7 +207,7 @@ void int8ActivationsSetting() {
     const auto queries = [&](const ExecutionPlans &plans, kv::ChunkedPrefillParams sequence) {
       const std::array sequences{sequence};
       const auto plan = plans.attention(sequences, 16, layout,
-                                        plans.sequenceAttentionWorkspace(16, layout));
+                                        plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
       return int8Queries(plan.splitPipeline());
     };
     require(queries(on, sequenceOf(32768, 64)) == int8 && !queries(off, sequenceOf(32768, 64)) &&
@@ -387,7 +396,7 @@ void prefillSplitsFollowTheDeviceRow() {
       const ExecutionPlans plans(capabilities, Int8Activations::On);
       const std::array sequence{sequenceOf(history, rows)};
       const uint32_t splits =
-          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout))
+          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill)
               .sequences()[0]
               .splits;
       require(splits == (family == 9 && cores <= 10 ? small : other),
@@ -468,8 +477,13 @@ void workspaceBounds() {
   const ExecutionPlans plans(device(), Int8Activations::On);
   const std::array<uint32_t, 3> histories{31, 32, 32769};
   const auto verify = plans.laneAttentionWorkspace(24, attentionShapes[0].layout);
-  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout, workspaceOf(verify, 3));
-  require(exact.sequences().size() == 3 && exact.sequences()[1].splits == 32 && exact.sequences()[2].splits == 65,
+  // Lanes after 31, 32 and 32,769 tokens read 2, 2 and 1,025 pages, the last
+  // at up to 65 splits.
+  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout, workspaceOf(verify, 3),
+                                     StepKind::Decode);
+  require(exact.sequences().size() == 3 && exact.stepSplits() && exact.stepSplits()->pages[0] == 2 &&
+              exact.stepSplits()->pages[1] == 2 && exact.stepSplits()->pages[2] == 1025 &&
+              exact.stepSplits()->most_splits[0] == 32 && exact.stepSplits()->most_splits[2] == 65,
           "a decode step's plan did not resolve one history per lane");
   require(verify.partialsBytes ==
                   uint64_t{8} * kv::kAttentionMaximumSplits * 24 * 256 * 4 &&
@@ -509,11 +523,17 @@ void invalidLookupsAndContextEdges() {
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH + 1> histories{};
   for (uint32_t lane = 0; lane < histories.size(); ++lane) histories[lane] = lane;
   for (const size_t lanes : {size_t{0}, histories.size()})
-    rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace); },
+    rejects([&] {
+      (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace, StepKind::Decode);
+    },
             "invalid attention sequences", "an attention of no sequences or past a batch was accepted");
-  rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace); },
+  rejects([&] {
+    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace, StepKind::Decode);
+  },
           "no KV store kernel for layout", "an attention plan of an empty KV layout was accepted");
-  rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}); },
+  rejects([&] {
+    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}, StepKind::Decode);
+  },
           "the attention workspace holds no sequence's splits", "an attention plan without a workspace was accepted");
   rejects([&] { (void)PagedAttention::workspace(0, 24, kvLayout); }, "invalid attention workspace slots",
           "a workspace of no tile splits was accepted");
@@ -528,7 +548,7 @@ void invalidLookupsAndContextEdges() {
   rejects([&] { (void)plans.draftAttentionWorkspacePerLane({}); },
           "unsupported compiled draft attention shape", "a draft workspace of an empty shape was accepted");
   std::array<uint32_t, 1> edge{kv::kMaximumPhysicalTokens - 8};
-  const auto finalVerify = plans.attention(lanesAfter(edge), 24, kvLayout, workspace);
+  const auto finalVerify = plans.attention(lanesAfter(edge), 24, kvLayout, workspace, StepKind::Decode);
   require(finalVerify.sequences()[0].splits == kv::kAttentionMaximumSplits,
           "valid final physical decode rows were rejected");
   ++edge[0];
@@ -642,7 +662,8 @@ void precisionLineNamesWhatThePlansSelect() {
           const std::array sequence{sequenceOf(context - rows, rows)};
           for (const AttentionVariant &variant : paged)
             queries |= plans.attention(sequence, model.attentionQueryHeads, layout,
-                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout), variant)
+                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout),
+                                       StepKind::Prefill, variant)
                            .splitPipeline()
                            .find("q8q") != std::string::npos;
           for (const RelativeAttentionVariant &variant : relative)

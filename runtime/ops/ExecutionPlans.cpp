@@ -39,7 +39,8 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
                                                           (history + rows + kv::kPageTokens - 1) / kv::kPageTokens)};
     const auto q8q = [](const std::string &pipeline) { return pipeline.find("q8q") != std::string::npos; };
     for (const AttentionVariant &variant : paged)
-      queries |= q8q(attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout), variant)
+      queries |= q8q(attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout),
+                               StepKind::Prefill, variant)
                          .splitPipeline());
     for (const RelativeAttentionVariant &variant : relative)
       queries |= q8q(RelativeAttention::plan(sequence, layout, calibration().attention, linear_.int8Activations(),
@@ -237,10 +238,10 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
 }
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
-                                        kv::Layout layout, AttentionWorkspace capacity,
+                                        kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, variant);
+                              capacity, step, variant);
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's

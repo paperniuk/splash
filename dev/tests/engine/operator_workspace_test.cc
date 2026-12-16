@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/abi/MoE.h"
 #include "model/WeightLayout.hpp"
 #include "ops/DraftSelector.hpp"
@@ -42,21 +43,26 @@ void attention() {
         const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
                                                                    (history + rows + 31) / 32)};
         const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout, ops::kApple10Attention,
-                                                    ops::Int8Activations::Off, chunk);
+                                                    ops::Int8Activations::Off, chunk, ops::StepKind::Prefill);
         require(plan.dispatches().size() == 1 && plan.workspace().partialsBytes <= chunk.partialsBytes &&
                     plan.workspace().statisticsBytes <= chunk.statisticsBytes,
                 "a prompt chunk's workspace omitted the plan of a sequence of its rows");
       }
-    std::array<kv::ChunkedPrefillParams, 4> lanes{};
-    for (uint32_t lane = 0; lane < 4; ++lane)
+    // A decode step's lanes over the longest histories, where they take the
+    // most splits, attend in one dispatch of stepSlots, on GPUs of few cores
+    // and many.
+    std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
       lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, 32, (1'000'008 + 31) / 32);
-    for (uint32_t count = 1; count <= 4; ++count) {
-      const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,
-                                                  ops::kApple10Attention, ops::Int8Activations::Off,
-                                                  slots(count * kv::kAttentionMaximumSplits));
-      require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots == count * kv::kAttentionMaximumSplits,
-              "a decode step's lanes at the most splits do not attend in one dispatch of their workspace");
-    }
+    for (const uint32_t cores : {10U, 32U, 80U})
+      for (const uint32_t count : splash::test::checkedLanes(lanes.size())) {
+        const uint32_t most = ops::PagedAttention::stepSlots(queryHeads, layout, count, cores);
+        const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,
+                                                    splash::test::onCores(ops::kApple10Attention, cores),
+                                                    ops::Int8Activations::Off, slots(most), ops::StepKind::Decode);
+        require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots <= most,
+                "a decode step's lanes do not attend in one dispatch of the step's splits");
+      }
     rejects([&] { (void)slots(0); }, "invalid attention workspace slots", "a workspace of no tile splits was sized");
     rejects([&] { (void)ops::PagedAttention::workspace(1, 0, layout); }, "no paged-attention kernel for layout",
             "a workspace of no query heads was sized");
@@ -76,7 +82,8 @@ void attentionReads() {
                              ops::PagedAttention::chunkParams(4096, 8, 32, 129)};
   const auto plan = [&](kv::Layout layout) {
     return ops::PagedAttention::plan(sequences, 24, layout, ops::kApple10Attention, off,
-                                     ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 24, selected));
+                                     ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 24, selected),
+                                     ops::StepKind::Prefill);
   };
   require(plan(selected).sparse, "a reader of selected blocks did not plan the sparse kernels");
   kv::Layout everyPage = selected;

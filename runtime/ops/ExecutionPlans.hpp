@@ -117,7 +117,7 @@ public:
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
-                                        kv::Layout layout, AttentionWorkspace capacity,
+                                        kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant = {}) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;

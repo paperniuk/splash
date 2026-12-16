@@ -191,34 +191,26 @@ struct DenseTileCalibration final {
   uint32_t wideInputs, wideFromHalves;
 };
 
-// A decode step's single-pass tile on a GPU family (AttentionPlanning.hpp
-// decodePassNanoseconds and decodePagesPerSplit): its costs, each a
-// threadgroup's or a core's, fitted to forced splits over streams of layers
-// of distinct K/V.
+// The dense attention tile of a decode step of several lanes on a GPU family,
+// by which the device picks the step's splits (kernels/shared/
+// attention_splits.metal): its costs, each a threadgroup's or a core's, fitted
+// to forced splits over layers of distinct K/V.
 struct DecodeTileCosts final {
   // The tile's threadgroups the GPU keeps resident, every four cores (its
   // registers' and threadgroup memory's share of a core, which need not be a
   // whole number of threadgroups): past them a split waits for a later wave.
   uint32_t residentPerFourCores = 0;
-  // A split's fixed time: the dispatch's launch, its tile's staging and K/V
-  // store, and its partials' publish and arrival (ns).
+  // A split's fixed time: the dispatch's launch, its tile's staging, and its
+  // partials' publish and arrival (ns).
   uint32_t splitNs = 0;
-  // A page's time for a threadgroup alone on the GPU, with bf16 queries and
-  // with INT8, and a biased page's more (ns).
+  // A page's time for a threadgroup alone on the GPU, and what it takes more
+  // for each other of its wave's on its core (ns).
   uint32_t pageNs = 0;
-  uint32_t int8PageNs = 0;
-  uint32_t biasNs = 0;
-  // What a page takes a threadgroup more for each other of its wave's on its
-  // core (ns), and for its wave's share of the DRAM's rate: each threadgroup
-  // of the wave reads its page at this share of it (permille).
   uint32_t corePageNs = 0;
-  uint32_t dramSharePermille = 0;
-  // The last split's combine, a split it combines (ns).
-  uint32_t combineNs = 0;
   // The pages a threadgroup reads from which a step's waves lose their
   // synchrony (0: they keep it): past the resident threadgroups, a step of
   // threadgroups of `per` pages each takes per / (per + queuePages) of its
-  // time as a queue's (decodePassNanoseconds).
+  // time as a queue's.
   uint32_t queuePages = 0;
 };
 
@@ -244,18 +236,16 @@ struct AttentionCalibration final {
   // alone.
   uint32_t decodeThreadgroupsPerFourCores;
   uint32_t decodeWideThreadgroupsPerFourCores;
+  DecodeTileCosts denseDecodeTile;
   // A sparse plan of verify lanes (PagedAttention::plan) runs its tiles in
   // parts, its splits filling this many threadgroups a GPU core where the
   // device is known (`cores`), no more.
   uint32_t sparseVerifyThreadgroupsPerCore;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
-  // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
-  // no device made.
+  // attention fills (PagedAttention::addStepSplits,
+  // RelativeAttention::decodeSplits); 0 in a row no device made, by which no
+  // decode step of several dense lanes plans.
   uint32_t cores = 0;
-  // The memory rate of the device's class in bytes a second
-  // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
-  // core count.
-  uint64_t memoryBytesPerSecond = 0;
 };
 
 // A decode step's pass on 8-row expert tiles splits K in two partitions
@@ -767,6 +757,19 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // 79 threadgroups on both M5 Pros, 16 and 20 cores (80 took one lane 30-46%
 // longer). One lane keeps its own most (RelativeAttention::decodeMostSplits),
 // under its share from 16 cores.
+// The dense tile's costs are fitted to steps of 2 to 64 equal lanes of 1 to 32
+// splits each, after 1,024 to 32,768 tokens and of 6 and 12 rows a lane, of
+// the 27B's, the 35B's, the 122B's and Flint's shapes (199 on each GPU,
+// attention-sweep), and on a 32-core M5 Max to 19 of 8 to 64 lanes after 65,536
+// and 200,000 tokens. These GPUs keep three of its threadgroups a core
+// resident: with up to a third more, whose second wave holds only those, a step
+// took 23% longer at the median on the M5 Max and 32% on a 12-core M6, at most
+// half as long again. Over those steps the splits picked by these costs
+// (kernels/shared/attention_splits.metal) took 0.5% longer than the fastest
+// forced ones on the M5 Max and 1.0% on the M6, 11% and 22% at the worst of
+// them, and over the long histories 0.3%, at most 3%. On a 16-core M5 Pro,
+// which the fit did not see, 84 steps of 2 to 24 lanes of 8 rows took 13-56%
+// less time at them than at each lane's own; other core counts are unmeasured.
 // A sparse verify step's splits fill four threadgroups a core: past them a
 // step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
 // 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
@@ -777,6 +780,11 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .boundedRescaleRows = 48,
                                                         .decodeThreadgroupsPerFourCores = 19,
                                                         .decodeWideThreadgroupsPerFourCores = 14,
+                                                        .denseDecodeTile = {.residentPerFourCores = 12,
+                                                                            .splitNs = 48'000,
+                                                                            .pageNs = 4'000,
+                                                                            .corePageNs = 800,
+                                                                            .queuePages = 200},
                                                         .sparseVerifyThreadgroupsPerCore = 4};
 
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
@@ -794,7 +802,11 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // 32K tokens ran at 8 to 10 splits within 5% (8 rows 1.81-1.91 ms, 16 rows
 // 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
 // faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
-// 2.47 against 2.64; 10-core M4).
+// 2.47 against 2.64; 10-core M4). The dense tile shows no edge either: its
+// threadgroups of one core take nearly one after the other's time, so a step
+// runs fastest where its splits divide evenly among the cores, and those these
+// costs pick took 0.3% longer than the fastest forced ones and 5% at the worst
+// step (kApple10Attention's steps, on the M4).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
@@ -802,6 +814,7 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   row.boundedRescaleRows = 24;
   row.decodeThreadgroupsPerFourCores = kNever;
   row.decodeWideThreadgroupsPerFourCores = kNever;
+  row.denseDecodeTile = {.residentPerFourCores = 12, .splitNs = 20'000, .pageNs = 8'000, .corePageNs = 7'200};
   return row;
 }();
 
@@ -971,7 +984,6 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
       gpu != GpuClass::Apple9 ? kApple10Attention
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
-  attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
   MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe

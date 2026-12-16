@@ -26,6 +26,7 @@
 //   kernel-selection --write <golden>              write it
 //   kernel-selection --dump <dir> [...]            also write the plan lines
 //   kernel-selection --library <metallib> [...]    also look up their pipelines
+#include "AttentionSplitsReference.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
 #include "TestLanes.hpp"
@@ -184,6 +185,7 @@ public:
     for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline(),
                                     plan.reducePipeline() + tableSuffix(LinearInput::Table16)})
       if (!name.empty()) names_.try_emplace(name, where);
+    if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
   }
   // A relative attention plan's (ops::RelativeAttention) split and reduce
   // kernels, or a decode plan's single pass, those that write rows plain and
@@ -891,6 +893,27 @@ std::string describe(const AttentionPlan &plan) {
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches())
     line += " [" + std::to_string(dispatch.sequences) + " tiles " + std::to_string(dispatch.tiles) + " groups " +
             describe(plan.splitGroups(dispatch)) + " " + describe(plan.reduceGroups(dispatch)) + "]";
+  // What the device picks a decode step's splits by, and its picks of lanes
+  // that hold every row of their cap, and of one that does beside others of a
+  // row or two, as paged-attention-plan checks them against the device's.
+  if (const auto &step = plan.stepSplits()) {
+    line += " device " + std::to_string(step->tile.cores) + "/" + std::to_string(step->tile.resident) + " " +
+            std::to_string(step->tile.split_ns) + "/" + std::to_string(step->tile.page_ns) + "/" +
+            std::to_string(step->tile.core_page_ns) + "/" + std::to_string(step->tile.queue_pages) + " slots " +
+            std::to_string(step->slots) + " parts " + std::to_string(step->parts);
+    for (const bool full : {true, false}) {
+      SplashAttentionStepParams held = *step;
+      std::vector<SplashLaneRows> layout;
+      for (uint32_t lane = 0; lane < step->lanes; ++lane) {
+        const uint32_t rows = full || !lane ? step->lane_cap : std::min(1 + lane % 2, step->lane_cap);
+        layout.push_back({held.rows, rows});
+        held.rows += rows;
+      }
+      line += full ? " full " : " uneven ";
+      for (const uint32_t splits : test::listedSplits(held, layout).splits) line += std::to_string(splits) + ",";
+      line.pop_back();
+    }
+  }
   return line + " workspace " + describe(plan.workspace()) + " sparse " + std::to_string(plan.sparse) + " sinks " +
          std::to_string(plan.sinks);
 }
@@ -917,20 +940,22 @@ kv::ChunkedPrefillParams sequenceOf(uint32_t history, uint32_t rows) {
                                      (history + rows + kv::kPageTokens - 1) / kv::kPageTokens);
 }
 // The plan of a prompt chunk of one sequence, in a prompt chunk's workspace,
-// and of a decode step's lanes of 8 rows after each of `histories`, in
-// theirs.
+// and of a decode step's lanes of `laneCap` rows at most after each of
+// `histories`, in theirs.
 AttentionPlan chunkPlan(const ExecutionPlans &plans, uint32_t rows, uint32_t history, uint32_t heads,
                         const kv::Layout &layout, AttentionVariant v) {
   const std::array sequence{sequenceOf(history, rows)};
-  return plans.attention(sequence, heads, layout, plans.sequenceAttentionWorkspace(heads, layout), v);
+  return plans.attention(sequence, heads, layout, plans.sequenceAttentionWorkspace(heads, layout), StepKind::Prefill,
+                         v);
 }
-AttentionPlan stepPlan(const ExecutionPlans &plans, std::span<const uint32_t> histories, uint32_t heads,
+AttentionPlan stepPlan(const ExecutionPlans &plans, std::span<const uint32_t> histories, uint32_t laneCap, uint32_t heads,
                        const kv::Layout &layout, AttentionVariant v) {
   std::vector<kv::ChunkedPrefillParams> lanes;
-  for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, SPLASH_DRAFT_QUERY_ROWS));
+  for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, laneCap));
   const AttentionWorkspace lane = plans.laneAttentionWorkspace(heads, layout);
   return plans.attention(lanes, heads, layout,
-                         {lane.partialsBytes * histories.size(), lane.statisticsBytes * histories.size()}, v);
+                         {lane.partialsBytes * histories.size(), lane.statisticsBytes * histories.size()},
+                         StepKind::Decode, v);
 }
 
 // The rows and the tokens of history the attention plans are planned at.
@@ -1041,11 +1066,14 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
               return chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
             }));
         for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
-          for (const uint32_t history : kAttentionHistories) {
-            const std::vector<uint32_t> each = verifyHistories(lanes, history);
-            (lanes <= SPLASH_DEFAULT_LANES ? verify : verifyWide).add(planned(variant + " lanes " + std::to_string(lanes) + " history " + std::to_string(history),
-                               [&] { return stepPlan(plans, each, family.attentionQueryHeads, layout, v); }));
-          }
+          for (const uint32_t history : kAttentionHistories)
+            for (const uint32_t laneCap : {uint32_t{SPLASH_DRAFT_QUERY_ROWS}, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
+              const std::vector<uint32_t> each = verifyHistories(lanes, history);
+              (lanes <= SPLASH_DEFAULT_LANES ? verify : verifyWide)
+                  .add(planned(variant + " lanes " + std::to_string(lanes) + " of " + std::to_string(laneCap) +
+                                   " rows history " + std::to_string(history),
+                               [&] { return stepPlan(plans, each, laneCap, family.attentionQueryHeads, layout, v); }));
+            }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
         if (library)
@@ -1263,8 +1291,8 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
         for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
           for (const uint32_t history : kAttentionHistories) {
             const std::vector<uint32_t> each = verifyHistories(lanes, history);
-            compareLines(attempt([&] { return describe(stepPlan(on, each, heads, layout, v)); }),
-                         attempt([&] { return describe(stepPlan(off, each, heads, layout, v)); }));
+            compareLines(attempt([&] { return describe(stepPlan(on, each, SPLASH_DRAFT_QUERY_ROWS, heads, layout, v)); }),
+                         attempt([&] { return describe(stepPlan(off, each, SPLASH_DRAFT_QUERY_ROWS, heads, layout, v)); }));
           }
       }
     }

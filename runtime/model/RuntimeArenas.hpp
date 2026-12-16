@@ -263,6 +263,11 @@ enum class TargetTensor : uint32_t {
   FullQueries,
   AttentionPartials,
   AttentionStatistics,
+  // The splits of a decode step's lanes as the device lists them once a step
+  // (ops::AttentionRows::splits), for the layers of the whole history and those
+  // of a sliding window (QwenTarget::planAttention).
+  AttentionSplits,
+  WindowedAttentionSplits,
   AttentionHidden,
   AttentionOutput,
   RopeCos,
@@ -293,6 +298,9 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  // Whether its commands are decode steps of several dense lanes, whose splits
+  // the device lists (TargetTensor::AttentionSplits).
+  bool stepSplits = false;
 };
 
 // Whether a target tensor's rows outlive a layer of a prefill group, which
@@ -336,7 +344,8 @@ struct TargetRows final {
 // phase, by a later one or, in a prefill group, by its chunk's expert passes
 // once the other chunks' mixers ran, must not be overlaid: it is Carried, a
 // group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch
-// field by name, and a tensor that names none does not compile.
+// field by name, and a tensor that names none does not compile. The lists of a
+// decode step's splits, written before its first layer, are Carried too.
 enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Count };
 
 [[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
@@ -357,6 +366,9 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionStatistics:
   case TargetTensor::AttentionHidden:
     return TargetPhase::Attention;
+  case TargetTensor::AttentionSplits:
+  case TargetTensor::WindowedAttentionSplits:
+    return TargetPhase::Carried;
   case TargetTensor::Intermediate:
     return TargetPhase::DenseFfn;
   // Carried above, or a MoE scratch field of the expert passes below.
