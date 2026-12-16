@@ -691,14 +691,19 @@ SHA-256, build id, model, spawn-to-ready seconds and whether the binary had
 started on that Mac before, host memory and pressure, process snapshots at
 the start, middle and end of the scenario while the server serves, the pids
 the run started, each server's stop, the signals it took and its exit code,
-and for a run that did not complete why and whose failure
-that was: the server's, which exited, was not ready in time, failed a
-request or, once ready, did not let the scenario end, a client's, which
-raised an exception of its own, or `run.py`'s refusal to measure) and on the
-M5 Pro
-`LABEL.idle.jsonl`, its idle time and sleep assertions every 10 s. It refuses any output directory that resolves,
-through whatever symlinks, into `~/.cache/huggingface` or an `install/models`
-directory.
+and for a run that did not complete why and whose failure that was: the
+server's, which exited, was not ready in time, failed a request or, once
+ready, did not let the scenario end, a client's, which raised an exception
+of its own, or `run.py`'s refusal to measure) and on the M5 Pro
+`LABEL.idle.jsonl`, its idle time and sleep assertions every 10 s. It
+refuses any output directory that resolves, through whatever symlinks, into
+`~/.cache/huggingface` or an `install/models` directory, and
+`--persistent-cache` among the server's arguments without a `--cache-dir`,
+each whole or by a prefix, which the server's parser takes for it: in the
+user's default root a run's cache shares the root's size limit with every
+other Splash cache of the user's, the app's among them, and evicts their
+idle namespaces, so a run, on a shared Mac above all, keeps its persistent
+cache in a directory of its own.
 
 `check.py` judges runs:
 

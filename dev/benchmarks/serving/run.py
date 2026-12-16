@@ -33,7 +33,8 @@ client's records:
   and load).
 
 No output goes under ~/.cache/huggingface or an install/models directory,
-whatever symlinks lead there.
+whatever symlinks lead there, nor a persistent cache in the user's default
+root, beside the app's: --persistent-cache needs a --cache-dir.
 """
 
 from __future__ import annotations
@@ -484,6 +485,16 @@ def check_identity(port: int, server: Server, build_id: str) -> dict:
     }
 
 
+def gives_option(arguments: list[str], option: str) -> bool:
+    """Whether a server's `arguments` give `option`: whole, or by a prefix
+    of it, which the server's parser takes for the option where no other
+    option shares it."""
+    return any(
+        len(name) > 2 and option.startswith(name)
+        for name in (argument.split("=")[0] for argument in arguments)
+    )
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
@@ -632,6 +643,16 @@ def parse_args(argv=None):
     args.size_list = [int(x) for x in args.sizes.split(",")]
     if args.scenario in ("drift", "load") and args.conversations is not None:
         parser.error(f"--conversations is agent's and edit's, not {args.scenario}'s")
+    # A persistent cache in the user's default root shares that root's size
+    # limit with the app's cache and evicts its idle namespaces: a run names
+    # its own directory, which decides what the cache holds at its start.
+    args.server_list = shlex.split(args.server_args)
+    if gives_option(args.server_list, "--persistent-cache") and not gives_option(
+        args.server_list, "--cache-dir"
+    ):
+        parser.error(
+            "--persistent-cache in --server-args needs a --cache-dir of its own"
+        )
     # The conversation scenarios' own options: those left out take the
     # scenario's defaults.
     args.conversation_options = {
@@ -728,7 +749,6 @@ def main(argv=None) -> int:
                     stop_idle.wait(IDLE_SAMPLE_SECONDS)
 
             threading.Thread(target=sample_idle, daemon=True).start()
-        server_args = shlex.split(args.server_args)
         parts = meta["parts"] = []
         levels = args.levels if args.scenario in LEVEL_SCENARIOS else [None]
         for index, level in enumerate(levels):
@@ -738,7 +758,7 @@ def main(argv=None) -> int:
                 root,
                 args.model,
                 args.port,
-                server_args,
+                args.server_list,
                 out / f"{part}.server.log",
             )
             ours |= {server.process.pid}

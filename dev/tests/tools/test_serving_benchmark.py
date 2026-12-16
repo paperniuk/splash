@@ -1654,6 +1654,34 @@ class RunTests(unittest.TestCase):
         with mock.patch.object(run, "command_output", return_value=line):
             self.assertEqual(run.gpu_utilization(), 37)
 
+    def test_a_persistent_cache_needs_a_directory_of_its_own(self):
+        def parsed(server_args):
+            return run.parse_args(
+                ["--tree", ".", "--machine", "m5", "--model", "m", "--label", "l"]
+                + ["--out", "o", "--scenario", "load", f"--server-args={server_args}"]
+            )
+
+        # Each option whole or by a prefix, as the server's parser takes it.
+        for refused in (
+            "--persistent-cache",
+            "--max-memory 26G --persistent-cache",
+            "--persistent",
+        ):
+            with (
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                parsed(refused)
+            self.assertIn("needs a --cache-dir of its own", error.getvalue())
+        for allowed in (
+            "",
+            "--ple-memory 198M",
+            "--persistent-cache --cache-dir /tmp/c",
+            "--cache-dir=/tmp/c --persistent-cache",
+            "--persistent --cache-d /tmp/c",
+        ):
+            self.assertEqual(parsed(allowed).server_args, allowed)
+
     def test_a_port_that_answers_is_refused(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
