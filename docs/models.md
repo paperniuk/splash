@@ -1226,7 +1226,9 @@ copies every other tensor as stored. The draft runs on the block kernels its
 target's projections run on.
 
 The draft's logits are its target's vocabulary head's, which a cycle runs twice,
-for the draft's proposals and for the target's verify; the draft's pass reads
+for the draft's proposals and for the target's verify; the draft's pass runs
+the seven proposal rows of each lane's block, as its anchor's row proposes
+nothing (`DFlashDraft::addHead`), and reads
 the head's rows of the tokens it may propose (`DFlashDraft`), a padded head's
 rows past its tokens too, which its logits leave out (Inkling 2's 966: its
 200,058 tokens end inside a 64-row tile of the head, and the last tile's 58

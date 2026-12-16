@@ -350,18 +350,21 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   uint32_t storage = rows;
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
+                                      {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
-  // The target's vocabulary head and the draft's view of its subset's rows,
-  // as the target's weights give them (QwenTargetGeometry::finish), in one
-  // plan or in passes.
+  // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
+  // rows, and the target's vocabulary head and the draft's view of its
+  // subset's rows, as the target's weights give them
+  // (QwenTargetGeometry::finish), in one plan or in passes.
+  const uint32_t proposals = lanes * kDraftProposalTokens;
+  storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
   for (const ops::ProjectionShape &shape : t.decodeProjections)
     if (shape.inputSize == t.hiddenSize &&
         (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
          (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
           shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().headStorageRows(rows, shape));
+      storage = std::max(storage, operators.decodeLinear().headStorageRows(proposals, shape));
   return (storage + kDraftRows - 1) / kDraftRows;
 }
 

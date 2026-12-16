@@ -21,12 +21,15 @@ struct DraftSelectorWorkspace final {
 };
 
 struct DraftSelectorBuffers final {
-  // fp32 [rows][the columns of the draft's vocabulary] (DraftVocabulary).
+  // fp32 [lanes][SPLASH_DRAFT_PROPOSAL_TOKENS][the columns of the draft's
+  // vocabulary] (DraftVocabulary): a row of each proposal position, none of
+  // the lane's anchor, whose query row proposes nothing.
   metal::MetalBuffer logits;
   metal::MetalBuffer partialIds;
   metal::MetalBuffer partialValues;
   metal::MetalBuffer candidates;
   metal::MetalBuffer unary;
+  // bf16 [lanes][SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_SELECTOR_RANK].
   metal::MetalBuffer selectorHidden;
   // Each lane's host chain (DraftTreeParams in metal/abi/Sampling.h): uint32
   // [lanes][SPLASH_TREE_CHAIN_TOKENS] tokens, and fp32

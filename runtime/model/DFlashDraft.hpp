@@ -333,8 +333,9 @@ public:
   // buffers.hidden for addHead.
   void addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
                  const metal::MetalBuffer &lengths) const;
-  // The step's logits over its vocabulary and its selector's rows, from the
-  // layers' last hidden rows (addLayers).
+  // The step's logits over its vocabulary and its selector's rows, a row of
+  // each lane's proposal positions, from the layers' last hidden rows
+  // (addLayers).
   void addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                     const DFlashDraftStep &step) const;

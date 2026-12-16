@@ -103,18 +103,18 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     tree.noise[lane][0] = static_cast<uint32_t>(l.noise);
     tree.noise[lane][1] = static_cast<uint32_t>(l.noise >> 32);
   }
-  // A lane's proposal positions take rows 1-7 of its eight query rows of the
-  // logits and the selector hidden rows; its tree takes a verify block's rows.
+  // A lane's proposal positions each take a row of the logits and the selector
+  // hidden rows; its tree takes a verify block's rows.
+  const uint64_t proposalRows = uint64_t{count} * kPositions;
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(count * kPositions);
-  const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
-  requireBytes(buffers.logits, queryRows * stride * sizeof(float), "draft logits");
+  requireBytes(buffers.logits, proposalRows * stride * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
-  requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
+  requireBytes(buffers.selectorHidden, proposalRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
   requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
   requireBytes(codebooks.successor, codebook, "draft successor codebook");
   requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),

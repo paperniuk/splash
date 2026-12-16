@@ -78,7 +78,6 @@ using splash::test::bf16ToFloat;
 using splash::test::chainRow;
 using splash::test::floatToBf16;
 
-constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
 constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
@@ -203,7 +202,7 @@ struct Fixture final {
 
   [[nodiscard]] const float *logitRow(uint32_t lane, uint32_t position) const {
     return static_cast<const float *>(logits.contents()) +
-           (uint64_t{lane} * kRows + position + 1) * stride;
+           (uint64_t{lane} * kPositions + position) * stride;
   }
   [[nodiscard]] const uint32_t *candidates(uint32_t lane) const {
     return static_cast<const uint32_t *>(buffers.candidates.contents()) +
@@ -248,14 +247,14 @@ Fixture makeFixture(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, 
   f.vocabulary = vocabulary;
   f.lanes = lanes;
   f.subset = subset;
-  const uint32_t rows = lanes * kRows, columns = subset.columns(vocabulary);
+  const uint32_t rows = lanes * kPositions, columns = subset.columns(vocabulary);
   f.stride = columns + pad;
   const auto workspace = DraftSelector::workspace(lanes * kPositions);
   f.logits = allocate(backend, uint64_t{rows} * f.stride * sizeof(float));
   auto *logitRows = static_cast<float *>(f.logits.contents());
   for (uint32_t row = 0; row < rows; ++row) {
     fillRow(logitRows + uint64_t{row} * f.stride, columns,
-            patterns[(row / kRows + row % kRows) % patterns.size()], random);
+            patterns[(row / kPositions + row % kPositions + 1) % patterns.size()], random);
     std::fill_n(logitRows + uint64_t{row} * f.stride + columns, pad, INFINITY);
   }
   f.buffers = {f.logits,
@@ -656,7 +655,7 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
         double edge = 0.0;
         for (uint32_t dim = 0; dim < kRank; ++dim)
           edge += double(bf16ToFloat(predecessors[uint64_t{predecessorToken} * kRank + dim])) *
-                  bf16ToFloat(hidden[(uint64_t{lane} * kRows + position + 1) * kRank + dim]) *
+                  bf16ToFloat(hidden[(uint64_t{lane} * kPositions + position) * kRank + dim]) *
                   bf16ToFloat(successors[uint64_t{candidate} * kRank + dim]);
         require(std::fabs(f.edges(lane, position, predecessor)[rank] - edge) < 1e-5,
                 "a draft edge differs from its codebook product");
@@ -839,9 +838,9 @@ void nonFiniteRowDrawsNothing(MetalBackend &backend) {
   Random random(0x6e616e72);
   const std::array patterns{Pattern::Peaked};
   const Fixture f = makeFixture(backend, vocabulary, 1, random, patterns, 0.4F);
-  std::fill_n(static_cast<float *>(f.logits.contents()) + uint64_t{kNonFinite + 1} * vocabulary, vocabulary,
+  std::fill_n(static_cast<float *>(f.logits.contents()) + uint64_t{kNonFinite} * vocabulary, vocabulary,
               std::numeric_limits<float>::quiet_NaN());
-  std::fill_n(static_cast<uint16_t *>(f.buffers.selectorHidden.contents()) + uint64_t{kNonFinite + 1} * kRank, kRank,
+  std::fill_n(static_cast<uint16_t *>(f.buffers.selectorHidden.contents()) + uint64_t{kNonFinite} * kRank, kRank,
               uint16_t{0x7fc0});
   const DraftSelector selector(vocabulary);
   run(backend, selector, f, std::array{DraftTreeLane{7, kBlock - 1, 0, kChildren, DraftCalibration{}, 0.7F, 0x5eed}});
@@ -942,8 +941,8 @@ void lowTemperatureDraws(MetalBackend &backend) {
   const Fixture f = makeFixture(backend, vocabulary, kLanes, random, patterns, 0.0F);
   auto *logits = static_cast<float *>(f.logits.contents());
   for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t row = 0; row < kRows; ++row) {
-      float *values = logits + (uint64_t{lane} * kRows + row) * vocabulary;
+    for (uint32_t row = 0; row < kPositions; ++row) {
+      float *values = logits + (uint64_t{lane} * kPositions + row) * vocabulary;
       std::fill(values, values + vocabulary, -8.0F);
       for (uint32_t i = 0; i < kCandidates; ++i)
         values[(37 * (lane + 1) + 61 * i) % vocabulary] = i == 0 && lane % 2 ? 7.0F : 5.0F;
@@ -1481,13 +1480,13 @@ void bufferExtents(MetalBackend &backend) {
   const uint64_t rows = uint64_t{lanes} * kBlock;
   for (const auto &[member, bytes, element, what] :
        std::initializer_list<std::tuple<MetalBuffer DraftSelectorBuffers::*, uint64_t, uint64_t, const char *>>{
-           {&DraftSelectorBuffers::logits, uint64_t{lanes} * kRows * vocabulary * 4, 4, "draft logits"},
+           {&DraftSelectorBuffers::logits, uint64_t{lanes} * kPositions * vocabulary * 4, 4, "draft logits"},
            {&DraftSelectorBuffers::partialIds, candidates * kMostShards * 4, 4, "draft selector partial id"},
            {&DraftSelectorBuffers::partialValues, candidates * (kMostShards + kCandidates) * 4, 4,
             "draft selector partial value"},
            {&DraftSelectorBuffers::candidates, candidates * 4, 4, "draft candidate"},
            {&DraftSelectorBuffers::unary, candidates * 4, 4, "draft candidate score"},
-           {&DraftSelectorBuffers::selectorHidden, uint64_t{lanes} * kRows * kRank * 2, 2, "draft selector hidden"},
+           {&DraftSelectorBuffers::selectorHidden, uint64_t{lanes} * kPositions * kRank * 2, 2, "draft selector hidden"},
            {&DraftSelectorBuffers::chainTokens, uint64_t{lanes} * kChain * 4, 4, "draft tree chain token"},
            {&DraftSelectorBuffers::chainRates, uint64_t{lanes} * kChain * kAgreements * 4, 4, "draft tree chain rate"},
            {&DraftSelectorBuffers::treeTokens, rows * 4, 4, "draft tree token"},
@@ -1504,7 +1503,7 @@ void bufferExtents(MetalBackend &backend) {
     });
   // Over a subset, a logits row holds its columns.
   constexpr DraftVocabulary subset{512, 960};
-  requireExtent(backend, f.buffers.logits, uint64_t{lanes} * kRows * subset.columns(vocabulary) * 4, 4, "draft logits",
+  requireExtent(backend, f.buffers.logits, uint64_t{lanes} * kPositions * subset.columns(vocabulary) * 4, 4, "draft logits",
                 [&](CommandGraph &graph, const MetalBuffer &buffer) {
                   DraftSelectorBuffers changed = f.buffers;
                   changed.logits = buffer;

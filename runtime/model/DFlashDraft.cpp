@@ -3,6 +3,7 @@
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "ops/Embedding.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -354,9 +355,16 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
 void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
                           const DFlashDraftStep &step) const {
   const DFlashDraftLayout &layout = weights_.layout;
-  const uint32_t rows = static_cast<uint32_t>(step.cacheLengths.size()) * ExecutionLimits::draftQueryRows;
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
+  // The lanes' proposal rows, packed: a lane's first query row is its
+  // anchor's, whose logits nothing reads, so the head computes none.
+  constexpr uint32_t queryRows = ExecutionLimits::draftQueryRows, proposals = ExecutionLimits::draftProposalTokens;
+  static_assert(queryRows == proposals + 1);
+  const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), rows = lanes * proposals;
+  ops::RowCopy::add(graph, buffers.hidden[layout.layers & 1],
+                    {.stride = queryRows * layout.hiddenSize, .column = layout.hiddenSize}, buffers.normalized,
+                    {.stride = proposals * layout.hiddenSize}, lanes, proposals * layout.hiddenSize);
   // The final norm feeds the shared vocabulary head and then the selector;
   // the selector reuses whatever table the head leaves when the layouts match.
   // The head is the target's weights, so it runs on the target's plans of a
@@ -368,8 +376,8 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm, buffers.finalHidden, layout.hiddenSize,
-      rows, scratch, target.headInput(vocabularyProjection, rows));
+      graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
+      target.headInput(vocabularyProjection, rows));
   const ops::PreparedInput afterHead = target.addHead(
       graph, backend_,
       {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},

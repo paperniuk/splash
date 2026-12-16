@@ -1123,7 +1123,6 @@ kernel void draft_select_top16_sharded(
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
@@ -1135,7 +1134,7 @@ kernel void draft_select_top16_sharded(
   uint local = group % (Positions * shards);
   uint position = local / shards;
   uint shard = local % shards;
-  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
+  ulong row_start = (ulong(batch) * Positions + position) * params.stride;
   uint shard_tokens = (vocabulary + shards - 1) / shards;
   uint begin = min(shard * shard_tokens, vocabulary);
   uint end = min(begin + shard_tokens, vocabulary);
@@ -1296,7 +1295,6 @@ kernel void draft_select_edges(
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
@@ -1333,8 +1331,7 @@ kernel void draft_select_edges(
   device float *table = partial_values +
                         ulong(params.lanes) * Positions * MostShards * Candidates +
                         ulong(row) * Candidates * Candidates;
-  device const bfloat *row_hidden =
-      hidden + (ulong(batch) * Rows + position + 1) * Rank;
+  device const bfloat *row_hidden = hidden + ulong(row) * Rank;
   for (uint task = simd_group; task < tasks; task += threads / 32) {
     uint predecessor_index = task / (Candidates / TaskCandidates);
     uint first_candidate =

@@ -196,8 +196,9 @@ static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 
 // The batched selector and acceptance kernels' grids cover exactly the
 // dispatch's lanes: per-lane arrays hold those lanes, and entries past them
-// are zero and unread. The draft's logits rows, `stride` floats apart (the
-// head's outputs, whole tiles of a padded head's rows), hold `columns`
+// are zero and unread. The draft's logits rows, a row of each lane's proposal
+// positions in lane order (its anchor's query row has none), `stride` floats
+// apart (the head's outputs, whole tiles of a padded head's rows), hold `columns`
 // tokens of the vocabulary's (ops::DraftVocabulary) first: column c is token
 // c below `leading` and token c - leading + trailing from there. A row's
 // columns past them are a padded head's rows of no token, which the selector
