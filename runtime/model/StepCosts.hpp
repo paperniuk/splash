@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -198,14 +199,17 @@ public:
   };
   // The step of a cycle of `chances.size()` lanes, each lane's chances best
   // first (VerifyBudget::laneChances): of the steps that fill a class as far
-  // as the lanes' chances go, the one with the most expected accepted tokens
-  // per cost, and among equals the fewest rows; before its lane count is
-  // priced, by its own table or by two measured ones, a draft's block a lane
-  // at the narrow cap, --verify-rows all's step, as far as the lanes' chances
-  // fill it. `contexts`, each lane's history in tokens, where given, adds
-  // each step's passes over history at k (contextCost).
+  // as the lanes' chances go, and cost no more than `cycleBoundMilliseconds`,
+  // the one with the most expected accepted tokens per cost, and among equals
+  // the fewest rows, or the anchors alone where no step past them costs so
+  // little; before its lane count is priced, by its own table or by two
+  // measured ones, a draft's block a lane at the narrow cap, --verify-rows
+  // all's step, as far as the lanes' chances fill it. `contexts`, each lane's
+  // history in tokens, where given, adds each step's passes over history at k
+  // (contextCost).
   [[nodiscard]] Choice choose(std::span<const std::span<const float>> chances,
-                              std::span<const uint64_t> contexts = {}) const;
+                              std::span<const uint64_t> contexts = {},
+                              double cycleBoundMilliseconds = std::numeric_limits<double>::infinity()) const;
   // A cycle of `step` that could give a sample, in `milliseconds` from its
   // plan to its results, its lanes' rows `laneRows` and histories `contexts`:
   // where its lane count is priced, its wall, at most twice its predicted

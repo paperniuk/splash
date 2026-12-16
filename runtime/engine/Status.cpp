@@ -672,6 +672,7 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
     w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds)
         .field("prefill_unit_target_ms", scheduler.unitTargetMilliseconds)
         .field("long_prompt_share", scheduler.longPromptShare)
+        .field("decode_cycle_bound_ms", scheduler.decodeCycleBoundMilliseconds)
         .key("contended_prefill_ms");
     writeLatency(w, scheduler.contendedPrefill);
     w.field("prefill_units", scheduler.prefillUnits)

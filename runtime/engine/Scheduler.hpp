@@ -31,12 +31,14 @@ enum class Phase : uint8_t {
 // the time G a prefill unit may take while lanes of its priority or a higher
 // one decode, the most of a contended unit's time its commands' fixed part
 // may take (unitMilliseconds), the share of prefill time overdue long prompts
-// may lead, and what one prefill command of the model may hold.
+// may lead, the time a decode cycle may take beside a prefill of its priority
+// or a higher one, and what one prefill command of the model may hold.
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
   double prefillFixedShare = 0.125;
   double longPromptShare = 0.35;
+  double decodeCycleBoundMilliseconds = 500.0;
   model::CommandLimits limits;
 };
 
@@ -125,9 +127,11 @@ struct SchedulerSnapshot final {
   std::array<uint64_t, model::ExecutionLimits::maximumBatchWidth>
       decodeBatchesByWidth{};
   // The decode gap target contended prefill work is sized by (G), the time
-  // contended prefill units are cut to now (Scheduler::unitMilliseconds), and
-  // the share of prefill time overdue long prompts may lead.
-  double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0, longPromptShare = 0.0;
+  // contended prefill units are cut to now (Scheduler::unitMilliseconds), the
+  // share of prefill time overdue long prompts may lead, and the time a decode
+  // cycle may take beside such prefill (infinite for none).
+  double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0, longPromptShare = 0.0,
+         decodeCycleBoundMilliseconds = 0.0;
   // The wall time of each prefill unit, a command or one pass of it, that ran
   // while a lane of its priority or a higher one decoded: what the target
   // bounds, its quantiles within a millisecond (model::FineLatencyHistogram).

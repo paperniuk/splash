@@ -88,9 +88,12 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
     throw std::invalid_argument("the prefill fixed share must be above none and at most all");
   if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
     throw std::invalid_argument("the long-prompt share must be above none and at most all");
+  if (!(config_.decodeCycleBoundMilliseconds > 0.0))
+    throw std::invalid_argument("the decode cycle bound must be positive");
   if (!config_.limits.commandRows || !config_.limits.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
+  counters_.decodeCycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds;
   counters_.longPromptShare = config_.longPromptShare;
 }
 
@@ -424,7 +427,9 @@ std::optional<BatchPlan> Scheduler::next(const PlanInputs &in) const {
   // Prefill and decode use different Metal graphs and cannot share one
   // command. Honor request priority first. Then decode runs while
   // prefill owes it time, and otherwise the kinds alternate at command
-  // boundaries so equal-priority work cannot starve.
+  // boundaries so equal-priority work cannot starve; either way the cycle
+  // takes no step predicted past its bound.
+  decode->cycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds;
   if (decodeDebtMilliseconds_ > 0.0)
     return decode;
   return lastCommittedKind_ == WorkKind::Decode ? std::move(prefill)

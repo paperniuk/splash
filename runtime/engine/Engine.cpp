@@ -74,6 +74,7 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                   .decodeGapMilliseconds = config_.decodeGapMilliseconds,
                   .prefillFixedShare = config_.prefillFixedShare,
                   .longPromptShare = config_.longPromptShare,
+                  .decodeCycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds,
                   .limits = model.commandLimits()},
                  model) {
   if (!config_.maxContext || !config_.vocabularySize) {

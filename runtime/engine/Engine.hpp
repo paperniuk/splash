@@ -83,6 +83,11 @@ struct EngineConfig final {
   // long prompts may take leading lanes that would lead them otherwise,
   // however many wait (Scheduler).
   double longPromptShare = 0.35;
+  // The most a decode cycle may take by its step's predicted cost while a
+  // prefill of its priority or a higher one waits (StepCosts::choose), its
+  // anchors whatever they cost; infinity bounds none. serve-native takes G
+  // for it where --decode-cycle-bound is not given (NativeArguments).
+  double decodeCycleBoundMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;

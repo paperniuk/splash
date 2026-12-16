@@ -374,7 +374,7 @@ std::optional<double> StepCosts::residual(uint32_t lanes) const noexcept {
 }
 
 StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chances,
-                                    std::span<const uint64_t> contexts) const {
+                                    std::span<const uint64_t> contexts, double cycleBoundMilliseconds) const {
   const auto lanes = static_cast<uint32_t>(chances.size());
   const std::optional<Basis> basis = priced(lanes);
   if (!basis) {
@@ -391,14 +391,17 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   // A step of `rows` rows takes the wide cap where a lane of it holds more
   // than a draft's block.
   const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
-  // Every step the chances fill, at its price and its passes over history.
+  // Every step the chances fill within the cycle's time, at its price and
+  // its passes over history, past the anchors, which a cycle takes whatever
+  // they cost.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
               .milliseconds = price(*basis, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
   for (uint32_t rows = lanes + 1; rows <= bound; ++rows) {
     const uint32_t cap = capOf(rows);
     const double milliseconds = price(*basis, rows, cap) + perPass_ * pool.passes[rows - lanes];
-    if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
+    if (milliseconds <= cycleBoundMilliseconds &&
+        pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
       best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
   }
   return best;

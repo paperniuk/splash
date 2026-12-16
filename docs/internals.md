@@ -673,9 +673,31 @@ of a step of T rows, from each lane's chances (its draft's rows' estimates in
 its last cycle and its host chain's) and the cost the start measured for the
 class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`) plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
-cost k its cycles fit (`model::StepCosts::observeContext`); a lane
-holds at most eight of them unless the lanes' chances give one lane more, and
-sixteen then, which the selector packs in lane order.
+cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
+prefill of the cycle's priority or a higher one waits, among the T whose cost
+is within the cycle bound (`EngineConfig::decodeCycleBoundMilliseconds`,
+`BatchPlan::cycleBoundMilliseconds`), or a row a lane where no more rows are;
+a lane holds at most eight of them unless the lanes' chances give one lane
+more, and sixteen then, which the selector packs in lane order. Beside other
+requests' prefill a stream waits about a prefill unit and a decode cycle
+between its tokens: the bound holds the cycle's part too, where a draft's
+block a lane would not, 512 rows at 64 lanes, about 0.7 to 1.0 s on a 48 GB
+M5 Pro's Qwen3.8-27B in bf16 (estimated from its eight lanes' steps, not
+measured). It is a trade-off: a bounded cycle verifies fewer rows, so its
+lanes take fewer tokens a cycle, for a shorter wait between a stream's tokens
+and prefill's share of the time. A unit of G owes decode its share of G (250
+ms at the default share of 0.5 and G of 500 ms), and a cycle longer than that
+clears the debt and keeps nothing over: an unbounded 1 s cycle after each
+G-long unit leaves prefill a third of the time where its share gives it two
+thirds, and one bounded at G, its cost as predicted, about a half or more;
+after a shorter unit it can keep less. The bound is a knob of its own,
+`--decode-cycle-bound`, G's value unless it is given and apart from G, which
+sizes prefill's units, so that either moves without the other; `off` takes
+it away. With no such prefill waiting a cycle takes the rows its costs
+choose. Beside one, the bound binds at any lanes where a cycle's predicted
+cost passes it, at one to eight lanes too on a long history or a slower Mac;
+`--verify-rows all`'s cycles, those of a lane count no table prices, and
+those a streamed-expert target's cost line sizes take no bound.
 
 A decode step's target forward is the prompt forward (`QwenTarget::addPrefill`
 over a chunk whose `decode` names the step's own buffers,

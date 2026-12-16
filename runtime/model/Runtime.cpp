@@ -3190,12 +3190,14 @@ struct Runtime::Impl {
   // so that a cycle's shape and outputs repeat (StepCosts::block), past
   // mostStepRows once a draft's block a lane passes it, which loads a streamed
   // store's experts in more rounds; else the step its lane count's measured
-  // costs choose (StepCosts::choose), whose tables end at mostStepRows, or a
-  // streamed-expert target's step and floor by its cost line, constrained
-  // cycles' apart (CostLine::choose), cut to mostStepRows. Every step
-  // --verify-rows auto chooses stays within mostStepRows.
+  // costs choose within `cycleBoundMilliseconds` (StepCosts::choose), whose
+  // tables end at mostStepRows, or a streamed-expert target's step and floor
+  // by its cost line, constrained cycles' apart (CostLine::choose), cut to
+  // mostStepRows. Every step --verify-rows auto chooses stays within
+  // mostStepRows.
   StepCosts::Choice chooseStep(std::span<const std::vector<float>> curves, std::span<const uint32_t> holds,
-                               std::span<const uint64_t> contexts, bool constrained) const {
+                               std::span<const uint64_t> contexts, bool constrained,
+                               double cycleBoundMilliseconds) const {
     const auto lanes = static_cast<uint32_t>(curves.size());
     if (forcedStep)
       return {.step = StepCosts::forced(lanes, forcedStep->rows, forcedStep->laneCap), .floor = forcedStep->floor};
@@ -3205,7 +3207,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < lanes; ++lane)
       chances[lane] = curves[lane];
     if (!costLine)
-      return stepCosts->choose(std::span(chances).first(lanes), contexts);
+      return stepCosts->choose(std::span(chances).first(lanes), contexts, cycleBoundMilliseconds);
     StepCosts::Choice choice = costLine->choose(std::span(chances).first(lanes), holds, constrained);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (blockPlans)
@@ -4524,7 +4526,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   // The cycle's rows, which every one of its commands lays out alike.
   const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
-                                                     std::span(logicalPositions).first(width), constrained);
+                                                     std::span(logicalPositions).first(width), constrained,
+                                                     plan.cycleBoundMilliseconds);
   const ops::StepRows step = choice.step;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {

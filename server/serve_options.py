@@ -403,6 +403,25 @@ def parse_decode_gap(value):
     return milliseconds
 
 
+def parse_decode_cycle_bound(value):
+    """--decode-cycle-bound in milliseconds, as --decode-gap takes them, or
+    math.inf for off."""
+    if value.strip().lower() == "off":
+        return math.inf
+    try:
+        return parse_decode_gap(value)
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError(
+            f"must be off or whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+        ) from None
+
+
+def decode_cycle_bound_text(milliseconds):
+    """--decode-cycle-bound as the server's and the engine's command lines
+    spell it."""
+    return "off" if math.isinf(milliseconds) else str(milliseconds)
+
+
 def parse_share(value):
     """A share of a time, above 0 and at most 1."""
     try:
@@ -1151,6 +1170,23 @@ SERVE_OPTIONS = (
             "(default: 500)",
         ),
         engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--decode-cycle-bound",
+        "requests",
+        dict(
+            type=parse_decode_cycle_bound,
+            default=None,
+            metavar="MS",
+            help="the longest a decode cycle may take, as its measured cost "
+            "predicts it, while another request's prompt waits to prefill, in "
+            f"milliseconds from 1 to {MAX_DECODE_GAP_MS}, or off: such a cycle "
+            "verifies fewer draft rows to stay within it; lower keeps the wait "
+            "between tokens and the prompt's share of the time and takes fewer "
+            "tokens a cycle (default: the --decode-gap value)",
+        ),
+        text=decode_cycle_bound_text,
+        engine=EngineArgument("--decode-cycle-bound", text=decode_cycle_bound_text),
     ),
     ServeOption(
         "--prefill-fixed-share",

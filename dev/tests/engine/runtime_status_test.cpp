@@ -178,10 +178,11 @@ StatusInputs representativeStatus() {
   // Prefill ran six units, three of them beside decoders, which it cut to
   // eight times its commands' fixed part of 132 ms; a command ran in passes
   // and a superseding plan abandoned it between them; one plan was prepared
-  // again.
+  // again. A decode cycle beside such prefill takes up to G.
   engine.scheduler.decodeGapTargetMilliseconds = 500.0;
   engine.scheduler.unitTargetMilliseconds = 1056.0;
   engine.scheduler.longPromptShare = 0.35;
+  engine.scheduler.decodeCycleBoundMilliseconds = 500.0;
   // Four decode gaps past the bound: three a prefill unit caused, priced at
   // 1.2 s and taking 1.5 s, and one a claim's wait caused.
   engine.decodeGapCauses.gaps[static_cast<size_t>(engine::GapCause::PrefillUnit)] = 3;
@@ -478,11 +479,11 @@ void testCleanRuntimeStatus(const char *goldenPath) {
 // spilling target: the plan's kv_spill, readers not yet built, a Spill
 // request, the Neural Engine split serving, SSD writes closed and two warmup
 // steps memory-limited. A resident target with windows: no kv_spill or
-// kv.window, no host telemetry, the idle release off, the
-// split off, the streamed stores absent, SSD writes open, Metal failed with a
-// reason that needs escaping after it created two pipelines while serving,
-// YaRN, BF16 token-major KV, no requests, no ledger accounts and one warmup
-// step memory-limited.
+// kv.window, no host telemetry, the idle release and the decode cycle bound
+// off, the split off, the streamed stores absent, SSD writes open, Metal
+// failed with a reason that needs escaping after it created two pipelines
+// while serving, YaRN, BF16 token-major KV, no requests, no ledger accounts
+// and one warmup step memory-limited.
 std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   const StatusInputs representative = representativeStatus();
 
@@ -528,6 +529,7 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   resident.sample.memoryGovernor.hostTelemetry.reset();
   resident.sample.memoryGovernor.accounts.clear();
   resident.sample.weights.idleReleaseSeconds = std::numeric_limits<double>::infinity();
+  resident.sample.engine.scheduler.decodeCycleBoundMilliseconds = std::numeric_limits<double>::infinity();
   resident.sample.aneFfn = {.reason = "as given"};
   resident.sample.streamedTable.reset();
   resident.sample.streamedExperts.reset();

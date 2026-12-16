@@ -735,6 +735,13 @@ extension LaunchOption {
             kind: .choice(standard: "500 ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
+            flag: "--decode-cycle-bound", title: "Longest generation step",
+            help: "How long a generation step may take, by its measured cost, while a new prompt waits. Lower keeps the pauses beside it short and the prompt moving, and generates fewer tokens a step. By default it is the longest generation pause.",
+            section: .requests,
+            kind: .choice(standard: "Same as Pause", choices: [("off", "Unbounded")],
+                          custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
+                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
+        LaunchOption(
             flag: "--prefill-fixed-share", title: "Prompt step overhead share",
             help: "The most of each step of a new prompt that its fixed overhead may take while other answers generate. Where it would take more, the steps grow. Lower processes such prompts faster and pauses other answers longer.",
             section: .requests,

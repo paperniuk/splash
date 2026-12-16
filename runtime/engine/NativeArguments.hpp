@@ -62,6 +62,9 @@ struct NativeArguments final {
   // --decode-gap MS: G (EngineConfig::decodeGapMilliseconds), whole
   // milliseconds up to the loop-stall budget (supervision::kLoopStall).
   double decodeGapMilliseconds = EngineConfig{}.decodeGapMilliseconds;
+  // --decode-cycle-bound MS|off: EngineConfig::decodeCycleBoundMilliseconds,
+  // whole milliseconds as G takes them, or infinity for off; G without it.
+  double decodeCycleBoundMilliseconds = EngineConfig{}.decodeCycleBoundMilliseconds;
   // --prefill-fixed-share SHARE: EngineConfig::prefillFixedShare.
   double prefillFixedShare = EngineConfig{}.prefillFixedShare;
   // --long-prompt-share SHARE: EngineConfig::longPromptShare.

@@ -148,9 +148,26 @@ void testServerCommandLines(const char *path) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
          read.decodeShare = 0.0;
        }},
-      {"decode_gap", [](NativeArguments &read) { read.decodeGapMilliseconds = 250.0; }},
-      {"decode_gap_most", [](NativeArguments &read) { read.decodeGapMilliseconds = 30000.0; }},
+      {"decode_gap",
+       [](NativeArguments &read) {
+         read.decodeGapMilliseconds = 250.0;
+         read.decodeCycleBoundMilliseconds = 250.0;
+       }},
+      {"decode_gap_most",
+       [](NativeArguments &read) {
+         read.decodeGapMilliseconds = 30000.0;
+         read.decodeCycleBoundMilliseconds = 30000.0;
+       }},
       {"decode_gap_default", [](NativeArguments &read) { read.decodeGapMilliseconds = 500.0; }},
+      {"decode_cycle_bound", [](NativeArguments &read) { read.decodeCycleBoundMilliseconds = 300.0; }},
+      {"decode_cycle_bound_most", [](NativeArguments &read) { read.decodeCycleBoundMilliseconds = 30000.0; }},
+      {"decode_cycle_bound_off",
+       [](NativeArguments &read) { read.decodeCycleBoundMilliseconds = std::numeric_limits<double>::infinity(); }},
+      {"decode_cycle_bound_gap",
+       [](NativeArguments &read) {
+         read.decodeGapMilliseconds = 250.0;
+         read.decodeCycleBoundMilliseconds = 500.0;
+       }},
       {"prefill_fixed_share", [](NativeArguments &read) { read.prefillFixedShare = 0.25; }},
       {"prefill_fixed_share_default", [](NativeArguments &read) { read.prefillFixedShare = 0.125; }},
       {"long_prompt_share", [](NativeArguments &read) { read.longPromptShare = 0.5; }},
@@ -231,6 +248,7 @@ void testServerCommandLines(const char *path) {
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
            read.decodeShare == meant.decodeShare && read.decodeGapMilliseconds == meant.decodeGapMilliseconds &&
+           read.decodeCycleBoundMilliseconds == meant.decodeCycleBoundMilliseconds &&
            read.prefillFixedShare == meant.prefillFixedShare && read.longPromptShare == meant.longPromptShare &&
            read.gpuSharePercent == meant.gpuSharePercent &&
            read.maxImagePatches == meant.maxImagePatches &&
@@ -343,6 +361,9 @@ void testRefusals() {
             "--decode-share requires a nonnegative number");
   for (const char *gap : {"0", "-250", "nan", "inf", "soon", "", "37.5", "30001", "1e300", "1e-300", "5e-324"})
     refuses({"auto", "auto", "--decode-gap", gap}, "--decode-gap requires whole milliseconds in [1, 30000]");
+  for (const char *bound : {"0", "-300", "nan", "inf", "Off", "none", "", "37.5", "30001", "1e300", "5e-324"})
+    refuses({"auto", "auto", "--decode-cycle-bound", bound},
+            "--decode-cycle-bound requires off or whole milliseconds in [1, 30000]");
   for (const char *share : {"0", "-0.125", "1.5", "nan", "inf", "eighth", ""})
     refuses({"auto", "auto", "--prefill-fixed-share", share}, "--prefill-fixed-share requires a number in (0, 1]");
   for (const char *share : {"0", "-0.35", "2", "nan", "inf", "third", ""})

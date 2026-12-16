@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -764,6 +765,72 @@ void contextPerPass() {
           "a sample of other lanes than its step's was taken");
 }
 
+// A cycle takes no step its costs price past its time: of the steps within
+// it, the one of the most expected tokens per cost, and its anchors where no
+// step past them is within it, whatever they cost. Four lanes certain of a
+// verify block each, whose classes cost 10 ms and their last rows: the step
+// of every row, 74 ms, where the time holds it; 48 rows at 58 short of it;
+// 32 at 42 below that; eight rows at a time of their 18, and the anchors at
+// 18 below it. Passes over history count toward the time: at 10K a lane
+// and a k of 0.1, 64 rows cost 82 and 48 rows 66, within 74. A lane count no
+// table prices takes a draft's block a lane whatever its time. Over random
+// chances and costs, a cycle's step whose cost is within the time is the
+// one it takes, and a step past it is none it takes but the anchors.
+void cycleWithinItsTime() {
+  StepCosts costs =
+      measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) { return 10.0 + p.last; });
+  const std::vector<std::vector<float>> sure(4, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
+  for (const auto &[time, rows, milliseconds] : std::initializer_list<std::tuple<double, uint32_t, double>>{
+           {std::numeric_limits<double>::infinity(), 64, 74.0},
+           {74.0, 64, 74.0},
+           {73.9, 48, 58.0},
+           {57.0, 32, 42.0},
+           {18.0, 8, 18.0},
+           {17.0, 4, 18.0}}) {
+    const StepCosts::Choice choice = costs.choose(spansOf(sure), {}, time);
+    require(choice.step.rows == rows && choice.milliseconds == milliseconds,
+            "a cycle of " + std::to_string(time) + " ms took " + std::to_string(choice.step.rows) + " rows at " +
+                std::to_string(choice.milliseconds) + " ms");
+  }
+  costs.observeContext({1, 8, StepCosts::kNarrowCap}, std::vector<uint32_t>{8}, std::vector<uint64_t>{30000},
+                       18.0 + 3.0);
+  const StepCosts::Choice deep = costs.choose(spansOf(sure), std::vector<uint64_t>(4, 10000), 74.0);
+  require(std::fabs(costs.contextCost() - 0.1) < 1e-12 && deep.step.rows == 48 &&
+              std::fabs(deep.milliseconds - 66.0) < 1e-9,
+          "a cycle's passes over history did not count toward its time: " + std::to_string(deep.step.rows) +
+              " rows at " + std::to_string(deep.milliseconds) + " ms");
+  const StepCosts unmeasured(kLanes, kClasses, 64, false);
+  const StepCosts::Choice block = unmeasured.choose(spansOf(sure), {}, 1.0);
+  require(block.step.rows == 32 && block.step.laneCap == StepCosts::kNarrowCap,
+          "a lane count no table prices did not take a draft's block a lane");
+  std::mt19937_64 random(0xc7c1e);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  for (uint32_t trial = 0; trial < 400; ++trial) {
+    const uint32_t lanes = 1 + trial % kLanes;
+    const StepCosts table = measuredTable(kClasses, 64, trial % 3 == 1, [&](uint32_t, const StepCosts::Point &p) {
+      return 5.0 + p.last * (0.25 + unit(random));
+    });
+    std::vector<std::vector<float>> curves(lanes);
+    for (std::vector<float> &curve : curves) {
+      curve.resize(random() % StepCosts::kWideCap);
+      for (float &chance : curve)
+        chance = static_cast<float>(unit(random));
+      std::ranges::sort(curve, std::greater<>());
+    }
+    const StepCosts::Choice free = table.choose(spansOf(curves));
+    const double time = free.milliseconds * 1.25 * unit(random);
+    const StepCosts::Choice bounded = table.choose(spansOf(curves), {}, time);
+    require(free.milliseconds <= time
+                ? bounded.step.rows == free.step.rows && bounded.step.laneCap == free.step.laneCap &&
+                      bounded.milliseconds == free.milliseconds && bounded.expected == free.expected
+                : (bounded.milliseconds <= time || bounded.step.rows == lanes) &&
+                      bounded.expected / bounded.milliseconds <= free.expected / free.milliseconds,
+            "trial " + std::to_string(trial) + ": a cycle of " + std::to_string(time) + " ms took " +
+                std::to_string(bounded.step.rows) + " rows at " + std::to_string(bounded.milliseconds) +
+                " ms, unbounded " + std::to_string(free.step.rows) + " at " + std::to_string(free.milliseconds));
+  }
+}
+
 // Before its lane count is measured, a cycle takes a draft's block a lane at
 // the narrow cap, no more than the lanes' chances fill nor the table's rows;
 // lanes without a chance past their anchors take their anchors, measured or
@@ -1408,6 +1475,7 @@ int main() {
     laneChancesBound();
     recallsTheTable();
     contextPerPass();
+    cycleWithinItsTime();
     costLineFitsTheSamples();
     costLineChoosesItsSteps();
     stepsOfNoCost();

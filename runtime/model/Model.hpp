@@ -390,6 +390,12 @@ struct BatchPlan final {
   uint32_t pass = 0;
   uint32_t passes = 1;
   uint32_t layer = 0;
+  // The most a decode command's cycle may take by its step's predicted cost
+  // (StepCosts::choose): the engine's cycle bound while a prefill of the
+  // cycle's priority or a higher one waits (Scheduler::next,
+  // EngineConfig::decodeCycleBoundMilliseconds); with none waiting, none,
+  // and the cycle takes the rows its costs choose.
+  double cycleBoundMilliseconds = std::numeric_limits<double>::infinity();
 
   [[nodiscard]] bool empty() const noexcept { return items.empty(); }
   [[nodiscard]] uint32_t width() const noexcept {

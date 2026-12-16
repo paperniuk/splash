@@ -1025,6 +1025,7 @@ def main_args(**overrides):
             "cache_dir": None,
             "decode_share": None,
             "decode_gap": 500,
+            "decode_cycle_bound": None,
             "prefill_fixed_share": 0.125,
             "long_prompt_share": 0.35,
             "gpu_share": 100,

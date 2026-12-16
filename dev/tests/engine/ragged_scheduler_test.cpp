@@ -40,6 +40,8 @@ constexpr uint32_t kPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 // end (Scheduler.cpp's kTileRows).
 constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
 constexpr double kGap = 500.0;
+// A decode cycle's bound beside a prefill of its priority, apart from G.
+constexpr double kCycleBound = 300.0;
 // The time prefill commands serving later arrivals of a request's priority
 // and not it take from it before it is overdue (Scheduler::overdueAfter): a
 // full batch's other lanes' units of G, of a runtime of `lanes` lanes.
@@ -126,6 +128,7 @@ public:
         scheduler({.decodeShare = decodeShare,
                    .decodeGapMilliseconds = gap,
                    .prefillFixedShare = fixedShare,
+                   .decodeCycleBoundMilliseconds = kCycleBound,
                    .limits = this->commandLimits},
                   work) {}
 
@@ -311,14 +314,17 @@ void awaitFirstMask(Sim &sim, uint64_t id) {
 
 // --- Phases, decode and debt -------------------------------------------------------------------------------
 
+// A decode command of the ready lanes, whose cycle nothing bounds where no
+// prefill waits.
 void testRealDecodeWidths() {
   for (uint32_t width = 1; width <= 4; ++width) {
     DenseSim sim;
     for (uint32_t lane = 0; lane < width; ++lane)
       sim.decoder(lane + 1);
     const BatchPlan plan = sim.plan();
-    require(plan.kind == WorkKind::Decode && plan.width() == width && rowsOf(plan) == 0,
-            "ready decode width was delayed or rewritten");
+    require(plan.kind == WorkKind::Decode && plan.width() == width && rowsOf(plan) == 0 &&
+                std::isinf(plan.cycleBoundMilliseconds),
+            "ready decode width was delayed or rewritten, or its cycle bounded with no prefill waiting");
     sim.run(plan);
     require(sim.scheduler.snapshot().decodeBatchesByWidth[width - 1] == 1,
             "decode width counter did not record the real command");
@@ -755,6 +761,28 @@ void testDecodeDebtLeavesWithTheLastDecoder() {
     sim.decoder(3);
     require(sim.plan().kind == WorkKind::Prefill, "a later decoder inherited debt owed to one that left");
   }
+}
+
+// A decode cycle takes no step predicted past its bound, set apart from G
+// here (BatchPlan::cycleBoundMilliseconds), while a prefill of its priority
+// waits, whether the alternation or the debt runs it; beside a lower
+// priority's prefill alone it takes the rows its costs choose.
+void testADecodeCycleIsBoundedBesideItsPrioritysPrefill() {
+  DenseSim sim(0.5);
+  sim.decoder(1);
+  sim.lane(4, 0, 20'000, RequestPriority::Background);
+  BatchPlan plan = sim.plan();
+  require(plan.kind == WorkKind::Decode && std::isinf(plan.cycleBoundMilliseconds),
+          "a lower priority's prefill bounded a decode cycle");
+  sim.lane(2, 0, 20'000);
+  plan = sim.plan();
+  require(plan.kind == WorkKind::Decode && plan.cycleBoundMilliseconds == kCycleBound,
+          "a decode cycle beside its priority's prefill did not carry its bound");
+  completeDecode(sim);
+  completePrefill(sim, sim.plan(), {.wallMilliseconds = 500.0});
+  plan = sim.plan();
+  require(plan.kind == WorkKind::Decode && plan.cycleBoundMilliseconds == kCycleBound,
+          "a decode cycle working off its priority's debt did not carry its bound");
 }
 
 void testHigherPriorityPrefillPrecedesDecodeDebt() {
@@ -2818,6 +2846,7 @@ constexpr test::TestCase kTests[] = {
     {"testMaskedLanesShareDecode", testMaskedLanesShareDecode},
     {"testMaskWaitAccruesNoDecodeDebt", testMaskWaitAccruesNoDecodeDebt},
     {"testDecodeDebtLeavesWithTheLastDecoder", testDecodeDebtLeavesWithTheLastDecoder},
+    {"testADecodeCycleIsBoundedBesideItsPrioritysPrefill", testADecodeCycleIsBoundedBesideItsPrioritysPrefill},
     {"testHigherPriorityPrefillPrecedesDecodeDebt", testHigherPriorityPrefillPrecedesDecodeDebt},
     {"testDecodeCommandContainsOnePriorityTier", testDecodeCommandContainsOnePriorityTier},
     {"testReplayKeepsHeldInitialMask", testReplayKeepsHeldInitialMask},
