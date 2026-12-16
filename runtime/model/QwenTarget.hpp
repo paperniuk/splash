@@ -841,10 +841,10 @@ protected:
   // step's linear(step), a batch of first tokens' operators_.linear()), and
   // the layout its producer writes (ops::Linear::headInput; `prepared`
   // describes it), then the head's finish where it has one
-  // (QwenTargetDimensions::logitFinish): one plan, or at 65 to 128 rows
-  // passes (ops::Linear::addHead), whose views a step's row tensors hold
-  // (stepStorageRows): the first 64 rows and the tile of the rest, at most
-  // 96 rows at five and six lanes and 128 at seven and eight.
+  // (QwenTargetDimensions::logitFinish): one plan, or off the matrix tile at
+  // 65 to 128 rows passes (ops::Linear::addHead), whose views a step's row
+  // tensors hold (stepStorageRows): the first 64 rows and the tile of the
+  // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared) const;

@@ -264,14 +264,17 @@ struct Int8RowGroups final {
 [[nodiscard]] constexpr uint32_t prefillStorageRows(uint32_t rows) noexcept {
   return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
 }
-// The rows of each pass of a vocabulary head of `rows` rows on a decode
-// step's plans (Linear::addHead): one plan up to a decode tile's rows; past
-// them, up to the staged tile's, passes of a decode tile's rows, each reading
-// the weights again, which run a head of those rows no slower than the
-// staged tile's row groups; past those one plan, as a projection's (the
-// prefill tile reads them once a tile of GGUF_PREFILL_ROWS rows).
-[[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows) noexcept {
-  return rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows ? kMaximumDecodeTileRows : rows;
+// The rows of each pass of a vocabulary head of `rows` rows whose one plan
+// runs `whole` (Linear::addHead): all of them on the matrix tile, whose row
+// groups share one pass over the weights at any rows (matrixRowGroups). Off
+// it one plan up to a decode tile's rows; past them, up to the staged tile's,
+// passes of a decode tile's rows, each reading the weights again, which run a
+// head of those rows no slower than the staged tile's row groups; past those
+// one plan, as a projection's (the prefill tile reads them once a tile of
+// GGUF_PREFILL_ROWS rows).
+[[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows, LinearTile whole) noexcept {
+  return whole != LinearTile::GgufMatrix && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
+             ? kMaximumDecodeTileRows : rows;
 }
 
 // `rows` rows of a matrix through an epilogue. The rows pick the plan's tile

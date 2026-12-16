@@ -1435,6 +1435,32 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     require(offsets == std::vector<uint32_t>{0, 2560},
             "an fp32 projection of two tensors did not run " + kernel + " into each one's columns");
   }
+  // A vocabulary head past a decode tile's rows in a decode step: one plan on the matrix tile, whose row groups share a
+  // pass over the weights, and on Apple9's staged tile passes of 64 rows and the rest (headPassRows), one or two rows on
+  // the column tile. Its storage reaches the rows its plans store, and its input is plain where it runs passes.
+  for (const auto &[family, headRows, kernels, storage] :
+       {std::tuple{9U, 66U, std::vector<std::string>{"gguf_decode_q4k_m64_a_f32", "gguf_column_a_f32"}, 66U},
+        {9U, 100U, {"gguf_decode_q4k_m64_a_f32", "gguf_decode_q4k_m48_a_f32"}, 112U},
+        {10U, 65U, {"gguf_matrix_a_f32_w32"}, 80U}, {10U, 66U, {"gguf_matrix_a_f32_w32"}, 80U},
+        {10U, 100U, {"gguf_matrix_a_f32_w32"}, 112U}, {11U, 66U, {"gguf_matrix_a_f32_w32"}, 80U}}) {
+    const Linear step = gpu(family, 16, StepKind::Decode);
+    const LinearScratchSize size = step.scratchSize(head.shape(), headRows);
+    const LinearBuffers tensors{
+        .input = allocate(backend, uint64_t{storage} * 17408 * 2),
+        .output = allocate(backend, uint64_t{storage} * 5120 * sizeof(float)),
+        .scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
+                    allocate(backend, size.counters)}};
+    metal::CommandGraph graph;
+    (void)step.addHead(graph, backend, tensors, head, headRows);
+    std::vector<std::string> ran;
+    for (const metal::ComputeDispatch &dispatch : graph.dispatches()) ran.emplace_back(dispatch.pipelineName);
+    const std::string what = "a vocabulary head of " + std::to_string(headRows) + " rows on Apple" + std::to_string(family);
+    require(ran == kernels, what + " ran " + std::to_string(ran.size()) + " dispatches, the first " +
+                                (ran.empty() ? "none" : ran.front()));
+    require(step.headStorageRows(headRows, head.shape()) == storage && step.headInput(head, headRows) == LinearInput::Plain,
+            what + " reaches " + std::to_string(step.headStorageRows(headRows, head.shape())) +
+                " rows of storage, not the " + std::to_string(storage) + " its plans store, or reads a table");
+  }
 }
 
 // A producer writes the table its consumer's plan reads into scratch that

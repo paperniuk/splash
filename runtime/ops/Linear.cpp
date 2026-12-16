@@ -248,7 +248,11 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
 }
 
 uint32_t Linear::headStorageRows(uint32_t rows, ProjectionShape shape) const {
-  const uint32_t passRows = headPassRows(rows);
+  const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, LinearEpilogue::None};
+  const LinearConfig whole = shape.trellis
+      ? trellisProjection(calibration_, w, shape.weightBits16)
+      : selectProjection(calibration_, int8Activations_, step_, selectedWorkload(w, shape.planOutputs), unitFormats(shape));
+  const uint32_t passRows = headPassRows(rows, whole.tile);
   uint32_t storage = 0;
   for (uint32_t first = 0; first < rows; first += passRows)
     storage = std::max(storage, first + storageRows(std::min(rows - first, passRows), shape));
@@ -256,13 +260,15 @@ uint32_t Linear::headStorageRows(uint32_t rows, ProjectionShape shape) const {
 }
 
 LinearInput Linear::headInput(const Projection &head, uint32_t rows) const {
-  return headPassRows(rows) == rows ? plan(head, rows).input() : LinearInput::Plain;
+  const LinearPlan whole = plan(head, rows);
+  return headPassRows(rows, whole.configuration().tile) == rows ? whole.input() : LinearInput::Plain;
 }
 
 PreparedInput Linear::addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
                               const Projection &head, uint32_t rows) const {
-  const uint32_t passRows = headPassRows(rows);
-  if (passRows == rows) return add(graph, std::move(buffers), head, plan(head, rows));
+  const LinearPlan whole = plan(head, rows);
+  const uint32_t passRows = headPassRows(rows, whole.configuration().tile);
+  if (passRows == rows) return add(graph, std::move(buffers), head, whole);
   const uint64_t inputRow = uint64_t{head.inputSize} * sizeof(uint16_t),
                  outputRow = uint64_t{head.outputSize} * elementBytes(head.destination);
   for (uint32_t first = 0; first < rows; first += passRows) {
