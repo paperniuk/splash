@@ -2879,6 +2879,9 @@ void checkPleTableFormats(const std::filesystem::path &directory) {
 // as their F32 1 + w, the convolution and time bias as the bf16 values they
 // equal, the router, gate and indexer as F32 rows and the token table as
 // stored.
+// With mlxPleTaps, the PLE convolution [channels, taps, 1], MLX's shape,
+// beside the GDN's [channels, 1, taps]: both plan as their bytes, each
+// channel's taps in order.
 void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tableWidth, bool float16 = false,
                             bool mlxPleTaps = false) {
   model::QwenTargetDimensions g = qwen4TransformersGeometry();
@@ -2919,13 +2922,14 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
   check(model::safetensors::normStorage(checkpoint, g) == model::safetensors::NormStorage::BelowMultipliers,
         "planner reads Qwen4's transformers norms as stored below their multipliers");
   for (const bool stream : {false, true}) {
-    const std::string mode = width + (stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "");
+    const std::string mode = width + (stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "") +
+                             (mlxPleTaps ? " (MLX PLE taps)" : "");
     std::vector<model::gguf::Image> images;
     try {
       images = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
                                               {.streamTable = stream});
     } catch (const std::exception &error) {
-      check(false, std::string("planner refused Qwen4's transformers layout: ") + error.what());
+      check(false, "planner refused Qwen4's transformers layout" + mode + ": " + error.what());
       return;
     }
     check(images.size() == g.layers + 3,
@@ -3060,7 +3064,7 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
       check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
             "a Qwen4 checkpoint of transformers names and its " + std::string(table.name) +
                 " table plans from its headers alone the images its files plan" + width +
-                (float16 ? " (F16)" : "") + (stream ? " (streamed)" : "") +
+                (float16 ? " (F16)" : "") + (mlxPleTaps ? " (MLX PLE taps)" : "") + (stream ? " (streamed)" : "") +
                 (refused.empty() ? "" : ": " + refused));
     }
   }
