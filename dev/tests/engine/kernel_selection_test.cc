@@ -952,9 +952,8 @@ AttentionPlan stepPlan(const ExecutionPlans &plans, std::span<const uint32_t> hi
                        const kv::Layout &layout, AttentionVariant v) {
   std::vector<kv::ChunkedPrefillParams> lanes;
   for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, laneCap));
-  const AttentionWorkspace lane = plans.laneAttentionWorkspace(heads, layout);
   return plans.attention(lanes, heads, layout,
-                         {lane.partialsBytes * histories.size(), lane.statisticsBytes * histories.size()},
+                         plans.stepAttentionWorkspace(heads, layout, static_cast<uint32_t>(lanes.size())),
                          StepKind::Decode, v);
 }
 
@@ -975,9 +974,8 @@ RelativeAttentionPlan relativeStepPlan(const ExecutionPlans &plans, std::span<co
                                        uint32_t laneCap, const kv::Layout &layout, RelativeAttentionVariant v) {
   std::vector<kv::ChunkedPrefillParams> lanes;
   for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, laneCap));
-  const AttentionWorkspace lane = RelativeAttention::laneWorkspace(layout);
   return RelativeAttention::plan(lanes, layout, plans.calibration().attention, plans.linear().int8Activations(),
-                                 {lane.partialsBytes * histories.size(), lane.statisticsBytes * histories.size()}, v,
+                                 RelativeAttention::stepWorkspace(layout, static_cast<uint32_t>(lanes.size())), v,
                                  StepKind::Decode);
 }
 
@@ -1084,9 +1082,10 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
       workspace.add(fmt + " prefill chunk: " + attempt([&] {
                       return describe(plans.sequenceAttentionWorkspace(family.attentionQueryHeads, layout));
                     }));
-      workspace.add(fmt + " decode per lane: " + attempt([&] {
-                      return describe(plans.laneAttentionWorkspace(family.attentionQueryHeads, layout));
-                    }));
+      for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
+        workspace.add(fmt + " decode step of " + std::to_string(lanes) + " lanes: " + attempt([&] {
+                        return describe(plans.stepAttentionWorkspace(family.attentionQueryHeads, layout, lanes));
+                      }));
     }
   });
 }
@@ -1142,8 +1141,9 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
       }
       workspace.add(fmt + " prefill chunk: " +
                     attempt([&] { return describe(RelativeAttention::sequenceWorkspace(layout)); }));
-      workspace.add(fmt + " decode per lane: " +
-                    attempt([&] { return describe(RelativeAttention::laneWorkspace(layout)); }));
+      for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
+        workspace.add(fmt + " decode step of " + std::to_string(lanes) + " lanes: " +
+                      attempt([&] { return describe(RelativeAttention::stepWorkspace(layout, lanes)); }));
     }
   });
 }

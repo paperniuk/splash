@@ -23,9 +23,9 @@ using splash::test::require;
 
 // A workspace holds tile splits of a geometry's tiles (ops::PagedAttention::
 // workspace): a prompt chunk's arena kAttentionSequenceSplits, which hold the
-// plan of any one sequence of up to the budget's rows after any history, a
-// decode lane's kAttentionMaximumSplits, a lane's one tile at the most
-// splits, so that every lane of a step attends in one dispatch.
+// plan of any one sequence of up to the budget's rows after any history, and a
+// decode step's its stepSlots, in which every lane of the step attends in one
+// dispatch.
 void attention() {
   using namespace splash;
   for (const uint32_t queryHeads : {16U, 24U}) {

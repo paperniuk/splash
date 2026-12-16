@@ -94,15 +94,13 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
 
 TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
-  // The attention of up to kAttentionLanes lanes, and the MoE plan of every
-  // step of up to its most rows.
-  const ops::AttentionWorkspace lane = attentionWorkspace(geometry, operators, ops::StepKind::Decode);
-  const uint32_t attending = std::min(target.lanes, kAttentionLanes);
+  // The attention of a step of its lanes, and the MoE plan of every step of
+  // up to its most rows.
   TargetRows shape{.rows = stepStorageRows(target.stepRows()),
                    .chunks = 1,
                    .chunkRows = stepStorageRows(target.stepRows()),
                    .lanes = target.lanes,
-                   .attention = {lane.partialsBytes * attending, lane.statisticsBytes * attending},
+                   .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
                    .moe = {},
                    .stepSplits = target.lanes > 1 && target.kvLayout.reads == kv::Reads::EveryPage &&
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },

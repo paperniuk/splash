@@ -419,11 +419,10 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
 }
 
-// A decode step's plan of a case's lanes, with the runtime's lane workspaces.
+// A decode step's plan of a case's lanes, with the runtime's workspace of them.
 ops::RelativeAttentionPlan decodePlanOf(const Case &data, const Step &step) {
-  const ops::AttentionWorkspace lane = RelativeAttention::laneWorkspace(data.layout);
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, data.attention(), ops::Int8Activations::On,
-                                 {lane.partialsBytes * data.lanes, lane.statisticsBytes * data.lanes}, data.variant,
+                                 RelativeAttention::stepWorkspace(data.layout, data.lanes), data.variant,
                                  ops::StepKind::Decode);
 }
 
@@ -1174,7 +1173,7 @@ void checkPlans() {
     // narrow cap's rows), its layer's variant (a sliding layer's window, a
     // full layer's position scale) and queries' format, and a lane's splits
     // of its own pages.
-    const ops::AttentionWorkspace lanes = RelativeAttention::laneWorkspace(layout);
+    const ops::AttentionWorkspace twoLanes = RelativeAttention::stepWorkspace(layout, 2);
     for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
       for (const uint32_t cores : {kCores, 32U})
         for (const auto variant : {kSliding, kFull}) {
@@ -1184,8 +1183,7 @@ void checkPlans() {
             ops::AttentionCalibration row = test::attentionRow(int8QueriesFromPages);
             row.cores = cores;
             return RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                           {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
-                                           ops::StepKind::Decode);
+                                           twoLanes, variant, ops::StepKind::Decode);
           };
           const std::string suffix = std::string(cap > kLaneRows ? "_r16" : "") +
                                      (variant.windowTokens ? "_w1023" : "") + (variant.positionScaled ? "_scaled" : "");
@@ -1204,8 +1202,7 @@ void checkPlans() {
                                                {5, "_r5"}, {6, ""}, {8, ""}}) {
             const ops::RelativeAttentionPlan fewer =
                 RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                        {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
-                                        ops::StepKind::Decode, laneRows);
+                                        twoLanes, variant, ops::StepKind::Decode, laneRows);
             const bool wide = cap > kLaneRows;
             require(fewer.decodePipeline() == "relative_attention_" + name + "_decode" +
                                                   std::string(wide ? "_r16" : tile) +
@@ -1233,7 +1230,7 @@ void checkPlans() {
           ops::AttentionCalibration apple9 = withTiles(test::attentionRow(ops::kNever), Tiles::Apple9);
           apple9.cores = cores;
           require(RelativeAttention::plan(steps, layout, apple9, ops::Int8Activations::On,
-                                          {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
+                                          twoLanes, variant,
                                           ops::StepKind::Decode)
                           .decodePipeline() ==
                       "relative_attention_" + name + "_decode" +

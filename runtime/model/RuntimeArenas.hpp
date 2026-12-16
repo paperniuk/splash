@@ -875,13 +875,6 @@ constexpr uint32_t decodeTensorCount =
 // most a draft step of up to its lanes binds (draftStepLanes), its lanes at
 // least. Every other decode tensor holds its lanes.
 [[nodiscard]] uint32_t draftArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
-// The lanes whose attention a decode step's workspace holds at once, each at
-// the most splits, so that a step of up to eight lanes attends in one
-// dispatch whatever their histories. A wider step's lanes take it in turn
-// (ops::groupDispatches) at the splits their plan gives them, so that a
-// lane's splits never depend on the workspace: at 64 lanes of
-// Qwen3.6-35B-A3B it holds 134 MB where every lane's would take 1.07 GB.
-inline constexpr uint32_t kAttentionLanes = 8;
 // The target step tensors' shape of a runtime's decode steps: every lane's
 // rows, one chunk.
 [[nodiscard]] TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);

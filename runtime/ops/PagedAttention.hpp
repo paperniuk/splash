@@ -112,6 +112,14 @@ struct AttentionWorkspace final {
 inline constexpr uint32_t kAttentionSequenceSplits = 2 * kv::kAttentionMaximumSplits;
 static_assert(kAttentionSequenceSplits == SPLASH_ATTENTION_DISPATCH_SPLITS, "a dispatch lists any one sequence's splits");
 
+// The lanes a decode step's workspace holds at once where each takes its own
+// splits (a sparse layout's, relative attention's), at the most of them, so
+// that a step of up to eight lanes attends in one dispatch whatever their
+// histories. A wider step's lanes take it in turn (groupDispatches) at the
+// splits their plan gives them, so that a lane's splits never depend on the
+// workspace.
+inline constexpr uint32_t kAttentionLanes = 8;
+
 // How one attention layer attends, of the variants its geometry is compiled
 // for (kCompiledAttention, PagedAttention.cpp): its queries and keys rotated
 // by the geometry's RoPE, or unrotated (NoPE); and each row over its whole
@@ -323,14 +331,15 @@ public:
 
   // The workspace of `slots` tile splits of a geometry's tiles. The runtime
   // owns allocation: a prompt chunk's takes kAttentionSequenceSplits, a decode
-  // lane's kAttentionMaximumSplits (its one tile at the most splits, or each
-  // of its two, past 8 rows, at most 32).
+  // step's stepSlots.
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
-  // The tile splits the lanes of a dense decode step of `lanes` take at most
-  // together on a GPU of `cores` cores: as many as one lane alone may take, or
-  // as fill kStepThreadgroupsPerCore threadgroups a core where that is more,
-  // and the one split every other lane takes whatever its share, within one
-  // dispatch's.
+  // The tile splits the lanes of a decode step of `lanes` take at most together
+  // on a GPU of `cores` cores, in whose workspace a step of as many attends in
+  // one dispatch. A dense layout's share the cores: as many as one lane alone
+  // may take, or as fill kStepThreadgroupsPerCore threadgroups a core where
+  // that is more, and the one split every other lane takes whatever its share,
+  // within one dispatch's. A sparse layout's take kAttentionMaximumSplits each,
+  // up to kAttentionLanes of them at once.
   [[nodiscard]] static uint32_t stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:

@@ -251,10 +251,7 @@ AttentionFixturePlan casePlan(AttentionShape shape, bool prefill, uint32_t lanes
   AttentionFixturePlan::Histories histories{};
   std::fill_n(histories.begin(), caseLanes, history);
   AttentionWorkspace scratch = relative ? AttentionWorkspace{} : plans.sequenceAttentionWorkspace(shape.queryHeads, layout);
-  if (!prefill && !relative) {
-    const AttentionWorkspace lane = plans.laneAttentionWorkspace(shape.queryHeads, layout);
-    scratch = {lane.partialsBytes * caseLanes, lane.statisticsBytes * caseLanes};
-  }
+  if (!prefill && !relative) scratch = plans.stepAttentionWorkspace(shape.queryHeads, layout, caseLanes);
   std::vector<uint32_t> held;
   if (!prefill)
     for (const uint32_t lane : laneRows) held.push_back(std::min(lane, rows));
@@ -600,8 +597,7 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
       backend, rows * RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension, "inkling-output");
   const AttentionWorkspace capacity =
       prefill ? RelativeAttention::sequenceWorkspace(layout)
-              : AttentionWorkspace{RelativeAttention::laneWorkspace(layout).partialsBytes * plan.lanes,
-                                   RelativeAttention::laneWorkspace(layout).statisticsBytes * plan.lanes};
+              : RelativeAttention::stepWorkspace(layout, plan.lanes);
   const RelativeAttentionPlan attention =
       RelativeAttention::plan(sequences, layout, plans.calibration().attention, Int8Activations::On, capacity, variant,
                               prefill ? StepKind::Prefill : StepKind::Decode);

@@ -372,6 +372,15 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
                   "a decode step's lanes do not score the queries their own splits would");
           require(std::ranges::all_of(step.sequences(), [&](const auto &lane) { return lane.splits == alone; }),
                   "a decode step's lanes plan other splits than alone");
+          // A step's workspace (stepSlots) holds its lanes in one dispatch,
+          // one lane of a long history beside lanes of none too; a sparse
+          // step's as far as kAttentionLanes.
+          std::vector<kv::ChunkedPrefillParams> steep(lanes, sequenceOf(0, rows));
+          steep.back() = one[0];
+          if (!sparse || lanes <= ops::kAttentionLanes)
+            for (const std::vector<kv::ChunkedPrefillParams> &all : {equal, steep})
+              require(plan(all, ops::StepKind::Decode, cores, most(lanes, cores)).dispatches().size() == 1,
+                      "a decode step's workspace does not hold its lanes in one dispatch");
           require(step.stepSplits().has_value() == (!sparse && lanes > 1),
                   "the device lists other splits than those of a step of several dense lanes");
           if (!step.stepSplits()) continue;
@@ -392,6 +401,9 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
                     "the device picks a step's splits for other pages, or past those a lane takes alone");
         }
     }
+  for (const uint32_t lanes : {0U, SPLASH_MAXIMUM_BATCH_WIDTH + 1})
+    rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kCores); },
+            "invalid attention sequences", "a workspace of no lanes or more than a batch was sized");
   if (sparse) return;
   // A step's most splits: one lane's, and one for every other, or eight
   // threadgroups a core where those are more, within a dispatch's.

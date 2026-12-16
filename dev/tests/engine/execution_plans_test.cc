@@ -120,7 +120,7 @@ void baselinePlans() {
           covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk, StepKind::Prefill).workspace(), 1,
                  attentionFields);
         }
-      const auto stride = plans.laneAttentionWorkspace(queryHeads, kvLayout);
+      const auto stride = plans.stepAttentionWorkspace(queryHeads, kvLayout, 1);
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const std::array<uint32_t, 4> histories{0, 31, 2048, 8192};
         const auto chunks = lanesAfter(std::span(histories).first(lanes));
@@ -131,12 +131,13 @@ void baselinePlans() {
         require(std::ranges::all_of(apart.sequences(), [](const auto &one) { return one.splits == 32; }) &&
                     apart.dispatches().size() == 1,
                 "a chunk's short sequences no longer attend in one dispatch of 32 splits each");
-        const auto step = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes), StepKind::Decode);
+        const auto workspace = plans.stepAttentionWorkspace(queryHeads, kvLayout, lanes);
+        const auto step = plans.attention(chunks, queryHeads, kvLayout, workspace, StepKind::Decode);
         require(std::ranges::all_of(step.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
                     step.stepSplits().has_value() == (lanes > 1) && step.dispatches().size() == 1,
                 "a decode step's lanes do not share the device in one dispatch");
         covers(stride, apart.workspace(), lanes, attentionFields);
-        covers(stride, step.workspace(), lanes, attentionFields);
+        covers(workspace, step.workspace(), 1, attentionFields);
       }
       {
         const std::array<uint32_t, 1> deep{131072};
@@ -476,11 +477,11 @@ void memoryRates() {
 void workspaceBounds() {
   const ExecutionPlans plans(device(), Int8Activations::On);
   const std::array<uint32_t, 3> histories{31, 32, 32769};
-  const auto verify = plans.laneAttentionWorkspace(24, attentionShapes[0].layout);
+  const auto verify = plans.stepAttentionWorkspace(24, attentionShapes[0].layout, 1);
   // Lanes after 31, 32 and 32,769 tokens read 2, 2 and 1,025 pages, the last
   // at up to 65 splits.
-  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout, workspaceOf(verify, 3),
-                                     StepKind::Decode);
+  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout,
+                                     plans.stepAttentionWorkspace(24, attentionShapes[0].layout, 3), StepKind::Decode);
   require(exact.sequences().size() == 3 && exact.stepSplits() && exact.stepSplits()->pages[0] == 2 &&
               exact.stepSplits()->pages[1] == 2 && exact.stepSplits()->pages[2] == 1025 &&
               exact.stepSplits()->most_splits[0] == 32 && exact.stepSplits()->most_splits[2] == 65,
@@ -519,7 +520,7 @@ void workspaceBounds() {
 void invalidLookupsAndContextEdges() {
   const ExecutionPlans plans(device(), Int8Activations::On);
   const auto kvLayout = attentionShapes[0].layout;
-  const auto workspace = workspaceOf(plans.laneAttentionWorkspace(24, kvLayout), SPLASH_MAXIMUM_BATCH_WIDTH);
+  const auto workspace = workspaceOf(plans.stepAttentionWorkspace(24, kvLayout, 1), SPLASH_MAXIMUM_BATCH_WIDTH);
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH + 1> histories{};
   for (uint32_t lane = 0; lane < histories.size(); ++lane) histories[lane] = lane;
   for (const size_t lanes : {size_t{0}, histories.size()})

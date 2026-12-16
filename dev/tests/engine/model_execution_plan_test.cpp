@@ -1267,11 +1267,11 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {215'187'456, 196'460'544},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {139'706'368, 120'979'456},
                               {467'058'688, 448'331'776, 448'331'776});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {159'416'320, 152'797'184},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 102'481'920},
                               {295'256'064, 231'063'552, 231'063'552});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of IQ3_XXS experts", lookupExperts(), {159'416'320, 152'797'184},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of IQ3_XXS experts", lookupExperts(), {109'101'056, 102'481'920},
                               {295'256'064, 282'378'240, 282'214'400});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
                               {233'897'984, 225'968'128}, {786'153'472, 670'531'584, 670'531'584});

@@ -934,8 +934,8 @@ template <class Layout>
   return {};
 }
 // The attention workspace a target of its layout's steps take: a prompt
-// chunk's sequence's (StepKind::Prefill) or a decode lane's (StepKind::Decode)
-// partials and statistics, those of the shared attention
+// chunk's sequence's (StepKind::Prefill) or a decode step's of its lanes
+// (StepKind::Decode) partials and statistics, those of the shared attention
 // (ops::PagedAttention), which a family whose attention is its own sizes by
 // its own operator instead.
 template <class Layout>
@@ -943,7 +943,7 @@ template <class Layout>
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
   return step == ops::StepKind::Decode
-             ? operators.laneAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout)
+             ? operators.stepAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout, geometry.lanes)
              : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);
 }
 

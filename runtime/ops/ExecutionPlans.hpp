@@ -136,13 +136,10 @@ public:
                             StepKind step) const;
 
   // The attention workspace that holds any one sequence's partials, a
-  // prompt chunk's; and a decode lane's, the most split slots a lane of up to
-  // a verify block's rows takes: one tile at the most splits, which a lane of
-  // two tiles' 32 splits each stays within (PagedAttention.cpp,
-  // attentionSplits), so that a step's lanes, their workspaces added, attend
-  // in one dispatch.
+  // prompt chunk's; and a decode step's of up to `lanes` lanes
+  // (PagedAttention::stepSlots).
   [[nodiscard]] AttentionWorkspace sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
-  [[nodiscard]] AttentionWorkspace laneAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
+  [[nodiscard]] AttentionWorkspace stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout, uint32_t lanes) const;
   [[nodiscard]] DraftAttentionWorkspace draftAttentionWorkspacePerLane(
       DraftAttentionShape shape) const;
   // The workspace of every MoE plan of 1 to `maximumRows` rows of `step`'s

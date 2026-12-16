@@ -396,6 +396,7 @@ void PagedAttention::group(AttentionPlan &plan) {
 
 uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores) {
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid attention sequences");
+  if (selectsBlocks(layout)) return std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits;
   const uint32_t splitGroups = layout.kvHeads * tileParts(queryHeads, layout);
   const uint32_t fill = (kStepThreadgroupsPerCore * cores + splitGroups - 1) / splitGroups;
   return std::min({lanes * kv::kAttentionMaximumSplits, std::max(kv::kAttentionMaximumSplits, fill) + lanes - 1,

@@ -221,15 +221,16 @@ public:
       std::span<const kv::ChunkedPrefillParams> sequences, kv::Layout layout);
   // The workspace of `slots` tile splits, as PagedAttention::workspace; and
   // those the runtime allocates, as ExecutionPlans::sequenceAttentionWorkspace
-  // and laneAttentionWorkspace size the paged attention's: a prompt
+  // and stepAttentionWorkspace size the paged attention's: a prompt
   // sequence's (kAttentionSequenceSplits, any one sequence's splits) and a
-  // decode lane's (kv::kAttentionMaximumSplits; a step's lanes add theirs).
+  // decode step's of `lanes` lanes, kv::kAttentionMaximumSplits each, up to
+  // kAttentionLanes of them at once.
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, kv::Layout layout);
   [[nodiscard]] static AttentionWorkspace sequenceWorkspace(kv::Layout layout) {
     return workspace(kAttentionSequenceSplits, layout);
   }
-  [[nodiscard]] static AttentionWorkspace laneWorkspace(kv::Layout layout) {
-    return workspace(kv::kAttentionMaximumSplits, layout);
+  [[nodiscard]] static AttentionWorkspace stepWorkspace(kv::Layout layout, uint32_t lanes) {
+    return workspace(std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits, layout);
   }
 
   // The plan of a command's sequences, whose dispatches each fit `capacity`:

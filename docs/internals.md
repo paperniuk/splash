@@ -1584,11 +1584,14 @@ streamed experts into their slots (`moe_expert_load`, 1 to 32 jobs) and of tenso
 Target attention runs once a layer for every sequence of a command, a decode step's lanes as a
 prompt chunk's sequences (`ops::PagedAttention`, `SplashAttentionSequence`): one q/k projection
 over all their rows, each sequence's queries staged after the one before it, and a split and a
-reduce for each run of sequences whose tiles' splits fit the workspace (`ops::AttentionPlan`),
-each sequence's split count its own bound's and history's, or, of a decode step's dense lanes, the
-one the device lists for it. A decode step's workspace holds up to eight lanes' tiles at the most
-splits (`model::kAttentionLanes`), which the lanes of a wider step that reads block lists take in
-turn at the splits their plan gives them. Every kernel
+reduce for each run of sequences whose tiles' splits fit the workspace and, dense, the 256 a
+dispatch lists (`ops::AttentionPlan`), each sequence's split count its own bound's and history's,
+or, of a decode step's dense lanes, the one the device lists for it. A decode step's workspace
+holds the most splits its lanes take together (`ops::PagedAttention::stepSlots`): a dense step's
+as many as one lane's, or as fill eight threadgroups a core where that is more, and one for every
+other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse layout's lanes take their own, up to
+eight of them at once (`ops::kAttentionLanes`), and the lanes of a wider step take it in turn.
+Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's
 as its selector writes them on the device (`DecodeTensor::LaneLayout`), each within its bound, its
