@@ -568,15 +568,17 @@ each with those at their least, mean and largest, the rise of
 cancellations, prompt and reused tokens, prefill and decode wall time, SSD
 writes and reads and spilled KV, and its requests' outcomes, latencies and
 output tokens a second; and the recovery: how long the server took to go
-idle, the rise of its request counters, the `/status` values of the idle
+idle; and, read 12 s later, past the state pool's trim (an engine that has
+held no request for 10 s gives back the pool's buffers beyond the next
+lane's), the rise of its request counters, the `/status` values of the idle
 before the load and after it, and what the idle after held beyond the idle
 before: Metal memory and footprint less what the KV pool's allocation, which
 keeps the extents it emptied until a reclaim, and the state buffers, cached
 or idle in the state pool, took on (`retained`), the memory the load left
 that nothing holds; the state pool's idle buffers, which it keeps for the
-lanes to come until a reclaim, their bytes (the state buffers less the
-cached states) and their count by kind (`idle_pool`); and the Metal memory
-no account of the memory governor charges, which grows only by what the
+lanes to come until that trim or a reclaim, their bytes (the state buffers
+less the cached states) and their count by kind (`idle_pool`); and the Metal
+memory no account of the memory governor charges, which grows only by what the
 Metal backend allocates untracked, as the governor charges every buffer the
 backend tracks, and only until that passes the reserve the governor charges
 for untracked memory, and the footprint outside Metal memory, which a leak

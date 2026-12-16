@@ -1667,7 +1667,9 @@ LOAD_LEAKS = {
     ),
 }
 # The state pool's idle buffers by kind, which it keeps for the lanes to
-# come until a reclaim gives them back.
+# come until the engine has held no request for 10 s, when it gives back
+# those beyond the next lane's, or a reclaim gives them back (1.8.2's only
+# so).
 IDLE_POOL = (
     "state.idle_gdn_cells",
     "state.idle_draft_rings",
@@ -1714,6 +1716,11 @@ REQUEST_COUNTERS = (
     "requests.timed_out",
     "requests.failed",
 )
+# How long after the server went idle the idle after a load is read: past the
+# state pool's trim, after 10 s without a request (WriteBehind's delay, which
+# /status does not report), which on the 48 GB M5 Pro gave the pool back
+# 10.2 to 10.7 s after a burst ended.
+POOL_TRIM_SECONDS = 12.0
 # What the summary reports the idle after the load holding beyond the idle
 # before it (memory_left): of LOAD_MEMORY, less what LOAD_CACHES took on, the
 # KV pool's allocation, which keeps the extents it emptied until a reclaim,
@@ -2134,16 +2141,17 @@ def run_load(
     left unanswered, its client starting the next. Each request ends in one
     record: done, cut, refused, http_error or unanswered (SERVED, FAILED).
     Once the clients are done the run waits for the server to go idle, and
-    the summary (LoadSummary) adds its recovery: how long that took, the
-    rise of the server's request counters from the idle before the load,
-    both idles' /status values and what the idle after held beyond the idle
-    before (memory_left); with `release`, then the /status values once a
+    the summary (LoadSummary) adds its recovery: how long that took; and,
+    read POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
+    server's request counters from the idle before the load, both idles'
+    /status values and what the idle after held beyond the idle before
+    (memory_left); with `release`, then the /status values once a
     release gave the server's cached states up (release_memory), and how
     long that took. A `soak` names itself one in its start, for check.py
     to judge its drift. Records LABEL.events.jsonl (start, the requests,
     summary, end) and LABEL.status.jsonl (the idle before, /status every
-    `poll_seconds`, the idle after and the release's). Each request may
-    take `timeout` seconds (Stream)."""
+    `poll_seconds` until the server went idle, the idle after and the
+    release's). Each request may take `timeout` seconds (Stream)."""
     text = ttft_corpus() if text is None else text
     model = served_model(port)
     before = wait_idle(port, 0)
@@ -2275,16 +2283,18 @@ def run_load(
                 f"a load client failed: {type(error).__name__}: {error}"
             ) from error
         finished = time.time()
-        after = wait_idle(port, 0)
+        wait_idle(port, 0)
+        idle_s = round(time.time() - finished, 2)
+        done.set()
+        after = wait_idle(port, POOL_TRIM_SECONDS)
+        poller.join(timeout=poll_seconds + 35)
         recovery = {
-            "idle_s": round(time.time() - finished, 2),
+            "idle_s": idle_s,
             "requests": counter_deltas(before, after, REQUEST_COUNTERS, ()),
             "before": load_values(before),
             "after": load_values(after),
         }
         recovery.update(memory_left(recovery["before"], recovery["after"]))
-        done.set()
-        poller.join(timeout=poll_seconds + 35)
         recorder.sample(after, recovery=True)
         if release:
             asked = time.time()

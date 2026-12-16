@@ -2306,9 +2306,10 @@ class LoadScenarioTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        patch = mock.patch.object(clients, "LOAD_RAMP_SECONDS", 0.5)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for name, seconds in (("LOAD_RAMP_SECONDS", 0.5), ("POOL_TRIM_SECONDS", 0.1)):
+            patch = mock.patch.object(clients, name, seconds)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def load(self, answer, label, seconds, n=5, options=None, **server):
         """A load run of `n` clients for `seconds`, with run_load's
@@ -2814,6 +2815,52 @@ class LoadScenarioTests(unittest.TestCase):
                 "leaks": {"metal_unaccounted": 60, "host": 40},
             },
         )
+
+    def test_the_idle_after_the_load_is_read_past_the_pools_trim(self):
+        # The server gives its pool's 2,048 idle bytes, two cells, back 0.3 s
+        # after its last answer, as an engine does 10 s after its last
+        # request: the idle after the load, read 0.6 s after the server went
+        # idle, shows the pool trimmed to where it was before the load, and
+        # how long the server took to go idle leaves that wait out, as the
+        # load's samples, every 0.1 s, end at the idle.
+        fake, ended = FakeCachingServer(), [0.0]
+
+        def answer(body):
+            yield from fake.answer(body)
+            ended[0] = time.time()
+
+        def status():
+            pooled = 0 if time.time() - ended[0] > 0.3 else 2048
+            return {
+                "state": {
+                    "bytes": 4096,
+                    "allocated_bytes": 4096 + pooled,
+                    "idle_gdn_cells": pooled // 1024,
+                }
+            }
+
+        with (
+            mock.patch.object(clients, "LOAD_CUT_SHARE", 0),
+            mock.patch.object(clients, "POOL_TRIM_SECONDS", 0.6),
+        ):
+            requests, summary, result = self.load(answer, "t", 1.0, status=status)
+        recovery = summary["recovery"]
+        self.assertEqual(
+            (
+                recovery["idle_pool"]["bytes"],
+                recovery["idle_pool"]["state.idle_gdn_cells"],
+            ),
+            (0, 0),
+        )
+        self.assertLess(recovery["idle_s"], 0.3)
+        samples = [
+            json.loads(line)
+            for line in (self.directory / "t.status.jsonl").read_text().splitlines()
+        ]
+        at = next(i for i, sample in enumerate(samples) if sample.get("recovery"))
+        answered = max(r["t"] for r in requests)
+        self.assertGreater(samples[at]["t"] - answered, 0.55)
+        self.assertLess(samples[at - 1]["t"] - answered, 0.3)
 
     def level(self, n, chunks_ms, middle=None, events=(), **last):
         """Concurrency `n` of load run l: a request cut after chunks at
