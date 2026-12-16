@@ -1794,8 +1794,8 @@ class FakeCachingServer:
 
 
 class ConversationScenarioTests(unittest.TestCase):
-    """The agent and edit scenarios: what their turns send, and what they
-    record of the cache's writes."""
+    """The agent, edit and drift scenarios: what their turns send, and what
+    they record of the cache's writes and of the drift's comparisons."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2193,6 +2193,109 @@ class ConversationScenarioTests(unittest.TestCase):
             {"agent_first_ttft_ms": 2, "agent_loop_ttft_ms": 4},
         )
 
+    def test_a_drift_run_compares_turns_with_fresh_prefills(self):
+        # Seven turns of one chat, compared every three turns from the
+        # second (turns 1 and 4) with the same request under a salt of its
+        # own, which the fake serves cold. Every reply reads its turn in four
+        # chunks, but the fresh prefill's at turn 4 differs in its second
+        # alone: the replies agree on their first chunk.
+        status = FakeCachingServer().status
+        sent = []
+
+        def answer(text):
+            body = json.loads(text)
+            sent.append(body)
+            messages, salt = body["messages"], body.get("cache_salt")
+            words = ["It", " reads", f" part {len(messages) // 2}", "."]
+            if salt == "drift 4":
+                words[1] = " says"
+            prompt = 100 * len(messages)
+            return [
+                *map(content_event, words),
+                usage_event(prompt, 0 if salt else max(0, prompt - 200)),
+            ]
+
+        with mock.patch.object(clients, "DRIFT_EVERY", 3):
+            self.run_scenario(
+                clients.run_drift, mock.Mock(answer=answer, status=status), "d", turns=7
+            )
+        self.assertEqual(
+            [r["turn_kind"] for r in self.events("d", "request")],
+            ["first", "loop", "fresh", "loop", "loop", "loop", "fresh", "loop", "loop"],
+        )
+        # The fresh prefill sends the turn's request under its salt; the next
+        # turn sends the chat with the turn's reply.
+        self.assertEqual(sent[2], {**sent[1], "cache_salt": "drift 1"})
+        self.assertEqual(
+            sent[3]["messages"][: len(sent[1]["messages"])], sent[1]["messages"]
+        )
+        self.assertEqual(
+            sent[3]["messages"][len(sent[1]["messages"])],
+            {"role": "assistant", "content": "It reads part 1."},
+        )
+        self.assertEqual(
+            [
+                {
+                    key: c[key]
+                    for key in ("turn", "prompt", "cached", "tokens", "agreed")
+                }
+                for c in self.events("d", "drift")
+            ],
+            [
+                {
+                    "turn": 1,
+                    "prompt": 300,
+                    "cached": [100, 0],
+                    "tokens": [4, 4],
+                    "agreed": 4,
+                },
+                {
+                    "turn": 4,
+                    "prompt": 900,
+                    "cached": [700, 0],
+                    "tokens": [4, 4],
+                    "agreed": 1,
+                },
+            ],
+        )
+        directory = Path(self.directory)
+        (directory / "d.out").write_text("DONE\n")
+        (directory / "d.meta.json").write_text(
+            json.dumps({"scenario": "drift", "build_id": "b1"})
+        )
+        result = check.check_run(check.Run(directory, "d"))
+        self.assertEqual((result["invalid"], result["failures"]), ([], []))
+        self.assertIn(
+            "drift: tokens agreeing with a fresh prefill's, by turn: 1 4/4 at 300, "
+            "4 1/4 at 900",
+            result["notes"],
+        )
+        self.assertIn(
+            "drift: agreeing on average 1.00 of the tokens over the first 1 "
+            "comparisons, 0.25 over the last 1",
+            result["notes"],
+        )
+        # A fresh prefill the cache served voids its comparison.
+        events = (directory / "d.events.jsonl").read_text()
+        (directory / "d.events.jsonl").write_text(
+            events.replace('"cached": [700, 0]', '"cached": [700, 600]')
+        )
+        self.assertEqual(
+            check.check_run(check.Run(directory, "d"))["invalid"],
+            ["drift: turn 4's fresh prefill found 600 prompt tokens cached"],
+        )
+        # Two empty replies agree.
+        (directory / "d.events.jsonl").write_text(
+            events.replace(
+                '"tokens": [4, 4], "agreed": 1', '"tokens": [0, 0], "agreed": 0'
+            )
+        )
+        self.assertIn(
+            "drift: agreeing on average 1.00 of the tokens over the first 1 "
+            "comparisons, 1.00 over the last 1",
+            check.check_run(check.Run(directory, "d"))["notes"],
+        )
+
     def test_a_run_passes_the_scenarios_options(self):
         class FakeServer:
             def __init__(self, tree, root, model, port, server_args, log):
@@ -2245,6 +2348,10 @@ class ConversationScenarioTests(unittest.TestCase):
             ran("edit", "--turn-tokens", "500", "--gap", "0.5").kwargs,
             {"timeout": clients.REQUEST_SECONDS, "turn_tokens": 500, "gap": 0.5},
         )
+        self.assertEqual(
+            ran("drift", "--turns", "400").kwargs,
+            {"timeout": clients.REQUEST_SECONDS, "turns": 400},
+        )
         # A load run takes each concurrency and its window, on a server each,
         # and its own options.
         load = ran(
@@ -2265,11 +2372,15 @@ class ConversationScenarioTests(unittest.TestCase):
                 "soak": True,
             },
         )
-        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
-            run.parse_args(
-                ["--tree", ".", "--machine", "m6", "--model", "m", "--label", "l"]
-                + ["--out", "o", "--scenario", "load", "--conversations", "2"]
-            )
+        for scenario in ("drift", "load"):
+            with (
+                mock.patch("sys.stderr", io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                run.parse_args(
+                    ["--tree", ".", "--machine", "m6", "--model", "m", "--label", "l"]
+                    + ["--out", "o", "--scenario", scenario, "--conversations", "2"]
+                )
 
 
 def load_sample(t, pressure="normal", **values):

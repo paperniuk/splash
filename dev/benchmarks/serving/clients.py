@@ -1,6 +1,6 @@
 """The serving benchmark's clients: what they send, what they record.
 
-Seven scenarios drive a running server over HTTP, stdlib only, so that they
+Eight scenarios drive a running server over HTTP, stdlib only, so that they
 measure every tree the same way (1.5.0, main and the candidate serve the same
 OpenAI API but different /status documents):
 
@@ -29,6 +29,10 @@ OpenAI API but different /status documents):
   its counters' changes, and the summary the bytes written a turn and per
   1,000 prompt tokens by cause, the prefix reuse rate and the time to first
   token of each kind of turn.
+- drift: one chat of hundreds of turns, each restoring the cached state the
+  turn before saved and saving the next, its greedy replies compared at
+  intervals with those of a fresh prefill of the same history: whether
+  rounding cached states turn after turn builds up. /status as agent's.
 - load: N clients of mixed traffic for a fixed time, their first requests
   spread over a ramp and each next one after a random wait: agent sessions
   that grow turn by turn toward long histories (agent's), short chats and
@@ -1605,6 +1609,90 @@ def run_edit(
             for c, chat in enumerate(chats):
                 chat.append(user(c, len(chat) // 2))
                 chat.append(ask("return", c, chat))
+        return run.finish()
+    finally:
+        run.close()
+
+
+# ---------------------------------------------------------------- drift
+
+
+# One chat of DRIFT_TURNS turns, each a user message of about
+# DRIFT_TURN_TOKENS tokens of source (edit's) and a greedy reply of at most
+# DRIFT_OUTPUT_TOKENS: every turn restores the state the turn before cached,
+# and its prompt's end caches the next, which int8 cached states round each
+# time. From the second turn, every DRIFT_EVERY turns the turn's request is
+# sent again under a cache_salt of its own, which keeps the cache from
+# serving it: a prefill of the whole history, whose reply the turn's is
+# compared with chunk by chunk, a token each. 300 turns hold about 55K
+# tokens and 30 comparisons, ten to each third check.py averages: a
+# comparison's share sits near 0 or 1, so in a third of fewer one moves the
+# average by more than a tenth.
+DRIFT_TURNS = 300
+DRIFT_TURN_TOKENS = 128
+DRIFT_OUTPUT_TOKENS = 32
+DRIFT_EVERY = 10
+
+
+def agreement(turn: int, served: Stream, fresh: Stream) -> dict:
+    """How far turn `turn`'s reply, its history `served` from the cache,
+    agrees with the reply of a `fresh` prefill of the same request: the
+    leading content chunks both share, a token each, of each one's, and the
+    prompt tokens each found cached."""
+    pairs = zip(served.text, fresh.text)
+    shared = itertools.takewhile(lambda pair: pair[0] == pair[1], pairs)
+    return {
+        "turn": turn,
+        "prompt": served.usage.get("prompt_tokens"),
+        "cached": [
+            dig(stream.usage, "prompt_tokens_details.cached_tokens")
+            for stream in (served, fresh)
+        ],
+        "tokens": [len(served.text), len(fresh.text)],
+        "agreed": sum(1 for _ in shared),
+    }
+
+
+def run_drift(
+    port: int,
+    directory: str,
+    label: str,
+    turns: int = DRIFT_TURNS,
+    turn_tokens: int = DRIFT_TURN_TOKENS,
+    gap: float = AGENT_GAP_SECONDS,
+    text: str | None = None,
+    timeout: float = REQUEST_SECONDS,
+) -> dict:
+    """The drift scenario against a fresh server: one chat of `turns` turns
+    (`first`, then `loop`), each adding a user message of about
+    `turn_tokens` tokens and the model's reply, `gap` seconds apart; from
+    the second, every DRIFT_EVERY turns the same request again under a
+    cache_salt of its own (`fresh`), each pair's agreement recorded as a
+    `drift` event. Returns the summary (write_summary)."""
+    text = ttft_corpus() if text is None else text
+    run = Turns(
+        port,
+        directory,
+        label,
+        "drift",
+        gap,
+        timeout,
+        turns=turns,
+        turn_tokens=turn_tokens,
+    )
+    try:
+        chat: list[dict] = []
+        for turn in range(turns):
+            chat.append(
+                edit_user(0, turn, run.material(text, turn, turn_tokens), False)
+            )
+            body = ttft_body(run.model, chat, DRIFT_OUTPUT_TOKENS)
+            (served,) = run.turn("first" if turn == 0 else "loop", [(0, body)])
+            if turn % DRIFT_EVERY == 1:
+                salted = json.dumps({**json.loads(body), "cache_salt": f"drift {turn}"})
+                (fresh,) = run.turn("fresh", [(0, salted)])
+                run.recorder.emit("drift", **agreement(turn, served, fresh))
+            chat.append(served.message())
         return run.finish()
     finally:
         run.close()

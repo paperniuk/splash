@@ -504,6 +504,7 @@ schema, and the client times what a user sees.
 | `warm` | per cached depth of `--sizes`, a fresh cold prefix, then 2 discarded and 8 measured ~300-token suffixes after it: the server's prompt time of each (`--trial` picks the texts, the same for every tree); `/status` as `serve1` |
 | `agent` | `--conversations` (4) coding-agent tool loops of `--turns` (12) turns that only grow: every turn all of them send, at the same instant, their conversation with the model's own last reply as an OpenAI client sends it back (its reasoning, its text and its tool call) and the tool's result after it, about `--turn-tokens` (1,000) tokens of source; they share their system prompt, with a guide of as many tokens, and their tool. The next turn starts `--gap` (0.5) seconds after the last reply, a tool that returns at once; `/status` at each turn's start and after the last turn's writes |
 | `edit` | `--conversations` (2) chats, one request at a time, each a turn, the chats taking turns, `--gap` (8) seconds after each reply, a user's pace: built over `--turns` (8) turns of a user message of about `--turn-tokens` tokens and the model's reply (`build`); then, at the turns a quarter, half and three quarters in, the conversation up to that turn's message sent again (`regenerate`), sent with another message in its place (`edit`), the edited branch taken a turn further (`follow`) and the original conversation, whole, a turn further (`return`); `/status` as `agent` |
+| `drift` | one chat of `--turns` (300) turns, one request at a time, each a user message of about `--turn-tokens` (128) tokens of source and a greedy reply of at most 32 tokens, `--gap` (0.5) seconds after the last reply: each turn restores the state the turn before cached and caches the next; from the second turn, every 10th is sent again under a `cache_salt` of its own (`fresh`), a prefill of the whole history the cache does not serve, and the two replies compared chunk by chunk; 300 turns hold about 55K tokens and 30 comparisons; `/status` as `agent` |
 | `load` | for each N of `--n`, on a fresh server: N clients for `--minutes`, of every five two running agent sessions (`agent`'s conversations, one at a time, of `--turns` (32) turns, each adding the model's reply and a tool result of about `--turn-tokens` tokens), two short chats (four user messages of about 256 tokens of source, replies of at most 128) and one long cold prompts (a document of about 16K tokens no request sent before, answers of at most 256); their first requests spread evenly over 10 s, each next one after an exponential wait of `--gap` (0.5) seconds on average, or a refusal's Retry-After where that is longer; 5 % of the requests given up after 0 to 63 output chunks; `/status` every 5 s. `--mix decode` makes every client ask, after the agents' guide, which the cache holds after the first request, for the numbers from 1 to between 280 and 529, a reply of about 1K to 2K tokens of at most 2,048, so that decode takes the GPU's time; `--no-max-tokens` sends no request's `max_tokens`, as most clients do, so that each start reserves the KV of the engine's projected output, 4,096 tokens |
 
 Every request timestamps each content chunk of its stream; its gaps are the
@@ -622,6 +623,21 @@ span between the two samples it ran between, so that once more than one
 span in a hundred holds one, its read widens the bound and does not count
 against it. Each gap past G is noted by the cause its server counted.
 
+`drift` measures whether rounding a conversation's cached state, which a
+default server keeps as int8 codes and each turn restores and caches again,
+builds up over hundreds of turns. Each comparison records the leading
+content chunks, a token each, that the turn's reply and the fresh prefill's
+share, and the prompt tokens each found cached; `check.py run` lists them by
+turn and gives their share of the longer reply on average over the first
+third of the comparisons and over the last, and a comparison whose fresh
+prefill the cache served is invalid. A greedy reply also changes with how
+its prompt was chunked, so even an exact restore does not agree with a
+fresh prefill on every token: run it once more with `--server-args
+'--cached-states exact'`, whose restores are the states cached bit for bit,
+and compare the two runs' last thirds. Run both with `--verify-rows all`
+among the server's arguments, under which a greedy request repeats its
+output alone on the server ([Sampling](api.md#sampling)).
+
 `agent` and `edit` measure what the SSD cache writes for the prefixes requests
 reuse; run them with the cache options to measure, such as
 `--server-args '--persistent-cache --cache-dir DIR'`, and a `--max-memory`
@@ -729,20 +745,20 @@ these do not excuse, notes them.
 | G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s; the p99 at most 5 s, and a `load` run's, a soak's too, at each concurrency at most 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and at each concurrency the contended units' p99 (`scheduler.contended_prefill_ms`) at most 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; where the Neural Engine split is on (`ane_ffn.minimum_rows`), a contended unit holds at least its least rows and a rest below them runs with it, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both bounds where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2); every gap past 2.5 s is listed |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
-| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, later arrivals for the server's lanes less one prefill commands of at most 8,192 rows (`memory_plan.budget.maximum_batch_width`; the most that may pass over it in a row, 24,576 rows at four lanes) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
-conversation gate to `agent` and `edit` runs, Soak to `load` runs with
-`--soak`, the others to churn runs, and the check of an `agent`, `edit` or
-`load` run notes what it measured. The check of a `churn` run also counts
-the client gaps past the decode gap target of 500 ms by cause, each taking
-the first of these that the `/status` samples from 2 s before it to 2 s
-after it show: a claim waiting for memory, the experts' size changing, a
-compaction, a replan, a history-stream wait, a committed prefill command;
+conversation gate to `agent`, `edit` and `drift` runs, Soak to `load` runs
+with `--soak`, the others to churn runs, and the check of an `agent`,
+`edit`, `drift` or `load` run notes what it measured. The check of a `churn`
+run also counts the client gaps past the decode gap target of 500 ms by cause,
+each taking the first of these that the `/status` samples from 2 s before it
+to 2 s after it show: a claim waiting for memory, the experts' size changing,
+a compaction, a replan, a history-stream wait, a committed prefill command;
 else it is unattributed. That of a `load` run notes at each concurrency,
 beside its G4 bound, the decode gaps past G its server counted from the
 idle before the load to its last sample, by the cause the server gave each

@@ -57,7 +57,7 @@ from dev.benchmarks.serving import clients
 
 # The test Macs, and any other (a release gate runner).
 MACHINES = ("studio", "m5", "m6", "mini", "other")
-SCENARIOS = ("churn", "ttft", "serve1", "warm", "agent", "edit", "load")
+SCENARIOS = ("churn", "ttft", "serve1", "warm", "agent", "edit", "drift", "load")
 # The scenarios that run for --minutes, and those that run a fresh server
 # for each concurrency of --n.
 TIMED_SCENARIOS = ("churn", "load")
@@ -551,22 +551,23 @@ def parse_args(argv=None):
         "--turns",
         type=int,
         help="agent: each conversation's turns; edit: those a conversation is "
-        "built over; load: each agent session's "
-        f"({clients.AGENT_TURNS}, {clients.EDIT_TURNS}, {clients.LOAD_AGENT_TURNS})",
+        "built over; drift: the chat's; load: each agent session's "
+        f"({clients.AGENT_TURNS}, {clients.EDIT_TURNS}, {clients.DRIFT_TURNS}, "
+        f"{clients.LOAD_AGENT_TURNS})",
     )
     parser.add_argument(
         "--turn-tokens",
         type=int,
-        help="agent, load: the tokens of each tool result; edit: of each user "
-        f"message ({clients.TURN_TOKENS})",
+        help="agent, load: the tokens of each tool result; edit, drift: of each "
+        f"user message ({clients.TURN_TOKENS}, drift {clients.DRIFT_TURN_TOKENS})",
     )
     parser.add_argument(
         "--gap",
         type=float,
-        help="agent, edit: seconds from a turn's last reply to the next turn; "
-        "load: a client's mean wait after an answer "
+        help="agent, edit, drift: seconds from a turn's last reply to the next "
+        "turn; load: a client's mean wait after an answer "
         f"({clients.AGENT_GAP_SECONDS:g}, {clients.EDIT_GAP_SECONDS:g}, "
-        f"{clients.AGENT_GAP_SECONDS:g})",
+        f"{clients.AGENT_GAP_SECONDS:g}, {clients.AGENT_GAP_SECONDS:g})",
     )
     parser.add_argument(
         "--mix",
@@ -629,8 +630,8 @@ def parse_args(argv=None):
         args.environment[key] = int(value)
     args.levels = [int(x) for x in args.n.split(",")]
     args.size_list = [int(x) for x in args.sizes.split(",")]
-    if args.scenario == "load" and args.conversations is not None:
-        parser.error("--conversations is agent's and edit's: load takes --n")
+    if args.scenario in ("drift", "load") and args.conversations is not None:
+        parser.error(f"--conversations is agent's and edit's, not {args.scenario}'s")
     # The conversation scenarios' own options: those left out take the
     # scenario's defaults.
     args.conversation_options = {
@@ -690,7 +691,7 @@ def main(argv=None) -> int:
         "repeat": args.repeat,
         "env": args.environment,
         "conversation_options": args.conversation_options
-        if args.scenario in ("agent", "edit", "load")
+        if args.scenario in ("agent", "edit", "drift", "load")
         else None,
         "load_options": args.load_options if args.scenario == "load" else None,
         "client_python": sys.version.split()[0],
@@ -810,12 +811,12 @@ def main(argv=None) -> int:
                         sizes=args.size_list,
                         timeout=args.request_seconds,
                     )
-                elif args.scenario in ("agent", "edit"):
-                    scenario = (
-                        clients.run_agent
-                        if args.scenario == "agent"
-                        else clients.run_edit
-                    )
+                elif args.scenario in ("agent", "edit", "drift"):
+                    scenario = {
+                        "agent": clients.run_agent,
+                        "edit": clients.run_edit,
+                        "drift": clients.run_drift,
+                    }[args.scenario]
                     summary = scenario(
                         args.port,
                         str(out),

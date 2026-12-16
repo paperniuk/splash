@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import statistics
 import sys
 from pathlib import Path
 
@@ -97,9 +98,10 @@ COMMAND_ROWS = 4 * 2048
 FIRST_TOKEN_MARGIN = 2
 THERMAL_HOT = ("serious", "critical")
 # The scenarios whose runs end in clients.write_summary's summary.
-CONVERSATION_SCENARIOS = ("agent", "edit")
+CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
 # The turns of those whose conversations grow: each request sends its
-# conversation's previous one and more (clients.run_agent, run_edit).
+# conversation's previous one and more (clients.run_agent, run_edit,
+# run_drift).
 GROWING_TURNS = ("first", "loop", "build")
 # Conversation: a growing turn's request finds at least this share of its
 # conversation's previous prompt cached. Of 583 such requests in five runs
@@ -729,6 +731,40 @@ def conversation_failures(run: Run) -> list[str]:
     return failures
 
 
+def drift(run: Run) -> tuple[list[str], list[str]]:
+    """A drift run's comparisons (clients.agreement): by turn, the tokens of
+    the reply its history served from the cache that agree with a fresh
+    prefill's, of the longer reply's, all of two empty ones; and their share
+    on average over the first third of the comparisons and over the last,
+    whose fall is what rounding the cached states built up. A fresh prefill
+    the cache served voids its comparison. Returns the invalid reasons and
+    the notes."""
+    compared = [e for e in run.events if e.get("kind") == "drift"]
+    reasons = [
+        f"drift: turn {c['turn']}'s fresh prefill found {c['cached'][1]} prompt "
+        "tokens cached"
+        for c in compared
+        if c["cached"][1]
+    ]
+    if not compared:
+        return reasons + ["drift: no comparison"], []
+    shares = [
+        c["agreed"] / longest if (longest := max(c["tokens"])) else 1.0
+        for c in compared
+    ]
+    third = max(1, len(compared) // 3)
+    return reasons, [
+        "drift: tokens agreeing with a fresh prefill's, by turn: "
+        + ", ".join(
+            f"{c['turn']} {c['agreed']}/{max(c['tokens'])} at {c['prompt']:,}"
+            for c in compared
+        ),
+        f"drift: agreeing on average {statistics.fmean(shares[:third]):.2f} of "
+        f"the tokens over the first {third} comparisons, "
+        f"{statistics.fmean(shares[-third:]):.2f} over the last {third}",
+    ]
+
+
 def mebibytes(count: float) -> str:
     return f"{count / (1 << 20):,.1f} MiB"
 
@@ -981,10 +1017,11 @@ def check_run(
     them why its machine was not quiet. Every run is judged on G8; a timed
     run, churn or load, also on G4 and G9; a churn run also on its load
     window, every client served, the store line and its first tokens' waits
-    (FIRST_TOKEN_MARGIN). An agent or edit run also on its conversations
-    (conversation_failures), and notes what it measured (write_notes); one
-    with no request, or with an answer that lacks its prompt length or a
-    cached token count of at most that length, is invalid instead. A load
+    (FIRST_TOKEN_MARGIN). An agent, edit or drift run also on its
+    conversations (conversation_failures), and notes what it measured
+    (write_notes), a drift run its comparisons too (drift); one with no
+    request, or with an answer that lacks its prompt length or a cached
+    token count of at most that length, is invalid instead. A load
     run's check notes its summaries (load_notes), and judges a soak's drift
     (soak)."""
     result = {
@@ -1008,6 +1045,10 @@ def check_run(
             return result
         result["failures"] += conversation_failures(run)
         result["notes"] += write_notes(run)
+    if scenario == "drift":
+        drift_invalid, drift_notes = drift(run)
+        result["invalid"] += drift_invalid
+        result["notes"] += drift_notes
     if scenario == "load":
         result["notes"] += load_notes(run)
         soak_failures, soak_notes = soak(run)
@@ -1130,6 +1171,7 @@ def workload(run: Run) -> tuple:
         "warm": ("depth", "trial", "index", "discarded"),
         "agent": conversation,
         "edit": conversation,
+        "drift": conversation,
     }
     keys = fields.get(scenario)
     cases = []
