@@ -557,12 +557,14 @@ from its first chunk to its last, a whole answer's tokens by its usage, as a
 tool call's arguments come in fewer chunks than tokens; the least, mean and
 largest of memory pressure, Metal memory, what the memory governor charges,
 the engine's footprint, active KV, KV allocated, cached KV pages, cached
-states, the state buffers allocated and the state pool's idle buffers of
-each kind, the SSD cache's use, the lanes in use, prefilling and
-decoding, the queue, whether a request waited in the queue while a lane
-was free (its mean the share of the samples that saw one), the requests
-held behind a refusal and those waiting for memory, and the Metal memory
-no account of the memory governor charges and the footprint outside
+states, their count, their share of the bytes cached states and cached KV
+pages hold and the cached KV tokens a cached state (66 % and 549 on
+average on 1.8.2's 48 GB M5 Pro at eight clients), the state buffers allocated
+and the state pool's idle buffers of each kind, the SSD cache's use, the lanes
+in use, prefilling and decoding, the queue, whether a request waited in the
+queue while a lane was free (its mean the share of the samples that saw one),
+the requests held behind a refusal and those waiting for memory, and the Metal
+memory no account of the memory governor charges and the footprint outside
 Metal memory, the host's own; the load window in twelve equal windows,
 each with those at their least, mean and largest, the rise of
 cancellations, prompt and reused tokens, prefill and decode wall time, SSD
@@ -730,7 +732,7 @@ these do not excuse, notes them.
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
-| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states; and its memory pressure at its highest |
+| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the

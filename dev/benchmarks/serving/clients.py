@@ -1658,13 +1658,19 @@ LOAD_WINDOWS = 12
 # each window reports, memory pressure among them as its index in
 # PRESSURE_LEVELS, as 1 or 0 whether a request waited in the queue while a
 # lane was free (QUEUED_LANE_FREE), whose mean is the share of the samples
-# that saw one, and the leak lines (LOAD_LEAKS), each a value less another:
+# that saw one, the leak lines (LOAD_LEAKS), each a value less another:
 # the Metal memory no account of the memory governor charges and the
-# footprint outside Metal memory, the host's own; and counters, whose rise
-# each window reports. The lanes in use (state.active_lanes) are those
-# prefilling and those decoding.
+# footprint outside Metal memory, the host's own, and of the bytes the
+# cached states and cached KV pages hold in memory the states' share
+# (STATE_SHARE) and the cached KV tokens a cached state (STATE_TOKENS), on
+# 1.8.2's 48 GB M5 Pro at eight clients 66 % and 549 on average; and
+# counters, whose rise each window reports. The lanes in use
+# (state.active_lanes) are those prefilling and those decoding.
 PRESSURE_LEVELS = ("normal", "warning", "critical")
 QUEUED_LANE_FREE = "queued_lane_free"
+STATE_SHARE = "cached_state_share"
+STATE_TOKENS = "kv_tokens_per_state"
+CACHED_STATES = (STATE_SHARE, STATE_TOKENS)
 LOAD_LEAKS = {
     "metal_unaccounted": (
         "memory_actual.current_bytes",
@@ -1693,7 +1699,9 @@ LOAD_GAUGES = (
     "kv.active_bytes",
     "kv.allocated_bytes",
     "kv.pages_cache",
+    "state.entries",
     "state.bytes",
+    *CACHED_STATES,
     "state.allocated_bytes",
     *IDLE_POOL,
     "disk.used_bytes",
@@ -1861,6 +1869,19 @@ def load_values(status: dict) -> dict:
     for name, (path, less) in LOAD_LEAKS.items():
         known = values[path], values[less]
         values[name] = None if None in known else known[0] - known[1]
+    states, entries, pages, page_bytes, page_tokens = (
+        values["state.bytes"],
+        values["state.entries"],
+        values["kv.pages_cache"],
+        dig(status, "memory_plan.model.kv_page_bytes"),
+        dig(status, "kv.block_tokens"),
+    )
+    known = None not in (states, entries, pages, page_bytes, page_tokens)
+    cached = known and states + pages * page_bytes
+    values[STATE_SHARE] = round(states / cached, 4) if cached else None
+    values[STATE_TOKENS] = (
+        round(pages * page_tokens / entries, 1) if known and entries else None
+    )
     return values
 
 

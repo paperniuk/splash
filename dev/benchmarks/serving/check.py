@@ -760,7 +760,7 @@ def write_notes(run: Run) -> list[str]:
 
 
 def load_notes(run: Run) -> list[str]:
-    """A load run's readouts, four lines for each concurrency's summary
+    """A load run's readouts, five lines for each concurrency's summary
     (clients.LoadSummary): its time to first token and decode gaps at p50
     and p99, its output tokens a second, its requests by outcome and those
     not answered by kind, and how long the server took to go idle after its
@@ -772,7 +772,8 @@ def load_notes(run: Run) -> list[str]:
     in use and those decoding on average and at most, as a decode mix fills
     them, the share of the samples with a request queued while a lane was
     free, the requests held behind a refusal on average, and each role's
-    share of the prefilled tokens."""
+    share of the prefilled tokens; and the cached states on average, their
+    share of the cache's bytes and the KV tokens each (cached_states)."""
 
     def size(count):
         return "unknown" if count is None else mebibytes(count)
@@ -845,7 +846,24 @@ def load_notes(run: Run) -> list[str]:
             f"{means['admission.held_behind_refusal']} held behind a refusal on "
             f"average; prefill shares {shares}"
         )
+        notes.append(
+            f"{level} cache: {means['state.entries']} cached states on average, "
+            + cached_states(means)
+        )
     return notes
+
+
+def cached_states(means: dict) -> str:
+    """Of load_values' means, the cached states' share of the bytes the
+    cached states and cached KV pages hold, and the cached KV tokens a
+    cached state."""
+    share, tokens = means[clients.STATE_SHARE], means[clients.STATE_TOKENS]
+    return (
+        ("unknown" if share is None else f"{share * 100:.0f} %")
+        + " of the cache's bytes, "
+        + ("unknown" if tokens is None else f"{tokens:,.0f}")
+        + " KV tokens each"
+    )
 
 
 def soak_window(name: str, row: dict) -> str:
@@ -854,7 +872,9 @@ def soak_window(name: str, row: dict) -> str:
     requests by outcome; on average its Metal memory, that outside its KV
     pool's allocation and state buffers, which a leak of Metal memory grows,
     and that outside the governor's accounts, its footprint outside Metal
-    memory and its cached states; and its memory pressure at its highest."""
+    memory and its cached states, with their share of the cache's bytes and
+    the KV tokens each (cached_states); and its memory pressure at its
+    highest."""
 
     def mean(path, *less):
         extents = [row[p] for p in (path, *less)]
@@ -872,7 +892,11 @@ def soak_window(name: str, row: dict) -> str:
         f"Metal {mean(metal)}, outside KV and states "
         f"{mean(metal, *clients.LOAD_CACHES)}, outside the accounts "
         f"{mean('metal_unaccounted')}, footprint outside Metal {mean('host')}, "
-        f"cached states {mean('state.bytes')} on average; pressure at most "
+        f"cached states {mean('state.bytes')}, "
+        + cached_states(
+            {key: row[key] and row[key][1] for key in clients.CACHED_STATES}
+        )
+        + " on average; pressure at most "
         + ("unknown" if pressure is None else clients.PRESSURE_LEVELS[pressure[2]])
     )
 

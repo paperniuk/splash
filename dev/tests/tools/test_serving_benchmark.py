@@ -2786,6 +2786,38 @@ class LoadScenarioTests(unittest.TestCase):
             )
         )
 
+    def test_the_samples_tell_the_cached_states_share_of_the_cache(self):
+        def cache(states, entries, pages):
+            return load_sample(
+                0,
+                state__bytes=states << 20,
+                state__entries=entries,
+                kv__pages_cache=pages,
+                kv__block_tokens=32,
+                memory_plan__model__kv_page_bytes=1 << 20,
+            )[1]
+
+        # Four cached states of 300 MiB beside 100 cached KV pages of 1 MiB
+        # and 32 tokens: three quarters of the cache's bytes are states', 800
+        # KV tokens a state. With nothing cached, neither is known.
+        held, empty = cache(300, 4, 100), cache(0, 0, 0)
+        self.assertEqual(
+            (held[clients.STATE_SHARE], held[clients.STATE_TOKENS]), (0.75, 800.0)
+        )
+        self.assertEqual(
+            (empty[clients.STATE_SHARE], empty[clients.STATE_TOKENS]), (None, None)
+        )
+        # The check reads them out on average: beside a sample of two states
+        # of 100 MiB, half the bytes and 1,600 tokens a state.
+        samples = [(0, held), (10, cache(100, 2, 100))]
+        self.level(8, [0.0, 100.0], events=[level_summary(8, 30, (), samples)])
+        (line,) = [n for n in self.judged()["notes"] if n.startswith("load n=8 cache")]
+        self.assertEqual(
+            line,
+            "load n=8 cache: 3.0 cached states on average, 62 % of the cache's "
+            "bytes, 1,200 KV tokens each",
+        )
+
     def test_the_recovery_reports_what_nothing_holds_the_pool_and_leaks(self):
         def values(memory, charged, footprint, kv, states, cached, cells):
             return load_sample(
@@ -3134,7 +3166,8 @@ class LoadScenarioTests(unittest.TestCase):
         memory = (
             "Metal 1,000.0 MiB, outside KV and states 600.0 MiB, outside the "
             "accounts -200.0 MiB, footprint outside Metal {} MiB, cached states "
-            "unknown on average; pressure at most normal"
+            "unknown, unknown of the cache's bytes, unknown KV tokens each on "
+            "average; pressure at most normal"
         )
         self.assertEqual(
             windows[0],
