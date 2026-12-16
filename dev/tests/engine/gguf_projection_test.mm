@@ -567,7 +567,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
   }
   constexpr uint32_t N = 512, columns = N + kPadding;
   // The staged and matrix tiles round their weights to half; the staged tile holds the decode tiles' 64 rows, the
-  // matrix tile a decode step's 128 in two row groups.
+  // matrix tile a decode step's 128 in row groups of 32.
   const bool staged = tile == LinearTile::GgufStaged, matrix = tile == LinearTile::GgufMatrix,
              halfWeights = staged || matrix;
   const uint32_t mostLanes = matrix ? kMaximumStagedRows / kLaneRows : staged ? kMaximumStagedLanes : kMaximumLanes,
@@ -649,6 +649,74 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
           (matrix ? ", plain/residual/gate-up/hyper-low" : ", plain/residual/gate-up") +
           ", dense and sparse inputs within fp64, lanes equal to one-lane projections" +
           (staged ? " (one lane on the 16-row tile too)" : "") + ", fp32 plain outputs rounding to bf16's");
+}
+
+// The matrix tile's walked row groups at each of `counts` rows, over single tensors [N, K] and a fused projection, plain,
+// residual and up-with-gate, unsplit and in four K partitions: every output within fp64 and every row the bits of its
+// row in a 64-row plan, whatever the rows beside it. `linear`'s law walks these plans in blocks of `block` row groups
+// (matrixWalkGroups; 0 all of them), which moves the threadgroups' order and no output.
+void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_t K, const std::vector<uint32_t> &counts,
+                uint32_t block) {
+  constexpr uint32_t kPlanRows = kMaximumDecodeTileRows;
+  const uint32_t most = (*std::ranges::max_element(counts) + kPlanRows - 1) / kPlanRows * kPlanRows;
+  for (const uint32_t rows : counts)
+    if (matrixWalkGroups(*linear.calibration().projection.matrixSplits, rows, K) != block)
+      fail("the law walks " + std::to_string(rows) + " rows of K " + std::to_string(K) + " in other blocks than " +
+           std::to_string(block));
+  const auto walked = [&](const std::vector<const Tensor *> &parts, LinearEpilogue epilogue, const std::string &what) {
+    const uint32_t covered = segmentColumns(parts), columns = covered + kPadding;
+    const Projection p = projection(parts, columns);
+    const std::vector<float> x = activations(Inputs::Dense, most, K);
+    const std::vector<float> auxiliary = epilogue == LinearEpilogue::UpWithGate
+        ? activations(Inputs::Dense, most, columns) : residuals(most, columns);
+    const std::vector<Dot> dots = products(parts, columns, x, most);
+    for (const uint32_t splits : {1u, 4u}) {
+      const LinearConfig tile = config(LinearTile::GgufMatrix, splits);
+      std::vector<uint16_t> plans;  // the rows of the 64-row plans
+      for (uint32_t first = 0; first < most; first += kPlanRows) {
+        const auto rows = [&](const std::vector<float> &values, uint32_t width) {
+          return storageRows({values.begin() + uint64_t{first} * width,
+                              values.begin() + uint64_t{first + kPlanRows} * width}, width, kPlanRows, kPlanRows);
+        };
+        const Outcome out = run(backend, linear,
+                                Linear::plan({{columns, K}, kPlanRows, epilogue}, tile, FloatOutput::BFloat16), p,
+                                nullptr, rows(x, K), rows(auxiliary, columns), kPoisonNaN, covered, what + " 64 rows");
+        plans.insert(plans.end(), out.output.begin(), out.output.begin() + uint64_t{kPlanRows} * columns);
+      }
+      for (const uint32_t rows : counts) {
+        const LinearWorkload w{{columns, K}, rows, epilogue};
+        const LinearPlan plan = Linear::plan(w, tile, FloatOutput::BFloat16);
+        const uint32_t storage = plan.storageRows();
+        const std::vector<uint16_t> aux = storageRows(auxiliary, columns, rows, storage);
+        const std::string label = what + " S=" + std::to_string(splits) + " " + std::to_string(rows) + " rows";
+        const Outcome out = run(backend, linear, plan, p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonFinite,
+                                covered, label);
+        checkValues(out, within(dots, true), {}, aux, w, rows, covered, label);
+        if (!sameRows(out.output, 0, plans, 0, rows, columns)) fail(label + ": differs from its rows' 64-row plans");
+      }
+    }
+  };
+  for (const Fmt f : {fmtNamed("af4g64"), Q4K}) {
+    const Tensor t = tensor(backend, f, N, K);
+    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+      walked({&t}, epilogue, std::string(fmtName(f)) + " K=" + std::to_string(K) + " " + epilogueName(epilogue));
+  }
+  const Tensor a = tensor(backend, Q4K, N, K), b = tensor(backend, fmtNamed("af4g64"), 64, K), c = tensor(backend, Q80, 64, K);
+  walked({&a, &b, &c}, LinearEpilogue::None, "fused q4k|af4g64|q80 K=" + std::to_string(K));
+  section("matrix row groups at K " + std::to_string(K) + ", " + std::to_string(counts.front()) + "-" +
+          std::to_string(counts.back()) + " rows walked " + (block ? "in blocks of " + std::to_string(block) : "at once") +
+          ", S 1 and 4, plain, residual, up-with-gate and fused, within fp64 and every row its 64-row plan's bits");
+}
+// The walks of both laws the families have, on this device: a 12-core Apple11's pairs of groups, where a deep K's last
+// group runs one fragment, and its groups all at once.
+void matrixWalks(MetalBackend &backend) {
+  DeviceCapabilities device;
+  device.appleGpuFamily = 11;
+  device.gpuCoreCount = 12;
+  device.memoryBytesPerSecond = 162'000'000'000;
+  const Linear m6(device, Int8Activations::On, StepKind::Decode);
+  matrixWalk(backend, m6, 128, 8192, {80, 112}, 2);
+  matrixWalk(backend, m6, 512, 2048, {40, 80, 96, 112}, 0);
 }
 
 // A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors
@@ -2456,8 +2524,9 @@ int main(int argc, char **argv) {
           decodeTile(backend, linear, LinearTile::GgufMatrix, false, decodeInputs(false),
                      tileFormats(LinearTile::GgufMatrix));
           fusedDecode(backend, linear, LinearTile::GgufMatrix, false);
+          matrixWalks(backend);
         } else {
-          section("matrix decode and matrix fused: skipped, the family does not plan the matrix tile");
+          section("matrix decode, fused and row groups: skipped, the family does not plan the matrix tile");
         }
       }
       if (wants("spread")) {

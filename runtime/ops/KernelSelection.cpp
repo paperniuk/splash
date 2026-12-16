@@ -253,7 +253,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
 // prefill tile unsplit. On the decode tiles, a plan runs the column tile at up
 // to GGUF_COLUMN_ROWS rows; else the matrix tile where the device's row has it
 // (ProjectionCalibration::matrixSplits), K holds a group for each of its
-// simdgroups and the unit takes no int8 decode tile, in one or two row groups
+// simdgroups and the unit takes no int8 decode tile, in its row groups
 // (matrixRowGroups), a gate/up pair in two passes, splitting by its law; else
 // the register or staged tile (stagedProjection), a plan of more rows than one
 // staged tile holds the staged tile's two row groups.

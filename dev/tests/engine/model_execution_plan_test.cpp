@@ -484,7 +484,7 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
 
 // A decode step holds a verify block a lane, 64 rows at four lanes, up to a
 // step's most (ExecutionLimits::stepRows); past one decode tile's 64 its
-// projections run the staged tile's two row groups, which store 96 rows at
+// projections run the decode tiles' row groups, which store up to 96 rows at
 // five and six lanes and 128 at seven and eight, so the decode arena's row
 // tensors and its target tensors hold the storage of every plan over the
 // step's rows on a decode step's plans: the target's projections, the

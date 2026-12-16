@@ -188,9 +188,9 @@ void apple9StagesPastTheRegisterTile() {
     }
 }
 
-// A decode step's plans of 65 to 128 rows run two row groups at its rows,
-// Apple9's of the staged tile (stagedRowGroups) and Apple10's and Apple11's of
-// the matrix tile (matrixRowGroups), unsplit or split by the device's law, and
+// A decode step's plans of 65 to 128 rows run row groups at its rows, Apple9's
+// two of the staged tile (stagedRowGroups) and Apple10's and Apple11's of 32
+// rows of the matrix tile (matrixRowGroups), unsplit or split by the device's law, and
 // past 128 rows the prefill tile. A prefill chunk's plans of those rows are the
 // step's where the device row's prefillDecodeTileRows holds them (Apple9's
 // 128), and Apple10's and Apple11's (64) the prefill tile.
@@ -215,10 +215,26 @@ void decodeStepsRunRowGroups() {
   static_assert(stagedTileRows(65) == 96 && stagedTileRows(96) == 96 && stagedTileRows(97) == 128 &&
                     stagedTileRows(128) == 128,
                 "row groups of 48 rows at 65-96, of 64 at 97-128");
-  static_assert(matrixStorageRows(65) == 96 && matrixStorageRows(96) == 96 && matrixStorageRows(97) == 128 &&
-                    matrixStorageRows(128) == 128,
-                "the matrix tile's two row groups hold the fragments of half the rows each: 96 at 65-96, 128 at "
-                "97-128, as the staged tile's");
+  // The matrix tile's hold the fragments the rows fill, in groups of two: no plan of 49 rows or more holds three or four
+  // accumulators a simdgroup, or computes a whole fragment of padding.
+  static_assert(matrixStorageRows(65) == 80 && matrixStorageRows(80) == 80 && matrixStorageRows(81) == 96 &&
+                    matrixStorageRows(97) == 112 && matrixStorageRows(128) == 128,
+                "a matrix plan stores the 16-row fragments its rows fill");
+  for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
+    const MatrixRowGroups groups = matrixRowGroups(rows);
+    require(groups.rows == (rows <= kMatrixFragmentRows ? kMatrixFragmentRows : 2 * kMatrixFragmentRows) &&
+                groups.groups == (rows + groups.rows - 1) / groups.rows,
+            "a matrix plan of " + std::to_string(rows) + " rows runs other than one 16-row group or groups of 32");
+  }
+  // Apple11 alone walks a deep K's groups in pairs, and only where the last runs one fragment.
+  for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 32U}, {11U, 12U}}) {
+    const MatrixLaw law = *gpu(family, cores).calibration().projection.matrixSplits;
+    for (const auto [rows, k, tail] : {std::tuple{80U, 17408U, true}, {97U, 17408U, true}, {96U, 17408U, false},
+                                       {128U, 17408U, false}, {80U, 5120U, false}})
+      require(matrixWalkGroups(law, rows, k) == (family == 11 && tail ? 2U : 0U),
+              "family " + std::to_string(family) + " walks " + std::to_string(rows) + " rows of " + std::to_string(k) +
+                  " inputs in other blocks than its law's");
+  }
 }
 
 // A plan of some of a chunk's rows (Linear::plan with chunkRows) takes the
@@ -565,12 +581,12 @@ void ggufPlans() {
                 prefill.configuration().splits == 1 && prefill.scratchSize().partials == 0,
             "GGUF tile rows and splits");
   }
-  // The staged and matrix tiles run plans of at most 128 rows, two row groups.
+  // The staged and matrix tiles run plans of at most 128 rows.
   const LinearWorkload longPrefill{{5120, 17408}, 129, LinearEpilogue::None};
   rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufStaged}, FloatOutput::BFloat16); },
           "the staged block tile runs plans of up to 128 rows", "the staged tile took a plan past 128 rows");
   rejects([&] { (void)Linear::plan(longPrefill, {.tile = LinearTile::GgufMatrix}, FloatOutput::BFloat16); },
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes",
+          "the matrix block tile takes up to 128 rows, a group per simdgroup, a gate/up in two passes",
           "the matrix tile took a plan past 128 rows");
   rejects([&] { (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .splits = 3}, FloatOutput::BFloat16); },
           "staged block splits take whole 32-input groups", "the staged tile split K three ways");
@@ -1223,6 +1239,19 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     metal::CommandGraph graph;
     (void)linear.add(graph, buffers, matching, plan);
     require(graph.dispatches().size() == 1, "the matching block projection did not encode its dispatch");
+  }
+  // The walk a family's law gives a plan reaches its kernel (matrixWalkGroups): 17408 inputs at 80 rows, whose last group
+  // runs one fragment, in pairs of groups on Apple11 and at once on Apple10, and at 96 rows at once on both.
+  for (const auto [family, walkedRows, walk] : {std::tuple{11U, 80U, 2U}, {11U, 96U, 0U}, {10U, 80U, 0U}}) {
+    const Linear step = gpu(family, 12, StepKind::Decode);
+    const LinearBuffers wide{.input = allocate(backend, walkedRows * 17408 * 2),
+                             .output = allocate(backend, walkedRows * 5120 * 2)};
+    metal::CommandGraph graph;
+    (void)step.add(graph, wide, matching, step.plan({{5120, 17408}, walkedRows}, matching));
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_w32" &&
+                static_cast<const GgufMatrixParams *>(graph.dispatches()[0].bytes.front().data)->walk == walk,
+            "Apple" + std::to_string(family) + "'s " + std::to_string(walkedRows) +
+                "-row matrix plan encodes another walk than its law's");
   }
   // The plan is the matrix tile's, which a family whose calibration plans none refuses when handed it, with nothing
   // encoded (matrixTileFamilies: its own selection never makes one).

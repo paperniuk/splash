@@ -266,7 +266,7 @@ void LinearPlan::requireConfiguration() const {
     if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
         c.oneGateUpPass)
       throw std::invalid_argument(
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes");
+          "the matrix block tile takes up to 128 rows, a group per simdgroup, a gate/up in two passes");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -805,10 +805,12 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the
-// tensor's columns over the plan's fragments, a gate/up as a gate pass and an
+// tensor's columns over one of the plan's row groups, a column tile's groups
+// side by side in grid.x (matrixRowGroups), a gate/up as a gate pass and an
 // up pass (addDecodeTensor); a fused projection's segments in one dispatch
-// (gguf_matrix_fused_m<rows>), in tile order (heaviestFirst), as the column
-// tile runs them.
+// (gguf_matrix_fused_*), in tile order (heaviestFirst), as the column tile
+// runs them. A hyper-connection mix's up projection (gguf_matrix_u_m16) runs
+// its groups of one fragment in grid.z, each streaming the weights.
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, const Projection *gate) const {
   // The matrix tile is a family's whose calibration gives it splits (ProjectionCalibration::matrixSplits). Its
@@ -820,7 +822,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const MatrixRowGroups groups = matrixRowGroups(w.rows);
-  const std::string rows = "_m" + std::to_string(groups.rows);
+  const uint32_t walk = matrixWalkGroups(*calibration_.projection.matrixSplits, w.rows, w.matrix.inputSize);
+  const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(groups.rows);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
@@ -831,8 +834,9 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
                                : std::string("gguf_matrix_") + epilogue) +
                   rows,
               std::move(bindings),
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
-              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+              GgufMatrixParams{
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
+              {s.outputSize / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -858,8 +862,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,
-              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add("gguf_matrix_fused" + rows, std::move(bindings), GgufMatrixFusedParams{params, walk},
+              {segmentColumns(p) / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
   }

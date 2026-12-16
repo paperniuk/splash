@@ -871,7 +871,11 @@ The rules:
    the prefill tile, and a projection of several segments runs them in one
    dispatch up to 64 rows and in one each past them; a decode step's
    vocabulary head, and the draft's over its blocks, runs passes of 64 rows
-   at 65-128 rows and one plan past them (`ops::headPassRows`).
+   at 65-128 rows and one plan past them (`ops::headPassRows`). On Apple10
+   and Apple11 the matrix tile takes these plans in row groups of 32 rows, of
+   16 up to 16 rows (`ops::matrixRowGroups`), which walk beside each column
+   tile and read its weights from memory once for all of them, so a plan
+   costs the 16-row fragments its rows fill.
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows

@@ -1466,11 +1466,15 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each "
                             "prefill tile and float tile");
   const Linear &linear = plans.decodeLinear();
+  // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
+  // (matrixRowGroups), whose count alone grows with the plan's past them.
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
-    const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister || t == LinearTile::GgufMatrix ||
-                       t == LinearTile::GgufPrefill;
-    return uint32_t(t) << 8 | (named ? plan.storageRows() : 0);
+    const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister || t == LinearTile::GgufPrefill;
+    const MatrixRowGroups groups = matrixRowGroups(plan.workload().rows);
+    return uint32_t(t) << 8 | (t == LinearTile::GgufMatrix ? groups.rows + (groups.groups > 1)
+                               : named                      ? plan.storageRows()
+                                                            : 0);
   };
   std::vector<UnitFormats> units;
   for (const FormatSet &set : formatSets()) {

@@ -108,6 +108,9 @@ struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // From this many inputs a plan whose last row group runs one fragment walks
+  // its groups in blocks of two (matrixWalkGroups); kNever all in one.
+  uint32_t pairedTailFromInputs;
 };
 
 struct ProjectionCalibration final {
@@ -130,8 +133,8 @@ struct ProjectionCalibration final {
   // many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
   // A prefill chunk's plans of up to this many rows run the decode tiles at a
-  // decode step's configuration of their rows (past one row group's 64 the
-  // staged tile's two row groups, stagedRowGroups, or the matrix tile's),
+  // decode step's configuration of their rows (past 64 the staged tile's two
+  // row groups, stagedRowGroups, or the matrix tile's, matrixRowGroups),
   // and plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
   // GGUF_ROW_GROUP_ROWS or GGUF_STAGED_ROWS.
   uint32_t prefillDecodeTileRows;
@@ -356,7 +359,8 @@ inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 51
 // to 16 rows, its k (32 threadgroups) in IQ3_XXS among them (100 KB in
 // flight), where two partitions took 17% more. Partitions keep two groups a
 // simdgroup.
-inline constexpr MatrixLaw kMatrixLaw{.latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8};
+inline constexpr MatrixLaw kMatrixLaw{
+    .latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8, .pairedTailFromInputs = kNever};
 
 // Apple9's staged tile takes the register tile's tiers of eight partitions:
 // over the 27B and 35B dense shapes they come within 0-9% of each shape's
@@ -474,8 +478,9 @@ inline constexpr uint32_t kApple9ProGpuCores = 20;
 // between take it.
 inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 // Apple10 and Apple11 keep chunks of more than 64 rows on the prefill tiles:
-// their decode step's plan of 65-128 rows, the matrix tile's two row groups,
-// ran 1.3-4.5x faster than the prefill tiles on projections of 640 columns or
+// their decode step's plan of 65-128 rows, the matrix tile's, measured in two
+// row groups of half the rows, before its groups of 32 (matrixRowGroups), ran
+// 1.3-4.5x faster than the prefill tiles on projections of 640 columns or
 // fewer but took up to 1.6x as long on wider ones (Q8_0 on the int8 prefill
 // tile from 2048 columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster
 // to 1.4x as long; 12-core M6), so no one row count holds there.
@@ -580,10 +585,18 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
 // Apple11 takes Apple10's row but for the 16-row lane from 4.5 bits: the M6's
 // 16-row tile takes as long a wave as its 8-row tile there (5120-input Q4_K,
 // 12-core M6), so its lanes keep 8 rows; 16 took 10% more on the 27B
-// UD-IQ3_XXS's Q4_K out-projections.
+// UD-IQ3_XXS's Q4_K out-projections. Its matrix tile's walk of a deep K pairs
+// the groups of a plan whose last runs one fragment: that group takes less time
+// a weight than the others, and walked beside two or three of them the 27B's
+// down projection (5120 x 17408, af4g64) took 9-11% longer at 80 rows and
+// 13-17% at 112 than the groups before them on the M6, in blocks of two 1-2%
+// and 18-20% less; at 5120 and 6144 inputs, and on the 32-core M5 Max, one
+// block takes no longer than two.
+inline constexpr uint32_t kApple11PairedTailInputs = 8192;
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.sixteenRowWaves = 0;
+  row.matrixSplits->pairedTailFromInputs = kApple11PairedTailInputs;
   return row;
 }();
 

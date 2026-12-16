@@ -113,16 +113,16 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // pass.
 // GgufMatrix: a decode plan of up to kMaximumStagedRows rows on the column
 // tile's grid whose simdgroups run matmul2d on 16-row fragments from registers
-// (kernels/decode/linear_gguf_matrix.metal), in one or two row groups
-// (matrixRowGroups), split across threadgroups as the column tile is.
+// (kernels/decode/linear_gguf_matrix.metal), in row groups walked beside its
+// column tiles (matrixRowGroups), split across threadgroups as the column tile is.
 enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
-// One staged tile's most rows, and the register and column tiles' (the
-// decode tiles): a plan of more runs a decode step's two row groups of the
-// staged tile up to kMaximumStagedRows, a step of eight lanes, and a prefill
-// chunk's the same up to its device row's prefillDecodeTileRows (Apple9's
-// kMaximumStagedRows), past them the prefill tiles, the int8 one where its
-// paths take it (selectProjection); a gate/up pair of more runs as a gate plan
-// and an up plan (LinearEpilogue).
+// One staged tile's most rows, and the register and column tiles' (the decode
+// tiles): a plan of more runs a decode step's row groups of the matrix tile
+// (matrixRowGroups), or the staged tile's two, up to kMaximumStagedRows, a
+// step of eight lanes, and a prefill chunk's the staged tile's up to its
+// device row's prefillDecodeTileRows (Apple9's kMaximumStagedRows), past them
+// the prefill tiles, the int8 one where its paths take it (selectProjection);
+// a gate/up pair of more runs as a gate plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
@@ -133,23 +133,39 @@ inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
   return (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS;
 }
 inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABLE16_ROWS;
-// The matrix tile's row groups of 16-row fragments, as the staged tile's
-// (stagedRowGroups): a plan of up to 64 rows is one group of ⌈r / 16⌉
-// fragments (its pipelines _m16 to _m64), a decode step of 65 to 128 rows two
-// groups of the fragments of half its rows, which read the weights once each.
+// The matrix tile's row groups of 16-row fragments: a plan of up to 16 rows is
+// one group of one fragment (its pipelines _m16), of up to 32 one of two
+// (_m32), a plan of more groups of two that walk grid.x beside each column
+// tile (_w32), the last of at most 16 live rows on one fragment. A walked
+// plan's weights stream from DRAM once for all of its groups, and it costs the
+// fragments its rows fill. A value depends on its K partitions alone, so a
+// row's bits are those of its row on any grouping. A group of four fragments
+// reads its weights once for 64 rows but holds four fp32 accumulators a
+// simdgroup: at 56-64 rows it took 37-55% more time than two groups of two
+// over the 27B's af4g64 projections (32-core M5 Max), and walked groups of
+// three up to 59% more there and 2-14% more at 96-128. Three took less on two
+// shapes alone, 6-7% at 33-48 rows on the down projection (5120 x 17408) and
+// the vocabulary head, which kept up to 3% to 144 rows; there the others took
+// 2-7% more, and Q4_K's gate 15%.
 inline constexpr uint32_t kMatrixFragmentRows = 16;
+inline constexpr uint32_t kMatrixGroupRows = 2 * kMatrixFragmentRows;
 struct MatrixRowGroups final {
   uint32_t groups;
   uint32_t rows;   // a group's: its fragments' rows
 };
 [[nodiscard]] constexpr MatrixRowGroups matrixRowGroups(uint32_t rows) noexcept {
-  const uint32_t groups = rows > GGUF_ROW_GROUP_ROWS ? 2 : 1, each = (rows + groups - 1) / groups;
-  return {groups, (each + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows};
+  if (rows <= kMatrixFragmentRows) return {1, kMatrixFragmentRows};
+  return {(rows + kMatrixGroupRows - 1) / kMatrixGroupRows, kMatrixGroupRows};
 }
-// The rows a matrix plan of `rows` rows stores: its row groups' fragments.
+// The rows a matrix plan of `rows` rows stores: the fragments they fill.
 [[nodiscard]] constexpr uint32_t matrixStorageRows(uint32_t rows) noexcept {
-  const MatrixRowGroups groups = matrixRowGroups(rows);
-  return groups.groups * groups.rows;
+  return (rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows;
+}
+// The row groups a block of a matrix plan's walk over K inputs holds, 0 all of
+// them: two from the law's inputs where the last group runs one fragment
+// (MatrixLaw::pairedTailFromInputs).
+[[nodiscard]] constexpr uint32_t matrixWalkGroups(const MatrixLaw &law, uint32_t rows, uint32_t k) noexcept {
+  return matrixStorageRows(rows) % kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
 }
 // The rows an oQh plan stores: its tile's fragments' whole rows, which it
 // reads and no more: 16-row fragments of the matrix tile's one row group
@@ -159,13 +175,14 @@ struct MatrixRowGroups final {
   const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
   return (rows + step - 1) / step * step;
 }
-// The rows that name an oQh plan's kernel: its row group's on the matrix tile
-// (_m16 to _m64); none (0) past a decode tile's rows, on the prefill tile.
+// The rows that name an oQh plan's kernel: its one row group's fragments on
+// the matrix tile (_m16 to _m64); none (0) past a decode tile's rows, on the
+// prefill tile.
 // They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
 // starts on every device (ExecutionPlans::decodeRowClasses): the register and
 // staged tiles' stored rows change there too.
 [[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
-  return rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : 0;
+  return rows <= kMaximumDecodeTileRows ? matrixStorageRows(rows) : 0;
 }
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
 // up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the

@@ -761,10 +761,10 @@ struct ExecutionLimits final {
   // A step of 64 rows bound five to eight lanes of predictable text (2K-token
   // code prompts on a 64 GB M5 Pro: 53-100% of the steps of Qwen3.6-35B-A3B
   // and Qwen3.8-27B took all 64, chat at most 48). Past 64 rows a step's
-  // projections run two row groups of the staged decode tile
-  // (ops::stagedRowGroups) and past 128 the prefill tiles, a rotated PQ2_0
-  // unit's the int8 decode tiles' row groups, and its head passes of 64 rows
-  // up to 128 (ops::headPassRows), every one on a decode step's plans
+  // projections run row groups of the decode tiles (ops::matrixRowGroups,
+  // Apple9's ops::stagedRowGroups) and past 128 the prefill tiles, a rotated
+  // PQ2_0 unit's the int8 decode tiles' row groups, and its head passes of 64
+  // rows up to 128 (ops::headPassRows), every one on a decode step's plans
   // (ops::StepKind), which take no int8 prefill path at any rows: a lane's
   // logits keep their precision whatever the other lanes' load, but where a
   // rotated PQ2_0 unit's plan stores fewer than 16 rows (one or two rows on

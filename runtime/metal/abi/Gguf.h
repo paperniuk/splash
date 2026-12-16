@@ -78,6 +78,19 @@ struct GgufColumnFusedParams {
   uint32_t splits;      // K partitions of every segment
 };
 static_assert(sizeof(GgufColumnFusedParams) == 52, "GGUF column fused parameters are 52 bytes on both sides");
+// The matrix tile's (gguf_matrix_*, gguf_matrix_fused_*): the column tile's of
+// its rows, and the row groups a block of its walk holds (gguf_matrix::walk),
+// 0 all of them.
+struct GgufMatrixParams {
+  GgufColumnParams column;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufMatrixParams) == 28, "GGUF matrix parameters are 28 bytes on both sides");
+struct GgufMatrixFusedParams {
+  GgufColumnFusedParams column;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufMatrixFusedParams) == 56, "GGUF matrix fused parameters are 56 bytes on both sides");
 
 // The register tile's activations, Table16 (kernels/common/gguf_sgmatrix.h):
 // per eight-row tile of `width` inputs, the X^T table of width * 8 bfloat,
