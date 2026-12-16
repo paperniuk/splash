@@ -33,9 +33,11 @@ from dev.benchmarks.serving.run import (
 # G4: a decode that stops this long is a freeze, not a slow step: the
 # freezes 1.5.0 showed under memory pressure lasted 110 s and more.
 GAP_MAX_S = 10.0
-# G4: the p99 client gap, so that repeated multi-second stalls fail even when
-# none reaches GAP_MAX_S. A load run's p99 is held to its servers' own
-# bounds (gap_bound).
+# G4: a churn run's p99 client gap, so that repeated multi-second stalls fail
+# even when none reaches GAP_MAX_S. A load run's gaps are a latency its
+# server trades against throughput and first tokens, and its check notes each
+# level's p99 against the level's target (gap_bound, unit_bound) without
+# judging it.
 GAP_P99_S = 5.0
 # Gaps past this are listed one by one: five times the decode gap target.
 GAP_REPORT_S = 2.5
@@ -43,19 +45,20 @@ GAP_REPORT_S = 2.5
 # (scheduler.decode_gap_target_ms): a churn run's gaps past G are attributed
 # to a cause.
 GAP_TARGET_S = 0.5
-# G4: a load run's contended prefill units at p99, in G: a unit takes the
-# rows the server's cost line puts within G, and a rest within a tenth past
-# it runs whole, and the line's p99 error was 5 % (on the 48 GB M5 Pro the
-# units it sized within G took 519 to 527 ms at p99, its rests 562 to 564).
-# A lane's gap holds at most such a unit and the decode command after it.
+# The target G4 notes a load run's contended prefill units' p99 against, in
+# G: a unit takes the rows the server's cost line puts within G, and a rest
+# within a tenth past it runs whole, and the line's p99 error was 5 % (on the
+# 48 GB M5 Pro the units it sized within G took 519 to 527 ms at p99, its
+# rests 562 to 564). A lane's gap holds at most such a unit and the decode
+# command after it.
 UNIT_G = 1.15
-# G4: where the Neural Engine split is on (ane_ffn.minimum_rows, 0 without
-# it) a contended unit holds at least the split's least rows, and a rest it
-# would leave below them runs with it, which G does not bound: on the 48 GB
-# M5 Pro, whose split takes 517 rows where G holds about 300, such units
-# took 0.77 to 1.9 s on 1.8.2. Their own p99, of the units the server sized
-# by the floor and of its rests (scheduler.prefill_unit_causes), bounds its
-# units where it is past UNIT_G times G.
+# Where the Neural Engine split is on (ane_ffn.minimum_rows, 0 without it) a
+# contended unit holds at least the split's least rows, and a rest it would
+# leave below them runs with it, which G does not bound: on the 48 GB M5 Pro,
+# whose split takes 517 rows where G holds about 300, such units took 0.77 to
+# 1.9 s on 1.8.2. Their own p99, of the units the server sized by the floor
+# and of its rests (scheduler.prefill_unit_causes), is the target where it is
+# past UNIT_G times G.
 SPLIT_UNIT_CAUSES = ("floor", "rest")
 # The causes a server counts the decode gaps past its G by
 # (metrics.decode_gap_causes), which a load run's check reads.
@@ -503,9 +506,9 @@ def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
 
 
 def unit_bound(status: dict, target: float) -> tuple[float, str]:
-    """The most a server's contended prefill units take at p99, from its
+    """The target of a server's contended prefill units at p99, from its
     last /status document and its G (`target`), in milliseconds, and what
-    bounds them: UNIT_G times G, or where the Neural Engine split is on, if
+    sets it: UNIT_G times G, or where the Neural Engine split is on, if
     longer, the p99 of its units of SPLIT_UNIT_CAUSES."""
     least = value(status, "ane_ffn.minimum_rows", 0)
     split = [
@@ -518,13 +521,14 @@ def unit_bound(status: dict, target: float) -> tuple[float, str]:
 
 
 def g4(run: Run) -> tuple[list[str], list[str]]:
-    """G4 on the client gaps: the largest at most GAP_MAX_S; the p99 at most
-    GAP_P99_S, and in a load run each server's at most its contended units'
-    bound (unit_bound) and a decode cycle (gap_bound) from its idle before
-    the load to its last sample, which notes the gaps past G by cause as the
-    server counted them (server_gap_causes), and its contended prefill
-    units' p99 (scheduler.contended_prefill_ms), where the server reports
-    them, at most that bound; each gap past GAP_REPORT_S is noted."""
+    """G4, the stall guard on the client gaps: the largest at most GAP_MAX_S
+    and, in a churn run, the p99 at most GAP_P99_S; each gap past
+    GAP_REPORT_S is noted. A load run's latency is not judged: each server's
+    p99 is noted against its target, its contended units' (unit_bound) and a
+    decode cycle (gap_bound), from its idle before the load to its last
+    sample, with the gaps past G by cause as the server counted them
+    (server_gap_causes) and its contended prefill units' p99
+    (scheduler.contended_prefill_ms) where the server reports them."""
     gaps, load = run.gaps(), run.meta.get("scenario") == "load"
     lengths = sorted(length for length, _ in gaps)
     largest, p99 = (
@@ -545,19 +549,9 @@ def g4(run: Run) -> tuple[list[str], list[str]]:
             target, cycle = gap_bound(statuses)
             unit, bound = unit_bound(statuses[-1], target)
             units = value(statuses[-1], "scheduler.contended_prefill_ms.p99")
-            level_p99 = clients.percentile(ordered, 99)
-            if level_p99 > unit + cycle:
-                failures.append(
-                    f"G4: {name}'s client gap p99 {level_p99:.1f} ms, past "
-                    f"{unit:g} ms, {bound}, and a decode cycle of {cycle:.1f} ms"
-                )
-            if units is not None and units > unit:
-                failures.append(
-                    f"G4: {name}'s contended prefill units' p99 "
-                    f"{milliseconds(units)}, past {unit:g} ms, {bound}"
-                )
             notes.append(
-                f"{name}: client gaps {len(ordered)}, p99 {level_p99:.1f} ms, max "
+                f"{name}: client gaps {len(ordered)}, p99 "
+                f"{clients.percentile(ordered, 99):.1f} ms, max "
                 f"{ordered[-1]:.1f} ms, against {unit:g} ms, {bound}, and a "
                 f"decode cycle of {cycle:.1f} ms; contended prefill units' p99 "
                 f"{milliseconds(units)}; past G by cause "

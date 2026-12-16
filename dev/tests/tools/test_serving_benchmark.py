@@ -3342,16 +3342,20 @@ class LoadScenarioTests(unittest.TestCase):
             clients.LOAD_WINDOWS,
         )
 
-    def test_each_levels_gap_p99_is_held_to_its_units_and_the_widths_cycle(self):
-        # N=4's and N=8's servers have a G of 500 ms, which holds their
-        # contended units to 575 ms, and counted two gaps past G, of prefill
+    def test_each_levels_gap_p99_is_noted_against_its_units_and_the_widths_cycle(
+        self,
+    ):
+        # N=4's and N=8's servers have a G of 500 ms, which targets their
+        # contended units at 575 ms, and counted two gaps past G, of prefill
         # units. N=8's took 8,000 ms over 100 decode commands, a cycle of
         # 80 ms; N=4's took 2,500 over its first 50, then 5,500 over 50 at
-        # its widest, a cycle of 110 ms at p99. N=4's p99 gap of 690 ms is
-        # past 685; N=8's of 650 ms is not, but its units' p99 of 600 ms is
-        # past 575. N=2's server reports neither its G, its decode cycle nor
-        # its units: its G is GAP_TARGET_S, its 600 ms is past 575 and its
-        # units are noted as unknown.
+        # its widest, a cycle of 110 ms at p99. N=2's and N=16's servers
+        # report neither their G, their decode cycle nor their units: their G
+        # is GAP_TARGET_S and their units are noted as unknown. Their p99 gaps
+        # of 600 ms to 9 s, the run's past the 5 s a churn run's is held to,
+        # and N=8's units' p99 of 600 ms, past their targets, are noted, not
+        # failed: a load run's latency is a trade-off, and its stall guard
+        # fails only a gap past 10 s.
         served = {
             "scheduler__decode_gap_target_ms": 500,
             "scheduler__decode_batches": 100,
@@ -3371,29 +3375,25 @@ class LoadScenarioTests(unittest.TestCase):
         self.level(
             8, [0.0, 100.0, 750.0], scheduler__contended_prefill_ms__p99=600, **served
         )
+        self.level(16, [0.0, 100.0, 9100.0])
         result = self.judged()
-        self.assertEqual(
-            [f for f in result["failures"] if f.startswith("G4")],
-            [
-                "G4: l-n2's client gap p99 600.0 ms, past 575 ms, 1.15 G, and a "
-                "decode cycle of 0.0 ms",
-                "G4: l-n4's client gap p99 690.0 ms, past 575 ms, 1.15 G, and a "
-                "decode cycle of 110.0 ms",
-                "G4: l-n8's contended prefill units' p99 600 ms, past 575 ms, 1.15 G",
-            ],
-        )
-        self.assertIn(
-            "l-n8: client gaps 2, p99 650.0 ms, max 650.0 ms, against 575 ms, "
-            "1.15 G, and a decode cycle of 80.0 ms; contended prefill units' p99 "
-            "600 ms; past G by cause {'prefill_unit': [2, 1.2]}",
-            result["notes"],
-        )
-        self.assertIn(
+        self.assertEqual(result["invalid"] + result["failures"], [])
+        for note in (
+            "client gaps: 8, max 9.00 s, p99 9.000 s",
             "l-n2: client gaps 2, p99 600.0 ms, max 600.0 ms, against 575 ms, "
             "1.15 G, and a decode cycle of 0.0 ms; contended prefill units' p99 "
             "unknown; past G by cause none",
-            result["notes"],
-        )
+            "l-n4: client gaps 2, p99 690.0 ms, max 690.0 ms, against 575 ms, "
+            "1.15 G, and a decode cycle of 110.0 ms; contended prefill units' p99 "
+            "560 ms; past G by cause {'prefill_unit': [2, 1.2]}",
+            "l-n8: client gaps 2, p99 650.0 ms, max 650.0 ms, against 575 ms, "
+            "1.15 G, and a decode cycle of 80.0 ms; contended prefill units' p99 "
+            "600 ms; past G by cause {'prefill_unit': [2, 1.2]}",
+            "l-n16: client gaps 2, p99 9000.0 ms, max 9000.0 ms, against 575 ms, "
+            "1.15 G, and a decode cycle of 0.0 ms; contended prefill units' p99 "
+            "unknown; past G by cause none",
+        ):
+            self.assertIn(note, result["notes"])
         # Over 200 spans of a decode command each, of 80 ms but two of 110
         # and one of 300, the cycle is their p99, 110 ms, not their largest.
         cycles = [80.0] * 197 + [110.0, 110.0, 300.0]
@@ -3407,15 +3407,12 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
-    def test_with_the_split_on_its_floors_units_bound_the_units_and_gaps(self):
+    def test_with_the_split_on_its_floors_units_set_the_units_target(self):
         # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
         # units took 1,050 ms at p99: those its floor sized 900 ms and its
         # rests 1,100. Where the Neural Engine split takes 517 rows and more
-        # (N=8, N=16) they are held to 1,100 ms, the gaps to 1,180: N=8's
-        # p99 gap of 1,150 ms passes, N=16's of 1,200 does not. Without the
-        # split (N=4) they are held to 575 ms, as they are with it where its
-        # floor's units took no more (N=2), whose p99 gap of 600 ms is within
-        # 575 and the cycle.
+        # (N=8) their target is 1,100 ms; without the split (N=4) it is
+        # 575 ms, as it is with it where its floor's units took no more (N=2).
         def served(least, floor=900, rest=1100):
             return {
                 "ane_ffn__minimum_rows": least,
@@ -3430,26 +3427,20 @@ class LoadScenarioTests(unittest.TestCase):
         self.level(2, [0.0, 100.0, 700.0], **served(517, 500, 560))
         self.level(4, [0.0, 100.0, 1250.0], **served(0))
         self.level(8, [0.0, 100.0, 1250.0], **served(517))
-        self.level(16, [0.0, 100.0, 1300.0], **served(517))
         result = self.judged()
+        self.assertEqual(result["invalid"] + result["failures"], [])
         floor = "the split's 517-row floor's units at p99"
-        self.assertEqual(
-            [f for f in result["failures"] if f.startswith("G4")],
-            [
-                "G4: l-n16's client gap p99 1200.0 ms, past 1100 ms, "
-                f"{floor}, and a decode cycle of 80.0 ms",
-                "G4: l-n2's contended prefill units' p99 1050 ms, past 575 ms, 1.15 G",
-                "G4: l-n4's client gap p99 1150.0 ms, past 575 ms, 1.15 G, and a "
-                "decode cycle of 80.0 ms",
-                "G4: l-n4's contended prefill units' p99 1050 ms, past 575 ms, 1.15 G",
-            ],
-        )
-        self.assertIn(
-            "l-n8: client gaps 2, p99 1150.0 ms, max 1150.0 ms, against 1100 ms, "
-            f"{floor}, and a decode cycle of 80.0 ms; contended prefill units' p99 "
-            "1050 ms; past G by cause none",
-            result["notes"],
-        )
+        for n, gap, target in (
+            (2, 600, "575 ms, 1.15 G"),
+            (4, 1150, "575 ms, 1.15 G"),
+            (8, 1150, f"1100 ms, {floor}"),
+        ):
+            self.assertIn(
+                f"l-n{n}: client gaps 2, p99 {gap:.1f} ms, max {gap:.1f} ms, "
+                f"against {target}, and a decode cycle of 80.0 ms; contended "
+                "prefill units' p99 1050 ms; past G by cause none",
+                result["notes"],
+            )
 
     def test_a_release_after_the_load_reports_what_it_gave_back(self):
         # The server holds its cached states until the second /status read
