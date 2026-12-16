@@ -3,6 +3,7 @@ import http.server
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -2306,16 +2307,26 @@ class LoadScenarioTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        for name, seconds in (("LOAD_RAMP_SECONDS", 0.5), ("POOL_TRIM_SECONDS", 0.1)):
+        for name, seconds in (
+            ("LOAD_RAMP_SECONDS", 0.5),
+            ("POOL_TRIM_SECONDS", 0.1),
+            ("TAIL_QUIET_SECONDS", 0.05),
+            ("TAIL_POLL_SECONDS", 0.01),
+        ):
             patch = mock.patch.object(clients, name, seconds)
             patch.start()
             self.addCleanup(patch.stop)
 
-    def load(self, answer, label, seconds, n=5, options=None, **server):
+    def load(self, answer, label, seconds, n=5, options=None, status=dict, **server):
         """A load run of `n` clients for `seconds`, with run_load's
-        `options`, against StreamingServer(answer, **server), completed as
-        run.py completes one: its requests, its summary and its check."""
-        with StreamingServer(answer, **server) as fake:
+        `options`, against StreamingServer(answer, **server) serving two
+        lanes beside what status() reports, completed as run.py completes
+        one: its requests, its summary and its check."""
+
+        def served():
+            return {"memory_plan": {"budget": {"maximum_batch_width": 2}}, **status()}
+
+        with StreamingServer(answer, status=served, **server) as fake:
             outcome = finished(
                 lambda: clients.run_load(
                     fake.port,
@@ -2475,7 +2486,8 @@ class LoadScenarioTests(unittest.TestCase):
             json.loads(line)
             for line in (self.directory / "l.status.jsonl").read_text().splitlines()
         ]
-        self.assertEqual((samples[0]["t"], samples[-1].get("recovery")), (0, True))
+        self.assertEqual(samples[0]["t"], 0)
+        self.assertEqual(len([s for s in samples if s.get("recovery")]), 1)
         self.assertGreater(len(samples), 10)
         self.assertEqual(result["invalid"] + result["failures"], [])
         (note,) = [n for n in result["notes"] if n.startswith("load n=5: ")]
@@ -2862,6 +2874,96 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertGreater(samples[at]["t"] - answered, 0.55)
         self.assertLess(samples[at - 1]["t"] - answered, 0.3)
 
+    def test_the_first_burst_after_the_trim_is_measured_against_a_warm_one(self):
+        # Three clients on two lanes. The cache copies for 0.3 s after the
+        # load's last answer, past the trim; once its writes are quiet two
+        # burst requests go at once, their starts waiting 300 ms while their
+        # lanes allocate 1 MiB of state buffers each, which the pool keeps;
+        # then two more at once, from the pool, their starts waiting 4 ms.
+        # Each request caches a state of 0.5 MiB.
+        fake, ended, sent = FakeCachingServer(), [0.0], []
+        cached, allocated = [], []
+
+        def answer(body):
+            found = re.search(r"Burst (\d+) of level 3\.", body)
+            if found is None:
+                yield from fake.answer(body)
+                ended[0] = time.time()
+                return
+            sent.append(json.loads(body))
+            trimmed = int(found[1]) < 2
+            cached.append(MIB // 2)
+            if trimmed:
+                allocated.append(MIB)
+            yield content_event("OK")
+            yield {
+                "choices": [],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 1},
+                "metrics": {
+                    "request_latency": {"queue_to_start_ms": 300.0 if trimmed else 4.0}
+                },
+            }
+
+        def status():
+            states = MIB + sum(cached)
+            return {
+                "state": {"bytes": states, "allocated_bytes": states + sum(allocated)},
+                "disk": {"written_bytes": int(1000 * min(time.time(), ended[0] + 0.3))},
+            }
+
+        with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
+            requests, summary, result = self.load(
+                answer, "b", 1.0, n=3, options={"max_tokens": False}, status=status
+            )
+        bursts = summary["recovery"]["bursts"]
+        self.assertEqual(
+            [
+                (
+                    b["requests"],
+                    b["queue_ms"]["p50"],
+                    b["queue_ms"]["max"],
+                    b["pool"],
+                    b["written"],
+                )
+                for b in (bursts["trimmed"], bursts["warm"])
+            ],
+            [(2, 300.0, 300.0, 2 * MIB, 0), (2, 4.0, 4.0, 0, 0)],
+        )
+        # Each request recorded, the first two sent at once, none with a
+        # max_tokens, as none of the level's; none counts in the load's.
+        recorded = [
+            json.loads(line)
+            for line in (self.directory / "b.events.jsonl").read_text().splitlines()
+            if '"kind": "burst"' in line
+        ]
+        self.assertEqual([r["burst"] for r in recorded], ["trimmed"] * 2 + ["warm"] * 2)
+        self.assertLess(abs(recorded[0]["start"] - recorded[1]["start"]), 0.1)
+        self.assertEqual(len(sent), 4)
+        self.assertFalse([body for body in sent if "max_tokens" in body])
+        self.assertEqual(len(requests), sum(summary["outcomes"].values()))
+        # The run's last sample is the idle after the bursts, its pool
+        # holding what the first allocated beside the four cached states.
+        last = json.loads(
+            (self.directory / "b.status.jsonl").read_text().splitlines()[-1]
+        )
+        self.assertEqual(last["status"]["state"]["allocated_bytes"], 5 * MIB)
+        (line,) = [n for n in result["notes"] if n.startswith("load n=3 bursts")]
+        self.assertTrue(
+            line.startswith(
+                "load n=3 bursts after its idle: past the state pool's trim, 2 "
+                "requests, start waits p50 300 ms, max 300 ms, first tokens p50 "
+            ),
+            line,
+        )
+        self.assertIn(
+            "the pool rising 2.0 MiB, the cache writing 0.0 MiB; again at once, "
+            "the pool's buffers held, 2 requests, start waits p50 4 ms, max 4 ms",
+            line,
+        )
+        self.assertTrue(
+            line.endswith("the pool rising 0.0 MiB, the cache writing 0.0 MiB"), line
+        )
+
     def level(self, n, chunks_ms, middle=None, events=(), **last):
         """Concurrency `n` of load run l: a request cut after chunks at
         `chunks_ms`, the `events` after it, and its server's idle before the
@@ -3185,10 +3287,9 @@ class LoadScenarioTests(unittest.TestCase):
             json.loads(line)
             for line in (self.directory / "r.status.jsonl").read_text().splitlines()
         ]
-        self.assertEqual(
-            [(s.get("recovery"), s.get("released")) for s in samples[-2:]],
-            [(True, None), (None, True)],
-        )
+        marked = [(s.get("recovery"), s.get("released")) for s in samples]
+        self.assertEqual(marked[-1], (None, True))
+        self.assertLess(marked.index((True, None)), len(marked) - 2)
         self.assertEqual(result["invalid"] + result["failures"], [])
         (memory,) = [n for n in result["notes"] if n.startswith("load n=5 memory")]
         self.assertIn(

@@ -582,10 +582,29 @@ memory no account of the memory governor charges, which grows only by what the
 Metal backend allocates untracked, as the governor charges every buffer the
 backend tracks, and only until that passes the reserve the governor charges
 for untracked memory, and the footprint outside Metal memory, which a leak
-of the host's grows (`leaks`). With `--release`, the run then asks
-the idle server to release its memory (`POST /v1/memory/release`), waits
-until its cached states are gone, written to the SSD cache or dropped, and
-reports the `/status` values then and how long that took (`released`,
+of the host's grows (`leaks`). Then, once the SSD cache has written nothing
+for 15 s, as the load's last restore points come due for their copies 10 s
+after their publication, about when the pool is trimmed, the level's clients,
+at most the server's lanes, each send a cold prompt of about 256 tokens,
+answered with one token, at once, the first burst after the trim, whose starts
+allocate their lanes' state buffers again, and then again at once while the
+pool holds the buffers the first allocated (`bursts`: `trimmed`, `warm`): each
+burst's start waits (`queue_to_start_ms`) and first tokens at p50 and their
+largest, and from the idle before it to the idle after it the rise of the
+state pool's idle buffers (`pool`), what its lanes allocated anew, and of the
+SSD cache's writes (`written`). What the first's starts wait beyond the
+second's is what the trim costs the next burst: a start waits for its lanes'
+claims, the reclaims they make included. Without `--persistent-cache` the
+cache copies restore points ahead beside its lanes' commands for a minute
+after a claim reached it, as at the memory wall: where the load's claims did
+in its last minute, the load's last restore points are copied beside the first
+burst, past the quiet, and where a burst's claims reach the cache its reclaims
+write and the copies go on beside the next; a burst's own restore points are
+too shallow to be copied ahead. Those writes slow first tokens, so the bursts'
+first tokens are compared only where neither wrote. With `--release`, the run
+then asks the idle server to release its memory (`POST /v1/memory/release`),
+waits until its cached states are gone, written to the SSD cache or dropped,
+and reports the `/status` values then and how long that took (`released`,
 `release_s`): what memory a release gives back. That writes the cached
 states and KV to the SSD cache, which lengthens each level. A soak is a long
 load run at one concurrency with `--soak`, under server options that admit
@@ -707,7 +726,7 @@ these do not excuse, notes them.
 | --- | --- |
 | G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s; the p99 at most 5 s, and a `load` run's, a soak's too, at each concurrency at most 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and at each concurrency the contended units' p99 (`scheduler.contended_prefill_ms`) at most 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; every gap past 2.5 s is listed |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
-| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its load, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
+| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
 | Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |

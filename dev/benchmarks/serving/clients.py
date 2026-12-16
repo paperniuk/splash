@@ -725,6 +725,23 @@ def wait_idle(port: int, settle: float, timeout: float = 600) -> dict:
         time.sleep(0.25)
 
 
+def quiet_writes(port: int, status: dict) -> dict:
+    """/status once the cache has written nothing (disk.written_bytes) for
+    TAIL_QUIET_SECONDS since `status`, a /status document, read every
+    TAIL_POLL_SECONDS, or once TAIL_LIMIT_SECONDS have passed."""
+    started = quiet = time.time()
+    while (
+        time.time() - quiet < TAIL_QUIET_SECONDS
+        and time.time() - started < TAIL_LIMIT_SECONDS
+    ):
+        time.sleep(TAIL_POLL_SECONDS)
+        latest = get_json(port, "/status")
+        if dig(latest, "disk.written_bytes") != dig(status, "disk.written_bytes"):
+            quiet = time.time()
+        status = latest
+    return status
+
+
 def counter_deltas(
     before: dict, after: dict, counters=TTFT_COUNTERS, gauges=TTFT_GAUGES
 ) -> dict:
@@ -1195,9 +1212,10 @@ WRITE_GAUGES = (
     "kv.pages_cache",
 )
 # After its last turn a run goes on reading /status until the cache has
-# written nothing for TAIL_QUIET_SECONDS, at most TAIL_LIMIT_SECONDS: copies
-# ahead may still be landing after the last turn, and a temporary cache copies
-# a point 10 s after its publication at the earliest (WriteBehind's delay).
+# written nothing for TAIL_QUIET_SECONDS, at most TAIL_LIMIT_SECONDS
+# (quiet_writes), as a load level does before its bursts: copies ahead may
+# still be landing after the last turn, and a temporary cache copies a point
+# 10 s after its publication at the earliest (WriteBehind's delay).
 TAIL_QUIET_SECONDS = 15.0
 TAIL_LIMIT_SECONDS = 120.0
 TAIL_POLL_SECONDS = 1.0
@@ -1374,19 +1392,10 @@ class Turns:
         return streams
 
     def finish(self) -> dict:
-        """Waits for the cache's writes after the last turn (the tail), then
-        records and returns the summary."""
-        started = quiet = time.time()
-        status = self.status
-        while (
-            time.time() - quiet < TAIL_QUIET_SECONDS
-            and time.time() - started < TAIL_LIMIT_SECONDS
-        ):
-            time.sleep(TAIL_POLL_SECONDS)
-            latest = get_json(self.port, "/status")
-            if dig(latest, "disk.written_bytes") != dig(status, "disk.written_bytes"):
-                quiet = time.time()
-            status = latest
+        """Waits for the cache's writes after the last turn (the tail,
+        quiet_writes), then records and returns the summary."""
+        started = time.time()
+        status = quiet_writes(self.port, self.status)
         tail = counter_deltas(self.status, status, WRITE_COUNTERS, WRITE_GAUGES)
         self.recorder.sample(status, tail=True)
         self.recorder.emit("tail", seconds=round(time.time() - started, 1), **tail)
@@ -1721,6 +1730,23 @@ REQUEST_COUNTERS = (
 # /status does not report), which on the 48 GB M5 Pro gave the pool back
 # 10.2 to 10.7 s after a burst ended.
 POOL_TRIM_SECONDS = 12.0
+# The first burst after the trim allocates its lanes' state buffers again.
+# After the idle past it, once the cache's writes have gone quiet
+# (quiet_writes: the load's last restore points come due for their copies
+# 10 s after their publication, as the trim does), the level's clients, at
+# most the server's lanes, each send a cold prompt of about BURST_TOKENS
+# tokens, answered with one token, at once, and then again at once while the
+# pool holds the buffers the first burst allocated: the first's start waits
+# beyond the second's are what the trim costs, and the pool's rise over each
+# what it allocated anew. A temporary cache copies restore points ahead
+# beside its lanes' commands for kCopyDemandSeconds (60 s) after a claim
+# reached its cache (Engine::copyDemandBytes): where the load's claims did in
+# its last minute, the load's last points are copied beside the first burst,
+# past the quiet, and where a burst's claims reach the cache its reclaims
+# write and the copies go on beside the next; a burst's own points are too
+# shallow to be copied ahead. The first tokens compare only where neither
+# burst wrote.
+BURST_TOKENS = 256
 # What the summary reports the idle after the load holding beyond the idle
 # before it (memory_left): of LOAD_MEMORY, less what LOAD_CACHES took on, the
 # KV pool's allocation, which keeps the extents it emptied until a reclaim,
@@ -2105,6 +2131,46 @@ class LoadSummary:
         }
 
 
+def burst_body(model: str, text: str, n: int, index: int) -> str:
+    """Burst request `index` of a load level of `n` clients: a prompt of
+    about BURST_TOKENS tokens that no other request sends, answered with
+    one token."""
+    part = material(text, index, BURST_TOKENS)
+    content = f"Burst {index} of level {n}. An excerpt:\n\n{part}\n\nReply with OK."
+    return ttft_body(model, [{"role": "user", "content": content}], 1)
+
+
+def burst(
+    port: int, recorder: Recorder, name: str, bodies: list[str], timeout: float
+) -> dict:
+    """The burst `name`: `bodies` sent at once (send_together) once the
+    server is idle, each recorded as a `burst` event (load_request_record),
+    and the idle after them sampled. Returns their LoadMeasures at p50, with
+    what the state pool's idle buffers (`pool`: the state buffers less the
+    cached states) and the cache's writes (`written`: disk.written_bytes)
+    rose by from the idle before to the idle after: the buffers its lanes
+    allocated anew, which the pool keeps, and the writes that ran beside it.
+    A request the server failed, or answered without a token, raises
+    RequestFailed; one whose stream failed raises what failed it."""
+    before, measures = load_values(wait_idle(port, 0)), LoadMeasures()
+    for stream in send_together(port, bodies, timeout):
+        if isinstance(stream, Exception):
+            raise stream
+        if not stream.ok or stream.began is None:
+            raise RequestFailed(f"{name} burst: {stream.status} {stream.error_body}")
+        record = load_request_record(stream, recorder)
+        recorder.emit("burst", burst=name, **record)
+        measures.add({"kind": "done", **record}, [], [])
+    idle = wait_idle(port, 0)
+    recorder.sample(idle)
+    after = load_values(idle)
+    return {
+        **measures.summary((50,)),
+        "pool": rise(before, after, "state.allocated_bytes", "state.bytes"),
+        "written": rise(before, after, "disk.written_bytes"),
+    }
+
+
 def run_load(
     port: int,
     directory: str,
@@ -2145,13 +2211,18 @@ def run_load(
     read POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
     server's request counters from the idle before the load, both idles'
     /status values and what the idle after held beyond the idle before
-    (memory_left); with `release`, then the /status values once a
-    release gave the server's cached states up (release_memory), and how
-    long that took. A `soak` names itself one in its start, for check.py
-    to judge its drift. Records LABEL.events.jsonl (start, the requests,
-    summary, end) and LABEL.status.jsonl (the idle before, /status every
-    `poll_seconds` until the server went idle, the idle after and the
-    release's). Each request may take `timeout` seconds (Stream)."""
+    (memory_left); then, once the cache's writes have gone quiet
+    (quiet_writes), the first burst after the trim and the same burst again
+    with the pool's buffers held (`bursts`: `trimmed`, `warm`, each as wide
+    as the level's clients, at most the server's lanes; burst); with
+    `release`, then the /status values once a release gave the server's
+    cached states up (release_memory), and how long that took. A `soak`
+    names itself one in its start, for check.py to judge its drift. Records
+    LABEL.events.jsonl (start, the requests, the bursts' requests, summary,
+    end) and LABEL.status.jsonl (the idle before, /status every
+    `poll_seconds` until the server went idle, the idle after, the idle
+    after each burst and the release's). Each request may take `timeout`
+    seconds (Stream)."""
     text = ttft_corpus() if text is None else text
     model = served_model(port)
     before = wait_idle(port, 0)
@@ -2296,6 +2367,15 @@ def run_load(
         }
         recovery.update(memory_left(recovery["before"], recovery["after"]))
         recorder.sample(after, recovery=True)
+        quiet_writes(port, after)
+        width = min(n, dig(after, "memory_plan.budget.maximum_batch_width"))
+        bodies = [burst_body(model, text, n, index) for index in range(2 * width)]
+        if not max_tokens:
+            bodies = [unbounded(body) for body in bodies]
+        recovery["bursts"] = {
+            "trimmed": burst(port, recorder, "trimmed", bodies[:width], timeout),
+            "warm": burst(port, recorder, "warm", bodies[width:], timeout),
+        }
         if release:
             asked = time.time()
             released = release_memory(port)

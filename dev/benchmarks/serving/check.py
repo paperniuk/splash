@@ -229,7 +229,7 @@ class Run:
         ]
         self.end = next((e for e in self.events if e.get("kind") == "end"), None)
         # Every server's samples, and its last by the server's label: a
-        # load server's, its idle after the load or its release.
+        # load server's, its idle after its bursts, or after its release.
         self.samples = [s for server in self.servers.values() for s in server["status"]]
         self.ends = {
             name: server["status"][-1]
@@ -760,19 +760,32 @@ def write_notes(run: Run) -> list[str]:
 
 
 def load_notes(run: Run) -> list[str]:
-    """A load run's readouts, three lines for each concurrency's summary
+    """A load run's readouts, four lines for each concurrency's summary
     (clients.LoadSummary): its time to first token and decode gaps at p50
     and p99, its output tokens a second, its requests by outcome and those
     not answered by kind, and how long the server took to go idle after its
     load; what that idle held beyond the idle before the load
-    (clients.memory_left), and what a release left; and the lanes in use
-    and those decoding on average and at most, as a decode mix fills them,
-    the share of the samples with a request queued while a lane was free,
-    the requests held behind a refusal on average, and each role's share of
-    the prefilled tokens."""
+    (clients.memory_left), and what a release left; the start waits and
+    first tokens of the first burst after the state pool's trim and of the
+    same burst with the pool's buffers held, and the pool's rise and the
+    cache's writes over each (clients.burst), where it has them; and the lanes
+    in use and those decoding on average and at most, as a decode mix fills
+    them, the share of the samples with a request queued while a lane was
+    free, the requests held behind a refusal on average, and each role's
+    share of the prefilled tokens."""
 
     def size(count):
         return "unknown" if count is None else mebibytes(count)
+
+    def waits(burst):
+        queue, first = burst["queue_ms"], burst["ttft_ms"]
+        return (
+            f"{burst['requests']} requests, start waits p50 "
+            f"{milliseconds(queue.get('p50'))}, max {milliseconds(queue.get('max'))}, "
+            f"first tokens p50 {milliseconds(first.get('p50'))}, max "
+            f"{milliseconds(first.get('max'))}, the pool rising "
+            f"{size(burst['pool'])}, the cache writing {size(burst['written'])}"
+        )
 
     notes = []
     for summary in (e for e in run.events if e.get("kind") == "summary"):
@@ -810,6 +823,12 @@ def load_notes(run: Run) -> list[str]:
                 f"{size(released['kv.allocated_bytes'])}"
             )
         notes.append(line)
+        if "bursts" in recovery:
+            notes.append(
+                f"{level} bursts after its idle: past the state pool's trim, "
+                f"{waits(recovery['bursts']['trimmed'])}; again at once, the "
+                f"pool's buffers held, {waits(recovery['bursts']['warm'])}"
+            )
         gauges = summary["gauges"]
         means, most = (
             {path: extent and extent[at] for path, extent in gauges.items()}
