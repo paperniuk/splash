@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -188,6 +189,7 @@ int main(int argc, char **argv) {
       std::vector<DraftTreeLane> trees;
       for (uint32_t lane = 0; lane < lanes; ++lane) trees.push_back({lane + 1, kBlock - 1, 0, kChildren});
       const uint32_t chosen = DraftSelector::shards(lanes, cores, calibration.draft.topThreadgroupsPerFourCores);
+      const DraftLogits logits = DraftLogits::of({}, tokens, stride, lanes);
       // The top-16 pass alone, as DraftSelector::add encodes it, and the
       // whole selector, at each shard count.
       std::vector<CommandGraph> graphs;
@@ -196,14 +198,15 @@ int main(int argc, char **argv) {
         SelectorBatchParams params{};
         params.lanes = lanes;
         params.vocabulary = tokens;
-        params.columns = tokens;
-        params.stride = stride;
         params.shards = shards;
+        params.runs = logits.count;
+        std::ranges::copy(std::span(logits.runs).first(logits.count), params.run);
+        std::ranges::copy(logits.places, params.place);
         for (uint32_t lane = 0; lane < lanes; ++lane) params.anchor[lane] = trees[lane].anchor;
         for (const DraftSelectorBuffers &buffers : selections) {
           top.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
                   {uint64_t{lanes} * kPositions * shards, 1, 1});
-          selector.add(whole, buffers, codebooks, {}, stride, trees, shards);
+          selector.add(whole, buffers, codebooks, logits, trees, shards);
         }
         graphs.push_back(std::move(top));
         graphs.push_back(std::move(whole));

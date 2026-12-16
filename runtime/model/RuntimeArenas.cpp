@@ -355,8 +355,8 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
   // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
   // rows, and the target's vocabulary head and the draft's view of its
-  // subset's rows, as the target's weights give them
-  // (QwenTargetGeometry::finish), in one plan or in passes.
+  // subset's rows, which its blocks are planned as, as the target's weights
+  // give them (QwenTargetGeometry::finish), in one plan or in passes.
   const uint32_t proposals = lanes * kDraftProposalTokens;
   storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
   for (const ops::ProjectionShape &shape : t.decodeProjections)

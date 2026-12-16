@@ -51,8 +51,9 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's
-  // rows (DFlashDraft), the head's shape over fewer of them; over its
-  // narrower subset, planned as the subset's view (Projection::plannedAs).
+  // rows, the head's shape over fewer of them, which the views it runs, its
+  // narrower subset's rows and those each wider vocabulary adds (DFlashDraft),
+  // are planned as (Projection::plannedAs), so that what holds it holds them.
   // The draft's head has no LoRA update (Runtime's draftHead): over the
   // whole vocabulary it is the head's shape without one.
   ops::ProjectionShape subset = logits.shape();

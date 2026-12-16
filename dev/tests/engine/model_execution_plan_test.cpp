@@ -471,6 +471,41 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
   }
 }
 
+// A draft step's logits, a block of the head's rows of its lanes' narrowest
+// vocabulary and one of those each wider one adds (DFlashDraft::addHead), lie
+// in the decode arena's slice of its lanes whatever vocabularies they take:
+// most where every lane proposes from the whole one.
+void checkDraftLogits(const model::LoadedModel &loaded) {
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                     model::StreamedParts::loaded(loaded),
+                                                     model::ExecutionLimits::maximumBatchWidth);
+  const auto &target = geometry.target;
+  const uint32_t narrow = target.narrowDraftVocabulary.columns(target.vocabularySize),
+                 subset = target.draftVocabulary.columns(target.vocabularySize);
+  for (uint32_t family : {9U, 10U, 11U})
+    for (uint32_t cores : {10U, 20U, 80U}) {
+      DeviceCapabilities device;
+      device.appleGpuFamily = family;
+      device.gpuCoreCount = cores;
+      device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
+      const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+      const uint64_t share = model::decodeTensorBytes(geometry, plans)[uint32_t(model::DecodeTensor::Logits)];
+      for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+        uint64_t bytes = 0;
+        for (const uint32_t columns : {narrow, subset - narrow, target.vocabularySize - subset})
+          for (ops::ProjectionShape shape : target.decodeProjections)
+            if (shape.outputSize == subset && shape.inputSize == target.hiddenSize && !shape.planOutputs) {
+              shape.outputSize = columns;
+              shape.planOutputs = subset;
+              bytes += uint64_t{plans.decodeLinear().headStorageRows(lanes * model::kDraftProposalTokens, shape)} *
+                       columns * sizeof(float);
+            }
+        require(bytes && bytes <= share * model::decodeTensorLanes(model::DecodeTensor::Logits, lanes),
+                "the decode arena does not hold a draft step's logits of " + std::to_string(lanes) + " lanes");
+      }
+    }
+}
+
 // A decode step of any rows its lanes may give it, up to 128 at eight lanes,
 // finds its MoE plan's workspace in the decode arena: past 32 rows the 35B's
 // and the 122B's plans take 32-row expert tiles, whose 274 tiles at 64 rows a
@@ -1262,6 +1297,8 @@ int main() {
     checkDenseHalves();
     checkPrefillInt8Scratch();
     checkFamilyActivations();
+    checkDraftLogits(loadedModel<model::Qwen3_8Weights>());
+    checkDraftLogits(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));

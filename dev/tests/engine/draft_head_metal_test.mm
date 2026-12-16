@@ -2,13 +2,17 @@
 // addHead and addSelection), from the layers' last hidden rows to each lane's
 // tree, over a small vocabulary head of 4-bit weights: a lane's candidates,
 // their scores and its tree are bit for bit those of a step of that lane
-// alone, whatever lanes run beside it, where the step's rows keep the lane's
-// tiles (sameTiles); its anchor's query row, which proposes nothing, is read by
-// neither and computes no logits: the head runs seven rows a lane.
+// alone, whatever lanes run beside it and whatever vocabularies they propose
+// from, where the step's rows keep the lane's tiles (sameTiles), and within a
+// tile's rounding of them in a wider step; its anchor's query row, which
+// proposes nothing, is read by neither and computes no logits: the head runs
+// seven rows a lane, and its rows that a lane's text does not need only for the
+// lanes that do.
 //
 //   draft-head METALLIB
 #include "MoeFixture.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
@@ -18,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -42,6 +47,11 @@ constexpr uint32_t kWidth = 2048, kVocabulary = 8192, kRank = SPLASH_DRAFT_SELEC
 constexpr uint32_t kQueryRows = SPLASH_DRAFT_QUERY_ROWS, kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kBlock = SPLASH_TARGET_VERIFY_ROWS, kRanked = kPositions * SPLASH_DRAFT_CANDIDATES;
 constexpr DraftVocabulary kNarrow{2048, 7936}, kSubset{4096, 7936};
+// The most a candidate's score may differ between two tiles, a share of its
+// position's highest (at most 8.7e-5 at 10 to 64 lanes on a 10-core M4, 1.6e-6
+// on a 12-core M6, none on a 32-core M5 Max), and the largest share seen.
+constexpr float kTileRounding = 2.5e-4F;
+float largestRounding = 0.0F;
 
 // A draft of no layers' weights but its final norm's, its selector's and its
 // codebooks', and its target's head, all of random values.
@@ -144,9 +154,10 @@ Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Dra
 }
 
 // Lane `index` of a step: hidden rows of its own, its anchor's at NaN, after
-// text that lies in the narrower subset.
-Lane laneOf(uint32_t index) {
-  Lane lane{moe_fixture::activations(uint64_t{kQueryRows} * kWidth), std::vector<uint32_t>(80, 5 + index)};
+// text of token `text` + index: in the narrower subset by default.
+constexpr uint32_t kSubsetText = kNarrow.leading + 5, kWholeText = kSubset.leading + 5;
+Lane laneOf(uint32_t index, uint32_t text = 5) {
+  Lane lane{moe_fixture::activations(uint64_t{kQueryRows} * kWidth), std::vector<uint32_t>(80, text + index)};
   std::fill_n(lane.hidden.begin(), kWidth, std::numeric_limits<float>::quiet_NaN());
   return lane;
 }
@@ -163,9 +174,32 @@ bool sameTiles(const ops::ExecutionPlans &plans, const Draft &draft, uint32_t la
   return same(plans.decodeLinear(), draft.head) && same(plans.draftLinear(), draft.weights.selectorProjection);
 }
 
+// A lane's candidates of a step whose rows run on other tiles than one lane's:
+// each position's scores, the highest first, within a rounding of those the
+// lane finds alone, and each candidate one of its own at such a score but at
+// the last places, where another token's score may lie within it.
+void requireWithinRounding(const Proposals &step, uint32_t lane, const Proposals &alone, const std::string &label) {
+  constexpr uint32_t candidates = SPLASH_DRAFT_CANDIDATES;
+  const float *scores = step.of<float>(step.buffers.unary, lane, kRanked), *own = alone.of<float>(alone.buffers.unary, 0, kRanked);
+  const uint32_t *tokens = step.of<uint32_t>(step.buffers.candidates, lane, kRanked),
+                 *ownTokens = alone.of<uint32_t>(alone.buffers.candidates, 0, kRanked);
+  for (uint32_t position = 0; position < kPositions; ++position, scores += candidates, own += candidates,
+                tokens += candidates, ownTokens += candidates)
+    for (uint32_t rank = 0; rank < candidates; ++rank) {
+      const float rounding = kTileRounding * std::abs(own[0]);
+      largestRounding = std::max(largestRounding, std::abs(scores[rank] - own[rank]) / std::abs(own[0]));
+      const auto found = size_t(std::find(ownTokens, ownTokens + candidates, tokens[rank]) - ownTokens);
+      require(std::abs(scores[rank] - own[rank]) <= rounding &&
+                  (found < candidates ? std::abs(scores[rank] - own[found]) <= rounding
+                                      : scores[rank] <= own[candidates - 1] + rounding),
+              label + ", position " + std::to_string(position) + ": candidate " + std::to_string(rank) +
+                  " is not within a tile's rounding of the one it takes alone");
+    }
+}
+
 void requireAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft,
                     std::span<const Lane> lanes) {
-  if (!sameTiles(plans, draft, uint32_t(lanes.size()))) return;
+  const bool bitwise = sameTiles(plans, draft, uint32_t(lanes.size()));
   const Proposals step = run(backend, plans, draft, lanes);
   for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
     const Proposals alone = run(backend, plans, draft, lanes.subspan(lane, 1));
@@ -177,6 +211,10 @@ void requireAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, con
     const float *scores = step.of<float>(step.buffers.unary, lane, kRanked);
     require(std::all_of(scores, scores + kRanked, [](float score) { return std::isfinite(score); }),
             label + " scored its candidates from its anchor's row");
+    if (!bitwise) {
+      requireWithinRounding(step, lane, alone, label);
+      continue;
+    }
     require(same(&ops::DraftSelectorBuffers::candidates, kRanked * 4) &&
                 same(&ops::DraftSelectorBuffers::unary, kRanked * 4),
             label + " does not keep the candidates it keeps alone");
@@ -229,19 +267,53 @@ std::vector<Lane> lanesOf(uint32_t count) {
   return lanes;
 }
 
+// The head's rows that the draft's vocabulary `index`, the narrowest first,
+// adds to the one before it, as the draft runs them.
+ops::Projection headOf(MetalBackend &backend, const Draft &draft, size_t index) {
+  constexpr std::array<DraftVocabulary, 3> vocabularies{kNarrow, kSubset, DraftVocabulary{}};
+  const std::array<ops::Projection::RowRange, 2> added =
+      index ? vocabularies[index].rowsPast(vocabularies[index - 1]) : kNarrow.rows(kVocabulary);
+  return draft.head.rows(backend, {added[0], added[1]}).plannedAs(kSubset.columns(kVocabulary));
+}
+
 void lanesProposeAsAlone(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
   for (const uint32_t count : {1U, 2U, 4U, 5U, 9U}) requireAsAlone(backend, plans, draft, lanesOf(count));
   // The head runs the proposal rows alone, seven a lane, in a step of one plan
   // and of several; an anchor's row beside them would be seen in nine lanes'
   // 72 on every device's tile.
-  const std::array<ops::Projection::RowRange, 2> narrow = kNarrow.rows(kVocabulary);
-  const ops::Projection head =
-      draft.head.rows(backend, {narrow[0], narrow[1]}).plannedAs(kSubset.columns(kVocabulary));
+  const ops::Projection head = headOf(backend, draft, 0);
   for (const uint32_t count : {9U, 16U, 20U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}}) {
     const Proposals step = run(backend, plans, draft, lanesOf(count));
     require(runsRows(backend, plans, step.graph, head, count * kPositions) &&
                 !runsRows(backend, plans, step.graph, head, count * kQueryRows),
             "the head of " + std::to_string(count) + " lanes does not run their proposal rows alone");
+  }
+}
+
+// Lanes of every mix of the three vocabularies, the wider ones' first, last,
+// apart and alone, and of steps whose rows pass the tiles of fewer, up to a
+// batch's. A step runs the rows of the head past the narrower subset for the
+// one lane whose text leaves it, and not at all where no lane's does.
+void lanesProposeFromTheirOwnVocabularies(MetalBackend &backend, const ops::ExecutionPlans &plans, const Draft &draft) {
+  const std::array<uint32_t, 8> mixed{kSubsetText, 5, kWholeText, 5, kSubsetText, kWholeText, kWholeText, 5};
+  for (const std::vector<uint32_t> &texts :
+       {std::vector<uint32_t>{kWholeText}, {kSubsetText}, {5, kWholeText}, {kWholeText, 5}, {5, kSubsetText, kWholeText},
+        {kSubsetText, 5, kWholeText, 5}, test::tiled(mixed, 8), {5, 5, 5, 5, 5, 5, 5, 5, kWholeText},
+        std::vector<uint32_t>(9, kWholeText), test::tiled(mixed, 10), test::tiled(mixed, 20),
+        test::tiled(mixed, SPLASH_MAXIMUM_BATCH_WIDTH)}) {
+    std::vector<Lane> lanes;
+    for (uint32_t lane = 0; lane < texts.size(); ++lane) lanes.push_back(laneOf(lane, texts[lane]));
+    requireAsAlone(backend, plans, draft, lanes);
+  }
+  std::vector<Lane> lanes = lanesOf(8);
+  for (const bool wider : {false, true}) {
+    if (wider) lanes[3] = laneOf(3, kWholeText);
+    const Proposals step = run(backend, plans, draft, lanes);
+    for (const size_t past : {size_t{1}, size_t{2}}) {
+      const ops::Projection head = headOf(backend, draft, past);
+      require(wider ? runsRows(backend, plans, step.graph, head, kPositions) : headDispatches(step.graph, head).empty(),
+              "a step does not run the head's rows past the narrower subset for the lanes that leave it alone");
+    }
   }
 }
 
@@ -254,7 +326,8 @@ int main(int argc, char **argv) {
     const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::On);
     const Draft draft(backend);
     lanesProposeAsAlone(backend, plans, draft);
-    std::cout << "draft head: PASS\n";
+    lanesProposeFromTheirOwnVocabularies(backend, plans, draft);
+    std::cout << "draft head: PASS, a wide step's scores within " << largestRounding << " of a lane's alone\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "draft head: FAIL: " << error.what() << '\n';

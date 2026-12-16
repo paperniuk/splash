@@ -1235,13 +1235,23 @@ rows past its tokens too, which its logits leave out (Inkling 2's 966: its
 tokens hold its chat format's message tags, which its drafts propose). The Qwen
 families' vocabulary of 248,320 holds English and code first, Chinese from
 95,726 to 148,274, then its other scripts, and its chat, tool and thinking
-tokens from 248,044: a step's draft proposes from its first 148,288 tokens and
-its last 320 (`kQwenDraftVocabulary`, 59.8% of the head's rows) while each of
-its lanes' last 64 tokens, its anchor the last, lie there, and from the whole
-vocabulary otherwise (`DFlashDraft::vocabulary`). The draft proposes no token
-outside the subset (a lane's prompt-lookup chain alone may), so text that
-leaves it, another script or a word of one, drafts over the whole vocabulary
-until 64 tokens have passed inside it. The
+tokens from 248,044: a lane's draft proposes from its first 95,744 tokens and
+its last 320 (`kQwenNarrowDraftVocabulary`, 38.7% of the head's rows) while the
+lane's last 64 tokens, its anchor the last, lie there, else from its first
+148,288 and the same last 320 (`kQwenDraftVocabulary`, 59.8%) while they lie
+there, and from the whole vocabulary otherwise (`DFlashDraft::proposesFrom`).
+The draft proposes no token outside its lane's vocabulary (a lane's
+prompt-lookup chain alone may), so text that leaves one, another script or a
+word of one, drafts over the next until 64 tokens have passed inside it. The
+head runs its rows of the narrowest vocabulary for every lane of a step, and
+those each wider one adds for the lanes that propose from it alone
+(`DFlashDraft::addHead`), so a lane's vocabulary follows its own text alone and
+one lane of another script costs a step that script's rows for one lane: at 16
+lanes of which one needs the whole vocabulary, Qwen3.8-27B's head takes 34 ms in
+place of 77 on a 10-core M4 (its rows timed alone, on synthetic weights). The
+rounding of a lane's logits still follows its step, whose rows pick the
+projections' tiles, so a step of other rows may propose another token where two
+are nearly as likely. The
 target verifies over its whole head, so a greedy request's output stays the
 target's and a sampled one keeps its exact distribution; only the proposals,
 and with them the tokens a cycle accepts, can change: 99.98% of the tokens
