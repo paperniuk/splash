@@ -1714,11 +1714,16 @@ its page table is: a page whose K/V went to the SSD keeps its index
 ([KV on the SSD](server.md#kv-on-the-ssd)). A step projects its rows' indexer queries and
 keys, pools the blocks they complete from its rows' keys and, for the tokens
 of a block before its first row, the sequence's pending keys, scores every
-complete block for each row in one MPP product per tile of 8 rows by 32
-blocks, and selects each row's blocks into a bitmap by a radix select of its
-scores, 11 bits a pass, the first over the row and the later ones over the
-threshold bin's scores in threadgroup memory, the bitmap written a word per
-simdgroup from ballots (`kernels/shared/block_indexer.metal`). The pending keys,
+complete block for each row, a prompt batch's rows in tiles of 64 (two MPP
+products of 32 rows sharing each step's staged keys of 32 blocks) and its
+rows past its whole tiles in tiles of 8, a verify lane's in one tile of its
+lane cap's rows, a tile's threadgroup over a run of up to 8 steps, and
+selects each row's blocks into a bitmap by a radix select of its scores: a
+first pass of 12 bits over the row, then a second read of it that writes the
+bitmap a word per simdgroup from ballots of the scores above the threshold
+bin and gathers the bin's scores and blocks into threadgroup memory, where
+the later passes run, 10 bits a pass
+(`kernels/shared/block_indexer.metal`). The pending keys,
 the raw keys of the up to 3 tokens of the block a sequence has not completed,
 are its state's (after the PLE history in a state cell,
 `QwenTargetDimensions::indexerPendingBytes`): a prefill writes them after its

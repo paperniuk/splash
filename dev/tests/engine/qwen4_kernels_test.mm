@@ -1064,13 +1064,15 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
 // A QSA case: `lanes` lanes, lane l with a context of tokens + 61 l tokens,
 // whose last `rows` are a prompt sequence's rows, which attend sparsely past
 // `top` complete blocks; one projection of every lane's rows, then each
-// sequence's pool and selection, its rows scored 8 at a time. Earlier steps
-// pooled the tokens before them in prefill steps of `chunk` rows. The first
-// `tied` blocks of each lane's tokens have one raw key, zero on the rotated
-// dimensions, so that their pooled keys and every row's scores of them are
-// equal. The queries rotate by the target's RoPE tables (rope_build_tables), with
-// YaRN by 4 when `yarn`: its frequencies, and its attention factor scaling
-// queries and pooled keys alike, as the reference does.
+// sequence's pool and selection, its rows scored `scoreRows` at a time (a
+// batch's whole 64-row tiles on the 64-row kernel, the rest of its rows on
+// the 8-row one). Earlier steps pooled the tokens before them in prefill
+// steps of `chunk` rows. The first `tied` blocks of each lane's tokens have
+// one raw key, zero on the rotated dimensions, so that their pooled keys and
+// every row's scores of them are equal. The queries rotate by the target's
+// RoPE tables (rope_build_tables), with YaRN by 4 when `yarn`: its
+// frequencies, and its attention factor scaling queries and pooled keys
+// alike, as the reference does.
 struct QsaCase final {
   uint32_t tokens;
   uint32_t rows;
@@ -1079,6 +1081,7 @@ struct QsaCase final {
   uint32_t lanes;
   uint32_t chunk;
   bool yarn = false;
+  uint32_t scoreRows = 8;
 };
 
 void qsaTest(MetalBackend &backend, QsaCase c) {
@@ -1165,7 +1168,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                        draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
-  constexpr uint32_t scoreRows = 8;
+  const uint32_t scoreRows = c.scoreRows;
   // Poisoned bitmaps: the select writes every word a tile's lists read.
   MetalBuffer scores = scratch(backend, uint64_t{scoreRows} * stride * 4),
               mask = upload(backend, std::vector<uint32_t>(uint64_t{laneRows} * words, ~0u));
@@ -1275,7 +1278,8 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   check(okKeys, "QSA project of " + scope + ": the rows' raw keys");
   check(okP, "QSA pool of " + scope + " in prefill steps of " + std::to_string(c.chunk) +
                  " rows: normalized mean keys rotated to the block start");
-  check(okMask, "QSA select of " + scope + ": dense below the budget, top blocks and the tail block above it" +
+  check(okMask, "QSA select of " + scope + " scored " + std::to_string(c.scoreRows) +
+                    " rows a batch: dense below the budget, top blocks and the tail block above it" +
                     (c.tied ? ", ties towards the earlier block" : ""));
 }
 
@@ -2580,6 +2584,12 @@ void qsaShardedRankTest(MetalBackend &backend) {
   qsaShardedRank(backend, "16 rows", wide, top, [&](uint32_t, std::vector<float> &v) {
     for (float &x : v) x = low(rng);
   });
+  // A negative zero every seventh block, which ranks as a zero, below every
+  // other score.
+  qsaShardedRank(backend, "negative zeros", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    for (size_t i = 0; i < v.size(); i += 7) v[i] = -0.0f;
+  });
 }
 
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
@@ -3102,6 +3112,15 @@ int main(int argc, const char *argv[]) {
         qsaTest(backend, {2047, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 509});
         // Past 32 768 blocks, where each select thread owns two bitmap words.
         qsaTest(backend, {140000, 8, 512, 0, 1, 2047});
+        // Batches of 64-row tiles: two tiles past a threshold inside a run of
+        // equal scores; one past 32 768 blocks, whose threadgroups each loop
+        // over up to 5 steps; and a sequence of 136 rows in batches of 72,
+        // a tile and 8 rows past it on the 8-row kernel, both of which
+        // attend causally alone in the first lane (they score nothing), and
+        // of 64.
+        qsaTest(backend, {4100, 128, 600, 700, 1, 2048, false, 128});
+        qsaTest(backend, {140000, 64, 512, 0, 1, 2047, false, 64});
+        qsaTest(backend, {2100, 136, 512, 0, 3, 1021, false, 72});
         // With YaRN: a full batch of lanes, and a row at the end of the
         // 1,010,000 tokens it serves, past 252,000 blocks.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021, true});
@@ -3109,11 +3128,16 @@ int main(int argc, const char *argv[]) {
         // A verify block's tree against its paths run as chains: past a
         // small budget, where rows drop blocks of their own, and around
         // Flash-Next's (2046: rows of depth 2 or less dense, deeper ones
-        // sparse), at anchors 2 and 1 past a block.
+        // sparse), at anchors 2 and 1 past a block; and past 8,250 and 32,768
+        // blocks, whose threadgroups each score 2 and 4 steps of the history,
+        // at budgets of about half of it, as at 4093, so that rows keep and
+        // drop blocks of their own.
         qsaTreeAsChains(backend, 66, 12);
         qsaTreeAsChains(backend, 602, 16);
         qsaTreeAsChains(backend, 2046, 512);
         qsaTreeAsChains(backend, 4093, 512);
+        qsaTreeAsChains(backend, 33001, 4096);
+        qsaTreeAsChains(backend, 131074, 16384);
         // A chain against its rows decoded one a step, on either side of
         // Flash-Next's budget and of a page, accepting all of it or part.
         qsaChainAsSequential(backend, 2045, 16, 16, 512);
