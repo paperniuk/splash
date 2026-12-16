@@ -2303,9 +2303,8 @@ struct Runtime::Impl {
   // and lane cap, each lane after the longest history the target serves
   // before a lane's most rows, without running them
   // (Runtime::warmupDecodeBatch). The lanes' inputs are prepared for that
-  // history; the next decode prepares its own. With `ownTapes`, each lane
-  // its own GDN tape slots (encodeTargetDecodeForward): lanes of one request.
-  void prepareLongestVerify(std::span<Request *const> entries, bool ownTapes = false) {
+  // history; the next decode prepares its own.
+  void prepareLongestVerify(std::span<Request *const> entries) {
     const uint32_t history = geometry.target.contextTokens() - kDecodeRows;
     const std::vector<uint32_t> tokens(history);
     const std::vector<uint32_t> pages((history + kDecodeRows + kv::kPageTokens - 1) / kv::kPageTokens);
@@ -2321,7 +2320,7 @@ struct Runtime::Impl {
       // Never run: its ops add their plans' alternates too.
       CommandGraph graph;
       graph.prepareAlternates();
-      encodeTargetDecodeForward(graph, entries, items, step, reads, ownTapes);
+      encodeTargetDecodeForward(graph, entries, items, step, reads);
       backend.preparePipelines(graph.dispatches());
     }
   }
@@ -2348,11 +2347,8 @@ struct Runtime::Impl {
   // warmup's one cycle does not run, whose kernels a step's rows and lane cap
   // pick (a 16-row cap's relative attention after a short history was created
   // while serving after a start of --verify-rows all, 189 ms on a 24 GB M6).
-  // With `ownTapes` the lanes are one request's (Runtime::prepareDecodeBatch),
-  // whose buffers each binds, each with its own GDN tape slots
-  // (encodeTargetDecodeForward). The lanes' inputs are written for them; the
-  // next decode writes its own.
-  void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items, bool ownTapes) {
+  // The lanes' inputs are written for them; the next decode writes its own.
+  void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items) {
     // It writes the lanes' inputs, which a tail may read.
     dropDraftAhead();
     const auto width = static_cast<uint32_t>(entries.size());
@@ -2387,7 +2383,7 @@ struct Runtime::Impl {
       encodeBatchVerifyInput(target, step, anchorPositions(entries, items));
       encodeBatchEmbedding(target, DecodeTensor::InputTokens, decodeArena->lanesRows(TargetTensor::Hidden0, width),
                            width, step.rows);
-      encodeTargetDecodeForward(target, entries, items, step, reads, ownTapes);
+      encodeTargetDecodeForward(target, entries, items, step, reads);
       encodeVerifyCommit(target, entries, items, std::span(retained).first(width), step);
       backend.preparePipelines(target.dispatches());
     }
@@ -2396,12 +2392,13 @@ struct Runtime::Impl {
   // Creates the pipelines of every decode cycle of `width` lanes after
   // `item`'s history and after the longest (prepareLongestVerify) without
   // running one and without the lanes' own state: every lane is `entry`
-  // (Runtime::prepareDecodeBatch).
+  // (Runtime::prepareDecodeBatch), whose cells and their tapes each lane
+  // binds, as only a graph that never runs may.
   void prepareDecodeWidth(Request &entry, const ModelBatchItem &item, uint32_t width) {
     const std::vector<Request *> entries(width, &entry);
     const std::vector<ModelBatchItem> items(width, item);
-    prepareDecodeSteps(entries, items, true);
-    prepareLongestVerify(entries, true);
+    prepareDecodeSteps(entries, items);
+    prepareLongestVerify(entries);
   }
 
   // Creates the pipelines of a decode cycle's state capture
@@ -3219,12 +3216,9 @@ struct Runtime::Impl {
   // (QwenTarget::addPrefill with a decode chunk), each lane a sequence of the
   // step's lane cap of rows at most, which the selector's layout places, its
   // head over every row.
-  // With `ownTapes` (prepareDecodeWidth's lanes, one request's) lane i
-  // takes the GDN tape slots of state lane i, which hold nothing while no
-  // step runs, so that no lane's tape overlaps another's.
   void encodeTargetDecodeForward(CommandGraph &graph, std::span<Request *const> entries,
                                  std::span<const ModelBatchItem> items, const ops::StepRows &step,
-                                 SpilledKvReads &reads, bool ownTapes = false) {
+                                 SpilledKvReads &reads) {
     if (entries.empty() || entries.size() > kLaneCount || entries.size() != items.size() ||
         step.lanes != entries.size())
       throw std::invalid_argument("invalid target decode step");
@@ -3235,18 +3229,18 @@ struct Runtime::Impl {
     buffers.denseGateScratch = decodeArena->gateScratch();
     buffers.ropeInverseFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, lanes);
-    std::vector<MetalBuffer> current(lanes), next(lanes);
-    std::array<ops::GdnTapeLane, kLaneCount> tapes{};
+    // Each lane's cells before and after the step, their states and tapes.
+    std::vector<MetalBuffer> current(lanes), next(lanes), currentTapes(lanes), nextTapes(lanes);
+    std::array<uint32_t, kLaneCount> paths{};
     std::vector<QwenTargetPrefillSequence> sequences(lanes);
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       Request &entry = laneEntry(entries, lane);
       const LaneTables tables = laneTables(entry.stateLane);
       current[lane] = states.current(entry.stateLane).stateBase;
       next[lane] = states.next(entry.stateLane).stateBase;
-      const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
-      const uint32_t tapeLane = ownTapes ? lane : entry.stateLane;
-      tapes[lane] = {decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity),
-                     decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1), metadata.pendingPath};
+      currentTapes[lane] = states.current(entry.stateLane).tape;
+      nextTapes[lane] = states.next(entry.stateLane).tape;
+      paths[lane] = states.metadata(entry.stateLane).pendingPath;
       sequences[lane] = {.lane = lane,
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
@@ -3255,9 +3249,8 @@ struct Runtime::Impl {
     }
     QwenTargetDecodeBuffers decode;
     decode.step = step;
-    decode.gdnStates = ops::laneTable({current, next});
-    decode.gdnTape = decodeArena->all(DecodeTensor::GdnTape);
-    decode.gdnTapeLanes = std::span(tapes).first(lanes);
+    decode.gdnStates = ops::laneTable({current, next, currentTapes, nextTapes});
+    decode.gdnPendingPaths = std::span(paths).first(lanes);
     decode.tree = decodeArena->batchSlice(DecodeTensor::TreeRows, lanes);
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
@@ -3420,18 +3413,16 @@ struct Runtime::Impl {
   // A capture's commands on decode lane `lane` of state lane `stateLane`
   // (encodeDecodeCaptures), in a cycle of `step`: the fold of the first
   // `rows` rows of the lane's retained path into the cached cell `fold`, the
-  // GDN state's from the verify's tape and the auxiliary state's from the
-  // lane's before the step, and the commit of their context rows, from
-  // `position`, to the state's `window`.
+  // GDN state's from the cell the verify wrote and that cell's tape and the
+  // auxiliary state's from the lane's before the step, and the commit of
+  // their context rows, from `position`, to the state's `window`.
   void encodeCapture(CommandGraph &graph, uint32_t lane, uint32_t stateLane, const GdnParityBuffers &fold,
                      const MetalBuffer &window, uint32_t rows, uint32_t position, const ops::StepRows &step) const {
-    const uint64_t stepSlot = decodeArena->gdnTapeSlot(stateLane, states.metadata(stateLane).activeParity ^ 1);
     targetModel->addStateFold(graph,
                               {.retainedRows = decodeArena->get(lane, DecodeTensor::RetainedRows),
                                .laneRows = decodeArena->get(lane, DecodeTensor::LaneLayout),
                                .state = states.next(stateLane).stateBase,
-                               .gdnTape = decodeArena->all(DecodeTensor::GdnTape),
-                               .stepSlot = stepSlot,
+                               .gdnTape = states.next(stateLane).tape,
                                .auxiliaryIn = states.current(stateLane).auxiliary,
                                .position = position,
                                .fold = fold.stateBase,
@@ -4684,7 +4675,7 @@ bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode
 std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const auto layout = impl_->states.layout();
   const uint64_t cell = layout.target.cachedCellBytes();
-  if (!cell || cell > layout.target.cellBytes())
+  if (!cell || cell > layout.target.runningCellBytes())
     return {};
   const uint32_t slot = impl_->replyDraft ? impl_->replyDraft->slot ^ 1 : 0;
   auto &backend = impl_->backend;
@@ -5196,7 +5187,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     {
       std::vector<ModelBatchItem> after;
       for (uint32_t lane = 0; lane < width; ++lane) after.push_back(warmupItem(firstId + lane, positions[lane], 0, pages[lane]));
-      impl_->prepareDecodeSteps(entries, after, false);
+      impl_->prepareDecodeSteps(entries, after);
     }
     if (checking) {
       const ops::StepRows step = impl_->stepCosts->steps(width).back();
@@ -5650,41 +5641,6 @@ RuntimeInstrumentation::LaneTables RuntimeInstrumentation::laneTables(const Runt
                  : std::span<const SplashKvPage>();
   };
   return {entries(tables.pages.front()), entries(tables.index)};
-}
-
-std::vector<uint8_t> RuntimeInstrumentation::pendingGdnRows(const Runtime &runtime, uint64_t requestId) {
-  const Runtime::Impl &impl = *runtime.impl_;
-  const Runtime::Impl::Request &entry = impl.requests.at(requestId);
-  if (!entry.resident)
-    throw std::logic_error("request is not resident");
-  // A target without GDN layers keeps no tape.
-  if (!impl.geometry.target.stateLayout.layers)
-    return {};
-  const QwenLaneMetadata &metadata = impl.states.metadata(entry.stateLane);
-  const ops::GdnShape shape = impl.geometry.target.gdnShape();
-  const uint32_t kvWidth = (shape.keyHeads + shape.valueHeads) * shape.headDimension;
-  // Each field holds one row after another; the offset and row bytes of each.
-  const std::array<std::pair<uint64_t, uint64_t>, 4> fields{{
-      {0, uint64_t{shape.convolutionDimension} * 2},
-      {gdn_tape_kv_offset(shape.convolutionDimension), uint64_t{kvWidth} * 2},
-      {gdn_tape_decay_offset(shape.convolutionDimension, kvWidth), uint64_t{shape.valueHeads} * 4},
-      {gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
-       uint64_t{shape.valueHeads} * 2},
-  }};
-  // The latest step's slot is the one the lane's next step folds from.
-  const uint8_t *slot =
-      contents<const uint8_t>(impl.decodeArena->all(DecodeTensor::GdnTape), "GDN tape") +
-      impl.decodeArena->gdnTapeSlot(entry.stateLane, metadata.activeParity);
-  std::vector<uint8_t> rows;
-  for (uint32_t layer = 0; layer < impl.geometry.target.stateLayout.layers; ++layer) {
-    const uint8_t *tape = slot + layer * ops::gdnTapeLayerBytes(shape);
-    for (const auto &[offset, rowBytes] : fields)
-      for (uint32_t path = metadata.pendingPath; path; path &= path - 1) {
-        const uint8_t *row = tape + offset + std::countr_zero(path) * rowBytes;
-        rows.insert(rows.end(), row, row + rowBytes);
-      }
-  }
-  return rows;
 }
 
 size_t RuntimeInstrumentation::imageEntries(const Runtime &runtime) {

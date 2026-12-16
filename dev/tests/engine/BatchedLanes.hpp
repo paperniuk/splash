@@ -8,11 +8,13 @@
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/GDN.h"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
-#include "model/RuntimeInstrumentation.hpp"
 #include "ops/PagedKv.hpp"
 
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -20,6 +22,7 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace splash::test {
@@ -53,13 +56,36 @@ struct CommittedState final {
   bool gdn = false;
 };
 
-inline CommittedState committedState(const model::Runtime &executor, const model::QwenStateStorage &states,
-                                     uint32_t lane) {
+// The rows lane `lane`'s latest decode step accepted, which wait on its
+// current cell's tape for its next step to fold them in
+// (QwenLaneMetadata::pendingPath): every GDN layer's rows of that path in its
+// order, field by field (metal/abi/GDN.h), layer by layer.
+inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states, uint32_t lane) {
+  const model::GdnStateLayout &layout = states.layout().target;
+  const uint32_t convolution = layout.convolutionChannels, kv = layout.tapeKvWidth(), heads = layout.recurrentGroups;
+  const std::array<std::pair<uint64_t, uint64_t>, 4> fields{{
+      {0, uint64_t{convolution} * 2},
+      {gdn_tape_kv_offset(convolution), uint64_t{kv} * 2},
+      {gdn_tape_decay_offset(convolution, kv), uint64_t{heads} * 4},
+      {gdn_tape_beta_offset(convolution, kv, heads), uint64_t{heads} * 2},
+  }};
+  const auto *tape = static_cast<const uint8_t *>(states.current(lane).tape.contents());
+  require(!layout.layers || tape, "a GDN tape is not CPU-visible");
+  std::vector<uint8_t> rows;
+  for (uint32_t layer = 0; layer < layout.layers; ++layer)
+    for (const auto &[offset, rowBytes] : fields)
+      for (uint32_t path = states.metadata(lane).pendingPath; path; path &= path - 1) {
+        const uint8_t *row = tape + layer * layout.tapeLayerBytes() + offset + std::countr_zero(path) * rowBytes;
+        rows.insert(rows.end(), row, row + rowBytes);
+      }
+  return rows;
+}
+
+inline CommittedState committedState(const model::QwenStateStorage &states, uint32_t lane) {
   const auto &metadata = states.metadata(lane);
   // A cell of no bytes (a target without GDN layers') holds nothing.
   CommittedState state{metadata.lengths, metadata.pendingPath, bytesOf(states.current(lane).stateBase),
-                       model::RuntimeInstrumentation::pendingGdnRows(executor, metadata.requestId), {},
-                       states.layout().target.layers != 0};
+                       pendingGdnRows(states, lane), {}, states.layout().target.layers != 0};
   // A ring's keys are [head][slot][dimension] and its values [head][dimension]
   // [slot]; position p is slot p % window.
   const auto layout = states.layout().draft;
@@ -165,7 +191,7 @@ inline DecodedLanes decodeLanes(model::Runtime &executor, const model::QwenState
     }
   }
   for (uint32_t request = 0; request < width; ++request)
-    decoded.committed.push_back(committedState(executor, states, lanes[request]));
+    decoded.committed.push_back(committedState(states, lanes[request]));
   for (uint32_t request = 0; request < width; ++request) executor.end(700 + request);
   return decoded;
 }

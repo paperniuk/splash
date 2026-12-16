@@ -2124,8 +2124,12 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 // tokens and state follow its prompt, every lane a draft's block a cycle
 // (--verify-rows all): distinct prompts of distinct lengths decode the same
 // tokens and commit the same states in their lanes in order and reversed
-// (test::requireBatchedLanesMatchReordered, the model oracle's check). The
-// lanes' pages are the runway's, which the start gave back, held again.
+// (test::requireBatchedLanesMatchReordered, the model oracle's check), the
+// reversed lanes on cells, and their tapes, other lanes left in the pool.
+// The lanes' pages are the runway's, which the start gave back, held again.
+// Once every lane has run at once and ended, the state pool holds each
+// lane's buffers, its two cells with their decode tapes among them, and
+// gives them all back.
 void testTheMostLanesServeAlike(const char *metallibPath) {
   for (const bool moe : {false, true}) {
     const test::TemporaryDirectory root(std::string("splash-most-lanes-") + (moe ? "moe" : "dense"));
@@ -2137,20 +2141,30 @@ void testTheMostLanesServeAlike(const char *metallibPath) {
     std::string log;
     const std::unique_ptr<ServingRuntime> bootstrap = bootstrapOf(config, log);
     auto &executor = dynamic_cast<model::Runtime &>(bootstrap->modelRuntime());
+    model::QwenStateStorage &states = bootstrap->resources().modelContext().stateStorage;
     // The lanes' requests and pages, in service outside the engine.
     const test::ClaimScope claim(bootstrap->resources().memoryGovernor(), ClaimClass::InService);
     KvPool &pool = bootstrap->resources().kvPool();
     const KvPool::RunwayHold runway(pool, pool.runwayPages());
     std::vector<uint32_t> seed(1000);
     std::iota(seed.begin(), seed.end(), 11u);
-    test::requireBatchedLanesMatchReordered(executor, bootstrap->resources().modelContext().stateStorage, seed,
-                                            [](ModelBatchItem each) {
-                                              each.pageTableRevision = 1;
-                                              return each;
-                                            });
+    test::requireBatchedLanesMatchReordered(executor, states, seed, [](ModelBatchItem each) {
+      each.pageTableRevision = 1;
+      return each;
+    });
+    const std::string what = moe ? "MoE" : "dense";
     require(bootstrap->resources().backend().pipelinesCreatedWhileServing() == 0,
-            std::string(moe ? "MoE" : "dense") + ": a cycle of the start's lanes created pipelines while serving: " +
-                log);
+            what + ": a cycle of the start's lanes created pipelines while serving: " + log);
+    const uint64_t laneBytes = uint64_t{config.lanes} * states.layout().laneBytes();
+    require(states.actualAllocatedBytes() == laneBytes && states.idleCells() == 2 * config.lanes,
+            what + ": the pool holds " + std::to_string(states.actualAllocatedBytes()) + " bytes and " +
+                std::to_string(states.idleCells()) + " cells after every lane ran, not each lane's " +
+                std::to_string(laneBytes) + " and two cells");
+    uint64_t released = 0;
+    while (const uint64_t bytes = states.releaseOneIdle(false)) released += bytes;
+    require(released == laneBytes && !states.actualAllocatedBytes(),
+            what + ": the pool gave back " + std::to_string(released) + " bytes of its lanes' " +
+                std::to_string(laneBytes));
   }
 }
 

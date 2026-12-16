@@ -40,10 +40,11 @@
 //
 // Which of a step's rows a lane accepts is known only after the step, so the
 // state a step writes is the one before its rows: it leaves every row on the
-// lane's tape, and the lane's next step folds the accepted path's rows into
-// the state before its own rows. A step reads and writes the state once. A
-// fold alone (gdn_fold_phase) folds the first rows of a step's accepted path
-// as that next step would, for the state of a page the path reaches.
+// tape of the cell it writes, and the lane's next step, which reads that
+// cell, folds the accepted path's rows into the state before its own rows. A
+// step reads and writes the state once. A fold alone (gdn_fold_phase) folds
+// the first rows of a step's accepted path as that next step would, for the
+// state of a page the path reaches.
 constant uint kDecodeSimdgroups = 8;
 
 // The passes in which a threadgroup's Simdgroups simdgroups take the rows of
@@ -537,13 +538,14 @@ inline void gdn_decode_gate(threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
 }
 
 // Grid {value heads, lanes}, Simdgroups simdgroups a threadgroup. `lanes`
-// holds each lane's state cells (ops::GDN::addDecode): the cell before the
-// step, which it reads, then the cell after it, which it writes.
+// holds four sets a lane (ops::GDN::addDecode): the state of the cell before
+// the step, which it reads, and of the cell after it, which it writes, then
+// those cells' tapes, the pending rows it folds in and its own rows.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth, uint Rows, uint RowsInFlight, class Table, class W, class State, uint Simdgroups>
 inline void gdn_decode_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights, constant ulong *lanes,
-    device uchar *tape, device const float *a_scale,
+    device const float *a_scale,
     device const bfloat *dt_bias,
     device const W *gdn_norm_weight, device bfloat *gdn_hidden,
     device const SplashTreeRow *tree,
@@ -552,9 +554,10 @@ inline void gdn_decode_batch_phase(
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
     device bfloat *table, device float *sums) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
+  constexpr uint KvWidth = (KeyHeads + ValueHeads) * HeadDim;
   uint batch = group.y;
-  device const uchar *current = splash_lane_buffer<const uchar>(lanes, batch, 2, 0);
-  device uchar *next = splash_lane_buffer<uchar>(lanes, batch, 2, 1);
+  device const uchar *current = splash_lane_buffer<const uchar>(lanes, batch, 4, 0);
+  device uchar *next = splash_lane_buffer<uchar>(lanes, batch, 4, 1);
   // The lane's block of the step's rows.
   const uint first_row = lane_rows[batch].first;
   const uint rows = lane_rows[batch].rows;
@@ -574,10 +577,11 @@ inline void gdn_decode_batch_phase(
 
   const uint pending_path = params.pending_path[batch];
   const uint pending = popcount(pending_path);
-  const GdnTape pending_tape =
-      gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.pending_tape[batch]);
-  const GdnTape step_tape =
-      gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.step_tape[batch]);
+  const ulong tape_layer = ulong(params.layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads);
+  const GdnTape pending_tape = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
+      splash_lane_buffer<uchar>(lanes, batch, 4, 2), tape_layer);
+  const GdnTape step_tape = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
+      splash_lane_buffer<uchar>(lanes, batch, 4, 3), tape_layer);
   const GdnConvHistory history =
       gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, ConvDim, pending, pending_path);
 
@@ -631,11 +635,10 @@ inline void gdn_decode_batch_phase(
 // lane_rows: each lane's block.
 #define GDN_DECODE_BUFFERS(W) \
     device const bfloat *packed [[buffer(0)]], \
-    device const bfloat *conv_weights [[buffer(1)]], \
-    device uchar *tape [[buffer(2)]], device const float *a_scale [[buffer(3)]], \
-    device const bfloat *dt_bias [[buffer(4)]], device const W *gdn_norm_weight [[buffer(5)]], \
-    device bfloat *gdn_hidden [[buffer(6)]], device const SplashTreeRow *tree [[buffer(7)]], \
-    device const SplashLaneRows *lane_rows [[buffer(8)]]
+    device const bfloat *conv_weights [[buffer(1)]], device const float *a_scale [[buffer(2)]], \
+    device const bfloat *dt_bias [[buffer(3)]], device const W *gdn_norm_weight [[buffer(4)]], \
+    device bfloat *gdn_hidden [[buffer(5)]], device const SplashTreeRow *tree [[buffer(6)]], \
+    device const SplashLaneRows *lane_rows [[buffer(7)]]
 #define GDN_DECODE_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
@@ -644,12 +647,12 @@ inline void gdn_decode_batch_phase(
     threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
     gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 2, Layout, W, State, \
                            Simdgroups>( \
-        packed, conv_weights, lanes, tape, a_scale, dt_bias, gdn_norm_weight, gdn_hidden, tree, lane_rows, params, \
+        packed, conv_weights, lanes, a_scale, dt_bias, gdn_norm_weight, gdn_hidden, tree, lane_rows, params, \
         group, lane, simd_group, shared, table, sums);
 // Entries without a table pass null pointers, which skip the write; their Layout only completes the template.
 #define GDN_DECODE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, W, State, Simdgroups) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      constant GDNDecodeBatchParams &params [[buffer(9)]], constant ulong *lanes [[buffer(10)]], \
+      constant GDNDecodeBatchParams &params [[buffer(8)]], constant ulong *lanes [[buffer(9)]], \
       GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, nullptr, nullptr, gguf_sg::Table16, W, \
                     State, Simdgroups) \
@@ -658,8 +661,8 @@ inline void gdn_decode_batch_phase(
 #define GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, Layout, W, State, \
                                 Simdgroups) \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      device bfloat *table [[buffer(9)]], device float *sums [[buffer(10)]], \
-      constant GDNDecodeBatchParams &params [[buffer(11)]], constant ulong *lanes [[buffer(12)]], \
+      device bfloat *table [[buffer(8)]], device float *sums [[buffer(9)]], \
+      constant GDNDecodeBatchParams &params [[buffer(10)]], constant ulong *lanes [[buffer(11)]], \
       GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, table, sums, Layout, W, State, \
                     Simdgroups) \

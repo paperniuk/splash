@@ -707,9 +707,9 @@ step's, through the same layer loop (`addPrefillLayers`), plans by its rows
 (a decode step's, which take no int8 prefill path: kernel selection, rule 1),
 attention, dense FFN and MoE load and passes (a decode step's load serves a
 group of one step). It differs where the work does: its GDN layers run the
-decode scan from each lane's state along its tree into its tape, where a
-prompt sequence scans its rows from its states into theirs; its attention
-over spilled K/V reads the lists those reads locate, where a prompt
+decode scan from each lane's state along its tree into the tape of the cell it
+writes, where a prompt sequence scans its rows from its states into theirs; its
+attention over spilled K/V reads the lists those reads locate, where a prompt
 sequence's reads staging; its MoE routes its lanes' rows alone; every
 row is read, so the forward's end runs the head over every row and the draft
 captures every row of the layers it reads; and the Neural Engine split takes
@@ -749,11 +749,16 @@ delta-rule scan; a tree's rows each read the state before the block along
 their own path, the row's query carried up the path to the anchor (output =
 S z + the sum of each path row's value times its coefficient), with no state
 per row, and every row's convolution reads its path's tokens. Every row goes
-to the lane's tape, and the lane's next step folds the path it accepted, a
-row mask, into the state. Its kernels hold eight rows of a lane's block and of
-its pending path (`SPLASH_GDN_NARROW_ROWS`), or sixteen (`_r16`) for a step
-whose lanes may hold more (`ops::verifyLaneCap`) or one of whose lanes has a
-pending path of more, as a step of eight rows a lane after one of sixteen may
+to the tape of the cell the step writes, after the cell's state
+(`GdnStateLayout::runningCellBytes`), and the lane's next step, which reads
+that cell, folds the path it accepted, a row mask, into the state. A lane's
+two cells and their tapes are allocated, pooled and released together, so a
+configured lane that runs nothing holds no tape, and the step reaches both
+cells' states and tapes through its lane table, four buffers a lane. Its
+kernels hold eight rows of a lane's block and of its pending path
+(`SPLASH_GDN_NARROW_ROWS`), or sixteen (`_r16`) for a step whose lanes may hold
+more (`ops::verifyLaneCap`) or one of whose lanes has a pending path of more,
+as a step of eight rows a lane after one of sixteen may
 (`ops::GDN::addDecode`); a pending path of at most eight rows runs on the
 8-row kernels whichever of its block's sixteen rows it holds. Over a layer's
 8-row chains the 16-row kernels took 13-19% longer (DRAM-cold, an M6), for
@@ -3463,8 +3468,8 @@ prompt, keep that checkpoint. The new state would save at most one page
 on a continuation, while an edit near the end could otherwise force a
 full prefill. Later pages can still claim memory as usual.
 No claim of a Spill lane's request, its capture's included, takes the free
-Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the lane's tape
-for the lane's next step to fold into the GDN state, so the cycle folds the rows
+Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the tape of the
+cell it writes for the lane's next step to fold into the GDN state, so the cycle folds the rows
 before the page alone and stores the result's codes in the state's cell
 (`ops::GDN::addFold`: the next step's arithmetic, then the codec's, so the
 codes are bit for bit those the codec makes of the state the next step holds;

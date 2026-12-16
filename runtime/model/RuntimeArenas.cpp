@@ -210,10 +210,6 @@ uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                     "prefill scratch");
 }
 
-uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept {
-  return uint64_t{geometry.target.stateLayout.layers} *
-         ops::gdnTapeLayerBytes(geometry.target.gdnShape());
-}
 std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
@@ -325,7 +321,6 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
                                                     kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
-  put(DecodeTensor::GdnTape, 2 * gdnTapeSlotBytes(geometry));
   return result;
 }
 

@@ -352,19 +352,19 @@ struct QwenTargetPrefillBuffers final {
 // What a decode step's layers read and write beside a prompt chunk's
 // buffers, a decode cycle's target forward being the prompt forward over the
 // step's rows (QwenTargetPrefillChunk::decode): the step's lanes and rows
-// (ops::StepRows); the lanes' GDN states before and after the step, one table
-// every GDN layer reads (ops::GdnDecodeBuffers::states), and their decode
-// tapes (ops::GdnTapeLane), a lane each; the step's rows' places in their
-// lanes' trees (ops::TreeRow), which the GDN and attention layers read; and
-// the rows the draft reads (the captured layers'
-// rows), the final norm's rows and the logits of every row of the step. A
-// lane's auxiliary state before the step and its pages' block index are its
+// (ops::StepRows); the lanes' GDN cells before and after the step, their
+// states and tapes, one table every GDN layer reads
+// (ops::GdnDecodeBuffers::states), and their paths pending on the tapes
+// (ops::GdnDecodeBuffers::pendingPaths), a lane each; the step's rows'
+// places in their lanes' trees (ops::TreeRow), which the GDN and attention
+// layers read; and the rows the draft reads (the captured layers' rows), the
+// final norm's rows and the logits of every row of the step. A lane's
+// auxiliary state before the step and its pages' block index are its
 // sequence's (QwenTargetPrefillSequence::auxiliaryIn, indexTable).
 struct QwenTargetDecodeBuffers final {
   ops::StepRows step{};
   ops::LaneTable gdnStates;
-  metal::MetalBuffer gdnTape;
-  std::span<const ops::GdnTapeLane> gdnTapeLanes;
+  std::span<const uint32_t> gdnPendingPaths;
   metal::MetalBuffer tree;
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
@@ -405,7 +405,8 @@ struct QwenVerifyInput final {
 
 // The auxiliary state after the rows each lane of a verify retained, which
 // its commit writes from the state before the step (addStateCommit). The GDN
-// state folds the rows into the lane's next step instead (ops::GdnTapeLane).
+// state folds the rows into the lane's next step instead
+// (ops::GDN::addDecode).
 // For a layout with a block index, each lane's index table and a layer's
 // bytes of the index plane (kv::PageStorage::indexLayerBytes).
 struct QwenTargetCommitBuffers final {
@@ -424,18 +425,17 @@ struct QwenTargetCommitBuffers final {
 // folded into a cached state's cell (addStateFold): the lane's retained rows
 // (the path, a row mask of its block, as acceptance wrote it) and its rows of
 // the step as the device holds them (SplashLaneRows); for the GDN state, the
-// cell the verify wrote, which holds the state before its rows, the lanes'
-// decode tapes and the offset of the verify's slot in them; for a family's
-// auxiliary state, the lane's before the step, which its commit reads
+// state of the cell the verify wrote, which holds the state before its rows,
+// and that cell's tape, where its rows are; for a family's auxiliary state,
+// the lane's before the step, which its commit reads
 // (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
-// the step, its anchor's; and the cached cell, which takes
-// the GDN state's codes, and its auxiliary state.
+// the step, its anchor's; and the cached cell, which takes the GDN state's
+// codes, and its auxiliary state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer state;
   metal::MetalBuffer gdnTape;
-  uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
   uint32_t position = 0;
   metal::MetalBuffer fold;

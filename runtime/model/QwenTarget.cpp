@@ -151,8 +151,8 @@ void QwenTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers 
   if (!geometry_.stateLayout.layers)
     return;
   ops::GDN::addFold(graph,
-                    {std::move(buffers.state), std::move(buffers.gdnTape), buffers.stepSlot,
-                     std::move(buffers.retainedRows), std::move(buffers.fold)},
+                    {std::move(buffers.state), std::move(buffers.gdnTape), std::move(buffers.retainedRows),
+                     std::move(buffers.fold)},
                     geometry_.gdnShape(), geometry_.stateLayout.layers, rows, geometry_.stateLayout.strides(),
                     geometry_.stateLayout.cachedRecurrentLayerBytes(), geometry_.stateLayout.cachedCodes);
 }
@@ -302,7 +302,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     hidden = ops::GDN::addDecode(
         step.graph,
-        {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnTape, d->gdnTapeLanes, b.laneRows, step.rows,
+        {b.gdnPacked, mixer.convolutionWeights, d->gdnStates, d->gdnPendingPaths, b.laneRows, step.rows,
          d->step.laneCap, mixer.decay, mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
         operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));

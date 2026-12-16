@@ -1308,14 +1308,17 @@ void producerTableContract(metal::MetalBackend &backend) {
     const uint64_t carried = 3 * uint64_t{shape.convolutionDimension} * 2,
                    recurrent = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension * 4;
     const GdnStateStrides strides{carried, recurrent, carried, GdnStateFormat::Float32};
-    const metal::MetalBuffer state = allocate(backend, carried + recurrent);
+    // One allocation of the state and its tape, as a lane's cell holds them.
+    const metal::MetalBuffer cell = allocate(backend, carried + recurrent + gdnTapeLayerBytes(shape));
+    const metal::MetalBuffer state = backend.view(cell, 0, carried + recurrent),
+                             tape = backend.view(cell, carried + recurrent, gdnTapeLayerBytes(shape));
     GdnDecodeBuffers buffers;
     buffers.packed = allocate(backend, kRows * shape.packedWidth * 2);
     buffers.convolutionWeights = allocate(backend, shape.convolutionDimension * 4 * 2);
-    buffers.states = laneTable({std::span(&state, kLanes), std::span(&state, kLanes)});
-    const std::array<GdnTapeLane, kLanes> tapes{GdnTapeLane{0, gdnTapeLayerBytes(shape), 0}};
-    buffers.tape = allocate(backend, 2 * gdnTapeLayerBytes(shape));
-    buffers.tapes = tapes;
+    buffers.states = laneTable({std::span(&state, kLanes), std::span(&state, kLanes), std::span(&tape, kLanes),
+                                std::span(&tape, kLanes)});
+    const std::array<uint32_t, kLanes> paths{};
+    buffers.pendingPaths = paths;
     buffers.laneRows = allocate(backend, kLanes * sizeof(SplashLaneRows));
     buffers.rows = buffers.laneCap = kRows;
     buffers.decayWeights = allocate(backend, shape.valueHeads * 4);

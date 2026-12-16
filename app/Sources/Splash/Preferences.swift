@@ -189,10 +189,11 @@ struct ServeSettings: Equatable {
     }
 
     /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
-    /// 32 and 64 only past 36 GB. A start holds each lane's share of the decode arena whether it
-    /// runs a request or not (64 lanes of Qwen3.6-35B-A3B hold 1.8 GB of recurrent-state tape),
-    /// which on a smaller Mac leaves fewer requests running than lanes. A model running says how
-    /// many its memory runs at typical contexts (`Server.Concurrency`).
+    /// 32 and 64 only past 36 GB, until a run on a smaller Mac measures how many requests they
+    /// leave running there. A start holds each lane's share of the decode arena whether it runs a
+    /// request or not, about 20 MB a lane of Qwen3.6-35B-A3B (its logits, masks and tables), and a
+    /// running request its lane's state, its cells' recurrent-state tapes among it. A model running
+    /// says how many its memory runs at typical contexts (`Server.Concurrency`).
     static func concurrencyLimits(memory: Int) -> [Int] {
         [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
     }

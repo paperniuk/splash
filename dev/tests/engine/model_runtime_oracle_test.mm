@@ -85,6 +85,7 @@ using splash::test::checkedLanes;
 using splash::test::checkedWidths;
 using splash::test::CommittedState;
 using splash::test::committedState;
+using splash::test::pendingGdnRows;
 using splash::test::rejects;
 using splash::test::require;
 using splash::test::requireBatchedLanesMatchReordered;
@@ -485,12 +486,11 @@ Similarity compareFloatBytes(const std::vector<uint8_t> &left,
 
 // Budgeted greedy decoding and masked verification of the same prefix must
 // commit identical state.
-void requireCommittedStateIdentical(const model::Runtime &executor,
-                                    const model::QwenStateStorage &states,
+void requireCommittedStateIdentical(const model::QwenStateStorage &states,
                                     uint32_t budgetLane, uint32_t maskedLane,
                                     const std::string &label) {
-  requireSameCommittedState(committedState(executor, states, budgetLane),
-                            committedState(executor, states, maskedLane),
+  requireSameCommittedState(committedState(states, budgetLane),
+                            committedState(states, maskedLane),
                             label + " between budget and mask commits");
 }
 
@@ -1703,7 +1703,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     const std::vector<std::vector<uint8_t>> chunkedKv = kvBytes();
     const model::QwenLogicalLengths chunkedLengths = states.metadata(0).lengths;
     const std::vector<uint8_t> chunkedCell = bytesOf(states.current(0).stateBase);
-    const std::vector<std::vector<uint16_t>> chunkedRings = committedState(executor, states, 0).rings;
+    const std::vector<std::vector<uint16_t>> chunkedRings = committedState(states, 0).rings;
     const std::vector<uint8_t> chunkedWindow = bytesOf(states.window(0));
     executor.end(chunks);
     start(grouped, image);
@@ -1712,7 +1712,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     require(kvBytes() == chunkedKv, which + ": its KV differs from its chunks'");
     require(states.metadata(0).lengths == chunkedLengths && bytesOf(states.current(0).stateBase) == chunkedCell,
             which + ": its GDN cell, PLE history or lengths differ from its chunks'");
-    require(committedState(executor, states, 0).rings == chunkedRings && bytesOf(states.window(0)) == chunkedWindow,
+    require(committedState(states, 0).rings == chunkedRings && bytesOf(states.window(0)) == chunkedWindow,
             which + ": its draft rings or window differ from its chunks'");
     executor.end(grouped);
     require(chunked.size() == capturedAt.size() && group.capturedStates.size() == capturedAt.size(),
@@ -1787,7 +1787,7 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
       }
     const model::QwenLogicalLengths lengths = states.metadata(lane).lengths;
     return LaneState{std::move(scores), std::move(bytes), lengths,
-                     bytesOf(states.current(lane).stateBase), committedState(executor, states, lane).rings,
+                     bytesOf(states.current(lane).stateBase), committedState(states, lane).rings,
                      windowRows(bytesOf(states.window(lane)), width, lengths.targetTokens)};
   };
   const auto startLanes = [&](std::array<uint64_t, 2> ids) {
@@ -1914,7 +1914,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
     require(last.consumedPromptTokens == rows && last.capturedStates.size() == capturedAt.size(),
             "a command's last pass did not commit its rows and states");
     Run result{last.scoreLogits, {}, states.metadata(0).lengths, bytesOf(states.current(0).stateBase),
-               committedState(executor, states, 0).rings, bytesOf(states.window(0)), {}};
+               committedState(states, 0).rings, bytesOf(states.window(0)), {}};
     for (const uint32_t page : pageTable)
       for (const auto &tensor : pages.spans(page)) {
         const auto *data = reinterpret_cast<const uint8_t *>(tensor.data());
@@ -2019,7 +2019,7 @@ void requirePrefillPassesMatchWhole(model::Runtime &executor, const kv::PageStor
         }
       run.lengths = states.metadata(lane).lengths;
       run.cell = bytesOf(states.current(lane).stateBase);
-      run.rings = committedState(executor, states, lane).rings;
+      run.rings = committedState(states, lane).rings;
       run.windowRows = windowRows(bytesOf(states.window(lane)), width, run.lengths.targetTokens);
     }
     for (const uint64_t id : ids)
@@ -4289,9 +4289,9 @@ void requireConstrainedLaneSharesDecode(model::Runtime &executor, const model::Q
     for (uint32_t slot = 0; slot < 2; ++slot)
       reference[slot].push_back(results[slot]);
     if (cycle + 1 == kAdmitting)
-      admitted = {committedState(executor, states, 0), committedState(executor, states, 1)};
+      admitted = {committedState(states, 0), committedState(states, 1)};
     if (cycle == kAdmitting)
-      forcedSampled = committedState(executor, states, 1);
+      forcedSampled = committedState(states, 1);
   }
   for (const uint64_t id : twins)
     executor.end(id);
@@ -4348,10 +4348,10 @@ void requireConstrainedLaneSharesDecode(model::Runtime &executor, const model::Q
             label + ": the unconstrained lane decoded other tokens than beside an unconstrained lane");
     if (cycle + 1 == kAdmitting)
       for (uint32_t slot = 0; slot < 2; ++slot)
-        requireSameCommittedState(committedState(executor, states, slot), admitted[slot],
+        requireSameCommittedState(committedState(states, slot), admitted[slot],
                                   label + ": lane " + std::to_string(slot));
     if (cycle == kAdmitting)
-      requireSameCommittedState(committedState(executor, states, 1), forcedSampled,
+      requireSameCommittedState(committedState(states, 1), forcedSampled,
                                 label + ": the unconstrained lane");
   }
   for (const uint64_t id : mixed)
@@ -5196,9 +5196,9 @@ constexpr uint32_t kSiblingSparseBoundary = 65 * kv::kPageTokens;
 // (RuntimeInstrumentation::replaceTreeTokens). The two agree bit for bit at
 // every layer: each path row's logits in the step, the path's slots' K/V of
 // every attention layer and KV head, its GDN tape rows of every layer
-// (RuntimeInstrumentation::pendingGdnRows), the lane's cell and draft window
-// once its next cycle folds its path and that cycle's logits, and the
-// capture at the boundary, its cell and the logits of a request restored from
+// (test::pendingGdnRows), the lane's cell and draft window once its
+// next cycle folds its path and that cycle's logits, and the capture
+// at the boundary, its cell and the logits of a request restored from
 // it. A row computes from its path alone: attention masks a row's block off
 // its path to exact zeros, a sibling that moves a tile's running maximum
 // leaves the row's own rescale at 1.0, GDN and PLE rows read their path's
@@ -5331,7 +5331,7 @@ void requirePathsIgnoreTheirSiblings(model::Runtime &executor, metal::MetalBacke
           }
           seen.rows.push_back(std::move(rows));
           seen.kv.push_back(std::move(kv));
-          seen.gdn.push_back(model::RuntimeInstrumentation::pendingGdnRows(executor, lane.id));
+          seen.gdn.push_back(pendingGdnRows(states, lane.index));
           seen.outputs.push_back(lane.tokens);
         }
         seen.next = lanes.nextLogits(run);
@@ -8198,7 +8198,7 @@ int main(int argc, char **argv) {
                   states.metadata(1).lengths.targetTokens == 129 + stored,
               "replay did not commit exactly the supplied prefix");
       requireCommittedStateIdentical(
-          executor, states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
+          states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
       comparedCounts += (comparedCounts.empty() ? "" : ",") + std::to_string(stored);
       executor.end(replayId);
       executor.end(id);
@@ -8268,7 +8268,7 @@ int main(int argc, char **argv) {
       };
       replayCycle(129, first, second.outputTokens.front());
       replayCycle(firstEnd, second, std::nullopt);
-      requireCommittedStateIdentical(executor, states, 0, 1, "continued second cycle");
+      requireCommittedStateIdentical(states, 0, 1, "continued second cycle");
       // A target without GDN layers keeps no rows to fold.
       const std::vector<uint8_t> folded = bytesOf(states.current(0).stateBase);
       require(folded.size() == beforeFold.size() && (beforeFold.empty() || folded != beforeFold),

@@ -533,8 +533,8 @@ is twice the server's `--max-concurrent-requests`, at least 32, and a size
 below `--max-concurrent-requests` is refused), so that a run measures queueing
 and not refusals, as a refused request's time to first token counts from its
 last send. Measure text without the model's vision tower, whose weights a text
-load never reads (on a 24 GB Mac serving Qwen3.6-35B-A3B, 860 MiB, a third of
-the 2,588 MiB its memory plan leaves for states and KV): `run.py` installs the
+load never reads (on a 24 GB Mac serving Qwen3.6-35B-A3B, 860 MiB, about a
+third of what its memory plan leaves for states and KV): `run.py` installs the
 model `--language-only` unless given `--no-language-only`, and a
 `--model-root` must be an installation prepared with it, whose link
 `install/models.py --model MODEL

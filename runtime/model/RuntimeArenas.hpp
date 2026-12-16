@@ -784,9 +784,6 @@ enum class DecodeTensor : uint32_t {
   // Indexed by state lane, like PageTable: a penalized request's penalty
   // words (ops::Sampling::rebuildPenaltyWords).
   PenaltyState,
-  // Indexed by state lane, like PageTable: the lane's two decode tape slots
-  // (ops::GdnTapeLane), one per state parity (gdnTapeSlot).
-  GdnTape,
   Count,
 };
 
@@ -874,10 +871,6 @@ inline constexpr uint32_t kAttentionLanes = 8;
 // The target step tensors' shape of a runtime's decode steps: every lane's
 // rows, one chunk.
 [[nodiscard]] TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
-
-// One slot of a state lane's decode tape (DecodeTensor::GdnTape): one step of
-// every GDN layer (ops::GdnTapeLane). A lane holds two, one per state parity.
-[[nodiscard]] uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept;
 
 [[nodiscard]] std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
@@ -1046,14 +1039,6 @@ public:
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));
     return std::max(target, draft);
-  }
-
-  // The offset in all(DecodeTensor::GdnTape) of state
-  // lane `stateLane`'s tape slot of parity `parity`.
-  [[nodiscard]] uint64_t gdnTapeSlot(uint32_t stateLane, uint32_t parity) const {
-    if (stateLane >= geometry_.target.lanes || parity > 1)
-      throw std::out_of_range("invalid GDN tape slot");
-    return (uint64_t{stateLane} * 2 + parity) * gdnTapeSlotBytes(geometry_);
   }
 
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }

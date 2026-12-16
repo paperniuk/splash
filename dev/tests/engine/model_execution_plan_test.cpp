@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
+#include "TestFamilies.hpp"
 #include "TestLanes.hpp"
 #include "TestModel.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -655,9 +656,9 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 }
 
 // A runtime's arenas hold its lanes: eight lanes' more than the default's
-// four, each lane's tensors, its GDN tape and its logits most, and a step's
-// most rows (ExecutionLimits::stepRows); a runtime of more lanes than a step
-// holds is refused.
+// four, each lane's tensors and its logits most, and a step's most rows
+// (ExecutionLimits::stepRows); a runtime of more lanes than a step holds is
+// refused.
 //
 // A default runtime's arenas are pinned to the byte: `decode`, Apple9's and
 // Apple10's (Apple11 plans as Apple10), and `prefill`, Apple9's, Apple10's
@@ -878,9 +879,10 @@ void checkSpilledKvGeometry() {
 }
 
 // A target without GDN layers (model::GdnStateLayout without layers) has no
-// GDN scratch: its arenas leave out exactly the GDN layers' tensors, the
-// decode tape among them, and a prefill group's scratch cell, whose cell
-// holds nothing, and size every other tensor as a hybrid target's.
+// GDN scratch: its arenas leave out exactly the GDN layers' step tensors and
+// a prefill group's scratch cell, whose cell holds nothing, and size every
+// other tensor as a hybrid target's. Its decode arena is a hybrid's: a lane's
+// decode tapes are in its cells (GdnStateLayout::runningCellBytes).
 void checkArenasWithoutGdnLayers() {
   const auto sparse = loadedModel<model::Qwen3_6MoeWeights>();
   // Streamed experts make a prefill command a group, which a hybrid target's
@@ -915,7 +917,6 @@ void checkArenasWithoutGdnLayers() {
                                  TargetTensor::GdnValues, TargetTensor::GdnDecay,   TargetTensor::GdnBeta,
                                  TargetTensor::Recurrent, TargetTensor::GdnHidden,  TargetTensor::GdnOutput};
   constexpr std::array gdnPrefill{PrefillTensor::GroupCell};
-  constexpr std::array gdnDecode{DecodeTensor::GdnTape};
   for (const auto rows : {model::prefillTargetRows, model::decodeTargetRows})
     require(withoutGdn(model::targetTensorBytes(hybrid.target, rows(hybrid, plans)),
                        model::targetTensorBytes(attentionOnly.target, rows(attentionOnly, plans)), gdnTarget),
@@ -923,9 +924,8 @@ void checkArenasWithoutGdnLayers() {
   require(withoutGdn(model::prefillTensorBytes(hybrid, plans), model::prefillTensorBytes(attentionOnly, plans),
                      gdnPrefill),
           "the prefill arena without GDN layers is not a hybrid's without its GDN scratch");
-  require(withoutGdn(model::decodeTensorBytes(hybrid, plans), model::decodeTensorBytes(attentionOnly, plans),
-                     gdnDecode),
-          "the decode arena without GDN layers is not a hybrid's without its GDN scratch");
+  require(model::decodeTensorBytes(hybrid, plans) == model::decodeTensorBytes(attentionOnly, plans),
+          "the decode arena without GDN layers is not a hybrid's");
 }
 
 // A dense target's prefill commands run in two chunks of half the rows, the steps its Neural Engine split pipelines
@@ -1010,8 +1010,15 @@ void checkGdnWidths() {
   rejects([&] { sizeArenas(withoutGates); }, "invalid model runtime geometry",
           "packed GDN rows without the gates reached arena sizing");
   // Every family's layout, the 122B's among them, passes its architecture's
-  // layout check.
-  model::forEachFamily([](const auto &family) { requireLayout(family); });
+  // layout check, and its state layout sizes a layer's decode tape as the
+  // GDN decode reads it; a layout without GDN layers holds no tape.
+  model::forEachFamily([](const auto &family) {
+    requireLayout(family);
+    const model::GdnStateLayout state = family.gdnStateLayout();
+    require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
+                                   : !state.tapeBytes(),
+            "a family's state layout does not size its decode tape as the GDN decode reads it");
+  });
   // A layout without GDN layers sets none of the GDN dimensions.
   auto strayGdn = model::FlintLayout{};
   strayGdn.gdnKeyHeads = 16;
@@ -1235,12 +1242,12 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'432'960, 424'706'048},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {215'171'072, 196'444'160},
                               {467'058'688, 448'331'776, 448'331'776});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'237'696, 263'618'560},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {159'399'936, 152'780'800},
                               {295'256'064, 282'378'240, 282'214'400});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {405'094'400, 397'164'544}, {786'153'472, 769'769'472, 769'769'472});
+                              {233'897'984, 225'968'128}, {786'153'472, 769'769'472, 769'769'472});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {183'205'888, 179'879'936}, {571'015'168, 563'183'616, 562'970'624});
     checkShardedSelectionScratch();
