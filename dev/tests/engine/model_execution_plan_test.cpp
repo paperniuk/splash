@@ -161,6 +161,20 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
   return result;
 }
 
+// Qwen3.6-35B-A3B with its routed experts in IQ3_XXS, a format that decodes
+// by grid lookups, as its smallest GGUFs hold them.
+model::LoadedModel lookupExperts() {
+  model::LoadedModel result = loadedModel<model::Qwen3_6MoeWeights>();
+  auto &target = std::get<model::Qwen3_6MoeWeights>(result.target);
+  const uint32_t h = target.layout.hiddenSize, n = target.layout.expertIntermediateSize, e = target.layout.experts;
+  for (auto &layer : target.layers) {
+    layer.ffn.gate.routed = layer.ffn.up.routed =
+        ops::QuantizedSegment::planes(GGUF_FMT_IQ3XXS, e * n, h, {}, {}, {});
+    layer.ffn.down.routed = ops::QuantizedSegment::planes(GGUF_FMT_IQ3XXS, e * h, n, {}, {}, {});
+  }
+  return result;
+}
+
 // A layer's gate and up projections run as one gate/up plan, so their shapes
 // must match, though not their formats: a pair with an F16 tensor, which the
 // Apple9 register tile does not take, stages on Apple9 and runs the matrix
@@ -1245,6 +1259,8 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {215'171'072, 196'444'160},
                               {467'058'688, 448'331'776, 448'331'776});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {159'399'936, 152'780'800},
+                              {295'256'064, 282'378'240, 282'214'400});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of IQ3_XXS experts", lookupExperts(), {159'399'936, 152'780'800},
                               {295'256'064, 282'378'240, 282'214'400});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
                               {233'897'984, 225'968'128}, {786'153'472, 769'769'472, 769'769'472});

@@ -646,6 +646,9 @@ struct BlockFormats final {
 struct MoeFormatSet final {
   std::string name;
   std::vector<BlockFormats> blocks;
+  // The suffix of the golden groups that hold its plans apart from the other
+  // sets'; none: their groups.
+  std::string groups{};
 };
 std::vector<MoeFormatSet> moeFormatSets() {
   constexpr uint32_t f32 = QuantizedSegment::kFloat32;
@@ -669,6 +672,12 @@ std::vector<MoeFormatSet> moeFormatSets() {
         {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
   sets.push_back({"af4g64-shared-q8_0", std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
                                                                       GGUF_FMT_Q80, GGUF_FMT_AF8G64})});
+  // Experts that decode by grid lookups (FormatClass::GridLookup), as the
+  // smallest GGUFs hold them: their groups are their own, so that a change of
+  // the other sets' plans shows whether it changes theirs.
+  sets.push_back({formatName(GGUF_FMT_IQ3XXS),
+                  std::vector<BlockFormats>(4, {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, f32}),
+                  "-" + formatName(GGUF_FMT_IQ3XXS)});
   return sets;
 }
 
@@ -799,8 +808,8 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
   const std::vector<MoeFormatSet> sets = moeFormatSets();
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
-    const std::string f(family.family);
     for (const MoeFormatSet &set : sets) {
+      const std::string f = std::string(family.family) + set.groups;
       MoeShape shape = family.moeBlockShape();
       const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
       shape.int8Experts = int8Experts;
