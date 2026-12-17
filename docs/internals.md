@@ -3364,7 +3364,9 @@ request's wait behind later arrivals over (`Scheduler::promoteStarved`), and
 the tier still orders its prompts by the overdue ones and then the fewest
 remaining rows (`Scheduler::leadsBefore`). A long promoted prompt can
 therefore wait longer than that bound behind Foreground prompts with fewer
-rows left.
+rows left, until their turns took the units of G and the decode those owe
+from it that make a short one overdue, whatever its own length
+(`Scheduler::overdueAfter`).
 
 When a higher-priority prefill directly replaces a command between passes,
 whether the prefill's memory claims took the command or it was abandoned as
@@ -3917,61 +3919,77 @@ unanswered for 5 s fails that request with the retryable `mask_timeout` (HTTP
 
 Prefill takes the ready lanes of the most urgent priority. Within it the lane
 of the fewest remaining rows leads, then in submission order, but for an
-overdue request, which leads, the oldest first. A request is overdue once
-later arrivals' turns took the time of a full batch's other lanes' turns from
-it, seven at most (`Scheduler::kOvertakeLanes`), each a unit of G and the
-decode it owes: 2.25 s at the default's four lanes, G's 500 ms and the decode
-share's half of that, 5.25 s from eight lanes on, where 64 lanes' 63 would hold
-a prompt back 47 s, and none at one lane, where every request is overdue and
+overdue request, which leads, the oldest first. A request is overdue once later
+arrivals' turns took from it, for each other lane of a full batch, seven at most
+(`Scheduler::kOvertakeLanes`), what the rest of its own prompt takes to prefill,
+by the cost line below, or where longer a unit of G and the decode it owes
+(`Scheduler::overdueAfter`). So a prompt worth a unit or less waits out 2.25 s
+of them at the default's four lanes, three times G's 500 ms and the decode
+share's half of that, and 5.25 s from eight lanes on, where 64 lanes' 63 would
+hold it back 47 s; an agent's turn of 1,000 rows on Qwen3.8-27B on the 48 GB M5
+Pro, 1.5 s of prefill, 10 s from eight lanes on; and a 16K prompt there two
+minutes, the most any prompt waits out
+(`Scheduler::kMostOvertakenMilliseconds`), where one of 128K would wait half an
+hour. A promoted prompt waits out the units of G alone, as each promotion buys
+one command and starts its wait over: by its own length a Normal 16K prompt
+beside eight Foreground clients' prompts of 200 to 400 rows would answer after
+872 s on that Mac's costs, two minutes for each of its commands, where it does
+after 176. At one lane nothing is waited out: every request is overdue and
 prompts start in arrival order, never the shortest first. A turn is a prefill
 command of its priority and the decode cycles of that priority since the turn
 before, those that ended while the request waited, with a lane or for one. A
 turn that serves later arrivals and not it adds its time, and one that serves
-it, a joiner too, takes back its rows' share of its own, so a join of a few
-rows leaves most of the wait standing. The decode counts because the request
-waits it out, and beside many lanes it is most of the time: counted in commands
-alone, 3.5 s lasted 18 to 21 s beside some 53 decoding lanes of Qwen4-35B-A3B
-on a 48 GB M5 Pro, whose memory held no more of its 64 for 64 clients' prompts
-of 86 to 334 tokens, and the longest of those waited up to 23 s while shorter
-ones took each lane that ended. Such prompts wait for a lane, not for prefill,
-so their order shares the wait out and does not change its mean: in
-engine-sim's replay of that load the first tokens' p95 falls from 24 to 15 s
-and their p50 rises from 0.5 to 3 s, at a mean of 6.2 s. Under a backlog the
-decode between units is about what they owe, which the threshold holds too, so
-the order follows the units as it would counted in commands. The threshold counts
-G, not the time contended units are cut to, so where the fixed share below
-makes units longer than G, fewer of them make a request overdue. It decides
-when a request passed over by later arrivals with fewer rows left leads, as an
-agent's turn passed over by chats does: that request's first token against
-the shortest-first order, which answers the later arrivals sooner. It has
-no option of its own: `--decode-gap` sets it through G, as it sets the units G
-bounds, and `--decode-share` through the decode they owe, and the long-prompt
-share below, not it, bounds what overdue long prompts take. A lane a command is
-planned without is blocked, not passed
-over. Time is counted, not commands: on 1.8.2 as many commands of cache hits
-a few hundred rows each made a long uncached prompt overdue as long commands
-did, so its share of prefill followed the units' sizes, 37% of the 48 GB M5
-Pro's rows at 16 clients of the serving benchmark's load scenario and 54% of
-the M6's. A long prompt, one a command of its own leaves short of its end, is
-overdue only while the units overdue long prompts lead ahead of lanes that
-would lead them otherwise stay within the long-prompt share of prefill time,
-35% unless `--long-prompt-share` sets it (`EngineConfig::longPromptShare`):
-every prefill command adds that share of the time it took to a credit, whether
-or not that time prices later commands, as a command whose completion ran the
-Neural Engine's FFN again does not, and one such unit takes all of it back;
-the decode in a turn adds nothing and takes nothing, as the share is prefill's.
-Such a lane is a ready one or a start admission left waiting for scheduling
-with a lane free for it or a lower priority's to take, as admission starts
-a prompt only for a command that serves it (below); one that waits for a
-lane to end loses nothing to the long prompt, so at one lane, where a prompt
-holds the only lane, a long prompt takes nothing. A long prompt is overdue
-while the credit is not below none, which it never rises above, so time no
-long prompt took is not kept for later. However many long prompts wait, they
-share it, the oldest overdue first; shorter overdue requests are not held
-to it. `scheduler.prefill_unit_causes` reports the time the credit lost
-as `long_prompt_ms`. The leader takes a chunk, or a group of the model's
-command rows (four chunks), evenly split, where its command runs in passes
-over the model's layers: on a target whose weights stream
+it, a joiner too, takes back its rows' share of its own, so a join of a few rows
+leaves most of the wait standing. The decode counts because the request waits it
+out, and beside many lanes it is most of the time: counted in commands alone,
+3.5 s lasted 18 to 21 s beside some 53 decoding lanes of Qwen4-35B-A3B on a 48
+GB M5 Pro, whose memory held no more of its 64 for 64 clients' prompts of 86 to
+334 tokens, and the longest of those waited up to 23 s while shorter ones took
+each lane that ended. Such prompts wait for a lane, not for prefill, so their
+order shares the wait out and does not change its mean: in engine-sim's replay
+of that load the first tokens' p95 falls from 24 to 15 s and their p50 rises
+from 0.5 to 3 s, at a mean of 6.2 s. Under a backlog the decode between units is
+about what they owe, which the threshold holds too, so the order follows the
+units as it would counted in commands. The threshold decides when a request
+passed over by later arrivals with fewer rows left leads, as an agent's turn
+passed over by chats does: that request's first token against the shortest-first
+order, which answers the later arrivals sooner. It follows the prompt's own
+length: units on that Mac's 27B took 1.7 s at the median and 2.6 at most under
+the fixed share below, at 16 clients, so seven of G alone made an agent's turn
+overdue after some two commands, and a long prompt as soon, though its first
+token waits for its last command and a command run early brings it no sooner.
+The serving benchmark's load scenario replayed on engine-sim's fakes, at that
+Mac's recorded costs and 1.8.2's scheduler beside, gave its chats their median
+first token with a threshold of G alone after 1.9 times 1.8.2's time at eight
+clients and 1.5 times at 16, and with this one after 1.1 times and the same, its
+16K prompts still 24 and 20% sooner than 1.8.2. The wait has no option of its
+own: `--decode-gap` sets its least through G, as it sets the units G bounds, and
+`--decode-share` through the decode they owe, and the long-prompt share below,
+not it, bounds what overdue long prompts take. A lane a command is planned
+without is blocked, not passed over. Time is counted, not commands: on 1.8.2 as
+many commands of cache hits a few hundred rows each made a long uncached prompt
+overdue as long commands did, so its share of prefill followed the units' sizes,
+37% of the 48 GB M5 Pro's rows at 16 clients of the serving benchmark's load
+scenario and 54% of the M6's. A long prompt, one a command of its own leaves
+short of its end, is overdue only while the units overdue long prompts lead
+ahead of lanes that would lead them otherwise stay within the long-prompt share
+of prefill time, 35% unless `--long-prompt-share` sets it
+(`EngineConfig::longPromptShare`): every prefill command adds that share of the
+time it took to a credit, whether or not that time prices later commands, as a
+command whose completion ran the Neural Engine's FFN again does not, and one
+such unit takes all of it back; the decode in a turn adds nothing and takes
+nothing, as the share is prefill's. Such a lane is a ready one or a start
+admission left waiting for scheduling with a lane free for it or a lower
+priority's to take, as admission starts a prompt only for a command that serves
+it (below); one that waits for a lane to end loses nothing to the long prompt,
+so at one lane, where a prompt holds the only lane, a long prompt takes nothing.
+A long prompt is overdue while the credit is not below none, which it never
+rises above, so time no long prompt took is not kept for later. However many
+long prompts wait, they share it, the oldest overdue first; shorter overdue
+requests are not held to it. `scheduler.prefill_unit_causes` reports the time
+the credit lost as `long_prompt_ms`. The leader takes a chunk, or a group of the
+model's command rows (four chunks), evenly split, where its command runs in
+passes over the model's layers: on a target whose weights stream
 (`CommandLimits::streamsWeights`), or for a lane whose history has Index
 pages or may gain them, which a group reads once. A group runs in passes contended or not, each of no more layers than fit
 in G, the decode gap target, 500 ms unless `--decode-gap` sets it
@@ -3985,15 +4003,15 @@ same way at the time a layer of the group's own heaviest pass so far took
 (`Scheduler::nextPass`), so a group whose first passes were sized for more
 work than it has runs in about its time over G passes; before such a pass,
 the time of its passes holds none of its attention, and the planned passes
-stay. Passes keep this pricing for now, not the cost line below, which
-no group's command feeds. Any other command runs whole in one pass: a
-chunk, or, while a lane of its priority or a higher one decodes, the
-most whole tiles of the leader's rows that the commands' cost line puts
-within a unit's time at the leader's depth (`Scheduler::cutRows`).
-The line prices a command at a fixed part, a part a row and a part a
-query-key pair over its attention layers, fitted as the decode cost line is
-(`model::CostLine`): least squares over the latest timed commands that ran
-whole, each weighing 0.97 times the next, the fixed part and the pair's part
+stay. Passes keep this pricing for now, not the groups' own cost line, fitted as
+the ones below, which prices only how long a waiting group's prompt takes. Any
+other command runs whole in one pass: a chunk, or, while a lane of its priority
+or a higher one decodes, the most whole tiles of the leader's rows that the
+commands' cost line puts within a unit's time at the leader's depth
+(`Scheduler::cutRows`). The line prices a command at a fixed part, a part a row
+and a part a query-key pair over its attention layers, fitted as the decode cost
+line is (`model::CostLine`): least squares over the latest timed commands that
+ran whole, each weighing 0.97 times the next, the fixed part and the pair's part
 shrunk toward none as five commands would pull them, so that commands
 whose rows barely vary, as a split's units at its least rows, are priced
 through their mean at about no fixed part, a command counted at most twice the
