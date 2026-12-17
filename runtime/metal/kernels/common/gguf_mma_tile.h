@@ -53,14 +53,16 @@ inline float bf16_at(uint2 v, uint j) {
 }
 
 // A lane's activations of one group: rows 8r + fn (+1) of x (row 0 of the tile), inputs k0 + 4 (fm / 2) + 16 (fm & 1).
+// One pointer a lane, to its first row, and row offsets that every lane shares.
 template <uint FM>
 inline void load_inputs(device const bfloat *x, uint input_size, uint k0, sgmatrix::Lane l, thread uint2 (&v)[FM][2]) {
   const uint k = k0 + 4 * (l.fm >> 1) + 16 * (l.fm & 1);
+  device const uint2 *first = reinterpret_cast<device const uint2 *>(x + (l.fn * input_size + k));
+  const uint row = input_size / 4;  // in uint2s: a row holds whole groups
 #pragma unroll
   for (uint r = 0; r < FM; ++r)
 #pragma unroll
-    for (uint e = 0; e < 2; ++e)
-      v[r][e] = *reinterpret_cast<device const uint2 *>(x + ulong(8 * r + l.fn + e) * input_size + k);
+    for (uint e = 0; e < 2; ++e) v[r][e] = first[(8 * r + e) * row];
 }
 
 // load_inputs over `live` rows: the rows past them read row live - 1, so that a tile reads no row past a chunk's.
