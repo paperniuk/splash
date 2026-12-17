@@ -17,11 +17,14 @@ using namespace mpp::tensor_ops;
 
 constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
 
-// This lane's place in matmul2d(16, 32, 16)'s simdgroup layouts (Metal 4 MPP for macOS 26.4, every family; half and
-// int8 alike; gguf-projection checks it): x = 8 bit 3 + 4 bit 0 of the lane, y = 4 bit 4 + bits 1-2. Right operand
-// element 4j + i is column y + 8j, input x + i of the 16-input step; destination element 8h + 4r + i is row y + 8r,
-// column x + 16h + i. So in a 32-input group, chunk x / 4 of each of the lane's four columns holds its elements of
-// both steps: pairs 0, 1 the first step's, pairs 2, 3 the second's.
+// This lane's place in matmul2d(16, 32, 16)'s simdgroup layouts on Apple10 and Apple11 (Metal 4 MPP for macOS 26.4;
+// half and int8 alike; gguf-projection checks it): x = 8 bit 3 + 4 bit 0 of the lane, y = 4 bit 4 + bits 1-2. Right
+// operand element 4j + i is column y + 8j, input x + i of the 16-input step; destination element 8h + 4r + i is row
+// y + 8r, column x + 16h + i. So in a 32-input group, chunk x / 4 of each of the lane's four columns holds its elements
+// of both steps: pairs 0, 1 the first step's, pairs 2, 3 the second's. On an M4 a lane's elements come in runs of two
+// (lane_map, kernels/common/sgmatrix.h) and these sums are wrong; no Apple9 GPU runs them: ops::Linear::addGgufMatrix
+// refuses a plan of the tile on a family without a MatrixLaw, and ops::selectMoe plans its passes by
+// MoeCalibration::matrixTile.
 inline ushort2 matrix_coord(ushort lane) {
   return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
