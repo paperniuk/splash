@@ -807,6 +807,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.narrowRows = 0;
     config.chainedPasses = false;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
+    config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;
   }
   return config;
 }

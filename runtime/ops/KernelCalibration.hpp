@@ -318,6 +318,9 @@ struct MoeCalibration final {
   // and the widest intermediate size, a down tile's walk of K, of which it does.
   uint32_t wideDownFromThreadgroups = 256;
   uint32_t wideDownInputs = 1024;
+  // The rows from which a target's oQh experts run strips of 32 columns on
+  // 32-row tiles (MoeConfig::trellisWide): the family's (KernelCalibration::of).
+  uint32_t trellisWideRows = kNever;
   // A prefill chunk on the staged expert passes (not on the matrix tile) whose
   // routes average at least this many an expert runs 64-row expert tiles
   // (MoeExpertTile::M64); kNever never.
@@ -961,6 +964,15 @@ inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
 // the M5 Max, 5-10% less at 3 to 8, as long at 12 and 16 and 4-8% more from 24
 // on the M5 Pro, and 3-8% less at 3 to 8 and 2-5% more from 12 on the M6.
 inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 16, kApple11GridChainedRows = 8;
+// The rows from which an Apple11 runs a target's oQh experts on strips of 32
+// columns (MoeCalibration::trellisWideRows). In codes of 2.5 to 6 bits a layer
+// of the 35B's shape on a prompt's routes took 1-4% less time on them than on
+// strips of 16 at 128 rows of a 12-core M6, 4-5% at 192, 6-8% at 256 and 384
+// and 5-10% at 512 to 2,048, but up to 3% more at 96 and 5% at 64. Apple10
+// keeps the 16: a 32-core M5 Max took 2-10% more on the wider ones up to 512
+// rows and between 3% less and 5% more at 1,024 and 2,048, and a 16-core M5 Pro
+// as long to 7% more from 128.
+inline constexpr uint32_t kApple11TrellisWideRows = 128;
 
 // ---- The DFlash2 draft --------------------------------------------------------
 
@@ -1070,6 +1082,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   if (moe.matrixTile) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
+    if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
   if (gpu != GpuClass::Apple9)
     return {cores,

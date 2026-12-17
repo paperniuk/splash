@@ -289,6 +289,9 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // wider ones (MoeCalibration::wideTileRoutes).
   if (config.trellisStaged && config.expertTile == MoeExpertTile::M64)
     throw std::invalid_argument("invalid trellis MoE tiles: 64-row ones in registers alone");
+  // Its strips of 32 columns are compiled for 32-row tiles, in registers.
+  if (config.trellisWide && (!shape.trellisExperts || config.expertTile != MoeExpertTile::M32 || config.trellisStaged))
+    throw std::invalid_argument("invalid trellis MoE strips: 32-row tiles in registers alone");
   workspace_ = workspaceFor(shape, rows, tileRows(), config, readsInPlace());
   maximumTiles_ = moeMaximumTiles(rows, shape, tileRows());
 }
@@ -359,7 +362,9 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   // A pass of `p` (and `second`, the up beside the gate): its codes, function constants 0-2, each once in ascending
   // order, the last repeated past them.
   const bool staged = plan.configuration().trellisStaged;
-  const std::string kernel = std::string("moe_trellis_pass_") + (staged ? "s" : "") + "m" + std::to_string(tileRows);
+  const bool wide = plan.configuration().trellisWide;
+  const std::string kernel =
+      std::string("moe_trellis_pass_") + (wide ? "w" : staged ? "sm" : "m") + std::to_string(tileRows);
   const auto pass = [&](const BlockExpertProjection &p, const BlockExpertProjection &second, uint32_t projection,
                         const metal::MetalBuffer &output, size_t grid) {
     const uint32_t n = p.shared.outputSize, tensors = projection == 0 ? 2 : 1;
@@ -371,7 +376,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
-              {moe_trellis_threads(tileRows, staged), 1, 1});
+              {wide ? MOE_TRELLIS_WIDE_THREADS : moe_trellis_threads(tileRows, staged), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
                    high = std::max(p.routed.trellisCode, p.shared.trellisCode);
     graph.specialize(std::array<uint32_t, 3>{low, high, high});

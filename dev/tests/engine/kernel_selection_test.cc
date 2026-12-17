@@ -1521,6 +1521,19 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
           check("hyper norm " + f + " " + set.name, noHistory,
                 [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0, chunks);
       }
+      // A target of oQh experts, of the routing such experts have (matrixMoeSteps): its tiles and their strips.
+      MoeShape oqh = family.moeBlockShape();
+      if (oqh.router == MoeRouter::Softmax && oqh.sharedSlices == 1) {
+        oqh.trellisExperts = true;
+        check("oQh experts " + f, noHistory,
+              [&](uint32_t rows, uint32_t) {
+                const MoeConfig c = plans.moe(oqh, QuantizedSegment::kFloat32, rows, StepKind::Prefill).configuration();
+                return std::pair{c.expertTile, c.trellisWide};
+              },
+              0,
+              warmed(plans.prefillRowClasses(std::pair{oqh, uint32_t{QuantizedSegment::kFloat32}},
+                                             family.hyperConnected())));
+      }
     }
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;

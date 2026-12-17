@@ -28,8 +28,9 @@ struct MoeTrellisRotateParams {
 };
 static_assert(sizeof(MoeTrellisRotateParams) == 40, "MoE trellis rotation parameters are 40 bytes on both sides");
 
-// moe_trellis_pass_m<rows> (moe_trellis_pass_sm<rows> staged): the pass's tiles' experts' tensors of projection `projection` over their rotated grouped
-// rows (moe_trellis_rotate's): the gate's and up's (0) into [grouped row][gate, then up], or the down's (2).
+// moe_trellis_pass_m<rows> (_sm<rows> staged, _w32 on strips of 32 columns): the pass's tiles' experts' tensors of
+// projection `projection` over their rotated grouped rows (moe_trellis_rotate's): the gate's and up's (0) into
+// [grouped row][gate, then up], or the down's (2).
 struct MoeTrellisPassParams {
   uint32_t input_size;   // K
   uint32_t output_size;  // per expert and tensor
@@ -57,3 +58,6 @@ inline constexpr uint32_t moe_trellis_parts(uint32_t tile_rows, bool staged) {
 inline constexpr uint32_t moe_trellis_threads(uint32_t tile_rows, bool staged) {
   return TRELLIS_TILE_STRIPS * moe_trellis_parts(tile_rows, staged) * 32u;
 }
+// And of moe_trellis_pass_w32, the 32-row tiles on strips of 32 columns, a simdgroup a strip
+// (ops::MoeConfig::trellisWide).
+#define MOE_TRELLIS_WIDE_THREADS TRELLIS_OUTPUT_BLOCK

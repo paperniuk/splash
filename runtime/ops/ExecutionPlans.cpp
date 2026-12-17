@@ -69,22 +69,22 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
 // more; and a MoE target's expert passes (selectMoe) where neither a class
 // before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
 // or 64-row bf16 passes, staged or on the matrix tile, chained or apart, whose
-// down pass compiles the column tiles a threadgroup runs, or the int8 passes. A
-// hyper-connected target's mix norms run a threadgroup per stream of one row,
-// then of two, and past 64 rows a threadgroup a row
-// (HyperConnection::normGroupRows): the first rows of each start a class. Every
-// other kernel a chunk's rows pick today is one of two, of which one row takes
-// one and the most rows the other (selectFloatTile, a MoE router's among them,
-// the GDN scan, which runs in blocks from gdnPrefill's rows on, a narrow MoE
-// step's in-place gate/up reads, to MOE_NARROW_ROWS on Apple9, the staged norm,
-// each of the two kernels of a call of Inkling-2-Mini's message gates
-// (MessageGate::plan), its relative attention over bf16 or INT8 queries
-// (RelativeAttention::plan) and the Neural Engine split, which takes no class's
-// first chunk: AneFfn::kMinimumRows), so a chunk of one row and one of the most
-// take both sides. A class no warmup ran created its kernels while its request
-// waited: 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan. The
-// prefill tile's kernels at other rows than its chunks' a start's graphs name
-// too (CommandGraph::prepareAlternates).
+// down pass compiles the column tiles a threadgroup runs, an oQh target's on
+// strips of 16 or 32 columns, or the int8 passes. A hyper-connected target's
+// mix norms run a threadgroup per stream of one row, then of two, and past 64
+// rows a threadgroup a row (HyperConnection::normGroupRows): the first rows of
+// each start a class. Every other kernel a chunk's rows pick today is one of
+// two, of which one row takes one and the most rows the other (selectFloatTile,
+// a MoE router's among them, the GDN scan, which runs in blocks from
+// gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
+// MOE_NARROW_ROWS on Apple9, the staged norm, each of the two kernels of a call
+// of Inkling-2-Mini's message gates (MessageGate::plan), its relative attention
+// over bf16 or INT8 queries (RelativeAttention::plan) and the Neural Engine
+// split, which takes no class's first chunk: AneFfn::kMinimumRows), so a chunk
+// of one row and one of the most take both sides. A class no warmup ran created
+// its kernels while its request waited: 19 s for the 27B's cold 17-row chunk on
+// a 16-core Apple9 plan. The prefill tile's kernels at other rows than its
+// chunks' a start's graphs name too (CommandGraph::prepareAlternates).
 std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                         bool hyperNorms) const {
   std::vector<uint32_t> first;
@@ -97,7 +97,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
                             : MoeConfig{};
     // The int8 down pass runs one column tile or several in one pipeline.
     const uint8_t downTiles = c.int8Passes ? 1 : c.downColumnTiles;
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles, c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {

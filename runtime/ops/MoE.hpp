@@ -466,6 +466,9 @@ struct MoeConfig final {
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
+  // A trellis block's 32-row tiles run strips of 32 columns whose lanes load
+  // the rotated rows themselves (moe_trellis_pass_w32; selectMoe).
+  bool trellisWide = false;
   // The gate/up and down passes of 32-row tiles on the matrix tile
   // (moe_expert_gguf_matrix_*), which read the step's rows in place
   // (MoePlan::readsInPlace; selectMoe).

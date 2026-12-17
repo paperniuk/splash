@@ -1593,12 +1593,14 @@ register kernel uses, GGUF or fp32, in `kernels/common/sgmatrix.h`.
 
 An oQh projection of up to 64 rows runs the matrix tile on every GPU (`gguf_matrix_trellis_<e>_m<rows>`),
 and its experts `moe_trellis_pass_m<rows>`, both of which decode a 64-input unit of 16 columns at once for
-every fragment of 16 rows (`trellis_strip_sums`). On Apple9, whose matmul operand holds no runs of four
-inputs that a lane could decode, the `s` instances stage the decoded weights in threadgroup memory. There
-the last fragment holds 8 rows where they are all that is left, a matmul that takes half the time, and one or
-two rows, a plan's or those of an expert's only tile, run no matmul, each lane summing a column over them
-(`trellis_strip_columns`), as the GGUF passes do. A plan's kernel holds 2, 8, 16, 24, 32, 48 or 64 rows there
-(`ops::trellisKernelRows`), an expert's tile the fragments that its rows fill.
+every fragment of 16 rows (`trellis_strip_sums`). From 128 rows Apple11 runs the experts' 32-row tiles on
+strips of 32 columns, whose lanes load the rotated rows too (`moe_trellis_pass_w32`,
+`ops::MoeConfig::trellisWide`). On Apple9, whose matmul operand holds no runs of four inputs that a lane could
+decode, the `s` instances stage the decoded weights in threadgroup memory. There the last fragment holds 8 rows
+where they are all that is left, a matmul that takes half the time, and one or two rows, a plan's or those of an
+expert's only tile, run no matmul, each lane summing a column over them (`trellis_strip_columns`), as the GGUF
+passes do. A plan's kernel holds 2, 8, 16, 24, 32, 48 or 64 rows there (`ops::trellisKernelRows`), an expert's
+tile the fragments that its rows fill.
 
 The ABIs are in `runtime/metal/abi/Gguf.h`, which also defines the tile geometry the kernels
 and `LinearGguf.cpp` share, and `MoE.h`; the image formats in
