@@ -608,37 +608,38 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // passes (MoePlan refuses them). The int8 passes, whose tile holds 32 rows
 // (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row tiles.
 //
-// The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's
-// and a decode step's past the decode tiles' 64 rows, run the matrix tile on
+// The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's and
+// a decode step's past the decode tiles' 64 rows, run the matrix tile on
 // Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh experts
-// excepted, the same bits: its lanes load
-// each route's row where the step holds it, so no gather writes a row a route
-// first (75 MB at the 35B's 2,048 rows) for every column tile to read back.
-// Routes of real prompts, one 35B UD-Q4_K_M layer against the staged passes
-// (IQ4_XS gate and up, Q5_K down), at 64, 128, 256, 512, 1,024 and 2,048
-// rows: 5, 8, 13, 19, 19 and 17% less time on a 32-core M5 Max and 6, 9, 13,
-// 18, 24 and 27% on a 12-core M6. In 26 other formats it took 7-20% less at
-// 512 and 2,048 rows on the M5 Max. On a 16-core M5 Pro, random routes at 64
-// to 2,048 rows, Q4_K with Q5_K took 4-16% less, NVFP4 at Inkling-2-Mini's
-// shape 11-19% and Q2_K 2-13%, but Q3_K 2% less to 5% more (2% less at 2,048 on
-// the M5 Max), which is not worth a rule. The grid lookups' (IQ3_XXS, IQ2, IQ1),
-// whose decode bounds the pass and whose groups each of a column's four lanes
-// decodes whole on the matrix tile, took up to 12% more, so blocks of them
+// excepted, the same bits: its lanes load each route's row where the step holds
+// it, so no gather writes a row a route first (75 MB at the 35B's 2,048 rows)
+// for every column tile to read back. Routes of real prompts, one layer of the
+// 35B's shape against the staged passes, at 64, 256, 512, 1,024 and 2,048 rows:
+// UD-Q4_K_M's formats (IQ4_XS gate and up, Q5_K down) took 4, 15, 21, 22 and
+// 23% less time on a 32-core M5 Max and 4, 17, 24, 30 and 34% on a 12-core M6;
+// 18 other formats or pairs 1-14, 7-20, 11-22, 15-24 and 13-26% less on the M5
+// Max and level to 5, 4-18, 8-26, 11-32 and 14-35% less on the M6. On a 16-core
+// M5 Pro the first took 13, 29, 24, 25 and 25% less and 10 of the others 5-19,
+// 10-27, 16-24, 14-23 and 10-21%. The grid lookups' (IQ3_XXS, IQ2, IQ1), whose
+// decode bounds the pass and whose groups each of a column's four lanes decodes
+// whole on the matrix tile, took up to 12% more, so blocks of them
 // (MoeShape::gridLookupExperts) keep the staged tile. So does Apple9, whose
 // matmul runs on the shader cores: the matrix tile over gathered rows took 3%
 // more at 2,048 rows and 45% at 64 on a 10-core M4.
 //
-// Where the full tiles of the step's routes launch 256 down threadgroups a
-// core or more (from 911 rows of the 35B on 32 cores, 342 on 12), each runs
-// four column tiles in turn, of experts of at most
-// MoeCalibration::wideDownInputs (1,024) intermediate inputs. The 35B's pass,
-// of 512, took 3 and 7% less time at 1,024 and 2,048 rows on the M5 Max, where
-// below 768 rows it took 6-10% more, and 1, 5, 9 and 11% less at 384, 512,
-// 1,024 and 2,048 on the M6. At 1,024 and 2,048 rows of random routes, on the
-// M5 Max and on the M6: Flash-Next's (640) 10-15% and 8-15% less, the 122B's
-// (1,024) 9-12% and 5-6% less, Inkling-2-Mini's (1,152) 2-4% less and 5-10%
-// more. The whole layer of the 35B's shape on a 16-core M5 Pro, from 456 rows:
-// up to 5% less in Q4_K with Q5_K, within 2% either way in Q2_K and Q3_K.
+// Where the full tiles of the step's routes launch 256 down threadgroups a core
+// or more (from 911 rows of the 35B on 32 cores, 342 on 12), each runs four
+// column tiles in turn, of experts of at most MoeCalibration::wideDownInputs
+// (1,024) intermediate inputs. The 35B's pass, of 512, took 4 and 11% less time
+// in Q5_K at 1,024 and 2,048 rows on the M5 Max, where at 256 and 512 it took
+// 8-9% more, and 2, 8 and 13% less at 512, 1,024 and 2,048 on the M6; in 3 bits
+// and fewer it gains less, at 1,024 rows on the M5 Max 1-7% more time and at
+// 2,048 within 2%. At 1,024 and 2,048 rows of random routes, on the M5 Max and
+// on the M6, against a single tile that still ran in a loop, which cost it
+// 1-2%: Flash-Next's (640) 10-15% and 8-15% less, the 122B's (1,024) 9-12% and
+// 5-6% less, Inkling-2-Mini's (1,152) 2-4% less and 5-10% more. The whole layer
+// of the 35B's shape on a 16-core M5 Pro, from 456 rows, against the same: up
+// to 5% less in Q4_K with Q5_K, within 2% either way in Q2_K and Q3_K.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations

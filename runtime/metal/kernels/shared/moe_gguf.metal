@@ -47,6 +47,10 @@ struct moe_chained_down_formats {
 constant bool kMoeStagedOnly [[function_constant(6)]];
 constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
 
+// Whether a threadgroup of the matrix tile's down pass runs one column tile: that pass's function constant 2, after its
+// two formats, is the column tiles one runs (ops::MoeConfig::downColumnTiles).
+constant bool kMoeOneDownColumnTile = kMoeFormat2 == 1;
+
 // The down pass of the MoE experts (ops/MoE.cpp; kernels/shared/moe.metal groups the rows): projection 2 of the
 // tiles' experts over the intermediate, the routed ones in the chunks of the table at the index after the parameters
 // (metal/abi/MoE.h), times their down scales, into bf16 outputs (moe_gguf_expert_tile).
@@ -103,9 +107,10 @@ __attribute__((noinline)) void moe_matrix_column(Formats formats, RowAt row_at, 
 }
 
 // The 32-row down pass on the matrix tile (ops::MoeConfig::matrixTile), one of the hidden size's column tiles a
-// threadgroup or, on a grid of fewer threadgroups, the same number of them in turn each (ops::MoeConfig::downColumnTiles).
-// A down tile's walk of K, the intermediate size, is short against what a threadgroup takes to start, which one that
-// runs several tiles pays once.
+// threadgroup or, on a grid of fewer threadgroups, the same number of them in turn each. A down tile's walk of K, the
+// intermediate size, is short against what a threadgroup takes to start, which one that runs several tiles pays once.
+// The compiler knows of one tile (kMoeOneDownColumnTile), which then runs without a loop: with it the pass took 1-2%
+// more time in Q5_K and 8-11% in IQ3_XXS at 256 and 2,048 rows on a 12-core M6.
 template <uint Shared>
 kernel void moe_expert_gguf_matrix_down(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -132,7 +137,7 @@ kernel void moe_expert_gguf_matrix_down(
     quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
   });
   const bool column_tile = kMoeColumnTiles && moe_column_tile(tiles, t);
-  const uint across = N / GGUF_TILE_COLUMNS / grid.x;
+  const uint across = kMoeOneDownColumnTile ? 1 : N / GGUF_TILE_COLUMNS / grid.x;
   for (uint i = 0; i < across; ++i) {
     const uint origin = (group.x * across + i) * GGUF_TILE_COLUMNS + simd_group * GGUF_COLUMN_COLUMNS;
     const ulong out = ulong(tile.first_row) * N + origin;

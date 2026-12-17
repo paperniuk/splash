@@ -216,6 +216,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
+  const uint32_t downColumnTiles = plan.configuration().downColumnTiles;
   // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
   // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
   // down pass's.
@@ -251,7 +252,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(downFormats);
+  // The matrix tile's pass also takes the column tiles a threadgroup runs.
+  if (plan.configuration().matrixTile) graph.specialize(std::array{downFormats[0], downFormats[1], downColumnTiles});
+  else graph.specialize(downFormats);
   graph.addresses(weights.chunks.planes());
 }
 
