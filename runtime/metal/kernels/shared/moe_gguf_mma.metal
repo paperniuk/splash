@@ -204,8 +204,8 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     moe_mma_formats<2>()(s.format, [&](auto f) {
       typedef decltype(f) F;
       quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-      accumulate<F, FM>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl,
-                        simd_lane, 0, p.input_size / kStep, acc);
+      accumulate<F, FM, Rows == 8>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage,
+                                   tl, simd_lane, 0, p.input_size / kStep, acc);
     });
     // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
     // across accumulate.
@@ -365,7 +365,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     } else {
       zero(acc);
       moe_mma_formats<4>()(s.format, [&](auto f) {
-        accumulate<decltype(f), 1>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+        accumulate<decltype(f), 1, Rows == 8>(x, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep,
+                                              acc);
       });
     }
     if (!up) {
@@ -392,7 +393,8 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
     float2 acc[FN][FM];
     zero(acc);
     moe_mma_formats<4>()(s.format, [&](auto f) {
-      accumulate<decltype(f), FM>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep, acc);
+      accumulate<decltype(f), FM, Rows == 8>(inputs, s.w0, s.w1, s.meta, K, origin, my, table, simd_lane, 0, K / kStep,
+                                             acc);
     });
     if (!up) elements(acc, l, [&](uint row, uint column, float v) { gate[row * kColumns + column] = bfloat(v * scale); });
     threadgroup_barrier(mem_flags::mem_threadgroup);

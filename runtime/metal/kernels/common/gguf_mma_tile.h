@@ -137,7 +137,10 @@ inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
 // weights before the multiply. Decoding each column's coefficients once per group this way beat decoding every
 // lane's own chunks in registers on an M1 Max (Q4_K 5120 x 17408, ms at one and four lanes: 0.38 and 1.0 against
 // 0.46 and 2.2).
-template <class F, uint FM, class Input>
+// Early is for the kernels of 8-row tiles, whose few MMAs do not cover a load's latency: a meta unit's header loads a
+// step ahead, with the unit's first payload, and a step's activations before its decode (an MoE layer decodes 8 rows
+// 2.5-4.8% faster on an M1 Pro). Taller kernels, the 8-row tiles of a 32-row kernel among them, ran slower with both.
+template <class F, uint FM, bool Early = FM == 1, class Input>
 inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                        uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane, uint step_begin,
                        uint step_end, thread float2 (&acc)[FN][FM]) {
@@ -149,19 +152,20 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
   typename F::Payload packed = F::load(plane_group(c0, step_begin, F::P0), plane_group(c1, step_begin, F::P1));
-  uint unit = step_begin / F::MetaGroups;
-  typename F::Meta hdr = F::loadMeta(plane_group(cm, unit, F::MetaBytes));
+  // The header of the first step's unit, which may have begun before it.
+  typename F::Meta hdr = F::loadMeta(plane_group(cm, step_begin / F::MetaGroups, F::MetaBytes));
   for (uint step = step_begin; step < step_end; ++step) {
-    const uint u = step / F::MetaGroups;
-    if (u != unit) {
-      hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
-      unit = u;
-    }
-    stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
-    if (step + 1 < step_end)
-      packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
     uint2 v[FM][2];
-    load_inputs<FM>(x, input_size, step * kStep, l, v);
+    if constexpr (Early) load_inputs<FM>(x, input_size, step * kStep, l, v);
+    else if (step % F::MetaGroups == 0) hdr = F::loadMeta(plane_group(cm, step / F::MetaGroups, F::MetaBytes));
+    stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
+    if (step + 1 < step_end) {
+      packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
+      if constexpr (Early)
+        if ((step + 1) % F::MetaGroups == 0)
+          hdr = F::loadMeta(plane_group(cm, (step + 1) / F::MetaGroups, F::MetaBytes));
+    }
+    if constexpr (!Early) load_inputs<FM>(x, input_size, step * kStep, l, v);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     mma_group<FM>(v, [&](uint i, uint j) { return staged(stage + lane_offset(l), i, j); }, acc);
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -269,14 +273,19 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   for (uint step = step_begin; step < step_end; ++step) {
     threadgroup half *buffer = stage + ((step - step_begin) & 1) * kPrefillStage;
     if (stages) {
-      const uint u = step / F::MetaGroups;
-      if (u != unit) {
-        hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
-        unit = u;
+      if constexpr (F::MetaGroups > 1) {
+        const uint u = step / F::MetaGroups;
+        if (u != unit) {
+          hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
+          unit = u;
+        }
       }
       stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, buffer + column * kStride);
-      if (step + 1 < step_end)
+      if (step + 1 < step_end) {
         packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
+        // A format with a header a group loads both a step ahead: the whole threadgroup waits for the staging threads.
+        if constexpr (F::MetaGroups == 1) hdr = F::loadMeta(plane_group(cm, step + 1, F::MetaBytes));
+      }
     }
     // The other buffer's last readers passed this barrier's predecessor, so one barrier per step suffices.
     threadgroup_barrier(mem_flags::mem_threadgroup);
