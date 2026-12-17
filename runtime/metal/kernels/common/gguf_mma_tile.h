@@ -79,23 +79,23 @@ inline void load_live_inputs(device const bfloat *x, uint input_size, uint k0, s
 }
 
 // acc += one group of FN column fragments, a(i, j) giving the lane's A elements of fragment i at step j, times the
-// lane's activations v.
+// lane's activations v. Row fragments one after another, so that one widened B fragment is live beside the step's A.
 template <uint FM, class A>
 inline void mma_group(thread uint2 (&v)[FM][2], A a, thread float2 (&acc)[FN][FM]) {
 #pragma unroll
   for (uint j = 0; j < 4; ++j) {
-    simdgroup_float8x8 b[FM];
+    simdgroup_half8x8 m[FN];
 #pragma unroll
-    for (uint r = 0; r < FM; ++r) sgmatrix::te(b[r]) = float2(bf16_at(v[r][0], j), bf16_at(v[r][1], j));
+    for (uint i = 0; i < FN; ++i) sgmatrix::te(m[i]) = a(i, j);
 #pragma unroll
-    for (uint i = 0; i < FN; ++i) {
-      simdgroup_half8x8 m;
-      sgmatrix::te(m) = a(i, j);
+    for (uint r = 0; r < FM; ++r) {
+      simdgroup_float8x8 b;
+      sgmatrix::te(b) = float2(bf16_at(v[r][0], j), bf16_at(v[r][1], j));
 #pragma unroll
-      for (uint r = 0; r < FM; ++r) {
+      for (uint i = 0; i < FN; ++i) {
         simdgroup_float8x8 c, d;
         sgmatrix::te(c) = acc[i][r];
-        simdgroup_multiply_accumulate(d, m, b[r], c);
+        simdgroup_multiply_accumulate(d, m[i], b, c);
         acc[i][r] = sgmatrix::te(d);
       }
     }
