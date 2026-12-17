@@ -215,11 +215,11 @@ struct AttentionOutputRows final {
 // reduce its sequences share. A dispatch holds sequences while their tiles'
 // splits fit the workspace, so no sequence's partition depends on its
 // dispatch; the several dense lanes of a decode step share one, whose splits
-// the device picks (stepSplits). A prompt chunk over every page (`chunk`) runs
-// its fused rows in parts of SPLASH_ATTENTION_CHUNK_PART_ROWS instead of tiles,
-// where the device's calibration holds a part's costs: its split writes the
-// rows of a sequence of one split itself, and a reduce combines each other
-// sequence's splits.
+// the device picks (stepSplits). A prompt chunk (`chunk`) runs its fused rows in
+// parts instead of tiles, over every page SPLASH_ATTENTION_CHUNK_PART_ROWS of
+// them and through block lists the rows of one, where the device's calibration
+// holds a part's costs: its split writes the rows of a sequence of one split
+// itself, and a reduce combines each other sequence's splits.
 class AttentionPlan final {
 public:
   struct Sequence final {
@@ -248,7 +248,8 @@ public:
     // The most splits of its sequences' tiles, which a sparse split's grid
     // spans, and the tile splits all told, its part of the workspace: where
     // the device picks them, the most they may be, and of a chunk in slots of a
-    // part's INT8 query codes (SplashAttentionSequence::first_slot).
+    // part's INT8 query codes, or sparse of its partials
+    // (SplashAttentionSequence::first_slot).
     uint32_t splits = 0;
     uint32_t slots = 0;
 
@@ -264,8 +265,7 @@ public:
   const uint32_t queryHeads;
   // Whether the kernels attend through block lists (AttentionBlocks).
   const bool sparse;
-  // Whether its sequences, a prompt chunk's over every page of their history,
-  // run in parts of SPLASH_ATTENTION_CHUNK_PART_ROWS fused rows.
+  // Whether its sequences, a prompt chunk's, run in parts (partRows).
   const bool chunk;
   // Whether the reduce adds the layer's learned sinks, which addAttention
   // then takes: its geometry's (kCompiledAttention).
@@ -293,10 +293,12 @@ public:
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
   [[nodiscard]] metal::DispatchSize splitGroups(const Dispatch &dispatch) const noexcept;
   [[nodiscard]] metal::DispatchSize reduceGroups(const Dispatch &dispatch) const noexcept;
+  // The fused rows of a chunk's part: of SPLASH_ATTENTION_CHUNK_PARTS, or of a
+  // block list's rows.
+  [[nodiscard]] uint32_t partRows() const noexcept;
   // A chunk's sequence: its parts of a KV head, and its share of a dispatch
-  // (its places as `tiles`, its splits and its code slots), whose one
-  // split writes its rows itself or whose several leave partials; and its
-  // reduce's grid.
+  // (its places as `tiles`, its splits and its slots), whose one split writes
+  // its rows itself or whose several leave partials; and its reduce's grid.
   [[nodiscard]] uint32_t chunkParts(const Sequence &sequence) const noexcept;
   // The places of a chunk's dispatch, its sequences' one after another, and the
   // places an entry of SplashAttentionChunkParams::place_sequence names, as a

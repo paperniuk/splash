@@ -317,6 +317,12 @@ static_assert(sizeof(SplashAttentionParams) ==
 // pass, and its rows with the pass that reads their last pages.
 #define SPLASH_ATTENTION_CHUNK_ENTRIES 896u
 #define SPLASH_ATTENTION_CHUNK_CODE_SLOTS 4u
+// Through block lists (kernels/common/sparse_chunk_tile.h) a part is the rows of
+// one list, part i those of the sequence's list block_list + i. It scores no
+// INT8 queries, so first_slot counts its partials, of which one split leaves
+// none; it reads its history in one pass; and its splits share its list out in
+// whole steps of this many blocks, four a simdgroup.
+#define SPLASH_ATTENTION_CHUNK_LIST_STEP 32u
 struct SplashAttentionChunkParams {
   SplashAttentionParams attention;
   uint32_t sequence;

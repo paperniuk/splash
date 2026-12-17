@@ -238,38 +238,47 @@ bool sameBindings(const AttentionBlocks &a, const AttentionBlocks &b) {
 // dimension; a chunk's split runs a simdgroup per 32 of them.
 metal::DispatchSize headThreads(kv::Layout layout) { return {layout.headDimension, 1, 1}; }
 
-// The workspace of `slots` slots of a chunk's part's INT8 query codes, of
-// which its partials and statistics take SPLASH_ATTENTION_CHUNK_CODE_SLOTS.
-AttentionWorkspace codeWorkspace(uint64_t slots, uint32_t headDimension) {
-  const AttentionWorkspace partials = attentionWorkspace(slots * SPLASH_ATTENTION_CHUNK_PART_ROWS, headDimension);
-  return {partials.partialsBytes / SPLASH_ATTENTION_CHUNK_CODE_SLOTS,
-          partials.statisticsBytes / SPLASH_ATTENTION_CHUNK_CODE_SLOTS};
+// A chunk's parts of `group` query heads a KV head: a part's fused rows, the
+// slots its partials and statistics take, where a dense one's slot holds its
+// INT8 query codes, and the workspace of `slots` slots.
+uint32_t partRowsOf(bool sparse, uint32_t group) {
+  return sparse ? kv::kAttentionListRows * group : SPLASH_ATTENTION_CHUNK_PART_ROWS;
 }
+uint32_t partialsSlots(bool sparse) { return sparse ? 1 : SPLASH_ATTENTION_CHUNK_CODE_SLOTS; }
 static_assert(SPLASH_ATTENTION_CHUNK_CODE_SLOTS == sizeof(float), "a partial takes the bytes of its codes");
+AttentionWorkspace chunkWorkspace(uint64_t slots, bool sparse, uint32_t group, uint32_t headDimension) {
+  const AttentionWorkspace partials = attentionWorkspace(slots * partRowsOf(sparse, group), headDimension);
+  return {partials.partialsBytes / partialsSlots(sparse), partials.statisticsBytes / partialsSlots(sparse)};
+}
 
 } // namespace
 
 AttentionWorkspace AttentionPlan::workspace() const noexcept {
   uint64_t slots = 0;
   for (const Dispatch &dispatch : dispatches()) slots = std::max<uint64_t>(slots, dispatch.slots);
-  return chunk ? codeWorkspace(slots, layout.headDimension)
+  return chunk ? chunkWorkspace(slots, sparse, queryHeads / layout.kvHeads, layout.headDimension)
                : attentionWorkspace(slots * slotRows(queryHeads), layout.headDimension);
 }
 
+uint32_t AttentionPlan::partRows() const noexcept { return partRowsOf(sparse, queryHeads / layout.kvHeads); }
+
 uint32_t AttentionPlan::chunkParts(const Sequence &sequence) const noexcept {
-  return lastRows_ ? 1 : SPLASH_ATTENTION_CHUNK_PARTS(sequence.rows, queryHeads / layout.kvHeads);
+  return lastRows_ ? 1 : (sequence.rows * (queryHeads / layout.kvHeads) + partRows() - 1) / partRows();
 }
 
 AttentionPlan::Dispatch AttentionPlan::chunkShare(const Sequence &sequence) const noexcept {
   const uint32_t places = chunkParts(sequence) * sequence.splits, threadgroups = places * layout.kvHeads;
-  constexpr uint32_t kPartials = SPLASH_ATTENTION_CHUNK_CODE_SLOTS;
-  const bool codesAlone = sequence.splits == 1 && sequence.passes == 1;
-  // Whole partials' slots, though its codes alone may fill fewer: the next
-  // sequence's partials start at one.
+  const uint32_t partials = partialsSlots(sparse);
+  uint32_t slots = threadgroups * partials;
+  // A part that leaves no partials holds its codes alone, or sparse nothing;
+  // whole partials' slots of them, as the next sequence's partials start at
+  // one.
+  if (sequence.splits == 1 && sequence.passes == 1)
+    slots = sparse ? 0 : (threadgroups + partials - 1) / partials * partials;
   return {.sequences = 1,
           .tiles = places,
           .splits = sequence.splits,
-          .slots = codesAlone ? (threadgroups + kPartials - 1) / kPartials * kPartials : threadgroups * kPartials};
+          .slots = slots};
 }
 
 AttentionPlan::ChunkPlaces AttentionPlan::chunkPlaces(const Dispatch &dispatch) const noexcept {
@@ -317,14 +326,17 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   const bool sparse = selectsBlocks(layout);
-  const bool inParts = step == StepKind::Prefill && !sparse && calibration.chunkPart;
-  const AttentionWorkspace slot = inParts ? codeWorkspace(1, layout.headDimension)
+  // A part's costs of a prompt chunk, where the device runs it in parts.
+  const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
+  const bool inParts = step == StepKind::Prefill && costs;
+  const uint32_t headGroup = queryHeads / layout.kvHeads;
+  const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
                                   capacity.statisticsBytes / slot.statisticsBytes);
   AttentionPlan plan(layout, queryHeads, sparse, inParts, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
-  if (inParts && !variant.windowTokens) {
+  if (inParts && !sparse && !variant.windowTokens) {
     // Whole steps of a page a simdgroup (chunk_attention_tile.h).
     const uint32_t step = layout.headDimension / 32;
     plan.passPages_ =
@@ -349,11 +361,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     if (sparse && tiles == 1 && variant.selectedBlocks) {
-      const uint64_t historyBlocks =
-          (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
-      const uint64_t blocks =
-          std::min({historyBlocks, uint64_t{chunk.chunk_tokens} * (uint64_t{variant.selectedBlocks} + 1),
-                    uint64_t{kv::attentionListStride(variant.selectedBlocks)}});
+      const uint64_t blocks = listBlocks(visible, chunk.chunk_tokens, variant.selectedBlocks);
       const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
       const uint64_t want = std::max<uint64_t>(
           (blocks + SPLASH_SPARSE_SPLIT_BLOCKS - 1) / SPLASH_SPARSE_SPLIT_BLOCKS,
@@ -368,28 +376,35 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   }
   if (inParts) {
     const std::span<AttentionPlan::Sequence> chunk = std::span(plan.sequences_).first(plan.sequenceCount_);
-    const auto partsOf = [&](uint32_t rows) { return SPLASH_ATTENTION_CHUNK_PARTS(rows, queryHeads / layout.kvHeads); };
+    const auto partsOf = [&](uint32_t rows) { return (rows * headGroup + plan.partRows() - 1) / plan.partRows(); };
+    // The pages a part of sequence s of at most `rows` rows reads, or of a
+    // block list the steps, at the most blocks it may hold.
+    const auto pagesOf = [&](size_t s, uint32_t rows) -> uint64_t {
+      if (!sparse) return sequencePages[s];
+      const uint64_t blocks = listBlocks(uint64_t{chunk[s].historyTokens} + chunk[s].rows,
+                                         std::min(rows, kv::kAttentionListRows), variant.selectedBlocks);
+      return (blocks + SPLASH_ATTENTION_CHUNK_LIST_STEP - 1) / SPLASH_ATTENTION_CHUNK_LIST_STEP;
+    };
     // The pages every part of the chunk reads, and those of its last rows'.
     uint64_t work = 0, lastWork = 0;
     for (size_t s = 0; s < chunk.size(); ++s) {
-      work += sequencePages[s] * layout.kvHeads * partsOf(chunk[s].rows);
-      lastWork += sequencePages[s] * layout.kvHeads;
+      work += pagesOf(s, chunk[s].rows) * layout.kvHeads * partsOf(chunk[s].rows);
+      lastWork += pagesOf(s, 1) * layout.kvHeads;
     }
     for (size_t s = 0; s < chunk.size(); ++s) {
-      const auto partSplits = [&](uint32_t parts, uint64_t chunkWork, uint32_t fewest) {
+      const auto partSplits = [&](uint32_t rows, uint64_t chunkWork, uint32_t fewest) {
         // As many as the workspace holds the partials of.
-        const uint32_t groups = layout.kvHeads * parts;
-        const uint32_t most = std::clamp(plan.workspaceSlots / (groups * SPLASH_ATTENTION_CHUNK_CODE_SLOTS), 1U,
-                                         kv::kAttentionMaximumSplits);
-        return chunkSplits(*calibration.chunkPart, calibration.cores, layout.headDimension, groups, sequencePages[s],
-                           chunkWork, fewest, most);
+        const uint32_t groups = layout.kvHeads * partsOf(rows);
+        const uint32_t most =
+            std::clamp(plan.workspaceSlots / (groups * partialsSlots(sparse)), 1U, kv::kAttentionMaximumSplits);
+        return chunkSplits(*costs, calibration.cores, layout.headDimension, groups, pagesOf(s, rows), chunkWork, fewest,
+                           most);
       };
-      const uint32_t parts = partsOf(chunk[s].rows);
-      const ChunkRuns runs = chunkRuns(*calibration.chunkPart, calibration.cores, layout.headDimension,
-                                       layout.kvHeads * parts, sequencePages[s], plan.passPages_);
+      const ChunkRuns runs = chunkRuns(*costs, calibration.cores, layout.headDimension,
+                                       layout.kvHeads * partsOf(chunk[s].rows), sequencePages[s], plan.passPages_);
       // A sequence that reads its history in passes takes one split of it.
       chunk[s].passes = runs.passes;
-      chunk[s].splits = runs.passes > 1 ? 1 : partSplits(parts, work, runs.fewestSplits);
+      chunk[s].splits = runs.passes > 1 ? 1 : partSplits(chunk[s].rows, work, runs.fewestSplits);
       chunk[s].lastSplits = partSplits(1, lastWork, 1);
     }
   }
@@ -398,7 +413,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   // (AttentionCalibration::sparseVerifyThreadgroupsPerCore) where the device
   // is known, no more.
   uint64_t tiles = 0;
-  bool verify = sparse && !sequences.empty();
+  bool verify = sparse && !inParts && !sequences.empty();
   for (const AttentionPlan::Sequence &sequence : plan.sequences()) {
     tiles += sequence.tiles();
     verify = verify && sequence.tiles() <= kLaneTiles;
@@ -414,11 +429,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
-                                       (sparse ? "_sparse" : inParts ? "_chunk" : "_split"),
+                                       (sparse ? "_sparse" : inParts ? "" : "_split") + (inParts ? "_chunk" : ""),
                                    suffix);
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
-  plan.reducePipeline_ = kernelName(sparse ? "sparse_reduce" : inParts ? "chunk_reduce" : "reduce",
+  plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
   if (step == StepKind::Decode && !sparse && plan.sequenceCount_ > 1) {
     const DecodeTileCosts &tile = calibration.denseDecodeTile;
@@ -592,9 +607,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   const uint32_t group = plan.queryHeads / plan.layout.kvHeads;
   uint32_t reach = planned.back().tiles() * kv::kAttentionTileRows;
   if (plan.chunk) {
-    constexpr uint32_t kPart = SPLASH_ATTENTION_CHUNK_PART_ROWS;
-    const uint32_t fused = plan.lastRows() ? std::max(planned.back().rows * group, kPart)
-                                           : plan.chunkParts(planned.back()) * kPart;
+    // A part reads a whole one's rows: of a block list each of its rows, and
+    // dense at least a part's, its last rows' from as many before the last on.
+    const uint32_t part = plan.partRows(), rows = planned.back().rows * group;
+    const uint32_t fused = plan.lastRows() && !plan.sparse ? std::max(rows, part) : (rows + part - 1) / part * part;
     reach = (fused + group - 1) / group;
   }
   requireQueries(queries, command, group, plan.layout, reach);
@@ -624,6 +640,19 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   requireSinks(sinks, plan.sinks, plan.queryHeads);
+  // The lists a dispatch binds: its listed sequences', which must be one
+  // binding.
+  const auto dispatchBlocks = [&](const AttentionPlan::Dispatch &dispatch) {
+    AttentionBlocks blocks{};
+    for (uint32_t s = dispatch.first; s < dispatch.first + dispatch.sequences; ++s) {
+      const AttentionBlocks &listed = histories[s].blocks;
+      if (!listed.stride) continue;
+      if (blocks.stride && !sameBindings(listed, blocks))
+        throw std::invalid_argument("an attention dispatch's sequences bind different block lists");
+      blocks = listed;
+    }
+    return blocks;
+  };
   // A dispatch's sequences read one layer, which SplashAttentionParams::kv
   // places in their pages' extents: where a planned dispatch's sequences read
   // two placements (a spilled history staged apart from the pool), each run of
@@ -639,16 +668,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                .kv = layer,
                                .sequence = {},
                                .tile_sequence = {}};
-    // The lists the dispatch binds: its listed sequences', which must be one
-    // binding; a located dispatch's sequences all read lists.
-    AttentionBlocks blocks{};
-    for (uint32_t s = dispatch.first; s < dispatch.first + dispatch.sequences; ++s) {
-      const AttentionBlocks &listed = histories[s].blocks;
-      if (!listed.stride) continue;
-      if (blocks.stride && !sameBindings(listed, blocks))
-        throw std::invalid_argument("an attention dispatch's sequences bind different block lists");
-      blocks = listed;
-    }
+    // A located dispatch's sequences all read lists.
+    const AttentionBlocks blocks = dispatchBlocks(dispatch);
     uint32_t tile = 0, slot = firstSlot;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
       const uint32_t s = dispatch.first + d;
@@ -730,6 +751,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                       .pass_pages = plan.passPages(),
                                       .passes = {},
                                       .place_sequence = {}};
+    const AttentionBlocks blocks = dispatchBlocks(dispatch);
+    if (blocks.locations) throw std::invalid_argument("a prompt chunk reads no located blocks");
     uint32_t place = 0, slot = 0, passes = 1;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
       const uint32_t s = dispatch.first + d;
@@ -738,6 +761,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       entry = sequenceRows(sequences[s], command, s, 0);
       entry.split_count = share.splits;
       entry.first_slot = slot;
+      entry.block_stride = histories[s].blocks.stride;
+      entry.block_list = histories[s].blocks.stride ? histories[s].blocks.list : 0;
       const uint32_t step = 1U << params.entry_shift, end = (place + share.tiles + step - 1) / step * step;
       placeParts(params, d, place, end);
       place = end;
@@ -747,6 +772,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     metal::BufferList split{queries, partials, statistics, gates, output.hidden, rows.layout};
     metal::BufferList reduce{partials, statistics, gates, output.hidden, rows.layout};
+    if (plan.sparse) {
+      const metal::MetalBuffer &counts = blocks.stride ? blocks.counts : partials;
+      split.insert(split.end(), {blocks.stride ? blocks.lists : partials, counts});
+      reduce.push_back(counts);
+    }
     if (plan.sinks) {
       split.push_back(sinks);
       reduce.push_back(sinks);

@@ -1067,15 +1067,16 @@ The rules:
    Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
    bf16 activations.
 5. *Attention.* The kernels follow how a layout reads its pages
-   (`kv::Layout::reads`, below). On Apple10 and Apple11 a prompt chunk over
-   every page of its history runs in parts of 32 fused rows, each in the
-   history splits whose modeled time is least on the device
-   (`AttentionPlanning.hpp` `chunkSplits`, of a part's costs there,
-   `AttentionCalibration::chunkPart`). These GPUs keep two of its threadgroups
-   a core resident, so a chunk of fewer parts, all its sequences' counted, takes
-   the splits that fill them, and one of more reads each history in one split,
-   or in the few that round its last wave. Every other sequence runs in tiles of
-   8 rows. One of a single tile, a decode lane's of up to 8 rows, takes one
+   (`kv::Layout::reads`, below). On Apple10 and Apple11 a prompt chunk runs in
+   parts, over every page of its history of 32 fused rows and through block
+   lists of the rows of a list, each in the history splits whose modeled time is
+   least on the device (`AttentionPlanning.hpp` `chunkSplits`, of a part's costs
+   there: `AttentionCalibration::chunkPart`, a page's, and `chunkListPart`, a step
+   of a list's). These GPUs keep two of its threadgroups a core resident, and
+   three of a list's, so a chunk of fewer parts, all its sequences' counted, takes
+   the splits that fill them, and one of more reads each history in one split, or
+   in the few that round its last wave. Every other sequence runs in tiles of 8
+   rows. One of a single tile, a decode lane's of up to 8 rows, takes one
    history split per 16 pages its rows read, between 32 and 128; each tile of a
    longer one, a decode lane's of 9 to 16 rows too (two tiles), one per
    `AttentionCalibration::pagesPerSplit` pages its rows read (32, and
@@ -2005,11 +2006,11 @@ kernels compiled for 24 and for 16 query heads over two KV heads
 `_vt` for their token-major values as their pages' commit is):
 a query row attends only to the blocks of 4 tokens its block mask names
 within its causal history, the mask a bitmap per row over the history's
-blocks (`metal/abi/PagedAttention.h`). A tile (8 of a verify lane's rows, or
-8 of a prefill chunk's) runs in two parts of 4 rows, a threadgroup each, and
-each part's rows attend through one list, the union of their blocks in block
-order, each entry a block and the rows of the part that attend it
-(`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
+blocks (`metal/abi/PagedAttention.h`). Every four rows attend through one
+list, the union of their blocks in block order, each entry a block and the rows
+that attend it (`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
+A tile (8 of a verify lane's rows, or on Apple9 8 of a prefill chunk's) runs in
+two parts of 4 rows, a threadgroup each.
 The split kernels (`kernels/shared/sparse_attention.metal`) share a list out
 among their splits in units of 8 blocks, at least 48 a split
 (`SPLASH_SPARSE_SPLIT_BLOCKS`), so that a lane's split count follows its own
@@ -2017,6 +2018,16 @@ list; each step gathers 8 blocks of keys (4 of Flash-Next's in BF16), and then t
 into threadgroup memory for the MPP QK and PV of the page loop, and the
 softmax masks each row's tokens in blocks the row does not attend and past its
 causal end. A tile without a list attends every block of its history.
+On Apple10 and Apple11 a prefill chunk runs kernels of its own
+(`kernels/common/sparse_chunk_tile.h`, `…_sparse_chunk…`), which keep the form
+of a dense chunk's (`chunk_attention_tile.h`): a part is the rows of one list
+for every query head of a KV head, 32 or 48 fused rows, in a threadgroup whose
+simdgroups each score four of the list's blocks alone, with their keys loaded
+from the pages into the registers of the product, so that only the values pass
+through threadgroup memory, and a part of one split writes its rows itself. A
+chunk reads no located blocks: its history off the pool is staged as pages
+(below). Apple9's simdgroups hold a product's operands in another order, for
+which these kernels are not compiled.
 Token-major values make a block's values one contiguous run as its keys are;
 the dense page loop keeps them dimension-major, on which its PV runs faster. A
 layout may also keep an index of its keys (`kv::Layout::indexDimension`), per

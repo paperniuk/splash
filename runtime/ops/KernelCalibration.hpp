@@ -286,6 +286,9 @@ struct AttentionCalibration final {
   // the splits of a dense prompt chunk's sequences follow (chunkSplits). A GPU
   // without them runs the chunk in the decode step's tiles.
   std::optional<ChunkPartCosts> chunkPart;
+  // The same through block lists (sparse_chunk_tile.h), a page's costs those of
+  // a step of a list, SPLASH_ATTENTION_CHUNK_LIST_STEP blocks.
+  std::optional<ChunkPartCosts> chunkListPart;
   // The keys and values of a KV head, in bytes, that a chunk's pass reads
   // (AttentionPlan::passPages), or a split of a chunk of fewer parts
   // (chunkRuns): what the GPU's caches hold while every part of the head reads
@@ -862,6 +865,15 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // 3 us a layer more at the most (1 to 8 rows of the 35B's after 256 tokens on
 // the M5 Max, 16 us against 13). A split's pages counted in whole steps of a
 // page a simdgroup, as it reads them, fitted them worse.
+// Through block lists (chunkListPart) the costs are fitted to 780 cases of
+// forced splits on the same three GPUs: 1 to 256 rows after 300 to 64,000
+// tokens, of Qwen4-35B-A3B's shape over INT8, BF16 and NVFP4 pages and of
+// Qwen3.8-Flash-Next's over INT8. These GPUs keep about three of such a part's
+// threadgroups a core resident. The law's splits took 2.3% longer than the
+// fastest forced ones on average, 15% at the 95th percentile and 32% at the
+// worst (48 rows after 300 tokens on the M5 Max, 41 us against 31), and 25%
+// less time than the decode step's tiles, 16 us a layer more at the most (16
+// rows after 64,000 tokens of BF16 pages on the M5 Pro, 180 us against 165).
 // A pass of 4 MiB of a KV head's keys and values (chunkPassBytes) brought 2,048
 // rows of the 27B's and the 35B's shapes after 8K to 128K tokens to 74-91% of
 // what the accelerators of the M5 Max and the M6 can multiply, INT8 and BF16
@@ -880,6 +892,12 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                                                     .corePageNs = 700,
                                                                                     .combineNs = 200,
                                                                                     .reduceNs = 2'000},
+                                                        .chunkListPart = ChunkPartCosts{.residentPerFourCores = 13,
+                                                                                        .splitNs = 12'000,
+                                                                                        .pageNs = 3'500,
+                                                                                        .corePageNs = 1'600,
+                                                                                        .combineNs = 100,
+                                                                                        .reduceNs = 4'000},
                                                         .chunkPassBytes = 4 << 20,
                                                         .relativePart = {.residentPerFourCores = 9,
                                                                          .splitNs = 24'000,
@@ -910,6 +928,7 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
   row.chunkPart = std::nullopt;
+  row.chunkListPart = std::nullopt;
   row.chunkPassBytes = 0;
   row.relativePart = {.residentPerFourCores = 9,
                       .splitNs = 8'000,

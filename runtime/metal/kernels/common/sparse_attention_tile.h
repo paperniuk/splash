@@ -80,6 +80,13 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
          SplashSparseBlockTokens;
 }
 
+// The entries of list `index` of the bound lists, at most its stride, or
+// without a stride (no lists bound) the blocks of the part's history.
+inline uint splash_sparse_list_count(device const uint *counts, uint stride, uint index,
+                                     uint first_position, uint active_rows) {
+  return stride ? min(counts[index], stride) : splash_sparse_history_blocks(first_position, active_rows);
+}
+
 // The scratch of a sparse tile: the step's list entries and precomputed block
 // base pointers (key rows and, for scaled formats, key scales), its staged
 // keys or values [token][dimension] and, for INT8, per-token scales, and the

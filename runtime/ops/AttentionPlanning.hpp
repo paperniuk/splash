@@ -37,6 +37,17 @@ inline AttentionWorkspace attentionWorkspace(uint64_t rows, uint32_t headDimensi
 // The fused rows of one tile split's partials, of every KV head and part.
 inline uint64_t slotRows(uint32_t queryHeads) { return uint64_t{kv::kAttentionTileRows} * queryHeads; }
 
+// The most entries a block list holds of `rows` rows that see visibleTokens:
+// the blocks of their history, and where each row selects selectedBlocks (0
+// where the budget is not known) no more than theirs and their tails nor a
+// list's stride.
+inline uint64_t listBlocks(uint64_t visibleTokens, uint32_t rows, uint32_t selectedBlocks) {
+  const uint64_t history = (visibleTokens + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
+  if (!selectedBlocks) return history;
+  return std::min({history, rows * (uint64_t{selectedBlocks} + 1),
+                   uint64_t{kv::attentionListStride(selectedBlocks)}});
+}
+
 // The pages a tile that sees visibleTokens reads: with a window of
 // windowTokens keys before each row, no more than its window's.
 inline uint64_t readPages(uint64_t visibleTokens, uint32_t windowTokens) {
