@@ -159,8 +159,7 @@ struct SplitChoice final {
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
 // Whether a step's expert passes chain in one dispatch where the rule has them
-// (MoeConfig::chainedPasses): On serves; Off runs every
-// step's passes apart, each in the partition law's own partitions, as
+// (MoeConfig::chainedPasses): On serves; Off runs every step's passes apart, as
 // gguf-moe-benchmark chained times them against the chained.
 enum class MoeChaining : uint8_t { Off, On };
 // A MoE plan's configuration of `rows` rows of `step`'s work, its routers in

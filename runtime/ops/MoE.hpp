@@ -424,15 +424,16 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // The tile applies to grouping, gather and the expert passes together; changing
 // it never changes the physical rows in a command, nor does running M32 tiles
 // on the matrix tile (MoeConfig::matrixTile), as every plan on it does. Staged
-// plans run their passes on M8 tiles, on M32 tiles where their routes average
-// more than a row per expert, and on M64 tiles where a prefill chunk's average
-// the device's MoeCalibration::wideTileRoutes (selectMoe), in targets of oQh
-// experts, whose routing of one shared slice alone compiles them: a plan of
-// another on M64 tiles throws. A row's bits are the same on every tile: the
-// staged tiles' 8-, 16-, 32- and 64-row matmuls (moe_live_rows) and the matrix
-// tile's 16-row fragments sum its products in one order, but for the grid
-// lookup formats, which the matrix tile reads by entry
-// (kernels/common/quant_entries.h) and sums in an order of its own.
+// plans run their passes on M8 tiles and on M32 tiles where their routes
+// average more than a row per expert (selectMoe). In a target of oQh experts
+// M16 tiles take the M8 ones' place, and M64 tiles a prefill chunk whose routes
+// average the device's MoeCalibration::wideTileRoutes; both are compiled for
+// its routing of one shared slice alone: a plan of another on them throws. A
+// row's bits are the same on every tile: the staged tiles' 8-, 16-, 32- and
+// 64-row matmuls (moe_live_rows) and the matrix tile's 16-row fragments sum its
+// products in one order, but for the grid lookup formats, which the matrix tile
+// reads by entry (kernels/common/quant_entries.h) and sums in an order of its
+// own.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The column tiles a down threadgroup on the matrix tile runs in turn on a
@@ -453,20 +454,14 @@ struct MoeConfig final {
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
-  // The K partitions of the 8-row gate/up and down passes
-  // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,
-  // each summing half of K (selectMoe).
-  uint8_t gateUpPartitions = 1;
-  uint8_t downPartitions = 1;
-  // The most rows of a narrow step (MoePlan::narrow), the device's
-  // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
-  // rows its in-place matmul is compiled for.
+  // The most rows of a narrow step (MoePlan::narrow): MOE_NARROW_ROWS on the
+  // staged tile, none where the passes read every step in place or gather it
+  // (the matrix tile, a trellis block's; selectMoe).
   uint32_t narrowRows = MOE_NARROW_ROWS;
   // A resident block's gate/up and down passes over all its tiles in one
-  // dispatch (moe_expert_gguf_m<rows>_chained, or on the matrix tile
-  // moe_expert_gguf_matrix_chained), on 8-, 16- or 32-row tiles of one K
-  // partition count for both passes and at most MOE_CHAINED_MAX_DOWN_COLUMNS
-  // down column tiles (selectMoe).
+  // dispatch, on staged tiles of 8 or 32 rows (moe_expert_gguf_m<rows>_chained)
+  // or the matrix tile (moe_expert_gguf_matrix_chained) and at most
+  // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
@@ -492,10 +487,10 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Whether the step is narrow, of at most MoeConfig::narrowRows rows (a
-  // verify block on Apple10 and Apple11): its gate/up pass reads its input
+  // Whether the step is narrow, of at most MoeConfig::narrowRows rows on the
+  // staged tile: its gate/up pass reads its input
   // rows in place, a column tile each route's row through the grouped routes,
-  // a staged tile all of the step's rows in one 8- or 16-row matmul
+  // a staged tile all of the step's rows in one 8-row matmul
   // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
   // (a row's sums are the same bits on every tile's matmul), so the step runs
   // no gather: one dependent dispatch and the copy of its routed rows fewer

@@ -112,11 +112,10 @@ struct MoeGroupParams {
 static_assert(sizeof(MoeGroupParams) == 36,
               "MoE grouping parameters are 36 bytes on both sides");
 
-// The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
-// whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows
-// its matmul is compiled for, of which a GPU's narrow steps take
-// ops::MoeCalibration::narrowRows.
-#define MOE_NARROW_ROWS 16u
+// The most rows of a narrow step (ops::MoePlan::narrow), whose staged gate/up
+// pass reads its rows in place (MoeGgufGateUpParams), all of them in an 8-row
+// matmul.
+#define MOE_NARROW_ROWS 8u
 
 // What the grouping writes besides the tiles: their count, which every pass
 // over them reads first, the tiles of experts resident before the step's

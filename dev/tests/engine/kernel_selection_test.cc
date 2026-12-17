@@ -803,10 +803,10 @@ void int8ExpertRoutings() {
   });
 }
 
-// On Apple9 a MoE step of at most the device's narrow rows (8) reads its rows
-// in place (MoeCalibration::narrowRows), and one of 9 to 16 rows, a verify
-// block or a short prefill chunk, gathers them onto 8-row tiles, as its rows
-// route at most once per expert.
+// On Apple9 a MoE step of at most MOE_NARROW_ROWS (8) rows reads them in place
+// (MoePlan::narrow), and one of 9 to 16 rows, a verify block or a short prefill
+// chunk, gathers them onto 8-row tiles, as its rows route at most once per
+// expert.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     if (family != 9) continue;
@@ -817,7 +817,7 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          test::require(plan.narrow() == (rows <= 8) && plan.tileRows() == 8,
+          test::require(plan.narrow() == (rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                             std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
@@ -919,9 +919,8 @@ std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
   line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile)
-       << (c.routerRowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes
-       << " partitions " << unsigned(c.gateUpPartitions) << "/" << unsigned(c.downPartitions) << " narrow "
-       << plan.narrow() << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
+       << (c.routerRowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes << " narrow " << plan.narrow()
+       << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
        << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;

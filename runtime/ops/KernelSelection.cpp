@@ -783,95 +783,36 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
       config.downColumnTiles = kMoeDownColumnTiles;
     return config;
   }
-  // A step of at most the device's narrow rows reads its rows in place
-  // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
-  // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
-  // Apple11), runs 16-row tiles: an expert takes at most one route a row, so
-  // each expert's routes are one tile and its weights are read once, where
-  // 8-row tiles read them again for each further 8 routes (a block's rows
-  // route alike).
-  config.narrowRows = calibration.moe.narrowRows;
-  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
-                          ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
+  // A step of at most 8 rows reads them in place (MoePlan::narrow). Apple9
+  // multiplies on the FP32 pipe that dequantizes, so its longer steps gather
+  // their routed rows, the same bits: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row decode
+  // step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
+  // Ultra).
+  config.expertTile = routes <= shape.experts ? MoeExpertTile::M8
                       : step == StepKind::Prefill && !config.int8Passes &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
-  // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
-  // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
-  // down's of hidden / 64. Its tiles are the step's distinct experts,
-  // E (1 - (1 - k / E)^rows) where its rows route independently (a verify
-  // block's route fewer), and the shared slices' tiles.
-  const MoePartitionLaw &law = calibration.moe.partitions;
-  if (step == StepKind::Decode && config.expertTile == MoeExpertTile::M8 && law.waves) {
-    const double tiles =
-        shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
-        shape.sharedSlices * double((rows + 7) / 8);
-    const auto partitions = [&](uint32_t columns) -> uint8_t {
-      const double perCore = columns * tiles / calibration.cores;
-      return perCore < law.occupancy.saturating ||
-                     (perCore > double(law.fromWaves) * law.occupancy.resident &&
-                      perCore <= double(law.waves) * law.occupancy.resident)
-                 ? 2
-                 : 1;
-    };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
-    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
-  }
   // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
-  // 64) chains its passes in one dispatch where a kernel runs
-  // its tiles: 8 rows in one or two K partitions, both passes alike, or 16 or
-  // 32 in one (MoeConfig::chainedPasses). The down pass's threadgroups then
-  // start beside the gate/up pass's tail. On the 35B
-  // UD-Q4_K_M's shape and formats, rows routed as a verify block's (pooled;
-  // gguf-moe-benchmark chained), 40 layers took 0.54, 0.87 and 1.48 ms less a
-  // cycle at 8, 12 and 16 rows on a 16-core M5 Pro, 0.58, 0.87 and 0.86 on a
-  // 20-core M5 Pro, 0.68, 0.69 and 1.00 on a 32-core M5 Max, 0.50, 0.51 and
-  // 0.69 on a 12-core M6 and 0.68, 0.50 and 0.24 on a 10-core M4 (whose steps
-  // past 8 rows gather onto 8-row tiles). Its decode cycles took 2.9-3.1%
-  // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
-  // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
-  // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
-  // Past a verify block's rows, lanes' steps gather onto 8-row tiles up to
-  // the routes an expert set holds (32 rows of the 35B) and onto 32-row ones
-  // past them, and chain as well: on the 35B's 40 layers, verify routes in
-  // lanes of 8 rows (gguf-moe-benchmark chainstream), 24 and 32 rows took
-  // 0.61 and 0.54 ms less a cycle on a 32-core M5 Max, 0.52 and 0.46 on a
-  // 16-core M5 Pro, 0.49 and 0.41 on a 12-core M6 and 0.47 and 0.09 +- 0.20
-  // on a 10-core M4; 48 and 64 rows 1.19 and 1.32, 1.01 and 1.03, 1.26 and
-  // 1.47, 2.88 and 1.77. An 8-row tile step chains up to 32 rows: past them
-  // (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) its
-  // passes chained took 0.19-0.97 ms more a cycle at 48 rows on the M6 and
-  // the 16-core M5 Pro, and on the M5 Max 0.23 more with random routes and
-  // 0.10 less pooled (gguf-moe-benchmark chained).
-  // Where the partition law splits the two passes differently (on Apple10:
-  // the 35B's gate/up in one partition and down in two at 2 rows, Flash-Next's
-  // and the 122B's in two and one at 8 rows on the M5 Pros), both take the
-  // down pass's partitions and chain, which beat the passes apart in their
-  // own: on the 35B UD-Q4_K_M's 40 layers, verify routes in lanes of 8 rows
-  // (gguf-moe-benchmark chainstream), a step of 2 rows took 0.19 ms less a
-  // cycle on a 32-core M5 Max (0.07 in one partition) and 0.40 on a 20-core
-  // M5 Pro (0.32 in one); the Max's step of one row, gate/up in two and down
-  // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
-  // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
-  // Pro: 0.67 and 0.80 ms less (pooled and random routes).
-  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
-                         !config.int8Passes &&
-                         (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
-                          (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
+  // 64) chains its passes here too. On the 35B UD-Q4_K_M's shape and formats 40
+  // layers took 0.68, 0.50 and 0.24 ms less a cycle at 8, 12 and 16 rows routed
+  // as a verify block's (pooled; gguf-moe-benchmark chained) on a 10-core M4,
+  // and at 24, 32, 48 and 64 rows of verify routes in lanes of 8 rows 0.47,
+  // 0.09 +- 0.20, 2.88 and 1.77. On 8-row tiles it chains up to 32 rows: past
+  // them (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) the
+  // passes chained took 0.19-0.97 ms more a cycle at 48 rows on a 12-core M6 and
+  // a 16-core M5 Pro, which then ran them; Apple9 is unmeasured there.
+  config.chainedPasses = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+                         (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
-  if (chainable) config.gateUpPartitions = config.downPartitions;
-  config.chainedPasses = chainable;
-  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
-  // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
-  // of up to 16 rows as one tile.
+  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, apart, on the tiles of whole 16-row
+  // fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes of up to 16 rows as
+  // one tile.
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
     config.narrowRows = 0;
     config.int8Passes = false;
     config.chainedPasses = false;
-    config.gateUpPartitions = config.downPartitions = 1;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
   }
   return config;

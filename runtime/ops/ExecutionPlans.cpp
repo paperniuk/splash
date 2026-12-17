@@ -120,7 +120,7 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // kernel a chunk's rows pick today changes once along them (selectFloatTile,
 // a MoE router's among them, the GDN scan, which runs in blocks from
 // gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
-// the device's MoeCalibration::narrowRows, the staged norm, each of the two
+// MOE_NARROW_ROWS on Apple9, the staged norm, each of the two
 // kernels of a call of Inkling-2-Mini's message gates (MessageGate::plan)
 // and the Neural Engine split, which takes no class's first chunk:
 // AneFfn::kMinimumRows), so a chunk of one row and one of the most take both
@@ -176,17 +176,16 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // accelerator's, the sooner the more columns the projection has
 // (floatTileRows), so that past the decode tiles' rows each 64-row tile starts
 // a class on Apple10 and Apple11 (from 129, 193, 257, 321, 385 and 449 rows);
-// and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
-// rows' routes outnumber its experts), its K partitions, its passes chained up
-// to the decode tiles' rows and on the matrix tile past them
-// (MoeConfig::matrixTile), its down threadgroups of several column tiles from
-// the rows that keep the cores busy so (downColumnTiles), and its router's
-// float tile and the way that one's grid lies (floatRowsFirst), and whether the
-// step is narrow (MoePlan::narrow). The kernels of a call of its message gates
-// change once along the rows, both passes' at one (MessageGate::plan), and its
-// hyper-connection mix norms run a threadgroup per stream of one row, of two
-// once the rows outnumber the GPU's cores, and past 64 rows a threadgroup a row
-// (HyperConnection::normGroupRows).
+// and a MoE target's plan (selectMoe): on the staged tile its expert tile
+// (32-row tiles once its rows' routes outnumber its experts) and whether the
+// step is narrow (MoePlan::narrow), its passes chained up to the decode tiles'
+// rows and apart past them, on the matrix tile its down threadgroups of several
+// column tiles from the rows that keep the cores busy so (downColumnTiles), and
+// its router's float tile and the way that one's grid lies (floatRowsFirst).
+// The kernels of a call of its message gates change once along the rows, both
+// passes' at one (MessageGate::plan), and its hyper-connection mix norms run a
+// threadgroup per stream of one row, of two once the rows outnumber the GPU's
+// cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
 // The matrix tile's time steps at every 16 rows past 64 inside these classes,
 // which start none for it: a class is priced at its last row, so 80 rows of a
 // 27B's 24 lanes at 96's 171 ms, not their 158 (32-core M5 Max), but a row

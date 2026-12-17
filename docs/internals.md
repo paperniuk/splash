@@ -1448,7 +1448,7 @@ the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16-, 32- or 
 its live rows into the next tile's, or past the last tile into the `tileRows - 1` rows the scratch
 holds past the routes', and stores its live rows alone. The gather copies each grouped row's input
 there for the gate/up pass, but not for a step on the matrix tile (below), whose lanes load their
-rows through the routes, nor for a narrow one on Apple9, of at most `MoeCalibration::narrowRows` rows
+rows through the routes, nor for a narrow one on Apple9, of at most `MOE_NARROW_ROWS` rows
 (`ops::MoePlan::narrow`; 8, as Apple9 multiplies on the FP32
 pipe that dequantizes: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row step gathered onto 8-row tiles took 19.18
 ms against 20.10 in place on an 80-core M3 Ultra): its gate/up pass reads the step's rows in place,
@@ -1496,22 +1496,8 @@ experts are one chunk of its routed planes, floor_slots = chunk_slots = its slot
 block's the expert store's floor and elastic chunks of its size (`model/ExpertChunkLayout.hpp`,
 [Streamed experts](server.md#streamed-experts)). The staged tile runs gate and up in one pass, a
 gate and an up simdgroup on the same columns, bitwise the two passes' intermediate; the simdgroups
-share one pair table where gate and up share their routed and their shared formats. A decode
-step's pass on 8-row tiles may split K in two partitions (`MoeConfig::gateUpPartitions`,
-`downPartitions`; `moe_expert_gguf_m8k2_*`): threadgroups of twice the simdgroups, each summing
-half of K, the partitions' fp32 sums added in order before the epilogue. `selectMoe` splits a pass
-by its grid's threadgroups a core, its column tiles times the step's expected tiles (of rows routed
-independently) over the cores, on the staged tile's wave law (`MoeCalibration`): below its
-saturating count (6), where twice the simdgroups stream more, and from past one resident wave (10;
-two, 20, on the M5 Pros) to twelve waves (120), where the shorter walks shorten the last wave's tail; not between, nor past
-twelve waves, where the tail is too small a share to pay the partitions' sums, nor on Apple9 and
-Apple11 (a 10-core M4 and a 12-core M6 measured two partitions at 0.95-1.06 of one's time). On the 32-core
-M5 Max that took Inkling-2-Mini's one-lane cycle 0.4%, 1.9%, 0.6% and 3.1% less GPU time at 1, 4, 8
-and 16 rows and Qwen3.6-35B-A3B's 1.4-2.3% less, in place rows included; the sums' order changes, so
-outputs are not bitwise those of one partition (teacher-forced logits within the noise floor of a
-step-shape change). Four partitions do not fit a threadgroup's 32 KB, and expert passes with no
-stage, eight simdgroups along K, took 1-3% more than the staged passes' partitions: the stage does
-not bound them.
+share one pair table where gate and up share their routed and their shared formats. Splitting K
+between two pairs of simdgroups did not pay on Apple9: a 10-core M4 took 0.95-1.06 of the time.
 An expert's only tile of at most `GGUF_COLUMN_ROWS` live rows runs on the column tile
 (`kernels/common/gguf_column_tile.h`) rather than the staged one, and the two sum a row's
 products in different orders: a route's output depends on how many rows the step routes to its
@@ -1691,10 +1677,9 @@ instead, their grids with the column tiles on x and with the row tiles, marking 
 (`selectFloatTile`, `floatRowsFirst`); `make benchmark-gguf-moe` times one MoE layer at the 35B
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
-expert passes alone stream its distinct experts at (`'partitions …'`: each decode pass in one and
-two K partitions by rows and threadgroups a core, the numbers behind `MoeCalibration`'s law;
-`'tiles …'`: prefill chunks on the staged 32- and 64-row tiles and on the matrix tile);
-`GGUF_MOE_ARGS='repack'` times the repack of
+expert passes alone stream its distinct experts at (`'tiles …'`: prefill chunks on the staged 32-
+and 64-row tiles and on the matrix tile; `'chained …'`: decode steps with the two expert passes apart
+and in one dispatch); `GGUF_MOE_ARGS='repack'` times the repack of
 streamed experts into their slots (`moe_expert_load`, 1 to 32 jobs) and of tensors into an image
 (`gguf_repack`) in the streamed formats, each plane checked bytewise against the reference repack.
 

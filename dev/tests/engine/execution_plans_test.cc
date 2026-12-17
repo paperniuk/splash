@@ -374,7 +374,7 @@ void ggufMoePlans() {
   unshared.sharedSlices = 0;
   for (const MoeShape &block : {flint, unshared})
     rejects([&] { (void)MoE::plan(block, 2048, MoeConfig{MoeExpertTile::M64}); },
-            "64-row passes run one shared slice alone",
+            "16- and 64-row passes run one shared slice alone",
             "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 64-row tiles was accepted");
 }
 

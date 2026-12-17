@@ -312,30 +312,8 @@ struct AttentionCalibration final {
   uint32_t cores = 0;
 };
 
-// A decode step's pass on 8-row expert tiles splits K in two partitions
-// (MoeConfig) where its grid holds fewer threadgroups a core than
-// `occupancy.saturating`, short of DRAM's rate, or more than `fromWaves`
-// waves of its `resident`, up to `waves` waves; between the first two, at
-// most `fromWaves` waves at DRAM's rate, and past the last, where its last
-// wave is a small share of the pass, it does not. A law of no waves splits no
-// pass.
-struct MoePartitionLaw final {
-  StagedOccupancy occupancy;
-  uint32_t fromWaves;
-  uint32_t waves;
-};
-
 // The MoE expert passes' tiles (selectMoe).
 struct MoeCalibration final {
-  // The decode passes' K partitions, the device's law (KernelCalibration::of)
-  // rather than a row's.
-  MoePartitionLaw partitions{};
-  // A step of at most this many rows reads its rows in place (MoePlan::narrow),
-  // and a decode step of more than an 8-row tile's up to them runs 16-row
-  // expert tiles: the device's family's (KernelCalibration::of), at most
-  // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
-  // also the default, as MoeConfig's.
-  uint32_t narrowRows = MOE_NARROW_ROWS;
   // Whether the bf16 passes run the matrix tile (MoeConfig::matrixTile), and
   // the most rows of a step that chains its two passes there in one dispatch
   // (MoeConfig::chainedPasses), the second of experts in the grid lookup
@@ -984,59 +962,7 @@ inline constexpr uint32_t kApple10ProGpuCores = 16;
 inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
-// The expert passes' K partitions follow the staged tile's wave law (they are
-// staged tiles of the same 64 threads a column pair): a pass splits K where its
-// grid holds fewer than `saturating` (6) threadgroups a core, which stream
-// short of DRAM's rate, so twice the simdgroups stream more, or more than the
-// `resident` (10) of one wave, where a threadgroup's walk of half of K ends
-// sooner and the last wave's tail with it, up to twelve waves (120 a core),
-// past which the tail is too small a share of the pass to pay the
-// partitions' sums; between the first two, one wave at DRAM's rate,
-// partitions only add their sums. The counts are the law's, of rows routed
-// independently: a verify block's rows route alike, to about half the tiles
-// at 16 rows. Measured by decode-profile on the 32-core M5 Max (gate/up,
-// down: 1 against 2 partitions, the law's counts): Qwen3.6-35B-A3B's gate/up
-// at one row, 4.5 a core, 2.5% faster (6% on an earlier run);
-// Inkling-2-Mini's passes and the 35B's down at one row, 9 a core, up to 3%
-// slower; from 16 to 104 a core 0.6-5.3% faster (Inkling-2-Mini at 16 rows,
-// 93 a core, 5.3% and 2.0%; the 35B's down there, 104, 2.6%). On a 16-core
-// M5 Pro by decode-profile ABBA: Inkling-2-Mini's passes 0.5-6.1% faster at 4
-// and 8 rows (43 and 65 a core), level at one row (18) and at 16 rows (185,
-// one partition now); the 35B's within 2.5% either way; at 9 a core (its
-// gate/up at one row) two partitions level with one over three rounds (0.99);
-// by gguf-moe-benchmark's partitions there, rows routed at random, 1-6% slower
-// at 193 and 206 a core. Apple9 and Apple11 run one partition: on a 10-core M4
-// and a 12-core M6 two partitions took 0.95-1.06 of one's time, a median of
-// 1.00, and on the M6 the 35B's one-row decode cycle took 0.6-1.1% more with
-// them (Inkling-2-Mini's at 4 rows 0.7-1.8% less, within its noise).
-inline constexpr MoePartitionLaw kApple10MoePartitions{kApple10StagedLaw.tile, 1, 12};
-// The M5 Pros split from two waves (20 a core): at one row Inkling-2-Mini's
-// down pass, 14.4 a core on 20 cores and 18 on 16, took 2.6-2.7% more in two
-// partitions and the 35B's down at the same counts 0-1.6% more (decode-profile
-// ABBA, calm), where the M5 Max's passes at 16 a core took up to 3.6% less;
-// inside the band, the 35B's gate/up at 7.2 a core (20 cores) took 3.7% more.
-// The edge is measured; its cause is unknown (bandwidth a core does not
-// explain it: the Pros have more, 14.3-17.2 GB/s against the Max's 12.3-13.3,
-// and pay later). By core range, as the rows here: an Apple10 GPU of
-// kApple10ProGpuCores to kApple10LargeGpuCores - 1 cores (16-31) is a Pro;
-// every other Apple10 GPU takes the M5 Max's law (fromWaves 1). That is
-// assumed, not measured, for the 10-core base M5 and for the 64- and 80-core
-// M5 Ultra, whose 15 GB/s a core (1.2 TB/s over 80 cores) is the Pros' rather
-// than the Max's. 1.7.5: derive the edge per core.
-inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile, 2, 12};
 
-// A step of at most MoeCalibration::narrowRows rows reads its rows in place,
-// each staged expert tile multiplying all of them (16 at 9 to 16 rows) however
-// few route to its expert, and a decode step of 9 rows up to them runs 16-row
-// expert tiles. Apple10 and Apple11 take MOE_NARROW_ROWS: their neural
-// accelerators multiply beside the dequantization, so the gather the step
-// saves is worth more. Apple9 takes an 8-row tile's: it multiplies on the FP32
-// pipe that dequantizes, so its steps of 9 to 16 rows gather their routed rows
-// onto 8-row tiles, the same bits; Qwen3.6-35B-A3B UD-Q4_K_M's 16-row decode
-// step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
-// Ultra).
-inline constexpr uint32_t kApple10MoeNarrowRows = MOE_NARROW_ROWS;
-inline constexpr uint32_t kApple9MoeNarrowRows = 8;
 // The most rows of a step that chains its two passes on the matrix tile
 // (MoeCalibration::matrixChainedRows, gridChainedRows). A layer of the 35B's
 // shape, its rows blocks of 8 of different texts as lanes hold them, chained
@@ -1157,8 +1083,6 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   attention.cores = cores;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
   MoeCalibration moe = pro && cores >= kApple10ProMoeFromCores ? kApple10ProMoe : kThirtyTwoRowMoe;
-  if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
-  moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   moe.matrixTile = gpu != GpuClass::Apple9;
   if (moe.matrixTile) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
