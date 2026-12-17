@@ -1,14 +1,13 @@
-// The block residual mix's scores and the short convolution's output, each
-// as 1.7.4 computed it and as this tree does, for their error against fp64
-// (convolution-mix-kernels, mixConvPrecisionTest). Compiled with the
-// production flags and block_residual_mix.metal's file-scope pragma, as the
-// engine compiles the kernels they copy; 1.7.4's convolution, whose file had
-// none, turns reassociation back on in its own body.
+// The block residual mix as 1.7.4 computed it, and the short convolution's
+// output as it did and as this tree does, for their error against fp64
+// (convolution-mix-kernels, mixConvPrecisionTest, which runs this tree's mix
+// itself). Compiled with the production flags and the file-scope pragma of the
+// kernels they copy; 1.7.4's convolution, whose file had none, turns
+// reassociation back on in its own body.
 #pragma clang fp reassociate(off)
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/ShortConvolution.h"
-#include "metal/kernels/common/block_residual_mix_row.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 #include <metal_stdlib>
@@ -17,10 +16,9 @@ using namespace metal;
 
 namespace precision_test {
 
-constant constexpr uint kThreads = BLOCK_RESIDUAL_MIX_THREADS;
+constant constexpr uint kThreads = 1024;
 constant constexpr uint kSimdgroups = kThreads / 32;
 constant constexpr uint kStates = BLOCK_RESIDUAL_MIX_MAXIMUM_STATES;
-static_assert(kSimdgroups == 32, "a slot's partials are one a lane of a simdgroup");
 
 struct Shared {
   float partials[2 * kStates * kSimdgroups];
@@ -35,111 +33,77 @@ inline float total_of(threadgroup const float *partials, uint slot) {
   return total;
 }
 
+// A row's states: the stack's planes, then the fp32 current row.
+struct Row {
+  device const bfloat *stack;
+  device const float *current;
+  uint stack_states;
+  uint plane;
+  float state(uint s, uint d) const { return s < stack_states ? float(stack[ulong(s) * plane + d]) : current[d]; }
+};
+
 }  // namespace precision_test
 
-// The tests' parameters, as the host's std::pairs lay them out.
-struct MixPrecisionParams {
-  struct BlockResidualMixParams mix;
-  uint32_t one_pass;
-};
 struct ConvPrecisionParams {
   uint32_t channels;
   uint32_t ordered;
 };
 
-// One query's mix of a row's states (fp32 current rows), its weights to
-// `weights` [rows][states] and its output to `output` [rows][hidden]: `onePass`
-// 0 as 1.7.4 scored the states (each state's inverse RMS, a pass and a
+// One query's mix of a row's states (fp32 current rows) to `output`
+// [rows][hidden] as 1.7.4 ran it: each state's inverse RMS, a pass and a
 // reduction, then the query's dot with each normalized state, another, each
-// total a thread's in simdgroup order, and thread 0's softmax), 1 as this
-// tree does (block_residual_mix_scores: both sums in one pass and one
-// reduction, the score the dot times the inverse, each total by simd_sum, a
-// simdgroup's partial a lane, and the softmax in a simdgroup's lanes: here
-// every simdgroup's, the values of the tree's simdgroup 0). Grid: rows.
+// total a thread's in simdgroup order, and thread 0's softmax. Grid: rows.
 kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device const float *current [[buffer(1)]],
-                               device const float *query [[buffer(2)]], device float *weights [[buffer(3)]],
-                               device float *output [[buffer(4)]], constant MixPrecisionParams &params [[buffer(5)]],
+                               device const float *query [[buffer(2)]], device float *output [[buffer(3)]],
+                               constant BlockResidualMixParams &p [[buffer(4)]],
                                uint row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
   using namespace precision_test;
-  constant BlockResidualMixParams &p = params.mix;
-  const bool onePass = params.one_pass;
   threadgroup Shared shared;
-  const BlockResidualMixRow<float> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
-                                       p.stack_plane};
-  const uint states = mix.states();
-  if (onePass) {
-    float sums[2 * kStates];
-    for (uint i = 0; i < 2 * kStates; ++i) sums[i] = 0.0f;
-    for (uint d = tid; d < p.hidden; d += kThreads) {
-      const float w = query[d];
-      for (uint s = 0; s < kStates; ++s)
-        if (s < states) {
-          const float x = mix.state(s, d);
-          sums[s] += x * x;
-          sums[kStates + s] += w * x;
-        }
-    }
-    for (uint i = 0; i < 2 * kStates; ++i) {
-      const float sum = simd_sum(sums[i]);
-      if (lane == 0) shared.partials[i * kSimdgroups + sg] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inverse[kStates], weight[kStates], maximum = -INFINITY;
-    for (uint s = 0; s < kStates; ++s) {
-      inverse[s] = rsqrt(simd_sum(shared.partials[s * kSimdgroups + lane]) / p.hidden + kRmsEpsilon);
-      weight[s] = simd_sum(shared.partials[(kStates + s) * kSimdgroups + lane]) * inverse[s];
-      if (s < states) maximum = max(maximum, weight[s] * p.scale);
-    }
-    float total = 0.0f;
-    for (uint s = 0; s < kStates; ++s) {
-      weight[s] = s < states ? exp(weight[s] * p.scale - maximum) : 0.0f;
-      total += weight[s];
-    }
-    if (sg == 0)
-      for (uint s = 0; s < kStates; ++s)
-        if (lane == s) {
-          shared.inverse[s] = inverse[s];
-          shared.weights[s] = weight[s] / total;
-        }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else {
-    float squares[kStates];
-    for (uint s = 0; s < kStates; ++s) squares[s] = 0.0f;
-    for (uint d = tid; d < p.hidden; d += kThreads)
-      for (uint s = 0; s < kStates; ++s)
-        if (s < states) {
-          const float x = mix.state(s, d);
-          squares[s] += x * x;
-        }
-    for (uint s = 0; s < kStates; ++s) {
-      const float sum = simd_sum(squares[s]);
-      if (lane == 0) shared.partials[s * kSimdgroups + sg] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < states) shared.inverse[tid] = rsqrt(total_of(shared.partials, tid) / p.hidden + kRmsEpsilon);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float dots[kStates];
-    for (uint s = 0; s < kStates; ++s) dots[s] = 0.0f;
-    for (uint d = tid; d < p.hidden; d += kThreads) {
-      const float w = query[d];
-      for (uint s = 0; s < kStates; ++s)
-        if (s < states) dots[s] += w * (mix.state(s, d) * shared.inverse[s]);
-    }
-    for (uint s = 0; s < kStates; ++s) {
-      const float sum = simd_sum(dots[s]);
-      if (lane == 0) shared.partials[(kStates + s) * kSimdgroups + sg] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < states) shared.weights[tid] = total_of(shared.partials, kStates + tid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) block_residual_mix_softmax(shared.weights, 1, kStates, states, p);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  if (tid < states) weights[ulong(row) * kStates + tid] = shared.weights[tid];
+  const Row mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack, p.stack_plane};
+  const uint states = p.stack + 1;
+  float squares[kStates];
+  for (uint s = 0; s < kStates; ++s) squares[s] = 0.0f;
   for (uint d = tid; d < p.hidden; d += kThreads)
-    output[ulong(row) * p.hidden + d] = block_residual_mix_output(mix, 0, d, shared);
+    for (uint s = 0; s < kStates; ++s)
+      if (s < states) {
+        const float x = mix.state(s, d);
+        squares[s] += x * x;
+      }
+  for (uint s = 0; s < kStates; ++s) {
+    const float sum = simd_sum(squares[s]);
+    if (lane == 0) shared.partials[s * kSimdgroups + sg] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < states) shared.inverse[tid] = rsqrt(total_of(shared.partials, tid) / p.hidden + kRmsEpsilon);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float dots[kStates];
+  for (uint s = 0; s < kStates; ++s) dots[s] = 0.0f;
+  for (uint d = tid; d < p.hidden; d += kThreads) {
+    const float w = query[d];
+    for (uint s = 0; s < kStates; ++s)
+      if (s < states) dots[s] += w * (mix.state(s, d) * shared.inverse[s]);
+  }
+  for (uint s = 0; s < kStates; ++s) {
+    const float sum = simd_sum(dots[s]);
+    if (lane == 0) shared.partials[(kStates + s) * kSimdgroups + sg] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < states) shared.weights[tid] = total_of(shared.partials, kStates + tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float maximum = -INFINITY, total = 0.0f;
+    for (uint s = 0; s < states; ++s) maximum = max(maximum, shared.weights[s] * p.scale);
+    for (uint s = 0; s < states; ++s) total += shared.weights[s] = exp(shared.weights[s] * p.scale - maximum);
+    for (uint s = 0; s < states; ++s) shared.weights[s] /= total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint d = tid; d < p.hidden; d += kThreads) {
+    float sum = 0.0f;
+    for (uint s = 0; s < states; ++s) sum += shared.weights[s] * (mix.state(s, d) * shared.inverse[s]);
+    output[ulong(row) * p.hidden + d] = sum;
+  }
 }
 
 // One row's short convolution of static taps along a chain (rows t - 3 ..

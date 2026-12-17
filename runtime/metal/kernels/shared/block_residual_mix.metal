@@ -1,4 +1,8 @@
 #pragma clang fp reassociate(off)
+// Every fused product is spelled (fma): left to the compiler, the same sums
+// were fused in one kernel and not in another on Apple11, and a row's
+// normalized values then differed by a last bit now and then.
+#pragma clang fp contract(off)
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/block_residual_mix_row.h"
@@ -56,13 +60,18 @@ static_assert(kMixSimdgroups == 32, "a slot's partials are one a lane of a simdg
 // every simdgroup.
 inline float block_residual_mix_total(threadgroup const float *slot, uint lane) { return simd_sum(slot[lane]); }
 
+// The inverse RMS without weights of `hidden` values from their squares' sum.
+inline float block_residual_mix_inverse(float squares, uint hidden) {
+  return rsqrt(fma(squares, 1.0f / hidden, kRmsEpsilon));
+}
+
 // Query q's output at column d from the weights and norms: the weighted sum
 // of the normalized states (block_residual_mix_output's sum).
 template <class Current>
 inline float block_residual_mix_query_output(BlockResidualMixRow<Current> mix, uint d,
                                              threadgroup const float *weights, threadgroup const float *inverse) {
   float sum = 0.0f;
-  for (uint s = 0; s < mix.states(); ++s) sum += weights[s] * (mix.state(s, d) * inverse[s]);
+  for (uint s = 0; s < mix.states(); ++s) sum = fma(weights[s], mix.state(s, d) * inverse[s], sum);
   return sum;
 }
 
@@ -90,8 +99,8 @@ __attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Cur
     for (uint s = 0; s < kStates; ++s)
       if (s < states) {
         const float x = mix.state(s, d);
-        sums[s] += x * x;
-        sums[kStates + s] += weight * x;
+        sums[s] = fma(x, x, sums[s]);
+        sums[kStates + s] = fma(weight, x, sums[kStates + s]);
       }
   }
   for (uint i = 0; i < 2 * kStates; ++i) {
@@ -105,7 +114,7 @@ __attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Cur
     for (uint s = 0; s < kStates; ++s) {
       const float squares = block_residual_mix_total(shared.partials + s * kMixSimdgroups, lane);
       const float dot = block_residual_mix_total(shared.partials + (kStates + s) * kMixSimdgroups, lane);
-      inverse[s] = rsqrt(squares / p.hidden + kRmsEpsilon);
+      inverse[s] = block_residual_mix_inverse(squares, p.hidden);
       weight[s] = dot * inverse[s];
       if (s < states) maximum = max(maximum, weight[s] * p.scale);
     }
@@ -137,14 +146,14 @@ __attribute__((noinline)) void block_residual_mix_outputs(BlockResidualMixRow<Cu
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
     output[d] = o;
-    squares += o * o;
+    squares = fma(o, o, squares);
   }
   if (!normalized) return;
   threadgroup float *slot = shared.partials + 2 * kStates * kMixSimdgroups;
   squares = simd_sum(squares);
   if (lane == 0) slot[sg] = squares;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
+  const float inverse = block_residual_mix_inverse(block_residual_mix_total(slot, lane), p.hidden);
   for (uint d = tid; d < p.hidden; d += kMixThreads) normalized[d] = bfloat(output[d] * inverse);
 }
 
@@ -160,12 +169,12 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
   float squares = 0.0f;
   for (uint d = tid; d < p.hidden; d += kMixThreads) {
     const float o = block_residual_mix_query_output(mix, d, shared.weights, shared.inverse);
-    squares += o * o;
+    squares = fma(o, o, squares);
   }
   squares = simd_sum(squares);
   if (lane == 0) slot[sg] = squares;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inverse = rsqrt(block_residual_mix_total(slot, lane) / p.hidden + kRmsEpsilon);
+  const float inverse = block_residual_mix_inverse(block_residual_mix_total(slot, lane), p.hidden);
   for (uint d = tid; d < p.hidden; d += kMixThreads)
     output[d] = bfloat((block_residual_mix_query_output(mix, d, shared.weights, shared.inverse) * inverse) *
                        norm[d]);

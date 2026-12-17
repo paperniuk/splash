@@ -80,12 +80,13 @@ struct BlockResidualMix final {
   // (1.7.5's block_residual_mix_rows_convolved) wrote its gate's fp32 rows
   // 3.6e-07 off the two dispatches' on Apple11 (a 12-core M6: 45,448 of
   // 165,888 values in 37 of 72 rows; none on Apple9 or Apple10), so a row's
-  // bits depended on how many rows shared its step. The mix kernels leave
-  // contraction to the compiler, and Apple11's contracted the convolved
-  // kernel's sums otherwise than the mix's own: with contraction forbidden in
-  // block_residual_mix_rows.metal the two agreed on the M6 (a scratch build).
-  // That pragma also changes how every family compiles a prompt chunk's
-  // many-row mix, whose bits were not compared, so it is not what this does.
+  // bits depended on how many rows shared its step. The _rows kernels leave
+  // contraction to the compiler, which block_residual_mix.metal does not, and
+  // Apple11's contracted the convolved kernel's sums otherwise than the mix's
+  // own: with contraction forbidden in block_residual_mix_rows.metal the two
+  // agreed on the M6 (a scratch build). That pragma also changes how every
+  // family compiles a prompt chunk's many-row mix, whose bits were not
+  // compared, so it is not what this does.
   [[nodiscard]] static constexpr bool convolves(uint32_t rows) noexcept { return !rowKernels(rows); }
   // Each query's output of each of `mixes` (1 to
   // BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES, of one hidden size and one type of
