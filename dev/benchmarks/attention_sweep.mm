@@ -774,7 +774,7 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--lane-rows LIST] [--repeat N] [--phases both|verify|prefill] "
                    "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "

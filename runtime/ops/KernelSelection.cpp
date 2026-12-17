@@ -415,16 +415,13 @@ SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows
 // The configuration in bf16 activations (bf16Projection), then with int8
 // activations on the plan's last choice: a plan of more rows than one tile
 // holds runs the int8 prefill tile, unsplit, where its work takes the int8
-// prefill paths and the tile takes the unit (1.13-2.4x less time than the bf16
-// tiles over the 27B's shapes at 65-2048 rows on a 32-core M5 Max, a 16-core
-// M5 Pro and a 12-core M6; with Q8_0 units on it, Inkling-2-Mini's and
-// Qwen3.6-35B-A3B's GGUF prefills 0.4-4.1% less on a 20-core M5 Pro), and a staged
-// plan runs the int8 decode tiles where they take the unit and its plan
-// (decodeInt8), at the plan's storage rows, splits and passes; a plan past the
-// decode tiles' rows, where they take it, on the staged tile's configuration
-// of its rows, which is that of 128 (stagedRowGroups): a decode step's of a
-// rotated PQ2_0 unit, which so keeps int8 activations however many lanes
-// share its step.
+// prefill paths and the tile takes the unit (kApple10Projection's prefillInt8
+// has its timings), and a staged plan runs the int8 decode tiles where they
+// take the unit and its plan (decodeInt8), at the plan's storage rows, splits
+// and passes; a plan past the decode tiles' rows, where they take it, on the
+// staged tile's configuration of its rows, which is that of 128
+// (stagedRowGroups): a decode step's of a rotated PQ2_0 unit, which so keeps
+// int8 activations however many lanes share its step.
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
@@ -746,12 +743,12 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // passes' cost, not the chunk's rows. The 35B and the 122B (8 of 256) take them
 // from 192 rows, Flint (6 of 256) from 256 and Flash-Next (10 of 512) from 308.
 // At 192 and 256 rows they take as long as the bf16 plan (2% more on a 32-core
-// M5 Max, as long to 3% less on a 12-core M6 and 2-3% less than the passes
-// apart on a 16-core M5 Pro, in af4g64), and with more routes an expert less: a
-// layer of the 35B's shape on a prompt's routes 4-10% less in af4g64 and up to
-// 8% less in af5g64 at 512 rows, 9-18 and 4-13% at 1,024, and 19-22 and 8-16%
-// at 2,048 on the three. A later start would serve one of them at another's
-// cost.
+// M5 Max, as long to 3% less on a 12-core M6 and, against the passes apart on a
+// 16-core M5 Pro, 5% less to 8% more from run to run, in af4g64), and with more
+// routes an expert less: a layer of the 35B's shape on a prompt's routes 4-10%
+// less in af4g64 and up to 8% less in af5g64 at 512 rows, 9-18 and 4-13% at
+// 1,024, and 19-22 and 8-16% at 2,048 on the three. A later start would serve
+// one of them at another's cost.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;

@@ -112,12 +112,11 @@ struct AttentionWorkspace final {
 inline constexpr uint32_t kAttentionSequenceSplits = 2 * kv::kAttentionMaximumSplits;
 static_assert(kAttentionSequenceSplits == SPLASH_ATTENTION_DISPATCH_SPLITS, "a dispatch lists any one sequence's splits");
 
-// The lanes a decode step's workspace holds at once where each takes its own
-// splits (a sparse layout's, relative attention's), at the most of them, so
-// that a step of up to eight lanes attends in one dispatch whatever their
-// histories. A wider step's lanes take it in turn (groupDispatches) at the
-// splits their plan gives them, so that a lane's splits never depend on the
-// workspace.
+// The lanes whose most splits a sparse layout's decode workspace holds
+// (PagedAttention::stepSlots). On a device of known cores a step of any lanes
+// attends in one dispatch of it: together its lanes fill at most
+// AttentionCalibration::sparseVerifyThreadgroupsPerCore threadgroups a core, or
+// take a split a tile (PagedAttention::plan).
 inline constexpr uint32_t kAttentionLanes = 8;
 
 // How one attention layer attends, of the variants its geometry is compiled
@@ -393,8 +392,8 @@ public:
   // one dispatch. A dense layout's share the cores: as many as one lane alone
   // may take, or as fill kStepThreadgroupsPerCore threadgroups a core where
   // that is more, and the one split every other lane takes whatever its share,
-  // within one dispatch's. A sparse layout's take kAttentionMaximumSplits each,
-  // up to kAttentionLanes of them at once.
+  // within one dispatch's. A sparse layout's are kAttentionMaximumSplits for
+  // each of up to kAttentionLanes lanes, which a step of more fits in too.
   [[nodiscard]] static uint32_t stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:

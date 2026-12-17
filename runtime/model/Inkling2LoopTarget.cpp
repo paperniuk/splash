@@ -320,14 +320,15 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                         operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows));
 }
 
-// A prompt sequence's history through the command's reads of spilled K/V
-// (QwenTarget::addPrefillMixer), attended by the prepare, split and reduce; a
-// decode lane's from its pages, which this target's dense layout never
-// spills, in the decode step's single pass. A decode step projects the keys
-// and values of one row (a sliding layer's but where messages gate its inputs
-// apart) side by side as one projection (keyValueProjection), each the bits
-// of its own, in one dispatch from one prepared input where its tile fuses
-// them (the column and register tiles, and the staged tile of one row group).
+// Attends a prompt sequence's history through the command's reads of spilled
+// K/V (QwenTarget::addPrefillMixer) and a decode lane's from its pages, which
+// this target's dense layout never spills, by one kernel
+// (ops::RelativeAttention::addAttention), after a dispatch that stores the rows'
+// K/V where that kernel does not (RelativeAttentionPlan::storesApart). A decode
+// step projects the keys and values of one row (a sliding layer's but where
+// messages gate its inputs apart) side by side as one projection
+// (keyValueProjection), each the bits of its own, in one dispatch from one
+// prepared input on every tile but the staged tile of several row groups.
 // The keys' and the values' convolutions share a dispatch
 // (ops::ShortConvolution::addConvolutionPair), each the bits of its own.
 void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,

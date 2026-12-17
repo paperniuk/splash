@@ -332,8 +332,8 @@ using MoeExpertGgufGateUpKernel = void(device bfloat *, device const MoeTileDesc
                                        uint, uint);
 template [[host_name("moe_expert_gguf_m8_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate>;
-// The 16-row passes, a decode step's of 9 to 16 rows on a GPU whose narrow
-// steps hold them (ops::selectMoe).
+// The 16-row passes, those of a target with oQh experts for its layers of other
+// formats, where a step would take 8-row tiles (ops::selectMoe).
 template [[host_name("moe_expert_gguf_m16_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<16, 1, 1, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m16_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel

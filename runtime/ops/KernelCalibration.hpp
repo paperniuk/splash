@@ -671,14 +671,14 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .decodeInt8FromRows = kApple10DecodeInt8FromRows,
     .prefillDecodeTileRows = kApple10PrefillDecodeTileRows,
     // Apple10 and Apple11 multiply int8 faster than bf16, so every chunk past
-    // the decode tiles runs the int8 prefill tile where it takes the formats:
-    // at least 1.13x less time than the bf16 tile over the 27B's projection
-    // shapes in af4g64 and af5g64 at 65-2048 rows (M5 Max, M5 Pro and M6,
-    // measured); with Q8_0 projections on it, Inkling-2-Mini's GGUF
-    // prefill takes 0.4-1.5% less time at 512-32K tokens and
-    // Qwen3.6-35B-A3B's 3.8-4.1% at 512-4K (20-core M5 Pro, measured); with
-    // af8g64 ones, its 8-bit MLX pack's 4.4% at 8K, the projections 25%
-    // (16-core M5 Pro, measured).
+    // the decode tiles runs the int8 prefill tile where it takes the formats.
+    // Against the bf16 tile of 1.6.1 to 1.7.4 it took at least 1.13x less time
+    // over the 27B's projection shapes in af4g64 and af5g64 at 65-2048 rows
+    // (M5 Max, M5 Pro and M6, measured); with Q8_0 projections on it,
+    // Inkling-2-Mini's GGUF prefill took 0.4-1.5% less time at 512-32K tokens
+    // and Qwen3.6-35B-A3B's 3.8-4.1% at 512-4K (20-core M5 Pro, measured); with
+    // af8g64 ones, its 8-bit MLX pack's 4.4% at 8K (16-core M5 Pro, measured).
+    // Both tiles have got faster since, not timed against each other again.
     .prefillInt8 = true,
     .matrixSplits = kMatrixLaw,
     .prefillSharedStage = kApple10SharedStage,
