@@ -1217,6 +1217,34 @@ QuantizedSegment segmentPlanes(metal::MetalBackend &backend, uint32_t format, ui
   return s;
 }
 
+// The walk an int8 prefill dispatch binds (GgufPrefillInt8Params) at every row count of a chunk past the decode tiles':
+// 4 row tiles to 2048 inputs and 8 past them, and on Apple11 from 12288 inputs 16, but at the row counts whose last
+// block would hold 9 to 15 of them.
+void int8PrefillWalks(metal::MetalBackend &backend) {
+  constexpr uint32_t kColumns = GGUF_TILE_COLUMNS;
+  // Encoding reads no weight: one buffer, never written, holds every operand.
+  const metal::MetalBuffer any = test::sharedBuffer(backend, uint64_t{128} << 20);
+  for (const uint32_t k : {2048u, 2112u, 5120u, 12224u, 12288u, 17408u}) {
+    const Projection p(kColumns, k,
+                       BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, kColumns, k, any, {}, any)}});
+    for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 32U}, {11U, 12U}})
+      for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
+        const LinearPlan plan = Linear::plan({{kColumns, k}, rows}, {.tile = LinearTile::GgufPrefillInt8},
+                                             FloatOutput::BFloat16);
+        metal::CommandGraph graph;
+        (void)gpu(family, cores).add(graph, {.input = any, .output = any, .scratch = {any, any, {}, {}}}, p, plan);
+        require(graph.dispatches().size() == 2, "an int8 prefill chunk is not a quantization and a GEMM");
+        const uint32_t walk =
+            static_cast<const GgufPrefillInt8Params *>(graph.dispatches()[1].bytes.front().data)->walk;
+        const uint32_t last = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS % 16;
+        if (walk != (k <= 2048 ? 4 : family == 11 && k >= 12288 && last <= 8 ? 16 : 8))
+          throw std::runtime_error("an int8 prefill chunk of " + std::to_string(rows) + " rows of " +
+                                   std::to_string(k) + " inputs walks " + std::to_string(walk) +
+                                   " row tiles on GPU family " + std::to_string(family));
+      }
+  }
+}
+
 // A block projection dispatches only as the plan's matrix, and each segment
 // fills whole 64-column tiles, with every buffer the plan needs: the matching
 // projection encodes its dispatch, so only the projection can reject.
@@ -1832,6 +1860,7 @@ int main(int argc, char **argv) {
     }
     metal::MetalBackend backend(argv[1]);
     ggufProjectionMatrix(backend);
+    int8PrefillWalks(backend);
     producerTableContract(backend);
     rotatedRegisterInput(backend);
     decodeInt8Setting(backend);

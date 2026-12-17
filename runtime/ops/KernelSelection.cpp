@@ -470,6 +470,21 @@ uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uin
              : GGUF_TILE_COLUMNS;
 }
 
+// By K: 4 row tiles to 2048 inputs, 8 past them and 16 from the calibration's
+// int8LongWalkInputs. At K 2048 4 took 2-7% less time than 8 on the 35B's Q8_0
+// 12288 x 2048 in pairs on the 32-core M5 Max, and on the 12-core M6 3-5% less
+// from 256 rows (4% more at 192); on af4g64 0-2% less. At 3072 and 4096 it took
+// up to 11% more on the M5 Max, and 3% less to 6% more on the M6. A last block
+// of 9 to 15 row tiles runs badly on 16, so such a chunk keeps 8: on the M6 5120
+// columns of K 8192 and 17408 in af4g64 and af5g64 took 4-38% less time on 8 at
+// 288, 384, 448, 800, 896 and 1408 rows (but af4g64 of 17408 8% more at 448).
+uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k) noexcept {
+  constexpr uint32_t kShortWalkInputs = 2048;
+  if (k <= kShortWalkInputs) return 4;
+  const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+  return k >= calibration.projection.int8LongWalkInputs && tiles % 16 <= 8 ? 16 : 8;
+}
+
 FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                           uint32_t formatId) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;

@@ -600,7 +600,8 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
 // and scales, unless it holds them from the plan before over the same rows
 // (b.prepared: a SwiGLU's gate for its up), then a GEMM dispatch per format
 // over its segments' column tiles (prefillSegments) and the chunk's row
-// tiles, at every epilogue, on a grid 16 threadgroups wide
+// tiles, at every epilogue, on the device's walk of them (int8PrefillWalk) and
+// a grid GGUF_PREFILL_INT8_GRID threadgroups wide
 // (kernels/prefill/gguf_prefill_int8.metal); a view of leading inputs reads
 // its planes' rows at their own stride.
 void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
@@ -620,8 +621,10 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue), b.scratch.sums});
     const uint32_t tiles = d.columns / GGUF_TILE_COLUMNS * rowTiles;
     graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + "_" + epilogue, plan.destination()),
-              std::move(bindings), GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k},
-              {GGUF_PREFILL_INT8_WALK, (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK, 1},
+              std::move(bindings),
+              GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
+                                    int8PrefillWalk(calibration_, w.rows, k)},
+              {GGUF_PREFILL_INT8_GRID, (tiles + GGUF_PREFILL_INT8_GRID - 1) / GGUF_PREFILL_INT8_GRID, 1},
               {GGUF_PREFILL_INT8_THREADS, 1, 1});
   }
 }

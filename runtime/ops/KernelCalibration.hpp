@@ -151,6 +151,9 @@ struct ProjectionCalibration final {
   // threadgroups than this many per core runs the narrow prefill tile
   // (prefillColumns); 0 never.
   uint32_t narrowPrefillWaves = 0;
+  // The int8 prefill tile walks 16 row tiles down a column before the next from
+  // this many inputs (KernelSelection.cpp int8PrefillWalk); kNever 8 at most.
+  uint32_t int8LongWalkInputs = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -582,13 +585,22 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   return row;
 }();
 
-// Apple11 takes Apple10's row but for the 16-row lane from 4.5 bits: the M6's
-// 16-row tile takes as long a wave as its 8-row tile there (5120-input Q4_K,
-// 12-core M6), so its lanes keep 8 rows; 16 took 10% more on the 27B
-// UD-IQ3_XXS's Q4_K out-projections. Its matrix tile's walk of a deep K pairs
-// the groups of a plan whose last runs one fragment: that group takes less time
-// a weight than the others, and walked beside two or three of them the 27B's
-// down projection (5120 x 17408, af4g64) took 9-11% longer at 80 rows and
+// The int8 prefill tile's walk of a deep K on the M6: at 512 to 2048 rows of
+// 5120 columns 16 row tiles took 1-9% less time than 8 at K 17408 in af4g64 and
+// 0-3% less in af5g64 and Q8_0, and at K 12288 1-2% less in Q8_0; as long at
+// 8192 and 5120, and up to 1% more at 6144. The 32-core M5 Max took 2-7% more on
+// 16 at K 5120 and 17408 alike and keeps 8, as the other Apple10 GPUs do,
+// unmeasured.
+inline constexpr uint32_t kApple11Int8LongWalkInputs = 12288;
+
+// Apple11 takes Apple10's row but for three values: that walk, the 16-row lane
+// from 4.5 bits and the matrix tile's walk of a deep K. The M6's 16-row tile
+// takes as long a wave as its 8-row tile from there (5120-input Q4_K, 12-core
+// M6), so its lanes keep 8 rows; 16 took 10% more on the 27B UD-IQ3_XXS's Q4_K
+// out-projections. Its matrix tile's walk of a deep K
+// pairs the groups of a plan whose last runs one fragment: that group takes less
+// time a weight than the others, and walked beside two or three of them the
+// 27B's down projection (5120 x 17408, af4g64) took 9-11% longer at 80 rows and
 // 13-17% at 112 than the groups before them on the M6, in blocks of two 1-2%
 // and 18-20% less; at 5120 and 6144 inputs, and on the 32-core M5 Max, one
 // block takes no longer than two.
@@ -596,6 +608,7 @@ inline constexpr uint32_t kApple11PairedTailInputs = 8192;
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.sixteenRowWaves = 0;
+  row.int8LongWalkInputs = kApple11Int8LongWalkInputs;
   row.matrixSplits->pairedTailFromInputs = kApple11PairedTailInputs;
   return row;
 }();

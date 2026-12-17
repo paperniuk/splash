@@ -1596,12 +1596,16 @@ tile is two simdgroups of 32 rows by 32 columns for every format. `af4g64`'s wal
 loaded at the group's fold they were a second round trip to memory every group, the largest part of
 what the tile lost to a plain int8 GEMM. `af5g64`, `af8g64` and the MoE experts' passes below keep
 loading them at the fold, where holding them over the matmuls took more time, and Q8_0 its `d`, which
-loaded early lost stores under shader validation on macOS 27.0. Threadgroups take 16 row tiles down
-each column tile before the next (`GGUF_PREFILL_INT8_WALK`), so a column tile's weights stream once
-per 16 row tiles: walking every column tile of a row tile first left the M6's 2048-row down
-projections at 0.95-1.12x the bf16 tile's speed. The GEMM's grid is 16 threadgroups wide and takes
-the walk's tiles in order, so each run of 16 along x is one column tile's row tiles of a block
-whatever the segment's column count; a grid of column tiles by row tiles kept that only where the
+loaded early lost stores under shader validation on macOS 27.0. Threadgroups take a walk of
+row tiles down each column tile before the next (`GgufPrefillInt8Params::walk`,
+`ops::int8PrefillWalk`), so a column tile's weights stream once for all of them while their
+activations stay cached: walking every column tile of a row tile first left the M6's 2048-row down
+projections at 0.95-1.12x the bf16 tile's speed. The walk is 4 row tiles to 2048 inputs and 8 past
+them, and on Apple11 16 from 12288 inputs, but for a chunk whose last block of 16 would hold 9 to 15
+(at 384 rows of the down projection the M6 took longer on 16 than for 512 rows). The GEMM's grid is 16
+threadgroups wide
+and takes the walk's tiles in order whatever the
+segment's column count; a grid of column tiles by row tiles kept that only where the
 column tiles were a multiple of 16 (M6, 2048 rows: 260 column tiles took 29% longer than 256, on the
 16-wide grid 1.7%, as their columns). A fused projection's segments take their tiles in turn, each
 on its own walk, as their own dispatches walked them: one walk over all of their column tiles came

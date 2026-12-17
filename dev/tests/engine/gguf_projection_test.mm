@@ -403,7 +403,16 @@ struct Operands {
 struct Outcome {
   std::vector<uint16_t> output, gate;
   std::vector<std::string> pipelines;
+  // The walk each GEMM dispatch of the int8 prefill tile binds.
+  std::vector<uint32_t> int8Walks;
 };
+std::vector<uint32_t> int8Walks(const CommandGraph &graph) {
+  std::vector<uint32_t> walks;
+  for (const ComputeDispatch &d : graph.dispatches())
+    if (d.pipelineName.starts_with("gguf_prefill_int8_") && d.pipelineName != "gguf_prefill_int8_quantize")
+      walks.push_back(static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data)->walk);
+  return walks;
+}
 
 // Runs one projection with `plan` over `x` (and `aux`), its split partials first set to `poison`; checks that a spread
 // plan's tiles bind the spread walk, and what every run must leave as it was: guards, counters and the padding columns
@@ -433,7 +442,8 @@ Outcome run(MetalBackend &backend, const Linear &linear, const LinearPlan &plan,
   if (!scratch.intact() || !o.input.intact() || !o.aux.intact() || !o.output.intact() || !o.gate.intact())
     fail(label + ": a counter is not reset or a write past a buffer");
   Outcome out{o.output.halves(),
-              plan.workload().epilogue == LinearEpilogue::GateUp ? o.gate.halves() : std::vector<uint16_t>{}, {}};
+              plan.workload().epilogue == LinearEpilogue::GateUp ? o.gate.halves() : std::vector<uint16_t>{}, {},
+              int8Walks(graph)};
   for (const ComputeDispatch &dispatch : graph.dispatches()) out.pipelines.push_back(dispatch.pipelineName);
   const uint32_t columns = plan.workload().matrix.outputSize;
   for (const std::vector<uint16_t> *rows : {&out.output, &out.gate})
@@ -1646,6 +1656,23 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (epilogue == LinearEpilogue::None)
       floatOutput(backend, linear, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
                   out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, name);
+    // The chunk on Apple10's walk and on Apple11's, as its dispatches bind them (int8PrefillWalk), whatever this GPU's:
+    // 4 row tiles to 2048 inputs and 8 past them, and on Apple11 16 of a deep K but where its last block would hold 9
+    // to 15 of them.
+    for (const uint32_t family : {10u, 11u}) {
+      if (family == 11 && (K < 12288 || rows <= 8 * GGUF_PREFILL_INT8_ROWS)) continue;
+      DeviceCapabilities device;
+      device.appleGpuFamily = family;
+      device.gpuCoreCount = 1;
+      const std::string label = name + ", family " + std::to_string(family);
+      const Outcome got = run(backend, Linear(device, Int8Activations::On, StepKind::Prefill), plan, p, nullptr,
+                              storageRows(x, K, rows, storage), aux, kPoisonNaN, covered, label);
+      const uint32_t last = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS % 16;
+      for (const uint32_t walk : got.int8Walks)
+        if (walk != (K <= 2048 ? 4 : family == 11 && last <= 8 ? 16 : 8))
+          fail(label + ": walks " + std::to_string(walk) + " row tiles");
+      if (got.int8Walks.empty() || got.output != out.output) fail(label + ": its bits differ, or it walks nothing");
+    }
     // One quantization of the chunk's rows, then a GEMM dispatch per format over its segments, each segment's columns
     // bitwise its own projection's.
     const auto dispatches = [&](bool gemm) {
@@ -1727,10 +1754,10 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         for (const uint32_t rows : {168u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, fmtName(f));
-      // 600 rows: 19 row tiles, whose walk takes a block of 16 down each column tile, then one of 3.
-      static_assert(GGUF_PREFILL_INT8_WALK == 16 && GGUF_PREFILL_INT8_ROWS == 32,
-                    "600 rows end on a partial walk block");
-      chunk(p, {&t}, LinearEpilogue::Residual, 600, false, fmtName(f));
+      // 600 rows: 19 row tiles, whose walks of 4 (K 1024) and 8 (K 5120) take whole blocks of them down each column
+      // tile, then one of 3; 260 rows: 9 row tiles, whose last block is one.
+      static_assert(GGUF_PREFILL_INT8_ROWS == 32, "600 rows end on a partial walk block");
+      for (const uint32_t rows : {600u, 260u}) chunk(p, {&t}, LinearEpilogue::Residual, rows, false, fmtName(f));
       // 5 column tiles by 19 row tiles: 95 tiles on a grid of 6 runs of 16.
       const Tensor narrow = tensor(backend, f, 5 * GGUF_TILE_COLUMNS, K);
       chunk(projection({&narrow}, narrow.N), {&narrow}, LinearEpilogue::Residual, 600, false,
@@ -1738,11 +1765,14 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       chunk(p, {&t}, LinearEpilogue::None, SPLASH_PREFILL_TOKEN_BUDGET, false, fmtName(f));
       const Tensor b = tensor(backend, f, 256, K), c = tensor(backend, f, 512, K);
       const std::vector<const Tensor *> parts{&t, &b, &c};
-      // 600 rows: each segment on its own walk, a block of 16 row tiles down its column tiles, then one of 3.
+      // 600 rows: each segment on its own walk, whole blocks of row tiles down its column tiles, then one of 3.
       for (const uint32_t rows : {168u, 600u})
         chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, false,
               std::string(fmtName(f)) + " fused");
     }
+    // A deep K, which Apple11 walks 16 row tiles at a time: 640 rows, 20 row tiles, a block of 16 and one of 4.
+    const Tensor deep = tensor(backend, f, 128, 12288);
+    chunk(projection({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 640, false, fmtName(f));
     // A view of 512 of 1024 inputs against those inputs repacked, over two plane tiles of rows.
     constexpr uint32_t N = 128, K = 1024, kLeading = 512, kChunk = 168;
     const Tensor whole = tensor(backend, f, N, K);
@@ -2276,7 +2306,7 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
   }
   const auto check = [&](const std::array<uint32_t, 2> &splits, const std::string &what) {
     for (uint32_t i = 0; i < 2; ++i) {
-      const Outcome out{operands[i].output.halves(), operands[i].gate.halves(), {}};
+      const Outcome out{operands[i].output.halves(), operands[i].gate.halves(), {}, {}};
       const bool staged = tile == LinearTile::GgufStaged || tile == LinearTile::GgufMatrix;
       checkValues(out, within(pair[i]->dots, staged), within(pair[i]->gateDots, staged), auxiliary[i], workloads[i],
                   workloads[i].rows, pair[i]->matrix.outputSize,

@@ -5,10 +5,11 @@
 // with int8 activations on. Each (device, section, group) holds the
 // FNV-1a-64 of its plan lines; the golden file holds one line per group. A
 // plain prefill plan's line also names the formats whose dispatch runs the
-// narrow tile (prefillColumns), where any does. A
-// change of selection shows as the groups it changes, and --dump <dir> writes
-// every plan line to diff them. With int8 activations off every plan must be
-// its golden plan in bf16 activations (int8ActivationsOff). It also checks
+// narrow tile (prefillColumns), where any does, and an int8 prefill plan's its
+// walk (int8PrefillWalk). A change of selection shows as the groups it changes,
+// and --dump <dir> writes every plan line to diff them. With int8 activations
+// off every plan must be its golden plan in bf16 activations
+// (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
@@ -399,6 +400,14 @@ std::string narrowPrefill(const KernelCalibration &calibration, const LinearPlan
   return line;
 }
 
+// An int8 prefill plan's walk (int8PrefillWalk), which its dispatches take
+// (linear_plan_test int8PrefillWalks), as " walk <row tiles>"; nothing for
+// another tile's plan.
+std::string int8Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
+  if (plan.configuration().tile != LinearTile::GgufPrefillInt8) return {};
+  return " walk " + std::to_string(int8PrefillWalk(calibration, plan.workload().rows, p.inputSize));
+}
+
 std::string describe(const LinearScratchSize &s) {
   std::ostringstream line;
   line << s.input << "/" << s.sums << "/" << s.partials << "/" << s.counters << "/" << s.rotated;
@@ -438,7 +447,8 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
         return line + ": " + attempt([&] {
                  const LinearPlan plan = planner.plan(w, *p, pair);
                  if (library) library->projection(name + " " + c.name + " " + line, planner, plan, *p, pair);
-                 return describe(plan) + narrowPrefill(plans.calibration(), plan, *p);
+                 return describe(plan) + narrowPrefill(plans.calibration(), plan, *p) +
+                        int8Prefill(plans.calibration(), plan, *p);
                });
       };
       for (uint32_t lanes = 1; lanes <= SPLASH_DEFAULT_LANES; ++lanes)

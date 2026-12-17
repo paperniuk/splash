@@ -144,20 +144,16 @@ static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill p
 // chunk's rows as int8 activations (gguf_int8_rows_position);
 // gguf_prefill_int8_<format>_<a|r|g> multiplies their codes by the weight codes
 // in int8 and folds each group's affine correction (each Q8_0 32-group's d) in
-// fp32. A tile is a column tile of
-// GGUF_PREFILL_INT8_SIMDGROUPS simdgroups of 32 columns by
-// GGUF_PREFILL_INT8_ROWS rows, for every format: af5g64 on 64-row tiles lost
-// to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro, measured).
+// fp32. A simdgroup's tile is GGUF_PREFILL_INT8_ROWS rows by 32 columns,
+// GGUF_PREFILL_INT8_SIMDGROUPS of them a column tile, for every format: af5g64
+// on 64-row tiles lost to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro,
+// measured).
 #define GGUF_PREFILL_INT8_GROUP 64u
 #define GGUF_PREFILL_INT8_SIMDGROUPS (GGUF_TILE_COLUMNS / 32u)
 #define GGUF_PREFILL_INT8_ROWS 32u
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
-// Threadgroups take this many row tiles down a column tile before the next
-// column tile, so the column tile's weights stream once per 16 row tiles while
-// those tiles' activations stay cached: walking every column tile of a row tile
-// first re-streamed the weights per row tile, which left the M6's 2048-row
-// af5g64 down projection (K 17408) at 0.95x the bf16 tile (measured).
-#define GGUF_PREFILL_INT8_WALK 16u
+// The dispatch grid's width: its threadgroups in order of their index.
+#define GGUF_PREFILL_INT8_GRID 16u
 // gguf_prefill_int8_quantize: one simdgroup per (row, group), this many per
 // threadgroup; grid (group blocks, rows).
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
@@ -170,14 +166,19 @@ static_assert(sizeof(GgufPrefillInt8QuantizeParams) == 12,
               "int8 prefill quantize parameters are 12 bytes on both sides");
 // gguf_prefill_int8_<format>_<e>: up to three segments of the kernel's
 // format in one dispatch, as the plain prefill kernels take them, at every
-// epilogue; grid (16, ceil(tiles / 16)), each segment's tiles in turn on the
-// walk of GGUF_PREFILL_INT8_WALK row tiles down its column tiles.
+// epilogue; grid (GGUF_PREFILL_INT8_GRID, ceil(threadgroups / it)), each
+// segment's threadgroups in turn, `walk` row tiles down a column before the
+// next column, so that a column's weights stream once for all of them while
+// their activations stay cached: walking every column of a row tile first
+// re-streamed the weights per row tile, which left the M6's 2048-row af5g64
+// down projection (K 17408) at 0.95x the bf16 tile.
 struct GgufPrefillInt8Params {
   GgufPrefillSegmentsParams segments;
   uint32_t storage_rows;      // row stride of the scales
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
+  uint32_t walk;              // row tiles down a column before the next (ops::int8PrefillWalk)
 };
-static_assert(sizeof(GgufPrefillInt8Params) == 44, "int8 prefill parameters are 44 bytes on both sides");
+static_assert(sizeof(GgufPrefillInt8Params) == 48, "int8 prefill parameters are 48 bytes on both sides");
 // The int8 activations of `storage` rows of K inputs (ops::LinearInput::Int8),
 // which Int8Rows writes (kernels/common/int8_activations.h): the codes
 // [storage][K] in the table, a byte an input, and in the sums buffer float2

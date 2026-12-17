@@ -100,6 +100,11 @@ struct SplitChoice final {
 // else GGUF_TILE_COLUMNS.
 [[nodiscard]] uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
                                       uint32_t k) noexcept;
+// The row tiles (GGUF_PREFILL_INT8_ROWS rows) down a column that the
+// threadgroups of an int8 prefill dispatch of `rows` rows take before the next
+// column, over `k` inputs (GgufPrefillInt8Params::walk). Every walk writes the
+// same bits.
+[[nodiscard]] uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k) noexcept;
 // The tile of a float projection of `rows` rows into `outputSize` columns of
 // rows in `formatId` (QuantizedSegment::rows).
 [[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,

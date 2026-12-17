@@ -47,20 +47,19 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
   Int8Rows::write(codes, scales, p.input_size, p.storage_rows, g, row, lane, x[0], x[1]);
 }
 
-// The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:
-// GGUF_PREFILL_INT8_WALK row tiles take each column tile in turn before the next column tile, the last block of row
-// tiles its remainder.
-inline uint2 prefill_int8_walk(uint at, uint2 grid) {
-  constexpr uint S = GGUF_PREFILL_INT8_WALK;
-  const uint block = at / (S * grid.x), height = min(S, grid.y - block * S), i = at - block * S * grid.x;
-  return uint2(i / height, block * S + i % height);
+// The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles: runs of `down` row tiles
+// take each column tile in turn before the next column tile, the last block of row tiles its remainder.
+inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
+  const uint block = at / (down * grid.x), height = min(down, grid.y - block * down), i = at - block * down * grid.x;
+  return uint2(i / height, block * down + i % height);
 }
 
-// grid (GGUF_PREFILL_INT8_WALK, its tiles / GGUF_PREFILL_INT8_WALK rounded up), GGUF_PREFILL_INT8_THREADS threads:
-// threadgroup (x, y) takes tile index y GGUF_PREFILL_INT8_WALK + x of the column tiles by the chunk's row tiles of
-// GGUF_PREFILL_INT8_ROWS (prefill_int8_walk), and those past the tiles none. A run of 16 threadgroups along x is so one
-// column tile's row tiles of a block, whatever the column count; a grid of (column tiles, row tiles) would keep them
-// together only where the column tiles are a multiple of 16. Every kernel takes up to three segments of its format
+// grid (GGUF_PREFILL_INT8_GRID, its tiles / GGUF_PREFILL_INT8_GRID rounded up), GGUF_PREFILL_INT8_THREADS threads:
+// threadgroup (x, y) takes tile index y GGUF_PREFILL_INT8_GRID + x of the column tiles by the chunk's row tiles of
+// GGUF_PREFILL_INT8_ROWS, params.walk row tiles down a column tile at a time (prefill_int8_walk), and those past the
+// tiles none. Blocks of the walk's row tiles so run along x, whatever the column count; a grid of (column tiles, row
+// tiles) would keep a block together only where the column tiles are a multiple of its width. Every kernel takes up to
+// three segments of its format
 // (GgufPrefillInt8Params), as the plain bf16 prefill kernel does (kernels/common/gguf_segments.h), so the segments of a
 // fused projection that share a format run as one dispatch; a single tensor is one segment. The tiles take the segments
 // in turn, each segment's tiles on a walk of their own: one walk over all of their column tiles would come back to a
@@ -78,13 +77,13 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
     const uint rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,                                  \
                tiles[3] = {p.cols[0] / GGUF_TILE_COLUMNS * rows, p.cols[1] / GGUF_TILE_COLUMNS * rows,                 \
                            p.cols[2] / GGUF_TILE_COLUMNS * rows},                                                      \
-               at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
+               at = tid.y * GGUF_PREFILL_INT8_GRID + tid.x;                                                            \
     if (at >= tiles[0] + tiles[1] + tiles[2]) return;                                                                  \
     GGUF_SEGMENT_OF(at, tiles, 1u);                                                                                    \
     prefill_int8_tile<F, prefill_int8_early(F), Ep>(                                                                   \
         codes, scales, w0, w1, meta, output, aux,                                                                      \
         {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
-        prefill_int8_walk(local, uint2(p.cols[s] / GGUF_TILE_COLUMNS, rows)), lane, simd_group);                       \
+        prefill_int8_walk(local, uint2(p.cols[s] / GGUF_TILE_COLUMNS, rows), params.walk), lane, simd_group);          \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \
