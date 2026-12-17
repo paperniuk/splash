@@ -97,9 +97,10 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // A chunk's rows pick its projections' tile, and a tile's height names its
 // kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
-// more; and a MoE target's expert passes (selectMoe: the 8-, 32- or 64-row
-// bf16 passes, the 32-row ones all staged or all on the matrix tile by the
-// device and the experts' formats, or the int8 passes), each a class. A relative-attention
+// more; and a MoE target's expert passes (selectMoe) where neither a class
+// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
+// or 64-row bf16 passes, staged or on the matrix tile, whose down pass compiles
+// the column tiles a threadgroup runs, or the int8 passes. A relative-attention
 // target's chunk picks its attention's kernels by its rows too: after no
 // history a split and a reduce up to 128 rows, and from 129 the direct
 // kernel, its one split reading the chunk's pages (RelativeAttention::plan),
@@ -131,33 +132,34 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
                                                         std::span<const RelativeAttentionVariant> relativeAttention,
                                                         kv::Layout kvLayout, bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool, uint32_t> last{};
-  // The relative attention's kernels warmup's chunks run after no history:
-  // the most rows' and those of the classes so far.
+  std::tuple<LinearTile, uint32_t, uint32_t> last{};
+  // The relative attention's kernels warmup's chunks run after no history,
+  // and the expert passes by what names their pipelines: the most rows' and
+  // those of the classes so far.
   std::set<std::string> warmed = relativeKernels(*this, relativeAttention, kvLayout, SPLASH_PREFILL_TOKEN_BUDGET);
+  const auto expertPasses = [&](uint32_t rows) {
+    const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
+                                        moe->second, rows)
+                            : MoeConfig{};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.downColumnTiles};
+  };
+  std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
     // Only the staged, register and matrix tiles' kernels are named by their height.
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    MoeConfig config{};
-    if (moe)
-      config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
-                         hyperNorms ? hyperNormGroupRows(rows) : 0u};
+    const std::tuple key{tile, named ? plan.storageRows() : 0, hyperNorms ? hyperNormGroupRows(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
-    if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
+    const auto passes = expertPasses(rows);
+    if (first.empty() || key != last || !std::ranges::includes(warmed, kernels) || !warmedPasses.contains(passes)) {
       first.push_back(rows);
       warmed.insert(kernels.begin(), kernels.end());
+      warmedPasses.insert(passes);
     }
     last = key;
   }
-  // Warmup's chunk of the most rows (ServingRuntime::requireWarmup) warms the
-  // class those rows start: the M5 Pro's 64-row expert passes of a 35B or a
-  // 122B whose experts keep the staged tile (a second 2,048-row prefill took
-  // 0.6 s of the 35B's start).
-  if (first.back() == SPLASH_PREFILL_TOKEN_BUDGET) first.pop_back();
   return first;
 }
 

@@ -68,8 +68,9 @@ public:
                                                    std::span<const RelativeAttentionVariant> relative) const;
   // The fewest rows of each class of prefill chunk whose projections, MoE
   // experts or relative attention run kernels of their own: each staged tile
-  // height a chunk takes, the prefill tile, each set of expert passes where
-  // `moe` names a MoE target's blocks' shape and router format, and the rows
+  // height a chunk takes, the prefill tile, each set of expert passes that
+  // neither a class before nor the chunk of the most rows runs, where `moe`
+  // names a MoE target's blocks' shape and router format, and the rows
   // from which the relative attention of a chunk after no history runs a
   // kernel no class before them and no chunk of the most rows runs, in each
   // of `relativeAttention`'s variants over `kvLayout`'s pages, where they

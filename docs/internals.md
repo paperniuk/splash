@@ -1075,13 +1075,15 @@ every projection
   from the rows that outnumber the GPU's cores (13 rows on 12 cores; 17 on 16
   and 33 on 32, where a decode tile's class starts too); a MoE target's
   expert passes
-  (`ops::selectMoe`), each a class: the 32-row passes from the rows
+  (`ops::selectMoe`) where no class before them and no chunk of the most rows
+  runs their pipelines: the 32-row passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
-  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
-  64-row passes of oQh experts from the rows whose
-  routes average its `wideTileRoutes` an expert (2048 at the 35B's and the
-  122B's shapes, whose class is the prefill of the most rows', which warms it,
-  no chunk of its own repeating it), and the int8 passes where they run (from 192, 256 and 308 rows); and
+  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next) and, where the
+  chunk of the most rows runs the int8 passes, a bf16 down pass of several
+  column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
+  run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
+  on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes and the
+  M5 Pro's 64-row passes of oQh experts are the chunk of the most rows'; and
   the rows from which Inkling-2-Mini's relative attention after no history,
   in each variant its layout states (a layout's `relativeAttention`), runs a
   kernel no class before them and no chunk of the most rows runs:

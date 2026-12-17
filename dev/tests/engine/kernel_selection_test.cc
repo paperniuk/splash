@@ -1334,7 +1334,9 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // 2048 rows selects is a warmup chunk's: its projections' tile and staged
 // height, whole and of its one read row (Linear::plan), with the Neural
 // Engine split from any of its least rows or without it; its float tiles; its
-// MoE blocks' expert passes (the staged tile's height or the int8 passes) and
+// MoE blocks' expert passes (the staged tile's height, the matrix tile and the
+// column tiles its down threadgroups run, the passes chained or apart, or the
+// int8 passes) and
 // router tile, of the classes of the target's shape, router format and
 // experts' formats (each a kernel of its own, so each warmed by some chunk);
 // and after each of kAttentionHistories,
@@ -1425,7 +1427,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) {
                 const MoeConfig c = config(rows);
-                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile};
+                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
               },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
