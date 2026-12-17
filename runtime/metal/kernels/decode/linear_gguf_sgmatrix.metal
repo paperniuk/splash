@@ -96,6 +96,11 @@ template <class F, bool F32 = false> struct Shape {
   static_assert(2 * CG % MinChains == 0, "a min term's chains lie in one span");
 };
 template <class F> using Coef = metal::conditional_t<Shape<F>::HasMin != 0, float2, float>;
+// Whether the F32 loops interleave the MMA chains of a simdgroup's two column fragments at L lanes: at two lanes every
+// format, at other counts those of one chain per 32 inputs and one weight plane. With a second plane (Q5_K's fifth
+// bits) three interleaved lanes ran slower: Q5_K 17408x5120 took 0.725 ms instead of 0.709 at 24 rows on an M1 Max.
+template <class F, uint L>
+constant constexpr bool kInterleaveColumns = L == 2 || (Shape<F, true>::CG == 1 && F::P1 == 0);
 // The coefficients of a threadgroup's simdgroups for one unit; the run-time-format kernels hold every format's in
 // storage of the largest size.
 template <class F, bool F32 = false> constant constexpr uint kCoefs = GGUF_TILE_COLUMNS * Shape<F, F32>::J;
@@ -643,10 +648,9 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
             // Apple7/8: interleave the two column fragments' MMA chains to hide
-            // pipeline latency while keeping each chain's order (bitwise). Two-chain
-            // formats (CG == 2) only interleave at L == 2 to avoid spills at L >= 3;
-            // Q4_K 12288x2048 at 16 rows drops from 0.157 to 0.144 ms on an M1 Max.
-            if constexpr (F32 && (S::CG == 1 || L == 2)) {
+            // pipeline latency while keeping each chain's order (bitwise), where
+            // kInterleaveColumns has the registers for it.
+            if constexpr (F32 && kInterleaveColumns<F, L>) {
               float2 dot[2] = {seed[h], seed[h]};
 #pragma unroll
               for (uint f = h * FG; f < (h + 1) * FG; ++f)
@@ -942,9 +946,8 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
 #pragma unroll
           for (uint h = 0; h < S::CG; ++h) {
             // Apple7/8: interleave gate and up MMA chains to hide pipeline latency
-            // while keeping each chain's order (bitwise). Two-chain formats (CG == 2)
-            // only interleave at L == 2 to avoid spills at L >= 3.
-            if constexpr (F32 && (S::CG == 1 || L == 2)) {
+            // while keeping each chain's order (bitwise), as decode does.
+            if constexpr (F32 && kInterleaveColumns<F, L>) {
               float2 dot[2] = {seed[h], seed[h]};
 #pragma unroll
               for (uint f = h * FG; f < (h + 1) * FG; ++f)
