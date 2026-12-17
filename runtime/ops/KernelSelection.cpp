@@ -62,14 +62,14 @@ constexpr uint32_t kLeastWeightBits16 = [] {
 }();
 
 // The split count doubles while some tier asks (TierLaw).
-uint32_t tierSplits(uint32_t n, uint32_t k, uint32_t cores, std::span<const SplitTier> tiers) {
+uint32_t tierSplits(uint32_t n, uint32_t k, uint32_t cores, const TierLaw &law) {
   const uint64_t grid = n / GGUF_TILE_COLUMNS;
   uint32_t splits = 1;
   const auto asks = [&](const SplitTier &t) {
     return splits < t.splits && grid * splits < uint64_t{t.threadgroupsPerCore} * cores &&
            k / (2 * splits) >= t.inputs;
   };
-  while ((k / 32) % (2 * splits) == 0 && std::any_of(tiers.begin(), tiers.end(), asks)) splits *= 2;
+  while ((k / 32) % (2 * splits * law.partitionSteps) == 0 && std::ranges::any_of(law.tiers, asks)) splits *= 2;
   return splits;
 }
 
@@ -167,7 +167,7 @@ SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows
   if (wide) tile.saturating = law.wideSaturating;
   SplitChoice best;
   uint64_t least = UINT64_MAX;
-  for (uint32_t splits = 1; splits <= law.maximumSplits && (k / 32) % splits == 0 &&
+  for (uint32_t splits = 1; splits <= law.maximumSplits && stagedTakesSplits(k, splits) &&
                             (splits == 1 || k / splits >= law.partitionInputs);
        splits *= 2) {
     const uint32_t steps = k / 32 / splits;
@@ -408,7 +408,7 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                       Passes passes) noexcept {
-  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, tiers->tiers), false};
+  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, *tiers), false};
   const WaveLaw &wave = std::get<WaveLaw>(law);
   return waveSplits(wave, n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes, bits16 >= wave.wideBits16);
 }

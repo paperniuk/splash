@@ -1421,7 +1421,8 @@ moving both ways, so that step follows the text rather than the kernel. The
 register tile and Apple9's staged tile, whose matrix operations share the FP32 pipe or run exact in
 registers without a residency step in their time, split by tiers (`TierLaw`: threadgroups per
 core, inputs per partition and partitions, measured on a 40-core M3 Max, Apple9's staged tile taking
-the register tile's of eight partitions) that do not depend on the batch width; Apple10 and Apple11
+the register tile's of eight partitions, each of whole pairs of its 32-input steps,
+`ops::stagedTakesSplits`) that do not depend on the batch width; Apple10 and Apple11
 split the register tile below one wave only to two threadgroups per core, not four (Inkling-2-Mini's
 k took 15-27% less time on four partitions than on eight on a 32-core M5 Max, 10-11% less on a
 20-core M5 Pro).

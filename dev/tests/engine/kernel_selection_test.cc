@@ -329,6 +329,7 @@ std::vector<ProjectionCase> projectionCases() {
       {"35b-shared-down", 2048, 512, 1},     {"35b-head", 248320, 2048, 1},
       {"narrow-1024x5120", 1024, 5120, 1},   {"narrow-512x5120", 512, 5120, 1},
       {"narrow-1024x1024", 1024, 1024, 1},   {"flash-next-hyper-down", 320, 10240, 1},
+      {"inkling-key", 1024, 2304, 1},
   };
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
@@ -1822,6 +1823,53 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   });
 }
 
+// ---- The staged tile's partitions -------------------------------------------
+
+// On Apple GPUs of 1 to 80 cores, not the sizes the golden holds alone, every projection's plans at the rows about each
+// tile's limits, a decode step's and a prompt chunk's: those on the staged tile run K in partitions that start on an even
+// step (stagedTakesSplits), which ops::LinearPlan refuses any other of. Counts the plans that split K there, and adds each
+// that does not to `misses`.
+uint64_t stagedPartitionsStartEven(std::vector<std::string> &misses) {
+  constexpr uint32_t kMostCores = 80;
+  constexpr uint32_t kRows[] = {1, 3, 8, 9, 17, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 72, 96, 120, 128, 129, 160, 192};
+  std::vector<FormatSet> sets;
+  for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_AF4G64, GGUF_FMT_IQ2XS, GGUF_FMT_Q80, GGUF_FMT_PQ20})
+    sets.push_back({formatName(format), {format}});
+  uint64_t split = 0;
+  for (const uint32_t family : {9u, 10u, 11u})
+    for (uint32_t cores = 1; cores <= kMostCores; ++cores) {
+      const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+      for (const ProjectionCase &c : projectionCases())
+        for (const FormatSet &set : sets) {
+          const std::optional<Projection> p = [&]() -> std::optional<Projection> {
+            try {
+              return projection(c, set);
+            } catch (const std::exception &) {
+              return std::nullopt;
+            }
+          }();
+          if (!p) continue;
+          for (const Linear *linear : {&plans.decodeLinear(), &plans.linear()})
+            for (const uint32_t rows : kRows) {
+              const auto miss = [&](const std::string &what) {
+                misses.push_back(std::to_string(family) + "," + std::to_string(cores) + " " + c.name + " " + set.name +
+                                 " rows " + std::to_string(rows) + ": " + what);
+              };
+              try {
+                const LinearConfig config = linear->plan(*p, rows, LinearEpilogue::None).configuration();
+                if (config.tile != LinearTile::GgufStaged || config.splits == 1) continue;
+                ++split;
+                if (!stagedTakesSplits(c.k, config.splits))
+                  miss(std::to_string(config.splits) + " partitions start on odd steps");
+              } catch (const std::exception &error) {
+                miss(error.what());
+              }
+            }
+        }
+    }
+  return split;
+}
+
 // ---- Decode plans past 128 rows ---------------------------------------------
 
 // Whether `need` is past `bound` in any buffer a decode plan's tile writes.
@@ -2099,6 +2147,15 @@ int main(int argc, char **argv) {
     }
     std::cout << "PASS kernel selection: every decode step selects its class's last step's plans on "
               << std::size(kDevices) << " devices, int8 activations on and off\n";
+    const uint64_t staged = stagedPartitionsStartEven(misses);
+    if (!misses.empty() || !staged) {
+      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
+      throw std::runtime_error(std::to_string(misses.size()) + " of " + std::to_string(staged) +
+                               " split plans on the staged tile start a partition on an odd step");
+    }
+    std::cout << "PASS kernel selection: each of " << staged
+              << " plans that split K on the staged tile, on 1 to 80 cores of every family, starts its partitions on even "
+                 "steps\n";
     for (const auto [family, cores] : kDevices)
       rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
                              ExecutionPlans(device(family, cores), Int8Activations::On), family >= 10, misses);

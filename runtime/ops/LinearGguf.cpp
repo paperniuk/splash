@@ -285,8 +285,8 @@ void LinearPlan::requireConfiguration() const {
     if (c.splits != 1) throw std::invalid_argument("invalid block prefill configuration");
     return;
   }
-  if (!c.validSplits() || (k / 32) % c.splits)
-    throw std::invalid_argument("staged block splits take whole 32-input groups");
+  if (!c.validSplits() || !stagedTakesSplits(k, c.splits))
+    throw std::invalid_argument("staged block splits take whole pairs of 32-input steps");
   if (workload_.rows > kMaximumStagedRows && !c.decodeInt8 &&
       (workload_.rows > kMaximumStagedDecodeRows || c.splits != 1))
     throw std::invalid_argument(

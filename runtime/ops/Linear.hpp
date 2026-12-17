@@ -122,6 +122,18 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // gate/up pair of more runs as a gate plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
+// Whether the staged tile runs K in `splits` partitions: each of whole pairs
+// of its steps of GGUF_STAGED_STEP inputs, so that every one starts on an even
+// step, whose weights go to the first of the tile's two stages
+// (gguf_staged_tile_walk). In partitions that start on an odd step a 10-core
+// M4 computed four columns of 32 wrong under shader validation, on the 48-row
+// tile of MLX 4-bit weights in groups of 64 and 128 with the residual or the
+// gate epilogue: the first 8 weights of each in the second stage were written
+// over. No plain run did, but every GPU's compiler builds the kernel anew, and
+// no Apple9 GPU of more cores, which splits more, is at hand.
+[[nodiscard]] constexpr bool stagedTakesSplits(uint32_t k, uint32_t splits) noexcept {
+  return splits == 1 || k / GGUF_STAGED_STEP % (2 * splits) == 0;
+}
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
 // most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of

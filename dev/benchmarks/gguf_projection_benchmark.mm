@@ -359,7 +359,7 @@ int main(int argc, char **argv) {
                                                                : LinearConfig{};
         for (uint32_t splits = 1; rows <= kMaximumStagedRows && splits <= LinearConfig::kMaximumSplits;
              splits *= 2) {
-          if ((K / 32) % splits) continue;
+          if (!stagedTakesSplits(K, splits)) continue;
           const LinearConfig staged{.tile = LinearTile::GgufStaged, .splits = splits, .spread = decode.spread};
           cases.push_back({"R" + std::to_string(rows),
                            "staged" + std::to_string(stagedTileRows(rows)) + " S" + std::to_string(splits) +
@@ -437,7 +437,7 @@ int main(int argc, char **argv) {
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
             // The register tile holds up to four table tiles and takes the weights of quant_register_tensor only, a
-            // coefficient unit of each format per split (quant_register_unit); the staged tile whole 32-input groups.
+            // coefficient unit of each format per split (quant_register_unit); the staged tile stagedTakesSplits.
             if (registerTile && (rows > kMaximumRegisterRows || !std::all_of(images.begin(), images.end(),
                                                                              [&](const Image &i) {
                                                                                return quant_register_tensor(i.format, K) &&
@@ -446,7 +446,7 @@ int main(int argc, char **argv) {
                                                                              })))
               continue;
             // Past the staged tile's two row groups its plans run unsplit, up to a decode step's most on it.
-            if (!registerTile && ((K / 32) % splits || rows > kMaximumStagedDecodeRows ||
+            if (!registerTile && (!stagedTakesSplits(K, splits) || rows > kMaximumStagedDecodeRows ||
                                   (rows > kMaximumStagedRows && splits > 1)))
               continue;
             if (hyper) {

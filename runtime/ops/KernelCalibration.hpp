@@ -29,9 +29,10 @@ inline constexpr uint32_t kAlways = UINT32_MAX;
 // K splits by tiers. A tier asks for more partitions, up to its `splits`,
 // while the grid holds fewer than `threadgroupsPerCore` threadgroups per core
 // and each partition would still keep `inputs` inputs; the split count
-// doubles, in whole 32-input groups per partition, while some tier asks. Tiers
-// ignore the batch width and serve the tiles with no residency step in their
-// time: the register tile and Apple9's staged tile.
+// doubles, in whole `partitionSteps` 32-input groups per partition, while some
+// tier asks. Tiers ignore the batch width and serve the tiles with no
+// residency step in their time: the register tile and Apple9's staged tile,
+// whose partitions hold whole pairs (stagedTakesSplits).
 struct SplitTier final {
   uint32_t threadgroupsPerCore;
   uint32_t inputs;
@@ -39,6 +40,7 @@ struct SplitTier final {
 };
 struct TierLaw final {
   std::span<const SplitTier> tiers;
+  uint32_t partitionSteps = 1;
 };
 
 // The Apple10 staged decode tiles' wave law. A threadgroup walks K / 32 /
@@ -598,7 +600,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .operationsPerSecond = 400'000'000'000,
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kRegisterTiers},
-    .stagedSplits = TierLaw{kApple9StagedTiers},
+    .stagedSplits = TierLaw{kApple9StagedTiers, 2},
     .decodeRegister = kApple9DecodeRegister,
     .spreadFromCores = kNever,
     .onePassFromCores = kNever,

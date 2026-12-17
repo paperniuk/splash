@@ -674,7 +674,22 @@ void ggufPlans() {
             "the staged block tile runs plans of up to 128 rows, unsplit of up to 192",
             "the staged tile took " + std::to_string(rows) + " rows in " + std::to_string(splits) + " splits");
   rejects([&] { (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .splits = 3}, FloatOutput::BFloat16); },
-          "staged block splits take whole 32-input groups", "the staged tile split K three ways");
+          "staged block splits take whole pairs of 32-input steps", "the staged tile split K three ways");
+  // Nor into partitions that start on an odd step: 2304 inputs, 72 steps, take four at most. Inkling-2-Mini's k and v
+  // are 1024 x 2304, which an Apple9 GPU of more than 16 cores would run in eight on that tile, as it does on the
+  // register tile.
+  rejects([&] { (void)Linear::plan({{1024, 2304}, 48, LinearEpilogue::None},
+                                   {.tile = LinearTile::GgufStaged, .splits = 8}, FloatOutput::BFloat16); },
+          "staged block splits take whole pairs of 32-input steps", "the staged tile took partitions of nine steps");
+  {
+    const Projection key = blockProjection(1024, 2304, 1, GGUF_FMT_AF4G64);
+    const Linear wide = gpu(9, 20, StepKind::Decode);
+    const LinearConfig register32 = wide.plan({{1024, 2304}, 32, LinearEpilogue::None}, key).configuration(),
+                       staged48 = wide.plan({{1024, 2304}, 48, LinearEpilogue::None}, key).configuration();
+    require(register32.tile == LinearTile::GgufRegister && register32.splits == 8 &&
+                staged48.tile == LinearTile::GgufStaged && staged48.splits == 4,
+            "the splits of Inkling-2-Mini's k and v on 20 Apple9 cores");
+  }
   // The arena bound, of the shape without its formats, covers every plan on
   // the decode tiles; here the 64-row tile's is the largest, which fused and
   // gate/up plans share.
@@ -1149,7 +1164,7 @@ void scratchBoundsRotated() {
 //   depend on the requests batched with it;
 // - a split count is a power of two up to the maximum whose partitions keep
 //   the kernel's floor (register: one 256-input unit, staged and matrix: 512
-//   inputs in whole 32-input groups);
+//   inputs in whole 32-input groups, the staged tile's in whole pairs of them);
 // - the staged tile never spreads its walks on Apple9, the register and
 //   matrix tiles never, and no gate/up pair runs in one pass;
 // - it depends on the grid per core only: doubling the width and the core
@@ -1262,7 +1277,7 @@ void ggufCoreLaws() {
                   require(s >= 1 && s <= LinearConfig::kMaximumSplits && (s & (s - 1)) == 0 &&
                               c.spread == (staged && planned >= 16) && (!c.oneGateUpPass || (gateUp && spreads)),
                           "GGUF decode plan split count, walk or passes");
-                  require(s == 1 || (staged ? k / s >= 512 && (k / 32) % s == 0 : k / 256 / s >= 1),
+                  require(s == 1 || (staged ? k / s >= 512 && stagedTakesSplits(k, s) : k / 256 / s >= 1),
                           "GGUF decode partition below the kernel floor");
                 }
                 if (cores) {

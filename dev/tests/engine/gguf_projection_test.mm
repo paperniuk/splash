@@ -559,16 +559,16 @@ std::string coveredCount(const std::vector<Fmt> &formats) {
   return formatCount(size_t(std::ranges::count_if(formats, [](Fmt f) { return testedFormat(f); })), formats.size());
 }
 // Whether `tile` splits K inputs in `format` `splits` ways: the register tile into whole coefficient units
-// (quant_register_unit), the staged tile into whole 32-input groups.
+// (quant_register_unit), the staged tile into whole pairs of 32-input groups (stagedTakesSplits).
 bool takesSplits(LinearTile tile, Fmt format, uint32_t K, uint32_t splits) {
   if (tile == LinearTile::GgufMatrix) return K / 32 >= splits * GGUF_COLUMN_SPLITS;
-  return tile == LinearTile::GgufRegister ? K / quant_register_unit(format) >= splits : (K / 32) % splits == 0;
+  return tile == LinearTile::GgufRegister ? K / quant_register_unit(format) >= splits : stagedTakesSplits(K, splits);
 }
 // The tile and its walk in labels.
 std::string walkName(LinearTile tile, bool spread) { return std::string(tileName(tile)) + (spread ? " spread" : ""); }
-// K of the decode and fused sections: 2048, or for the spread walk 2304, whose 72 steps make partitions of 72, 36, 18
-// and 9 steps: tiles start inside them and wrap past their ends, and at 9 the walk wraps from an even step to an even
-// one, so the stages alternate per step walked, not by the step's parity.
+// K of the decode and fused sections: 2048, or for the spread walk 2304, whose 72 steps make partitions of 72, 36 and 18
+// steps: tiles start inside them, on odd steps too, and wrap past their ends, so the stages alternate per step walked,
+// not by the step's parity.
 uint32_t decodeInputs(bool spread) { return spread ? 2304 : 2048; }
 LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilogue) {
   return {matrix, lanes * kLaneRows, epilogue};
@@ -1092,8 +1092,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   constexpr uint32_t kChunks[] = {200, 168, 136};
   // Each chunk runs this often again: a kernel whose sums shader validation loses loses them in a few runs of a hundred.
   constexpr uint32_t kRuns = 8;
-  // The split chunks' partitions: the most up to four that take whole 32-input groups.
-  const uint32_t splitChunk = std::gcd(K / 32, 4u);
+  // The split chunks' partitions: the most up to four that the staged tile takes.
+  const uint32_t splitChunk = stagedTakesSplits(K, 4) ? 4 : stagedTakesSplits(K, 2) ? 2 : 1;
   constexpr LinearConfig kTiles{.tile = LinearTile::GgufPrefill};
   const auto chunks = [&](const Projection &p, const std::vector<const Tensor *> &parts, LinearEpilogue epilogue,
                           const std::string &what) {
@@ -1188,7 +1188,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u, 129u, 144u, 160u, 168u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
-        if (splits == 8 && (rows <= 32 || (K / 32) % 8))
+        if (splits == 8 && (rows <= 32 || !stagedTakesSplits(K, 8)))
           continue;
         // Past 128 rows a decode step of Apple9's runs three to five row groups, unsplit.
         if (splits != 1 && rows > kMaximumStagedRows) continue;
@@ -1257,7 +1257,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
-          "chunks of 8-168 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
+          "chunks of 8-168 rows (S 1 and " + std::to_string(splitChunk) + (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") +
           ", 1 past 128"
           ") within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
           "dispatch up to 64 rows, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
@@ -2348,7 +2348,8 @@ void policyStagesGroups128(const std::vector<Fmt> &formats) {
           const std::string label = std::string("Apple9 ") + std::to_string(cores) + " cores " + fmtName(f) +
                                     " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
           if (K % 256 && c.tile == LinearTile::GgufRegister) fail(label + ": the policy runs the register tile");
-          if (c.tile == LinearTile::GgufStaged && (K / 32) % c.splits) fail(label + ": a split ends inside a group");
+          if (c.tile == LinearTile::GgufStaged && !stagedTakesSplits(K, c.splits))
+            fail(label + ": a partition starts on an odd step");
         }
   }
   section("Apple9 policy: groups of 128 at K 384, 640 and 896 never on the register tile");
