@@ -1,4 +1,5 @@
 #include "metal/abi/NemoChonk.h"
+#include "metal/kernels/common/sgmatrix.h"
 
 #include <metal_stdlib>
 using namespace metal;
@@ -23,7 +24,6 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
   if (r >= p.rows) return;
   const ulong pos = ulong(p.first_pos) + r;
 
-  // Copy K (offset 4096) and V (offset 4352), head_dim = 256 (2 elements per thread).
   device const bfloat *qkv_row = qkv + ulong(r) * p.qkv_stride;
   const uint k_off = p.qkv_stride - 2 * p.head_dim;
   const uint v_off = p.qkv_stride - p.head_dim;
@@ -32,7 +32,6 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
     v_cache[pos * p.head_dim + d] = qkv_row[v_off + d];
   }
 
-  // LayerNorm on indexer K (idx_dim = 128, 1 element per thread).
   const float x = float(ik_raw[ulong(r) * p.idx_dim + tid]);
   const float sum_sg = simd_sum(x);
   if (lane == 0) red[sg] = sum_sg;
@@ -67,11 +66,9 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
   const uint k_base = group.x * 32;
   if (r >= p.q_rows) return;
   const uint pos = p.first_pos + r;
-  // Rows with pos + 1 <= top_k attend densely and never read scores.
   if (pos + 1 <= p.top_k) return;
 
   const uint tid = sg * 32 + lane;
-  // Collaboratively load iq[r, 0..3, 0..127] (512 bfloats = 128 bfloat4s).
   device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(r) * p.idx_heads * p.idx_dim);
   sq[tid / 32][tid % 32] = float4(iq4[tid]);
   if (tid < p.idx_heads) {
@@ -80,7 +77,6 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   device float *dst_row = scores + ulong(r) * p.score_stride;
-  // Each of 4 simdgroups processes 8 keys in the 32-key block.
   for (uint j = 0; j < 8; ++j) {
     const uint s = k_base + sg * 8 + j;
     if (s >= p.kv_len) break;
@@ -106,7 +102,6 @@ inline uint nemo_float_to_ordered(float f) {
 }
 
 // Exact 4-pass 8-bit radix select for top_k (=2048) causal positions per query row.
-// Deterministic ascending-index tie-breaking at the threshold.
 // Grid: (q_rows, 1, 1), TG: (256, 1, 1).
 kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
                                   device uint *topk_idx [[buffer(1)]],
@@ -117,7 +112,7 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup atomic_uint hist[256];
   threadgroup uint sg_totals[8];
-  threadgroup uint shared_state[3]; // [0]=prefix, [1]=rem, [2]=out_count
+  threadgroup uint shared_state[3];
 
   const uint r = group;
   if (r >= p.q_rows) return;
@@ -169,7 +164,6 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
   if (tid == 0) atomic_store_explicit(&hist[0], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass A: emit all indices strictly greater than threshold.
   for (uint i = tid; i < n; i += 256) {
     if (nemo_float_to_ordered(row_scores[i]) > threshold) {
       const uint slot = atomic_fetch_add_explicit(&hist[0], 1u, memory_order_relaxed);
@@ -180,7 +174,6 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
 
   uint out_count = atomic_load_explicit(&hist[0], memory_order_relaxed);
 
-  // Pass B: emit indices equal to threshold in ascending index order until top_k filled.
   for (uint base = 0; base < n && out_count < p.top_k; base += 256) {
     const uint idx = base + tid;
     const uint match = (idx < n && nemo_float_to_ordered(row_scores[idx]) == threshold) ? 1u : 0u;
@@ -203,34 +196,11 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
   }
 }
 
-// Shared helper: cooperatively load a tile of up to 16 K and V vectors (head_dim=256)
-// into threadgroup memory using 512 threads (16 simdgroups x 32 lanes).
-// Each thread loads 2 bfloat4s of K and 2 bfloat4s of V.
-inline void dsa_load_kv_tile(device const bfloat *k_cache,
-                             device const bfloat *v_cache,
-                             device const uint *row_topk,
-                             bool sparse,
-                             uint tile_start,
-                             uint tile_len,
-                             uint tid,
-                             threadgroup bfloat4 *kt,
-                             threadgroup bfloat4 *vt) {
-  // 16 vectors * 64 bfloat4s = 1024 bfloat4s; 512 threads -> 2 iterations per thread.
-  for (uint iter = 0; iter < 2; ++iter) {
-    const uint elem = iter * 512 + tid;
-    const uint j = elem >> 6;      // 0..15
-    const uint vec = elem & 63u;   // 0..63 (each bfloat4 = 4 dims)
-    if (j < tile_len) {
-      const uint src_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
-      kt[elem] = *reinterpret_cast<device const bfloat4 *>(k_cache + ulong(src_pos) * 256 + vec * 4);
-      vt[elem] = *reinterpret_cast<device const bfloat4 *>(v_cache + ulong(src_pos) * 256 + vec * 4);
-    }
-  }
-}
-
-// Prefill MQA-16 (n_heads=16, n_kv_heads=1, head_dim=256, NoPE) with dense causal (pos < top_k)
-// or true sparse top-2048 gather (pos >= top_k).
-// Grid: (1, 1, q_rows), TG: (32, 16, 1) = 512 threads (1 simdgroup per query head!).
+// Apple7/8 simdgroup 8x8 MMA prefill kernel for MQA-16 (head_dim=256, NoPE),
+// dense causal (pos < top_k) or true sparse top-2048 gather (pos >= top_k).
+// Keeps TG memory <= 16 KiB (2 TGs/core on Apple7!) by streaming K/V in 64-dim cacheline chunks
+// while retaining full 32-key tiles for Q@K^T, online softmax, and P@V.
+// Grid: (1, 1, q_rows), TG: (32, 4, 1) = 128 threads.
 kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
                                  device const bfloat *k_cache [[buffer(1)]],
                                  device const bfloat *v_cache [[buffer(2)]],
@@ -240,54 +210,193 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
                                  uint3 group [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup bfloat4 kt[16 * 64]; // 8 KiB
-  threadgroup bfloat4 vt[16 * 64]; // 8 KiB
+  constexpr uint kQStride = 260;  // 256 + 4 halfs padding (gcd(130, 32) == 2) -> 8320 B
+  constexpr uint kKVStride = 68;  // 64 + 4 halfs padding -> 32 * 68 * 2 = 4352 B
+  threadgroup half sq[16 * kQStride];   // 8320 B
+  threadgroup half skv[32 * kKVStride]; // 4352 B (streams K/V in 4x 64-dim = 128-B cacheline chunks)
+  threadgroup float s_buf[16 * 32];     // 2048 B
+  threadgroup half p_buf[16 * 32];      // 1024 B
+  threadgroup uint tile_idx[32];        // 128 B
+  threadgroup float m_head[16];         // 64 B
+  threadgroup float l_head[16];         // 64 B
+  threadgroup float alpha_head[16];     // 64 B
+  // Total TG memory = 16064 B <= 16384 B -> 2 concurrent threadgroups per Apple7 GPU core!
 
   const uint r = group.z;
   if (r >= p.q_rows) return;
-  const uint h = sg; // 0..15
   const uint tid = sg * 32 + lane;
   const uint pos = p.first_pos + r;
   const bool sparse = (pos + 1) > p.top_k;
   const uint total_keys = sparse ? p.top_k : (pos + 1);
   device const uint *row_topk = sparse ? (topk_idx + ulong(r) * p.top_k) : nullptr;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
 
-  device const bfloat4 *q_ptr = reinterpret_cast<device const bfloat4 *>(
-      qkv + ulong(r) * p.q_stride + ulong(h) * 256);
-  const float4 q0 = float4(q_ptr[lane * 2]);
-  const float4 q1 = float4(q_ptr[lane * 2 + 1]);
-
-  float4 o0 = float4(0.0f);
-  float4 o1 = float4(0.0f);
-  float m_i = -INFINITY;
-  float l_i = 0.0f;
-
-  for (uint tile_start = 0; tile_start < total_keys; tile_start += 16) {
-    const uint tile_len = min(16u, total_keys - tile_start);
-    dsa_load_kv_tile(k_cache, v_cache, row_topk, sparse, tile_start, tile_len, tid, kt, vt);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint j = 0; j < tile_len; ++j) {
-      const uint base = j * 64 + lane * 2;
-      const float4 k0 = float4(kt[base]);
-      const float4 k1 = float4(kt[base + 1]);
-      const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.attn_scale;
-      const float m_new = max(m_i, score);
-      const float alpha = exp(m_i - m_new);
-      const float w = exp(score - m_new);
-      l_i = l_i * alpha + w;
-      o0 = o0 * alpha + w * float4(vt[base]);
-      o1 = o1 * alpha + w * float4(vt[base + 1]);
-      m_i = m_new;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Stage Q[16, 256] pre-scaled by attn_scale (=0.0625) into half TG memory.
+  device const bfloat4 *q_src = reinterpret_cast<device const bfloat4 *>(qkv + ulong(r) * p.q_stride);
+  for (uint idx = tid; idx < 1024; idx += 128) {
+    const uint h = idx >> 6;
+    const uint vec = idx & 63u;
+    const float4 qv = float4(q_src[idx]) * p.attn_scale;
+    *reinterpret_cast<threadgroup half4 *>(sq + h * kQStride + vec * 4) = half4(qv);
+  }
+  if (tid < 16) {
+    m_head[tid] = -INFINITY;
+    l_head[tid] = 0.0f;
   }
 
-  const float inv_l = 1.0f / l_i;
-  device bfloat4 *dst_ptr = reinterpret_cast<device bfloat4 *>(
-      out + ulong(r) * (p.n_heads * 256) + ulong(h) * 256);
-  dst_ptr[lane * 2] = bfloat4(o0 * inv_l);
-  dst_ptr[lane * 2 + 1] = bfloat4(o1 * inv_l);
+  // Persistent FP32 output accumulators: for each 64-col chunk c0..3, simdgroup sg owns cols [sg*16 .. sg*16+15]
+  // (2 tiles of 8 columns per chunk = 8 tiles total per simdgroup).
+  float2 o0[8], o1[8];
+#pragma unroll
+  for (uint c = 0; c < 8; ++c) {
+    o0[c] = float2(0.0f);
+    o1[c] = float2(0.0f);
+  }
+
+  const uint k0_row = sg * 8 + l.fn;
+  const uint k1_row = k0_row + 1;
+
+  for (uint tile_start = 0; tile_start < total_keys; tile_start += 32) {
+    const uint tile_len = min(32u, total_keys - tile_start);
+    if (tid < 32) {
+      tile_idx[tid] = (tid < tile_len) ? (sparse ? row_topk[tile_start + tid] : (tile_start + tid)) : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1 & 2. Stream K[tile_len, 256] in four 64-dim (128-byte cacheline) chunks and accumulate S = Q @ K^T.
+    float2 s0 = float2(0.0f);
+    float2 s1 = float2(0.0f);
+    for (uint chunk = 0; chunk < 4; ++chunk) {
+      const uint d_base = chunk * 64;
+      for (uint idx = tid; idx < 512; idx += 128) {
+        const uint j = idx >> 4;
+        const uint vec = idx & 15u;
+        half4 out_k = half4(0.0h);
+        if (j < tile_len) {
+          out_k = half4(float4(*reinterpret_cast<device const bfloat4 *>(
+              k_cache + ulong(tile_idx[j]) * 256 + d_base + vec * 4)));
+        }
+        *reinterpret_cast<threadgroup half4 *>(skv + j * kKVStride + vec * 4) = out_k;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (uint d = 0; d < 64; d += 8) {
+        const half2 a0 = *reinterpret_cast<threadgroup const half2 *>(sq + ulong(l.fm) * kQStride + d_base + d + l.fn);
+        const half2 a1 = *reinterpret_cast<threadgroup const half2 *>(sq + ulong(8 + l.fm) * kQStride + d_base + d + l.fn);
+        const half2 bk = half2(skv[k0_row * kKVStride + d + l.fm], skv[k1_row * kKVStride + d + l.fm]);
+        sgmatrix::mma_acc<half>(s0, a0, bk);
+        sgmatrix::mma_acc<half>(s1, a1, bk);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    s_buf[l.fm * 32 + k0_row] = s0.x;
+    s_buf[l.fm * 32 + k1_row] = s0.y;
+    s_buf[(8 + l.fm) * 32 + k0_row] = s1.x;
+    s_buf[(8 + l.fm) * 32 + k1_row] = s1.y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Online softmax over 32 keys for all 16 heads (4 heads per simdgroup, 32 lanes = 32 keys).
+    for (uint i = 0; i < 4; ++i) {
+      const uint h = sg * 4 + i;
+      const float sv = (lane < tile_len) ? s_buf[h * 32 + lane] : -INFINITY;
+      const float rmax = simd_max(sv);
+      const float m_old = m_head[h];
+      const float m_new = max(m_old, rmax);
+      const float alpha = (l_head[h] > 0.0f) ? exp(m_old - m_new) : 0.0f;
+      const float w = (lane < tile_len) ? exp(sv - m_new) : 0.0f;
+      const float rsum = simd_sum(w);
+      p_buf[h * 32 + lane] = half(w);
+      if (lane == 0) {
+        alpha_head[h] = alpha;
+        l_head[h] = l_head[h] * alpha + rsum;
+        m_head[h] = m_new;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Rescale running O accumulators before P @ V.
+    const float a0 = alpha_head[l.fm];
+    const float a1 = alpha_head[8 + l.fm];
+#pragma unroll
+    for (uint c = 0; c < 8; ++c) {
+      o0[c] *= a0;
+      o1[c] *= a1;
+    }
+
+    // 5. Stream V[tile_len, 256] in four 64-dim chunks and accumulate P[16, 32] @ V[32, 64].
+    const uint sg_col = sg * 16;
+#pragma unroll
+    for (uint chunk = 0; chunk < 4; ++chunk) {
+      const uint d_base = chunk * 64;
+      for (uint idx = tid; idx < 512; idx += 128) {
+        const uint j = idx >> 4;
+        const uint vec = idx & 15u;
+        half4 out_v = half4(0.0h);
+        if (j < tile_len) {
+          out_v = half4(float4(*reinterpret_cast<device const bfloat4 *>(
+              v_cache + ulong(tile_idx[j]) * 256 + d_base + vec * 4)));
+        }
+        *reinterpret_cast<threadgroup half4 *>(skv + j * kKVStride + vec * 4) = out_v;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint o_idx = chunk * 2;
+      float2 acc0a = o0[o_idx], acc1a = o1[o_idx];
+      float2 acc0b = o0[o_idx + 1], acc1b = o1[o_idx + 1];
+      for (uint k = 0; k < tile_len; k += 8) {
+        const half2 p0 = *reinterpret_cast<threadgroup const half2 *>(p_buf + l.fm * 32 + k + l.fn);
+        const half2 p1 = *reinterpret_cast<threadgroup const half2 *>(p_buf + (8 + l.fm) * 32 + k + l.fn);
+        const uint v_row = (k + l.fm) * kKVStride + sg_col + l.fn;
+        const half2 vv0 = *reinterpret_cast<threadgroup const half2 *>(skv + v_row);
+        const half2 vv1 = *reinterpret_cast<threadgroup const half2 *>(skv + v_row + 8);
+        sgmatrix::mma_acc<half>(acc0a, p0, vv0);
+        sgmatrix::mma_acc<half>(acc1a, p1, vv0);
+        sgmatrix::mma_acc<half>(acc0b, p0, vv1);
+        sgmatrix::mma_acc<half>(acc1b, p1, vv1);
+      }
+      o0[o_idx] = acc0a; o1[o_idx] = acc1a;
+      o0[o_idx + 1] = acc0b; o1[o_idx + 1] = acc1b;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Final normalization & coalesced BF16 store.
+  const float inv0 = 1.0f / l_head[l.fm];
+  const float inv1 = 1.0f / l_head[8 + l.fm];
+  device bfloat *dst0 = out + ulong(r) * 4096 + ulong(l.fm) * 256 + sg * 16 + l.fn;
+  device bfloat *dst1 = out + ulong(r) * 4096 + ulong(8 + l.fm) * 256 + sg * 16 + l.fn;
+#pragma unroll
+  for (uint chunk = 0; chunk < 4; ++chunk) {
+    const uint col_off = chunk * 64;
+    const uint o_idx = chunk * 2;
+    *reinterpret_cast<device bfloat2 *>(dst0 + col_off) = bfloat2(o0[o_idx] * inv0);
+    *reinterpret_cast<device bfloat2 *>(dst0 + col_off + 8) = bfloat2(o0[o_idx + 1] * inv0);
+    *reinterpret_cast<device bfloat2 *>(dst1 + col_off) = bfloat2(o1[o_idx] * inv1);
+    *reinterpret_cast<device bfloat2 *>(dst1 + col_off + 8) = bfloat2(o1[o_idx + 1] * inv1);
+  }
+}
+
+// Helper for decode split-KV tile loading.
+inline void dsa_load_kv_tile(device const bfloat *k_cache,
+                             device const bfloat *v_cache,
+                             device const uint *row_topk,
+                             bool sparse,
+                             uint tile_start,
+                             uint tile_len,
+                             uint tid,
+                             threadgroup bfloat4 *kt,
+                             threadgroup bfloat4 *vt) {
+  for (uint iter = 0; iter < 2; ++iter) {
+    const uint elem = iter * 512 + tid;
+    const uint j = elem >> 6;
+    const uint vec = elem & 63u;
+    if (j < tile_len) {
+      const uint src_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
+      kt[elem] = *reinterpret_cast<device const bfloat4 *>(k_cache + ulong(src_pos) * 256 + vec * 4);
+      vt[elem] = *reinterpret_cast<device const bfloat4 *>(v_cache + ulong(src_pos) * 256 + vec * 4);
+    }
+  }
 }
 
 // Split-KV MQA-16 decode (saturates all 32 GPU cores even at q_rows=1!).

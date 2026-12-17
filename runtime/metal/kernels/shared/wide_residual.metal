@@ -21,6 +21,58 @@ kernel void nemo_wide_residual_init(device const bfloat *emb [[buffer(0)]],
   }
 }
 
+// Fused init + layer-0 wide-residual read + RMSNorm (+ optional shortcut read).
+kernel void nemo_wide_residual_init_read_rms(device const bfloat *emb [[buffer(0)]],
+                                             device float *streams [[buffer(1)]],
+                                             device const float *read_w [[buffer(2)]],
+                                             device const float *norm_w [[buffer(3)]],
+                                             device bfloat *out [[buffer(4)]],
+                                             device const float *moe_read_w [[buffer(5)]],
+                                             device const float *moe_norm_w [[buffer(6)]],
+                                             device bfloat *shortcut_out [[buffer(7)]],
+                                             constant NemoWideReadParams &p [[buffer(8)]],
+                                             uint group [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red0[8];
+  threadgroup float red1[8];
+  if (group >= p.rows) return;
+  device const bfloat *src = emb + ulong(group) * p.hidden;
+  device float *s0 = streams + ulong(group) * 3 * p.hidden;
+  device float *s1 = s0 + p.hidden;
+  device float *s2 = s1 + p.hidden;
+  const float rsum = read_w[0] + read_w[1] + read_w[2];
+  const float mrsum = p.has_shortcut ? (moe_read_w[0] + moe_read_w[1] + moe_read_w[2]) : 0.0f;
+
+  device bfloat *dst0 = out + ulong(group) * p.hidden;
+  device bfloat *dst1 = p.has_shortcut ? shortcut_out + ulong(group) * p.hidden : nullptr;
+
+  float sq0 = 0.0f, sq1 = 0.0f;
+  for (uint d = tid; d < p.hidden; d += 256) {
+    const float v = float(src[d]);
+    s0[d] = v;
+    s1[d] = v;
+    s2[d] = v;
+    const float sum0 = rsum * v;
+    sq0 += sum0 * sum0;
+    if (p.has_shortcut) {
+      const float sum1 = mrsum * v;
+      sq1 += sum1 * sum1;
+    }
+  }
+  const float inv0 = rms_inverse_of_sums<8>(sq0, p.hidden, red0, tid, lane, sg, p.eps);
+  const float inv1 = p.has_shortcut ? rms_inverse_of_sums<8>(sq1, p.hidden, red1, tid, lane, sg, p.eps) : 0.0f;
+
+  for (uint d = tid; d < p.hidden; d += 256) {
+    const float v = float(src[d]);
+    dst0[d] = bfloat((rsum * v) * inv0 * norm_w[d]);
+    if (p.has_shortcut) {
+      dst1[d] = bfloat((mrsum * v) * inv1 * moe_norm_w[d]);
+    }
+  }
+}
+
 // Read 3 FP32 wide residual streams with static weights read_w[3] and apply RMSNorm -> BF16.
 // When has_shortcut != 0, simultaneously computes shortcut = RMSNorm(sum_s moe_read_w[s] * stream[s]).
 kernel void nemo_wide_residual_read_rms(device const float *streams [[buffer(0)]],
@@ -46,6 +98,9 @@ kernel void nemo_wide_residual_read_rms(device const float *streams [[buffer(0)]
   const float mr1 = p.has_shortcut ? moe_read_w[1] : 0.0f;
   const float mr2 = p.has_shortcut ? moe_read_w[2] : 0.0f;
 
+  device bfloat *dst0 = out + ulong(group) * p.hidden;
+  device bfloat *dst1 = p.has_shortcut ? shortcut_out + ulong(group) * p.hidden : nullptr;
+
   float sq0 = 0.0f, sq1 = 0.0f;
   for (uint d = tid; d < p.hidden; d += 256) {
     const float v0 = s0[d], v1 = s1[d], v2 = s2[d];
@@ -59,15 +114,11 @@ kernel void nemo_wide_residual_read_rms(device const float *streams [[buffer(0)]
   const float inv0 = rms_inverse_of_sums<8>(sq0, p.hidden, red0, tid, lane, sg, p.eps);
   const float inv1 = p.has_shortcut ? rms_inverse_of_sums<8>(sq1, p.hidden, red1, tid, lane, sg, p.eps) : 0.0f;
 
-  device bfloat *dst0 = out + ulong(group) * p.hidden;
-  device bfloat *dst1 = p.has_shortcut ? shortcut_out + ulong(group) * p.hidden : nullptr;
   for (uint d = tid; d < p.hidden; d += 256) {
     const float v0 = s0[d], v1 = s1[d], v2 = s2[d];
-    const float sum0 = r0 * v0 + r1 * v1 + r2 * v2;
-    dst0[d] = bfloat(sum0 * inv0 * norm_w[d]);
+    dst0[d] = bfloat((r0 * v0 + r1 * v1 + r2 * v2) * inv0 * norm_w[d]);
     if (p.has_shortcut) {
-      const float sum1 = mr0 * v0 + mr1 * v1 + mr2 * v2;
-      dst1[d] = bfloat(sum1 * inv1 * moe_norm_w[d]);
+      dst1[d] = bfloat((mr0 * v0 + mr1 * v1 + mr2 * v2) * inv1 * moe_norm_w[d]);
     }
   }
 }
@@ -101,18 +152,20 @@ kernel void nemo_wide_residual_write(device float *streams [[buffer(0)]],
   }
 }
 
-// Fused wide-residual write + next read + RMSNorm (+ optional shortcut read + RMSNorm).
+// Fused wide-residual write (+ optional add_src for MoE shared+routed sum) + next read + RMSNorm
+// (+ optional shortcut read + RMSNorm). Fast vectorized float4/bfloat4 zero-spill path for hidden=3072.
 kernel void nemo_wide_residual_write_read_rms(device float *streams [[buffer(0)]],
                                               device const bfloat *update [[buffer(1)]],
-                                              device const float *mix [[buffer(2)]],
-                                              device const float *write_w [[buffer(3)]],
-                                              device const float *read_w [[buffer(4)]],
-                                              device const float *norm_w [[buffer(5)]],
-                                              device bfloat *out [[buffer(6)]],
-                                              device const float *moe_read_w [[buffer(7)]],
-                                              device const float *moe_norm_w [[buffer(8)]],
-                                              device bfloat *shortcut_out [[buffer(9)]],
-                                              constant NemoWideReadParams &p [[buffer(10)]],
+                                              device const bfloat *add_src [[buffer(2)]],
+                                              device const float *mix [[buffer(3)]],
+                                              device const float *write_w [[buffer(4)]],
+                                              device const float *read_w [[buffer(5)]],
+                                              device const float *norm_w [[buffer(6)]],
+                                              device bfloat *out [[buffer(7)]],
+                                              device const float *moe_read_w [[buffer(8)]],
+                                              device const float *moe_norm_w [[buffer(9)]],
+                                              device bfloat *shortcut_out [[buffer(10)]],
+                                              constant NemoWideReadParams &p [[buffer(11)]],
                                               uint group [[threadgroup_position_in_grid]],
                                               uint tid [[thread_index_in_threadgroup]],
                                               uint lane [[thread_index_in_simdgroup]],
@@ -124,6 +177,7 @@ kernel void nemo_wide_residual_write_read_rms(device float *streams [[buffer(0)]
   device float *s1 = s0 + p.hidden;
   device float *s2 = s1 + p.hidden;
   device const bfloat *u = update + ulong(group) * p.hidden;
+  device const bfloat *a = p.has_add ? (add_src + ulong(group) * p.hidden) : nullptr;
 
   const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
   const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
@@ -134,10 +188,77 @@ kernel void nemo_wide_residual_write_read_rms(device float *streams [[buffer(0)]
   const float mr1 = p.has_shortcut ? moe_read_w[1] : 0.0f;
   const float mr2 = p.has_shortcut ? moe_read_w[2] : 0.0f;
 
+  device bfloat *dst0 = out + ulong(group) * p.hidden;
+  device bfloat *dst1 = p.has_shortcut ? shortcut_out + ulong(group) * p.hidden : nullptr;
+
+  if (p.hidden == 3072u) {
+    device float4 *s0_4 = reinterpret_cast<device float4 *>(s0);
+    device float4 *s1_4 = reinterpret_cast<device float4 *>(s1);
+    device float4 *s2_4 = reinterpret_cast<device float4 *>(s2);
+    device const bfloat4 *u4 = reinterpret_cast<device const bfloat4 *>(u);
+    device const bfloat4 *a4 = p.has_add ? reinterpret_cast<device const bfloat4 *>(a) : nullptr;
+    device const float4 *nw0_4 = reinterpret_cast<device const float4 *>(norm_w);
+    device const float4 *nw1_4 = p.has_shortcut ? reinterpret_cast<device const float4 *>(moe_norm_w) : nullptr;
+    device bfloat4 *dst0_4 = reinterpret_cast<device bfloat4 *>(dst0);
+    device bfloat4 *dst1_4 = p.has_shortcut ? reinterpret_cast<device bfloat4 *>(dst1) : nullptr;
+
+    float4 sum0_a, sum0_b, sum0_c;
+    float4 sum1_a = float4(0.0f), sum1_b = float4(0.0f), sum1_c = float4(0.0f);
+
+    {
+      const uint idx4 = tid;
+      const float4 v0 = s0_4[idx4], v1 = s1_4[idx4], v2 = s2_4[idx4];
+      const float4 ud = p.has_add ? float4(bfloat4(float4(u4[idx4]) + float4(a4[idx4]))) : float4(u4[idx4]);
+      const float4 n0 = m00 * v0 + m01 * v1 + m02 * v2 + w0 * ud;
+      const float4 n1 = m10 * v0 + m11 * v1 + m12 * v2 + w1 * ud;
+      const float4 n2 = m20 * v0 + m21 * v1 + m22 * v2 + w2 * ud;
+      s0_4[idx4] = n0; s1_4[idx4] = n1; s2_4[idx4] = n2;
+      sum0_a = r0 * n0 + r1 * n1 + r2 * n2;
+      if (p.has_shortcut) sum1_a = mr0 * n0 + mr1 * n1 + mr2 * n2;
+    }
+    {
+      const uint idx4 = tid + 256u;
+      const float4 v0 = s0_4[idx4], v1 = s1_4[idx4], v2 = s2_4[idx4];
+      const float4 ud = p.has_add ? float4(bfloat4(float4(u4[idx4]) + float4(a4[idx4]))) : float4(u4[idx4]);
+      const float4 n0 = m00 * v0 + m01 * v1 + m02 * v2 + w0 * ud;
+      const float4 n1 = m10 * v0 + m11 * v1 + m12 * v2 + w1 * ud;
+      const float4 n2 = m20 * v0 + m21 * v1 + m22 * v2 + w2 * ud;
+      s0_4[idx4] = n0; s1_4[idx4] = n1; s2_4[idx4] = n2;
+      sum0_b = r0 * n0 + r1 * n1 + r2 * n2;
+      if (p.has_shortcut) sum1_b = mr0 * n0 + mr1 * n1 + mr2 * n2;
+    }
+    {
+      const uint idx4 = tid + 512u;
+      const float4 v0 = s0_4[idx4], v1 = s1_4[idx4], v2 = s2_4[idx4];
+      const float4 ud = p.has_add ? float4(bfloat4(float4(u4[idx4]) + float4(a4[idx4]))) : float4(u4[idx4]);
+      const float4 n0 = m00 * v0 + m01 * v1 + m02 * v2 + w0 * ud;
+      const float4 n1 = m10 * v0 + m11 * v1 + m12 * v2 + w1 * ud;
+      const float4 n2 = m20 * v0 + m21 * v1 + m22 * v2 + w2 * ud;
+      s0_4[idx4] = n0; s1_4[idx4] = n1; s2_4[idx4] = n2;
+      sum0_c = r0 * n0 + r1 * n1 + r2 * n2;
+      if (p.has_shortcut) sum1_c = mr0 * n0 + mr1 * n1 + mr2 * n2;
+    }
+
+    const float sq0 = dot(sum0_a, sum0_a) + dot(sum0_b, sum0_b) + dot(sum0_c, sum0_c);
+    const float inv0 = rms_inverse_of_sums<8>(sq0, 3072u, red0, tid, lane, sg, p.eps);
+    dst0_4[tid] = bfloat4(sum0_a * inv0 * nw0_4[tid]);
+    dst0_4[tid + 256u] = bfloat4(sum0_b * inv0 * nw0_4[tid + 256u]);
+    dst0_4[tid + 512u] = bfloat4(sum0_c * inv0 * nw0_4[tid + 512u]);
+
+    if (p.has_shortcut) {
+      const float sq1 = dot(sum1_a, sum1_a) + dot(sum1_b, sum1_b) + dot(sum1_c, sum1_c);
+      const float inv1 = rms_inverse_of_sums<8>(sq1, 3072u, red1, tid, lane, sg, p.eps);
+      dst1_4[tid] = bfloat4(sum1_a * inv1 * nw1_4[tid]);
+      dst1_4[tid + 256u] = bfloat4(sum1_b * inv1 * nw1_4[tid + 256u]);
+      dst1_4[tid + 512u] = bfloat4(sum1_c * inv1 * nw1_4[tid + 512u]);
+    }
+    return;
+  }
+
   float sq0 = 0.0f, sq1 = 0.0f;
   for (uint d = tid; d < p.hidden; d += 256) {
     const float v0 = s0[d], v1 = s1[d], v2 = s2[d];
-    const float ud = float(u[d]);
+    const float ud = p.has_add ? float(bfloat(float(u[d]) + float(a[d]))) : float(u[d]);
     const float n0 = m00 * v0 + m01 * v1 + m02 * v2 + w0 * ud;
     const float n1 = m10 * v0 + m11 * v1 + m12 * v2 + w1 * ud;
     const float n2 = m20 * v0 + m21 * v1 + m22 * v2 + w2 * ud;
@@ -154,16 +275,118 @@ kernel void nemo_wide_residual_write_read_rms(device float *streams [[buffer(0)]
   const float inv0 = rms_inverse_of_sums<8>(sq0, p.hidden, red0, tid, lane, sg, p.eps);
   const float inv1 = p.has_shortcut ? rms_inverse_of_sums<8>(sq1, p.hidden, red1, tid, lane, sg, p.eps) : 0.0f;
 
-  device bfloat *dst0 = out + ulong(group) * p.hidden;
-  device bfloat *dst1 = p.has_shortcut ? shortcut_out + ulong(group) * p.hidden : nullptr;
   for (uint d = tid; d < p.hidden; d += 256) {
     const float n0 = s0[d], n1 = s1[d], n2 = s2[d];
-    const float sum0 = r0 * n0 + r1 * n1 + r2 * n2;
-    dst0[d] = bfloat(sum0 * inv0 * norm_w[d]);
+    dst0[d] = bfloat((r0 * n0 + r1 * n1 + r2 * n2) * inv0 * norm_w[d]);
     if (p.has_shortcut) {
-      const float sum1 = mr0 * n0 + mr1 * n1 + mr2 * n2;
-      dst1[d] = bfloat(sum1 * inv1 * moe_norm_w[d]);
+      dst1[d] = bfloat((mr0 * n0 + mr1 * n1 + mr2 * n2) * inv1 * moe_norm_w[d]);
     }
+  }
+}
+
+// Fused MoE weighted combine (zero residual) + RMSNorm for latent width (e.g. 768 = 3 * 256).
+// Grid: (rows, 1, 1), TG: (256, 1, 1). Eliminates zeroLatent read and intermediate moeRouted write.
+kernel void nemo_moe_combine_rmsnorm(device const bfloat *expert_output [[buffer(0)]],
+                                     device const uint *route_rows [[buffer(1)]],
+                                     device const float *routing_weights [[buffer(2)]],
+                                     device const float *norm_w [[buffer(3)]],
+                                     device bfloat *out [[buffer(4)]],
+                                     constant NemoMoeCombineNormParams &p [[buffer(5)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float red[8];
+  const uint row = group;
+  if (row >= p.rows) return;
+  const ulong route_base = ulong(row) * p.routes_per_row;
+  device bfloat *dst = out + ulong(row) * p.hidden_size;
+
+  float sq = 0.0f;
+  for (uint d = tid; d < p.hidden_size; d += 256) {
+    float acc = 0.0f;
+    for (uint slot = 0; slot < p.routes_per_row; ++slot) {
+      const uint grouped = route_rows[route_base + slot];
+      if (grouped == ~0u) continue;
+      acc += routing_weights[route_base + slot] * float(expert_output[ulong(grouped) * p.hidden_size + d]);
+    }
+    const float v = float(bfloat(acc));
+    dst[d] = bfloat(v);
+    sq += v * v;
+  }
+  const float inv = rms_inverse_of_sums<8>(sq, p.hidden_size, red, tid, lane, sg, p.eps);
+  for (uint d = tid; d < p.hidden_size; d += 256) {
+    dst[d] = bfloat(float(dst[d]) * inv * norm_w[d]);
+  }
+}
+
+// Multi-threadgroup vectorized GPU argmax over FP32 logits [vocab] -> partial {val, idx} per TG.
+// Grid: (32, 1, 1), TG: (256, 1, 1). CPU reduces the 32 partials in ~20 ns.
+kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
+                            device NemoArgmaxPartial *partials [[buffer(1)]],
+                            constant uint &vocab [[buffer(2)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint groups [[threadgroups_per_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+
+  const uint chunk = (vocab + groups - 1u) / groups;
+  const uint start = group * chunk;
+  const uint end = min(vocab, start + chunk);
+
+  float best_v = -INFINITY;
+  uint best_i = 0xFFFFFFFFu;
+
+  const uint start4 = (start + 3u) & ~3u;
+  const uint end4 = end & ~3u;
+  for (uint i = start + tid; i < min(start4, end); i += 256u) {
+    const float v = logits[i];
+    if (v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  if (end4 > start4) {
+    device const float4 *logits4 = reinterpret_cast<device const float4 *>(logits);
+    for (uint i4 = (start4 >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
+      const float4 v4 = logits4[i4];
+      const uint base = i4 << 2;
+      if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+      if (v4.y > best_v || (v4.y == best_v && base + 1u < best_i)) { best_v = v4.y; best_i = base + 1u; }
+      if (v4.z > best_v || (v4.z == best_v && base + 2u < best_i)) { best_v = v4.z; best_i = base + 2u; }
+      if (v4.w > best_v || (v4.w == best_v && base + 3u < best_i)) { best_v = v4.w; best_i = base + 3u; }
+    }
+  }
+  for (uint i = max(end4, start) + tid; i < end; i += 256u) {
+    const float v = logits[i];
+    if (v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+
+  const float max_sg = simd_max(best_v);
+  const uint cand = (best_v == max_sg) ? best_i : 0xFFFFFFFFu;
+  const uint win = simd_min(cand);
+  if (lane == 0) {
+    sg_val[sg] = max_sg;
+    sg_idx[sg] = win;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float g_v = sg_val[0];
+    uint g_i = sg_idx[0];
+    for (uint s = 1; s < 8; ++s) {
+      if (sg_val[s] > g_v || (sg_val[s] == g_v && sg_idx[s] < g_i)) {
+        g_v = sg_val[s];
+        g_i = sg_idx[s];
+      }
+    }
+    partials[group].val = g_v;
+    partials[group].idx = g_i;
   }
 }
 

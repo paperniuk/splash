@@ -164,6 +164,7 @@ private:
   metal::MetalBuffer routedOut_;
   metal::MetalBuffer lastNormOut_;
   metal::MetalBuffer logitsF32_;
+  metal::MetalBuffer argmaxBuf_;
 
   // GDP scratch.
   metal::MetalBuffer qkvg_;

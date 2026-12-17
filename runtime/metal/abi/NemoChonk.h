@@ -20,7 +20,20 @@ typedef struct {
   uint32_t hidden;
   float eps;
   uint32_t has_shortcut;
+  uint32_t has_add;
 } NemoWideReadParams;
+
+typedef struct {
+  float val;
+  uint32_t idx;
+} NemoArgmaxPartial;
+
+typedef struct {
+  uint32_t rows;
+  uint32_t hidden_size;
+  uint32_t routes_per_row;
+  float eps;
+} NemoMoeCombineNormParams;
 
 typedef struct {
   uint32_t rows;
