@@ -1,5 +1,7 @@
 #include "model/NemoChonk.hpp"
 
+#include "StderrLine.hpp"
+#include "ane/Program.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/NemoChonk.h"
@@ -178,6 +180,7 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
       useMmaMoe_(backend.capabilities().isApple7Or8()) {
   loadWeights(ggufPath);
   allocateStateAndScratch();
+  initAneMixer();
   reset();
 }
 
@@ -582,6 +585,112 @@ void NemoChonkModel::allocateStateAndScratch() {
   std::memset(linearScratch_.counters.contents(), 0, linearScratch_.counters.sizeBytes());
 }
 
+void NemoChonkModel::initAneMixer() {
+  if (!options_.aneMixer) return;
+  if (const auto why = ane::unavailable()) {
+    logWarning("NemoChonk ANE mixer disabled (", *why, ")");
+    return;
+  }
+  constexpr uint32_t kAneBlockWidth = 4608;
+  const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
+                                                    config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
+  const uint32_t qkvgStride = convChannels + config_.ssmInner;
+  const uint32_t dsaQkvStride = config_.attnHeads * config_.headDim + 2 * config_.headDim;
+
+  if (qkvgStride % kAneBlockWidth != 0 || dsaQkvStride != kAneBlockWidth) return;
+
+  std::vector<ops::NemoAneMixerLayer> specs(layers_.size());
+  uint32_t totalBlocks = 0;
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    const LayerWeights &l = layers_[i];
+    if (!l.isDsa) {
+      const uint32_t blocks = std::min(l.hasMoe ? options_.aneGdpMoeBlocks : options_.aneGdpDenseBlocks,
+                                       qkvgStride / kAneBlockWidth);
+      if (blocks > 0) {
+        specs[i] = {&l.qkvg.blocks().segments.front(), qkvgStride, blocks};
+        totalBlocks += blocks;
+      }
+    } else if (l.hasMoe && options_.aneDsaMoe) {
+      specs[i] = {&l.dsaQkv.blocks().segments.front(), dsaQkvStride, 1u};
+      totalBlocks += 1u;
+    }
+  }
+  if (!totalBlocks) return;
+
+  aneMixer_ = std::make_unique<ops::AneNemoMixer>(backend_, specs, kAneBlockWidth, options_.aneMinRows,
+                                                  options_.maxChunkRows);
+}
+
+void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const {
+  const uint32_t H = config_.hidden;
+  const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
+
+  const ops::FloatTile rTile = lin.ggufFloatTile(rows, config_.experts, ops::QuantizedSegment::kFloat32);
+  ops::addGgufFloat(graph, shortcutOut_, l.router, moeScratch_.groupedInput, rows,
+                    SPLASH_MOE_WIDE_EXPERT_SLOTS, 0, ops::FloatOutput::Float32, rTile);
+  graph.add("moe_route_select_f32_e512_sigmoid_biased_s0",
+            {moeScratch_.groupedInput, l.expProbsB, moeScratch_.selectedExperts, moeScratch_.routingWeights},
+            MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
+            {rows, 1, 1}, {SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, 1});
+
+  const uint32_t tileRows = (rows > 32) ? 32u : 8u;
+  const uint32_t upCols = config_.moeExpertFfn / GGUF_TILE_COLUMNS;
+  const uint32_t dnCols = config_.moeLatent / GGUF_TILE_COLUMNS;
+  const uint32_t maxTiles = static_cast<uint32_t>(std::min<uint64_t>(
+      uint64_t{rows} * config_.expertsPerToken / tileRows + config_.experts,
+      uint64_t{rows} * config_.expertsPerToken));
+
+  graph.add("moe_group_routes_e512_s0",
+            {moeScratch_.selectedExperts, moeScratch_.tileDescriptors, moeScratch_.tileCount,
+             moeScratch_.groupedRoutes, moeScratch_.routeRows, slotTable_, moeScratch_.expertSlots},
+            MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0},
+            {1, 1, 1}, {SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, 1});
+
+  addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
+  graph.add("moe_gather_rows",
+            {moeLatent_, moeScratch_.groupedRoutes, moeScratch_.tileDescriptors, moeScratch_.tileCount,
+             moeScratch_.groupedInput},
+            MoeGatherParams{config_.moeLatent, config_.expertsPerToken},
+            {maxTiles, config_.moeLatent / 256, 1}, {256, 1, 1});
+
+  const std::string prefix = (useMmaMoe_ ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") +
+                             std::to_string(tileRows);
+  const uint32_t upFmt = l.routedUp.formatId;
+  const uint32_t dnFmt = l.routedDown.formatId;
+  const std::array<uint32_t, 2> upFmts{upFmt, upFmt};
+  const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
+
+  graph.add(prefix + "_up_relu2_s0",
+            {moeScratch_.groupedInput, moeScratch_.tileDescriptors, moeScratch_.tileCount,
+             slotTable_, slotTable_, slotTable_, moeScratch_.expertIntermediate, slotTable_, expertScales_},
+            MoeGgufExpertParams{config_.moeLatent, config_.moeExpertFfn, config_.experts,
+                                upFmt, upFmt, config_.experts, config_.experts, MOE_TILES_ALL},
+            {upCols, maxTiles, 1},
+            metal::IndirectGrid{moeScratch_.tileCount, offsetof(MoeTileCount, gate_up_grid)},
+            {GGUF_STAGED_THREADS, 1, 1});
+  graph.specialize(upFmts);
+  graph.addresses(l.expertChunks.planes());
+
+  graph.add(prefix + "_down_s0",
+            {moeScratch_.expertIntermediate, moeScratch_.tileDescriptors, moeScratch_.tileCount,
+             slotTable_, slotTable_, slotTable_, moeScratch_.expertOutput, slotTable_, expertScales_},
+            MoeGgufExpertParams{config_.moeExpertFfn, config_.moeLatent, config_.experts,
+                                dnFmt, dnFmt, config_.experts, config_.experts, MOE_TILES_ALL},
+            {dnCols, maxTiles, 1},
+            metal::IndirectGrid{moeScratch_.tileCount, offsetof(MoeTileCount, down_grid)},
+            {GGUF_STAGED_THREADS, 1, 1});
+  graph.specialize(dnFmts);
+  graph.addresses(l.expertChunks.planes());
+
+  // Fused weighted combine + RMSNorm (no zeroLatent read, no moeRouted intermediate write).
+  graph.add("nemo_moe_combine_rmsnorm",
+            {moeScratch_.expertOutput, moeScratch_.routeRows, moeScratch_.routingWeights,
+             l.ffnRoutedNorm, moeNormed_},
+            NemoMoeCombineNormParams{rows, config_.moeLatent, config_.expertsPerToken, config_.rmsEps},
+            {rows, 1, 1}, {256, 1, 1});
+  addLinear(graph, moeNormed_, l.latentUp, routedOut_, rows);
+}
+
 void NemoChonkModel::reset() {
   for (GdpState &s : gdpStates_) {
     std::memset(s.convState.contents(), 0, s.convState.sizeBytes());
@@ -612,7 +721,8 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
 
   std::memcpy(tokensBuf_.contents(), tokens.data(), uint64_t{rows} * sizeof(uint32_t));
 
-  metal::CommandGraph graph(1024);
+  const bool useAne = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
+  metal::CommandGraph graph(useAne ? 1536 : 1024);
   const uint32_t H = config_.hidden;
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
                                                     config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
@@ -621,239 +731,218 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
   const uint32_t kvLen = position_ + rows;
   const ops::Linear &lin = (rows == 1) ? linearDecode_ : linearPrefill_;
 
-  // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
-  ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
-  {
-    const LayerWeights &l0 = layers_[0];
-    graph.add("nemo_wide_residual_init_read_rms",
-              {subUpdate_, streams_, l0.hcAttnRead, l0.attnNorm, normOut_,
-               l0.hasMoe ? l0.hcMoeRead : l0.hcAttnRead,
-               l0.hasMoe ? l0.ffnPreExpNorm : l0.attnNorm,
-               shortcutOut_},
-              NemoWideReadParams{rows, H, config_.rmsEps, l0.hasMoe ? 1u : 0u, 0u},
-              {rows, 1, 1}, {256, 1, 1});
-  }
-
-  // 2. Run all 40 layers with fused wide-residual write+read boundaries.
-  for (uint32_t il = 0; il < config_.blocks; ++il) {
-    const LayerWeights &l = layers_[il];
-
-    if (!l.isDsa) {
-      // GDP mixer.
-      const GdpState &st = gdpStates_[l.gdpIndex];
-      const ops::PreparedInput prep = addLinear(graph, normOut_, l.qkvg, qkvg_, rows);
-      addLinear(graph, normOut_, l.ba, ba_, rows, prep);
-
-      const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
-                             config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
-      if (rows == 1) {
-        graph.add("nemo_gdp_decode_fused",
-                  {qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState, st.ssmState, gdpGated_},
-                  gp, {config_.ssmHeads, 1, 1}, {32, 8, 1});
-      } else {
-        graph.add("nemo_gdp_conv_silu", {qkvg_, l.ssmConv1d, st.convState, convOut_}, gp,
-                  {(convChannels + 255) / 256, 1, 1}, {256, 1, 1});
-        graph.add("nemo_gdp_prep_qk_gb", {convOut_, ba_, l.ssmA, l.ssmDtB, gdpBeta_, gdpDecay_}, gp,
-                  {config_.ssmHeads, rows, 1}, {32, 4, 1});
-        graph.add("nemo_gdp_scan", {convOut_, gdpBeta_, gdpDecay_, st.ssmState, gdpOutF32_}, gp,
-                  {config_.ssmHeads, config_.ssmValDim / 16, 1}, {32, 4, 1});
-        graph.add("nemo_gdp_gate_norm", {gdpOutF32_, qkvg_, l.ssmNorm, gdpGated_}, gp,
-                  {config_.ssmHeads, rows, 1}, {config_.ssmValDim, 1, 1});
-      }
-      addLinear(graph, gdpGated_, l.wo, subUpdate_, rows);
-    } else {
-      // DSA sparse MQA mixer.
-      const DsaState &st = dsaStates_[l.dsaIndex];
-      const ops::PreparedInput prep = addLinear(graph, normOut_, l.dsaQkv, dsaQkv_, rows);
-      addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep);
-
-      graph.add("nemo_dsa_write_cache",
-                {dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.vCache, st.ikCache},
-                NemoDsaWriteParams{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps},
-                {rows, 1, 1}, {128, 1, 1});
-
-      if (kvLen > config_.idxTopK) {
-        graph.add("nemo_layernorm_bf16", {normOut_, l.idxQNormW, l.idxQNormB, dsaIqIn_},
-                  NemoNormParams{rows, H, config_.lnEps}, {rows, 1, 1}, {256, 1, 1});
-        addLinear(graph, dsaIqIn_, l.indexerQB, dsaIq_, rows);
-
-        const ops::FloatTile iwTile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
-        ops::addGgufFloat(graph, normOut_, l.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
-
-        const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
-        const NemoDsaIndexerParams idxP{rows, position_, kvLen, config_.idxTopK, config_.idxHeads,
-                                        config_.idxDim, options_.maxSeqLen, 8, weightScale};
-        graph.add("nemo_dsa_indexer_scores", {dsaIq_, st.ikCache, dsaIw_, dsaScores_}, idxP,
-                  {(kvLen + 31) / 32, rows, 1}, {32, 4, 1});
-        graph.add("nemo_dsa_indexer_topk", {dsaScores_, dsaTopk_}, idxP, {rows, 1, 1}, {256, 1, 1});
-      }
-
-      const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
-      if (rows < kDsaDecodeRowCutoff) {
-        const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
-        const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
-        const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
-                                    config_.headDim, dsaQkvStride, splits, attnScale};
-        graph.add("nemo_dsa_mqa_decode_split",
-                  {dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_, dsaPartialL_, dsaPartialO_},
-                  mqaP, {splits, 1, rows}, {32, 16, 1});
-        graph.add("nemo_dsa_mqa_decode_reduce",
-                  {dsaPartialM_, dsaPartialL_, dsaPartialO_, dsaAttnOut_},
-                  mqaP, {config_.attnHeads, rows, 1}, {256, 1, 1});
-      } else {
-        const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
-                                    config_.headDim, dsaQkvStride, 1, attnScale};
-        graph.add("nemo_dsa_mqa_prefill",
-                  {dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_},
-                  mqaP, {1, 1, rows}, {32, 4, 1});
-      }
-      addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows);
+  try {
+    // 1. Token embeddings -> fused init + layer 0 pre-mixer wide residual read + RMSNorm.
+    ops::Embedding::add(graph, tokensBuf_, tokenEmbd_, subUpdate_, rows);
+    {
+      const LayerWeights &l0 = layers_[0];
+      graph.add("nemo_wide_residual_init_read_rms",
+                {subUpdate_, streams_, l0.hcAttnRead, l0.attnNorm, normOut_,
+                 l0.hasMoe ? l0.hcMoeRead : l0.hcAttnRead,
+                 l0.hasMoe ? l0.ffnPreExpNorm : l0.attnNorm,
+                 shortcutOut_},
+                NemoWideReadParams{rows, H, config_.rmsEps, l0.hasMoe ? 1u : 0u, 0u},
+                {rows, 1, 1}, {256, 1, 1});
     }
 
-    if (!l.hasDenseFfn && !l.hasMoe) {
-      // No FFN in this block: fuse mixer write directly with next block's pre-mixer read (+ shortcut).
+    // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer offload.
+    for (uint32_t il = 0; il < config_.blocks; ++il) {
+      const LayerWeights &l = layers_[il];
+      const bool aneLayer = useAne && aneMixer_->offloadsLayer(il);
+      bool shortcutMoeRan = false;
+
+      if (!l.isDsa) {
+        // GDP mixer.
+        const GdpState &st = gdpStates_[l.gdpIndex];
+        if (aneLayer) {
+          aneMixer_->start(graph, il, normOut_, rows);
+          // Concurrently on GPU while ANE computes offloaded qkvg [4608, 3072] blocks:
+          // run any remaining GPU qkvg columns + ba, plus the ENTIRE Shortcut MoE on MoE layers!
+          ops::PreparedInput prep{};
+          if (const auto &gp = aneMixer_->gpuProjection(il)) {
+            prep = addLinear(graph, normOut_, *gp, qkvg_, rows);
+          }
+          addLinear(graph, normOut_, l.ba, ba_, rows, prep);
+          if (l.hasMoe) {
+            addShortcutMoe(graph, l, rows);
+            shortcutMoeRan = true;
+          }
+          aneMixer_->join(graph, qkvg_);
+        } else {
+          const ops::PreparedInput prep = addLinear(graph, normOut_, l.qkvg, qkvg_, rows);
+          addLinear(graph, normOut_, l.ba, ba_, rows, prep);
+        }
+
+        const NemoGdpParams gp{rows, config_.ssmHeads, config_.ssmKeyDim, config_.ssmValDim,
+                               config_.householder, config_.ssmConvK, convChannels, qkvgStride, 128, config_.rmsEps};
+        if (rows == 1) {
+          graph.add("nemo_gdp_decode_fused",
+                    {qkvg_, ba_, l.ssmConv1d, l.ssmA, l.ssmDtB, l.ssmNorm, st.convState, st.ssmState, gdpGated_},
+                    gp, {config_.ssmHeads, 1, 1}, {32, 8, 1});
+        } else {
+          graph.add("nemo_gdp_conv_silu", {qkvg_, l.ssmConv1d, st.convState, convOut_}, gp,
+                    {(convChannels + 255) / 256, 1, 1}, {256, 1, 1});
+          graph.add("nemo_gdp_prep_qk_gb", {convOut_, ba_, l.ssmA, l.ssmDtB, gdpBeta_, gdpDecay_}, gp,
+                    {config_.ssmHeads, rows, 1}, {32, 4, 1});
+          graph.add("nemo_gdp_scan", {convOut_, gdpBeta_, gdpDecay_, st.ssmState, gdpOutF32_}, gp,
+                    {config_.ssmHeads, config_.ssmValDim / 16, 1}, {32, 4, 1});
+          graph.add("nemo_gdp_gate_norm", {gdpOutF32_, qkvg_, l.ssmNorm, gdpGated_}, gp,
+                    {config_.ssmHeads, rows, 1}, {config_.ssmValDim, 1, 1});
+        }
+        addLinear(graph, gdpGated_, l.wo, subUpdate_, rows);
+      } else {
+        // DSA sparse MQA mixer.
+        const DsaState &st = dsaStates_[l.dsaIndex];
+        if (aneLayer) {
+          aneMixer_->start(graph, il, normOut_, rows);
+          // Concurrently on GPU while ANE computes dsaQkv [4608, 3072]:
+          // run indexerK + the ENTIRE Shortcut MoE on DSA+MoE layers!
+          addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows);
+          if (l.hasMoe) {
+            addShortcutMoe(graph, l, rows);
+            shortcutMoeRan = true;
+          }
+          aneMixer_->join(graph, dsaQkv_);
+        } else {
+          const ops::PreparedInput prep = addLinear(graph, normOut_, l.dsaQkv, dsaQkv_, rows);
+          addLinear(graph, normOut_, l.indexerK, dsaIkRaw_, rows, prep);
+        }
+
+        graph.add("nemo_dsa_write_cache",
+                  {dsaQkv_, dsaIkRaw_, l.idxKNormW, l.idxKNormB, st.kCache, st.vCache, st.ikCache},
+                  NemoDsaWriteParams{rows, position_, dsaQkvStride, config_.headDim, config_.idxDim, config_.lnEps},
+                  {rows, 1, 1}, {128, 1, 1});
+
+        if (kvLen > config_.idxTopK) {
+          graph.add("nemo_layernorm_bf16", {normOut_, l.idxQNormW, l.idxQNormB, dsaIqIn_},
+                    NemoNormParams{rows, H, config_.lnEps}, {rows, 1, 1}, {256, 1, 1});
+          addLinear(graph, dsaIqIn_, l.indexerQB, dsaIq_, rows);
+
+          const ops::FloatTile iwTile = lin.ggufFloatTile(rows, 8, ops::QuantizedSegment::kFloat32);
+          ops::addGgufFloat(graph, normOut_, l.indexerProj, dsaIw_, rows, 8, 0, ops::FloatOutput::Float32, iwTile);
+
+          const float weightScale = 1.0f / std::sqrt(float(config_.idxDim * config_.idxHeads));
+          const NemoDsaIndexerParams idxP{rows, position_, kvLen, config_.idxTopK, config_.idxHeads,
+                                          config_.idxDim, options_.maxSeqLen, 8, weightScale};
+          graph.add("nemo_dsa_indexer_scores", {dsaIq_, st.ikCache, dsaIw_, dsaScores_}, idxP,
+                    {(kvLen + 31) / 32, rows, 1}, {32, 4, 1});
+          graph.add("nemo_dsa_indexer_topk", {dsaScores_, dsaTopk_}, idxP, {rows, 1, 1}, {256, 1, 1});
+        }
+
+        const float attnScale = 1.0f / std::sqrt(float(config_.headDim));
+        if (rows < kDsaDecodeRowCutoff) {
+          const uint32_t effKeys = std::min(kvLen, config_.idxTopK);
+          const uint32_t splits = std::clamp((effKeys + 15u) / 16u, 1u, kMaxDecodeSplits);
+          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+                                      config_.headDim, dsaQkvStride, splits, attnScale};
+          graph.add("nemo_dsa_mqa_decode_split",
+                    {dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaPartialM_, dsaPartialL_, dsaPartialO_},
+                    mqaP, {splits, 1, rows}, {32, 16, 1});
+          graph.add("nemo_dsa_mqa_decode_reduce",
+                    {dsaPartialM_, dsaPartialL_, dsaPartialO_, dsaAttnOut_},
+                    mqaP, {config_.attnHeads, rows, 1}, {256, 1, 1});
+        } else {
+          const NemoDsaMqaParams mqaP{rows, position_, kvLen, config_.idxTopK, config_.attnHeads,
+                                      config_.headDim, dsaQkvStride, 1, attnScale};
+          graph.add("nemo_dsa_mqa_prefill",
+                    {dsaQkv_, st.kCache, st.vCache, dsaTopk_, dsaAttnOut_},
+                    mqaP, {1, 1, rows}, {32, 4, 1});
+        }
+        addLinear(graph, dsaAttnOut_, l.dsaWo, subUpdate_, rows);
+      }
+
+      if (!l.hasDenseFfn && !l.hasMoe) {
+        // No FFN in this block: fuse mixer write directly with next block's pre-mixer read (+ shortcut).
+        if (il + 1 < config_.blocks) {
+          const LayerWeights &nxt = layers_[il + 1];
+          graph.add("nemo_wide_residual_write_read_rms",
+                    {streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                     nxt.hcAttnRead, nxt.attnNorm, normOut_,
+                     nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
+                     nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm,
+                     shortcutOut_},
+                    NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, 0u},
+                    {rows, 1, 1}, {256, 1, 1});
+        } else {
+          graph.add("nemo_wide_residual_write", {streams_, subUpdate_, l.hcAttnMix, l.hcAttnWrite},
+                    NemoWideWriteParams{rows, H}, {rows, 1, 1}, {256, 1, 1});
+        }
+        continue;
+      }
+
+      // Fuse mixer write + FFN pre-norm read.
+      graph.add("nemo_wide_residual_write_read_rms",
+                {streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                 l.hcFfnRead, l.ffnNorm, normOut_, l.hcFfnRead, l.ffnNorm, normOut_},
+                NemoWideReadParams{rows, H, config_.rmsEps, 0u, 0u},
+                {rows, 1, 1}, {256, 1, 1});
+
+      if (l.hasDenseFfn) {
+        addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
+        const uint64_t count = uint64_t{rows} * config_.denseFfn;
+        graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                  NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp},
+                  {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
+        addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
+      } else {
+        if (!shortcutMoeRan) {
+          addShortcutMoe(graph, l, rows);
+        }
+        // Shared expert on post-mixer normOut_ (routedOut_ is added inside the fused FFN wide-residual write below).
+        addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
+        const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
+        graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                  NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp},
+                  {(shCount + 1023) / 1024, 1, 1}, {256, 1, 1});
+        addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
+      }
+
+      // Fuse FFN write (+ optional MoE routedOut_ add) with next layer's pre-mixer read (or final head read).
+      const uint32_t hasAdd = l.hasMoe ? 1u : 0u;
       if (il + 1 < config_.blocks) {
         const LayerWeights &nxt = layers_[il + 1];
         graph.add("nemo_wide_residual_write_read_rms",
-                  {streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
+                  {streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix, l.hcFfnWrite,
                    nxt.hcAttnRead, nxt.attnNorm, normOut_,
                    nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
                    nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm,
                    shortcutOut_},
-                  NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, 0u},
+                  NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd},
                   {rows, 1, 1}, {256, 1, 1});
-      } else {
-        graph.add("nemo_wide_residual_write", {streams_, subUpdate_, l.hcAttnMix, l.hcAttnWrite},
-                  NemoWideWriteParams{rows, H}, {rows, 1, 1}, {256, 1, 1});
+      } else if (computeLogits) {
+        // Final layer (il == 39): only row (rows - 1) needs the head readout!
+        const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
+        const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
+        const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
+        const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
+        const metal::MetalBuffer lastAdd =
+            hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t)) : lastUpd;
+        graph.add("nemo_wide_residual_write_read_rms",
+                  {lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite,
+                   hcHeadRead_, outputNorm_, lastNormOut_, hcHeadRead_, outputNorm_, lastNormOut_},
+                  NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd},
+                  {1, 1, 1}, {256, 1, 1});
       }
-      continue;
     }
 
-    // Fuse mixer write + FFN pre-norm read.
-    graph.add("nemo_wide_residual_write_read_rms",
-              {streams_, subUpdate_, subUpdate_, l.hcAttnMix, l.hcAttnWrite,
-               l.hcFfnRead, l.ffnNorm, normOut_, l.hcFfnRead, l.ffnNorm, normOut_},
-              NemoWideReadParams{rows, H, config_.rmsEps, 0u, 0u},
-              {rows, 1, 1}, {256, 1, 1});
-
-    if (l.hasDenseFfn) {
-      addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
-      const uint64_t count = uint64_t{rows} * config_.denseFfn;
-      graph.add("nemo_clamped_relu2_bf16", {denseInter_},
-                NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp},
-                {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
-      addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
-    } else {
-      // Latent Shortcut MoE:
-      const ops::FloatTile rTile = lin.ggufFloatTile(rows, config_.experts, ops::QuantizedSegment::kFloat32);
-      ops::addGgufFloat(graph, shortcutOut_, l.router, moeScratch_.groupedInput, rows,
-                        SPLASH_MOE_WIDE_EXPERT_SLOTS, 0, ops::FloatOutput::Float32, rTile);
-      graph.add("moe_route_select_f32_e512_sigmoid_biased_s0",
-                {moeScratch_.groupedInput, l.expProbsB, moeScratch_.selectedExperts, moeScratch_.routingWeights},
-                MoeBiasedRouteParams{{rows, H, config_.experts, config_.expertsPerToken}, config_.routedScale},
-                {rows, 1, 1}, {SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, 1});
-
-      const uint32_t tileRows = (rows > 32) ? 32u : 8u;
-      const uint32_t upCols = config_.moeExpertFfn / GGUF_TILE_COLUMNS;
-      const uint32_t dnCols = config_.moeLatent / GGUF_TILE_COLUMNS;
-      const uint32_t maxTiles = static_cast<uint32_t>(std::min<uint64_t>(
-          uint64_t{rows} * config_.expertsPerToken / tileRows + config_.experts,
-          uint64_t{rows} * config_.expertsPerToken));
-
-      graph.add("moe_group_routes_e512_s0",
-                {moeScratch_.selectedExperts, moeScratch_.tileDescriptors, moeScratch_.tileCount,
-                 moeScratch_.groupedRoutes, moeScratch_.routeRows, slotTable_, moeScratch_.expertSlots},
-                MoeGroupParams{rows, config_.expertsPerToken, tileRows, config_.experts, upCols, dnCols, 0, 0, 0},
-                {1, 1, 1}, {SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, 1});
-
-      addLinear(graph, shortcutOut_, l.latentDown, moeLatent_, rows);
-      graph.add("moe_gather_rows",
-                {moeLatent_, moeScratch_.groupedRoutes, moeScratch_.tileDescriptors, moeScratch_.tileCount,
-                 moeScratch_.groupedInput},
-                MoeGatherParams{config_.moeLatent, config_.expertsPerToken},
-                {maxTiles, config_.moeLatent / 256, 1}, {256, 1, 1});
-
-      const std::string prefix = (useMmaMoe_ ? "moe_expert_gguf_mma_m" : "moe_expert_gguf_m") +
-                                 std::to_string(tileRows);
-      const uint32_t upFmt = l.routedUp.formatId;
-      const uint32_t dnFmt = l.routedDown.formatId;
-      const std::array<uint32_t, 2> upFmts{upFmt, upFmt};
-      const std::array<uint32_t, 2> dnFmts{dnFmt, dnFmt};
-
-      graph.add(prefix + "_up_relu2_s0",
-                {moeScratch_.groupedInput, moeScratch_.tileDescriptors, moeScratch_.tileCount,
-                 slotTable_, slotTable_, slotTable_, moeScratch_.expertIntermediate, slotTable_, expertScales_},
-                MoeGgufExpertParams{config_.moeLatent, config_.moeExpertFfn, config_.experts,
-                                    upFmt, upFmt, config_.experts, config_.experts, MOE_TILES_ALL},
-                {upCols, maxTiles, 1},
-                metal::IndirectGrid{moeScratch_.tileCount, offsetof(MoeTileCount, gate_up_grid)},
-                {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize(upFmts);
-      graph.addresses(l.expertChunks.planes());
-
-      graph.add(prefix + "_down_s0",
-                {moeScratch_.expertIntermediate, moeScratch_.tileDescriptors, moeScratch_.tileCount,
-                 slotTable_, slotTable_, slotTable_, moeScratch_.expertOutput, slotTable_, expertScales_},
-                MoeGgufExpertParams{config_.moeExpertFfn, config_.moeLatent, config_.experts,
-                                    dnFmt, dnFmt, config_.experts, config_.experts, MOE_TILES_ALL},
-                {dnCols, maxTiles, 1},
-                metal::IndirectGrid{moeScratch_.tileCount, offsetof(MoeTileCount, down_grid)},
-                {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize(dnFmts);
-      graph.addresses(l.expertChunks.planes());
-
-      // Fused weighted combine + RMSNorm (no zeroLatent read, no moeRouted intermediate write).
-      graph.add("nemo_moe_combine_rmsnorm",
-                {moeScratch_.expertOutput, moeScratch_.routeRows, moeScratch_.routingWeights,
-                 l.ffnRoutedNorm, moeNormed_},
-                NemoMoeCombineNormParams{rows, config_.moeLatent, config_.expertsPerToken, config_.rmsEps},
-                {rows, 1, 1}, {256, 1, 1});
-      addLinear(graph, moeNormed_, l.latentUp, routedOut_, rows);
-
-      // Shared expert on post-mixer normOut_ (routedOut_ is added inside the fused FFN wide-residual write below).
-      addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
-      const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
-      graph.add("nemo_clamped_relu2_bf16", {denseInter_},
-                NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp},
-                {(shCount + 1023) / 1024, 1, 1}, {256, 1, 1});
-      addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
+    // 3. LM head + GPU argmax (only on the final token of this call).
+    if (computeLogits) {
+      addLinear(graph, lastNormOut_, lmHead_, logitsF32_, 1);
+      graph.add("nemo_argmax_f32", {logitsF32_, argmaxBuf_}, config_.vocab, {kArgmaxGroups, 1, 1}, {256, 1, 1});
     }
-
-    // Fuse FFN write (+ optional MoE routedOut_ add) with next layer's pre-mixer read (or final head read).
-    const uint32_t hasAdd = l.hasMoe ? 1u : 0u;
-    if (il + 1 < config_.blocks) {
-      const LayerWeights &nxt = layers_[il + 1];
-      graph.add("nemo_wide_residual_write_read_rms",
-                {streams_, subUpdate_, hasAdd ? routedOut_ : subUpdate_, l.hcFfnMix, l.hcFfnWrite,
-                 nxt.hcAttnRead, nxt.attnNorm, normOut_,
-                 nxt.hasMoe ? nxt.hcMoeRead : nxt.hcAttnRead,
-                 nxt.hasMoe ? nxt.ffnPreExpNorm : nxt.attnNorm,
-                 shortcutOut_},
-                NemoWideReadParams{rows, H, config_.rmsEps, nxt.hasMoe ? 1u : 0u, hasAdd},
-                {rows, 1, 1}, {256, 1, 1});
-    } else if (computeLogits) {
-      // Final layer (il == 39): only row (rows - 1) needs the head readout!
-      const uint64_t lastOff = uint64_t{rows - 1} * 3 * H * sizeof(float);
-      const uint64_t lastUpdOff = uint64_t{rows - 1} * H * sizeof(uint16_t);
-      const metal::MetalBuffer lastStream = backend_.view(streams_, lastOff, uint64_t{3} * H * sizeof(float));
-      const metal::MetalBuffer lastUpd = backend_.view(subUpdate_, lastUpdOff, uint64_t{H} * sizeof(uint16_t));
-      const metal::MetalBuffer lastAdd = hasAdd ? backend_.view(routedOut_, lastUpdOff, uint64_t{H} * sizeof(uint16_t))
-                                                : lastUpd;
-      graph.add("nemo_wide_residual_write_read_rms",
-                {lastStream, lastUpd, lastAdd, l.hcFfnMix, l.hcFfnWrite,
-                 hcHeadRead_, outputNorm_, lastNormOut_, hcHeadRead_, outputNorm_, lastNormOut_},
-                NemoWideReadParams{1, H, config_.rmsEps, 0u, hasAdd},
-                {1, 1, 1}, {256, 1, 1});
-    }
+  } catch (const std::exception &e) {
+    if (useAne) aneMixer_->cancelPending(e.what());
+    throw;
+  } catch (...) {
+    if (useAne) aneMixer_->cancelPending("exception while encoding NemoChonk command");
+    throw;
   }
 
-  // 3. LM head + GPU argmax (only on the final token of this call).
-  if (computeLogits) {
-    addLinear(graph, lastNormOut_, lmHead_, logitsF32_, 1);
-    graph.add("nemo_argmax_f32", {logitsF32_, argmaxBuf_}, config_.vocab, {kArgmaxGroups, 1, 1}, {256, 1, 1});
-  }
-
+  if (useAne && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
   const metal::CommandTiming t = backend_.submitCommandAsync(graph.command()).wait();
+  if (useAne && !aneMixer_->finish(t)) {
+    throw std::runtime_error("NemoChonk ANE mixer failed: " + aneMixer_->reason());
+  }
   position_ += rows;
   return {t.gpuSeconds, t.wallSeconds};
 }

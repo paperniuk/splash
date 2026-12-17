@@ -1,0 +1,148 @@
+#pragma once
+
+#include "ane/Handoff.hpp"
+#include "ane/Program.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/abi/ExecutionGeometry.h"
+#include "ops/Linear.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace splash::ops {
+
+// Per-layer specification for NemoChonk's 16-bit FP16 ANE mixer offload.
+// Both GDP qkvg [18432, 3072] (= 4 x [4608, 3072]) and DSA dsaQkv [4608, 3072]
+// (= 1 x [4608, 3072]) share the exact [4608, 3072] block geometry, allowing a
+// single compiled ANE MIL program to serve all offloaded blocks across the model.
+struct NemoAneMixerLayer final {
+  const QuantizedSegment *segment = nullptr; // Full qkvg or dsaQkv quantized segment
+  uint32_t dstStride = 0;                    // Total output columns (18432 for GDP, 4608 for DSA)
+  uint32_t aneBlocks = 0;                    // Trailing blocks of blockWidth (4608) assigned to ANE (0..4)
+};
+
+// Prefill-only Neural Engine offload for NemoChonk mixer projections.
+// Chains 1..4 [blockWidth, hidden] FP16 matmul evaluations in ANE hardware per
+// offloaded layer via MTLSharedEvent so the GPU concurrently executes Shortcut
+// MoE and/or remaining GPU mixer slices with a single host join per layer.
+class AneNemoMixer final {
+public:
+  static constexpr uint32_t kMaxBlocksPerLayer = 4;
+  static constexpr uint32_t kMinimumFunctionRows = 256;
+  // Apple7 (M1 Max) ANE hardware rejects >~100 concurrently queued shared-event requests with status=0x16.
+  static constexpr uint32_t kMostInFlight = 100;
+
+  struct Served final {
+    uint64_t commands = 0;
+    uint64_t evaluations = 0;
+    double milliseconds = 0.0;
+  };
+
+  AneNemoMixer(metal::MetalBackend &backend, std::span<const NemoAneMixerLayer> layers, uint32_t blockWidth,
+               uint32_t minimumRows, uint32_t maximumRows, std::function<bool()> interrupted = {});
+  ~AneNemoMixer();
+  AneNemoMixer(const AneNemoMixer &) = delete;
+  AneNemoMixer &operator=(const AneNemoMixer &) = delete;
+
+  [[nodiscard]] uint32_t hiddenSize() const noexcept { return hidden_; }
+  [[nodiscard]] uint32_t blockWidth() const noexcept { return blockWidth_; }
+  [[nodiscard]] uint32_t minimumRows() const noexcept { return minimumRows_; }
+  [[nodiscard]] uint32_t maximumRows() const noexcept { return maximumRows_; }
+  [[nodiscard]] uint32_t totalBlocks() const noexcept { return totalBlocks_; }
+  [[nodiscard]] uint64_t allocatedBytes() const noexcept { return allocatedBytes_; }
+  [[nodiscard]] const Served &served() const noexcept { return served_; }
+  [[nodiscard]] bool retired() const { return handoff_.retired(); }
+  [[nodiscard]] std::string reason() const { return handoff_.reason(); }
+
+  [[nodiscard]] bool offloads(uint32_t rows) const;
+  [[nodiscard]] bool offloadsLayer(uint32_t layer) const noexcept;
+  // Remaining leading columns of qkvg/dsaQkv for GPU execution, if any.
+  [[nodiscard]] const std::optional<Projection> &gpuProjection(uint32_t layer) const noexcept {
+    return layerSpecs_[layer].gpuProj;
+  }
+
+  bool begin();
+  // Packs `normalized` [rows, hidden] BF16, signals ANE to execute all offloaded
+  // blocks of `layer` back-to-back, and opens a hostBeside overlap region.
+  void start(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &normalized, uint32_t rows);
+  // Joins ANE completion for `layer` and unpacks all offloaded blocks into `dst`.
+  void join(metal::CommandGraph &graph, const metal::MetalBuffer &dst);
+
+  [[nodiscard]] bool hasJobs() const noexcept { return !jobs_.empty(); }
+  void enqueuePending();
+  void cancelPending(const std::string &reason);
+  [[nodiscard]] bool finish(const metal::CommandTiming &timing = {});
+
+private:
+  struct LayerSpec final {
+    uint32_t dstStride = 0;
+    uint32_t aneBlocks = 0;
+    uint32_t aneStartCol = 0;
+    std::optional<Projection> gpuProj;
+  };
+
+  struct Job final {
+    uint32_t evalIndex = 0;
+    uint32_t layer = 0;
+    uint32_t slot = 0;
+    uint32_t rows = 0;
+    uint64_t ready = 0;
+    uint64_t done = 0;
+  };
+
+  struct Pending final {
+    uint32_t layer = 0;
+    uint32_t rows = 0;
+  };
+
+  struct Memory final {
+    metal::MetalBuffer sxF32;
+    metal::MetalBuffer status;
+    metal::MetalBuffer permits;
+    metal::MetalBuffer permit;
+    ane::Surface input;
+    std::array<ane::Surface, kMaxBlocksPerLayer> outputs;
+  };
+
+  void addUnpack(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst, uint32_t rows,
+                 uint32_t dstStride, uint32_t dstOffset);
+  void queue(const Job &job);
+  void warnStopped();
+
+  metal::MetalBackend &backend_;
+  uint32_t hidden_ = 0;
+  uint32_t blockWidth_ = 0;
+  uint32_t minimumRows_ = kMinimumFunctionRows;
+  uint32_t maximumRows_ = 512;
+  uint32_t totalBlocks_ = 0;
+  uint32_t maxUsedSlots_ = 0;
+  std::vector<uint32_t> functionRows_;
+  std::vector<LayerSpec> layerSpecs_;
+  Memory memory_;
+  // layerWeights_[layer][slot] for slot in 0..aneBlocks-1
+  std::vector<std::vector<ane::Surface>> layerWeights_;
+  std::unique_ptr<ane::Program> program_;
+  // bindings_[evalIndex][layer][slot]
+  std::vector<std::vector<std::vector<ane::Program::Binding>>> bindings_;
+
+  std::vector<Job> jobs_;
+  std::optional<Pending> pending_;
+  uint32_t joined_ = 0;
+  uint32_t committedEvaluations_ = 0;
+  uint32_t committedRows_ = 0;
+  uint32_t committedFuncRows_ = 0;
+  Served served_;
+  bool unfinished_ = false;
+  bool warned_ = false;
+  uint64_t allocatedBytes_ = 0;
+  // Destroyed first: waits for any in-flight ANE evaluations before freeing surfaces/programs.
+  ane::Handoff handoff_;
+};
+
+} // namespace splash::ops

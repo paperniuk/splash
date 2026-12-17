@@ -251,9 +251,10 @@ void runBenchmark(NemoChonkModel &model, const std::string &promptsPath, uint32_
     }
   }
 
-  std::printf("\n=== BENCHMARK (repeats=%u, n_predict=%u, chunk=%u, int8=%s) ===\n",
+  std::printf("\n=== BENCHMARK (repeats=%u, n_predict=%u, chunk=%u, int8=%s, ane_mixer=%s) ===\n",
               repeats, nPredict, model.options().maxChunkRows,
-              model.options().int8Activations == ops::Int8Activations::On ? "on" : "off");
+              model.options().int8Activations == ops::Int8Activations::On ? "on" : "off",
+              model.aneMixer() ? "on" : "off");
 
   NSMutableArray *jsonResults = [NSMutableArray array];
 
@@ -365,6 +366,15 @@ int main(int argc, char **argv) {
         else if (arg == "--chunk" && i + 1 < argc) opts.maxChunkRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--max-seq" && i + 1 < argc) opts.maxSeqLen = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--int8") opts.int8Activations = ops::Int8Activations::On;
+        else if (arg == "--no-ane-mixer") opts.aneMixer = false;
+        else if (arg == "--ane-mixer") opts.aneMixer = true;
+        else if (arg == "--ane-gdp-moe-blocks" && i + 1 < argc)
+          opts.aneGdpMoeBlocks = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == "--ane-gdp-dense-blocks" && i + 1 < argc)
+          opts.aneGdpDenseBlocks = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (arg == "--no-ane-dsa-moe") opts.aneDsaMoe = false;
+        else if (arg == "--ane-min-rows" && i + 1 < argc)
+          opts.aneMinRows = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (arg == "--profile") doProfile = true;
         else {
           std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
@@ -381,11 +391,13 @@ int main(int argc, char **argv) {
       NemoChonkModel model(backend, ggufPath, opts);
       const double loadS = std::chrono::duration<double>(Clock::now() - tLoad).count();
       const auto mem = backend.memoryStats();
-      std::printf("Loaded NemoChonk in %.2fs | weights=%.2f GiB state=%.1f MiB scratch=%.1f MiB | "
+      std::printf("Loaded NemoChonk in %.2fs | weights=%.2f GiB state=%.1f MiB scratch=%.1f MiB ane=%.2f GiB (%u blocks) | "
                   "Metal allocated=%.2f GiB (device=%.2f GiB)\n",
                   loadS, double(model.weightBytes()) / (1024.0 * 1024.0 * 1024.0),
                   double(model.stateBytes()) / (1024.0 * 1024.0),
                   double(model.scratchBytes()) / (1024.0 * 1024.0),
+                  double(model.aneBytes()) / (1024.0 * 1024.0 * 1024.0),
+                  model.aneMixer() ? model.aneMixer()->totalBlocks() : 0u,
                   double(mem.allocatedBytes) / (1024.0 * 1024.0 * 1024.0),
                   double(mem.deviceCurrentAllocatedBytes) / (1024.0 * 1024.0 * 1024.0));
 
@@ -405,6 +417,12 @@ int main(int argc, char **argv) {
           profPrompt.assign(3200, 1032u);
         }
         runProfile(backend, model, profPrompt);
+      }
+      if (const auto *ane = model.aneMixer()) {
+        const auto &s = ane->served();
+        std::printf("ANE mixer summary: commands=%llu evals=%llu ane_total=%.1f ms (%.2f ms/eval)\n",
+                    s.commands, s.evaluations, s.milliseconds,
+                    s.evaluations ? (s.milliseconds / double(s.evaluations)) : 0.0);
       }
       return exitCode;
     } catch (const std::exception &e) {

@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneNemoMixer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Weights.hpp"
@@ -45,6 +46,11 @@ struct NemoChonkOptions final {
   uint32_t maxSeqLen = 8192;
   uint32_t maxChunkRows = 512;
   ops::Int8Activations int8Activations = ops::Int8Activations::Off;
+  bool aneMixer = true;
+  uint32_t aneGdpMoeBlocks = 4;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
+  uint32_t aneGdpDenseBlocks = 1;  // 0..3 blocks of [4608, 3072] on non-MoE GDP layers (1 ANE + 3 GPU balanced)
+  bool aneDsaMoe = true;           // Offload dsaQkv [4608, 3072] on DSA+MoE layers (overlapped with Shortcut MoE)
+  uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
 };
 
 struct NemoChonkStepStats final {
@@ -66,6 +72,8 @@ public:
   [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
   [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
   [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
+  [[nodiscard]] uint64_t aneBytes() const noexcept { return aneMixer_ ? aneMixer_->allocatedBytes() : 0; }
+  [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
 
   // Reset all recurrent GDP states and DSA KV/IK caches to position 0.
   void reset();
@@ -128,6 +136,8 @@ private:
 
   void loadWeights(const std::filesystem::path &ggufPath);
   void allocateStateAndScratch();
+  void initAneMixer();
+  void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
@@ -195,6 +205,7 @@ private:
   metal::MetalBuffer moeNormed_;
   ops::MoeScratch moeScratch_{};
   ops::LinearScratch linearScratch_{};
+  std::unique_ptr<ops::AneNemoMixer> aneMixer_;
 
   uint32_t position_ = 0;
   uint64_t weightBytes_ = 0;
