@@ -666,11 +666,17 @@ double Scheduler::unitMilliseconds() const {
                   lineOf(config_.limits.minimumUnitRows).fixed / config_.prefillFixedShare);
 }
 
-std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
+bool Scheduler::othersWait(const Request &leader) const {
+  return std::ranges::any_of(requests_, [&](const auto &entry) {
+    const Request &other = entry.second;
+    return &other != &leader && !other.suspended && waitsToPrefill(other);
+  });
+}
+
+std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most, double time) const {
   // The floor: kMinimumPrefillRows, and with the Neural Engine FFN split its
   // least rows, so that the split takes a contended prompt's commands as it
   // takes its chunks.
-  const double time = unitMilliseconds();
   const uint32_t least = config_.limits.minimumUnitRows, floor = std::max(kMinimumPrefillRows, tilesUp(least));
   const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, time, most);
   const uint32_t unit = std::min(std::max(fits, floor), most);
@@ -733,11 +739,20 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // leader's.
   const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
-  if (cut)
-    std::tie(rows, result.unit.cause) = cutRows(leader, rows);
+  double time = 0.0;
+  if (cut) {
+    // A long prompt that none waits behind keeps to G: a longer unit would
+    // spare it alone part of its prefill, and the next prompt to come, as every
+    // decoding lane, would wait it out. A promoted one takes the longer unit,
+    // the one command its promotion buys.
+    const Request &request = *leader.request;
+    time = longPrompt(leader) && !request.promoted() && !othersWait(request) ? config_.decodeGapMilliseconds
+                                                                             : unitMilliseconds();
+    std::tie(rows, result.unit.cause) = cutRows(leader, rows, time);
+  }
   result.boundCuts += rows < lanes.front().rows;
   lanes.front().rows = rows;
-  const double budget = cut ? std::max(unitMilliseconds(), predicted(lanes)) : 0.0;
+  const double budget = cut ? std::max(time, predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
