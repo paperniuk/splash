@@ -57,6 +57,10 @@
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
+// Apple7/8's ordered low projection assigns four lanes to consecutive
+// 32-input groups of a column, retaining the unsplit tile's eight sums.
+#define GGUF_COLUMN_ORDERED_LANES 4u
+#define GGUF_COLUMN_ORDERED_COLUMNS (GGUF_COLUMN_COLUMNS / GGUF_COLUMN_ORDERED_LANES)
 struct GgufColumnParams {
   uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
   uint32_t input_size;  // K
