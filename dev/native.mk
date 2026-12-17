@@ -213,7 +213,7 @@ TEST_Q8_AIR := $(ENGINE_TEST_BUILD)/q8-paged-kv.air
 # production store routine (the q/k projection's): in the Q8 tests' library
 # and the production-and-test one.
 TEST_ATTENTION_STORE_AIR := $(ENGINE_TEST_BUILD)/attention-store-test.air
-# The codes the decode fold stores of a state (state_code_quad), which the
+# The codes the decode fold stores of a state (state_code_pair), which the
 # state codec's test checks beside the codec's own: in the production-and-test
 # library.
 TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air

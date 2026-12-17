@@ -788,35 +788,34 @@ cycle and its reply captures, a block-sparse target's verify rows
 (`SparseKvShape::verifyRows`), and the decode arena: a step's 64 packed rows,
 which `DecodeArena::rows` views by a lane's `ops::LaneRows`, and the MoE plan of
 every step of 1 to 64 rows (`ExecutionPlans::moeWorkspace`), past 32 rows on
-32-row expert tiles (the 35B's: 5.2 MiB). The
-GDN decode (`verify_gdn_fused`) reads each lane's block from the device
-(`SplashLaneRows`) and its rows' tree. A chain's rows run the sequential
-delta-rule scan; a tree's rows each read the state before the block along
-their own path, the row's query carried up the path to the anchor (output =
-S z + the sum of each path row's value times its coefficient), with no state
-per row, and every row's convolution reads its path's tokens. Every row goes
-to the tape of the cell the step writes, after the cell's state
+32-row expert tiles (the 35B's: 5.2 MiB). The GDN decode (`verify_gdn_fused`)
+reads each lane's block from the device (`SplashLaneRows`) and its rows' tree.
+A chain of up to four rows advances the state row by row; a longer one's rows
+and a tree's each read the state before the block along their own path, the
+row's query carried up the path to the anchor (output = S z + the sum of each
+path row's value times its coefficient), with no state per row and eight rows a
+matrix product, and every row's convolution reads its path's tokens. Every row
+goes to the tape of the cell the step writes, after the cell's state
 (`GdnStateLayout::runningCellBytes`), and the lane's next step, which reads
-that cell, folds the path it accepted, a row mask, into the state. A lane's
-two cells and their tapes are allocated, pooled and released together, so a
+that cell, folds the path it accepted, a row mask, into the state. A lane's two
+cells and their tapes are allocated, pooled and released together, so a
 configured lane that runs nothing holds no tape, and the step reaches both
 cells' states and tapes through its lane table, four buffers a lane. Its
 kernels hold eight rows of a lane's block and of its pending path
 (`SPLASH_GDN_NARROW_ROWS`), or sixteen (`_r16`) for a step whose lanes may hold
 more (`ops::verifyLaneCap`) or one of whose lanes has a pending path of more,
 as a step of eight rows a lane after one of sixteen may
-(`ops::GDN::addDecode`); a pending path of at most eight rows runs on the
-8-row kernels whichever of its block's sixteen rows it holds. Over a layer's
-8-row chains the 16-row kernels took 13-19% longer (DRAM-cold, an M6), for
-their threadgroup memory. Attention
-stores a block's K/V at the slots of its rows, so that siblings never
-collide, and attends a tree row (`SplashAttentionParams::trees`, the dense and
-the sparse splits alike) to its position's window of the history (the
-anchor's position plus its depth) and, of its block, its ancestors and
-itself; a row of a block's second tile reads its ancestors' K/V from the
-slots the q/k projection wrote before the attention. After acceptance the cycle moves
-each lane's accepted path's K/V to the slots of their depths in every
-attention layer (`ops::PagedAttention::addPathCommit`, reading acceptance's
+(`ops::GDN::addDecode`); a pending path of at most eight rows runs on the 8-row
+kernels whichever of its block's sixteen rows it holds. Over chains of up to
+eight rows the 16-row kernels take up to 5% longer, for their threadgroup
+memory. Attention stores a block's K/V at the slots of its rows, so that
+siblings never collide, and attends a tree row (`SplashAttentionParams::trees`,
+the dense and the sparse splits alike) to its position's window of the history
+(the anchor's position plus its depth) and, of its block, its ancestors and
+itself; a row of a block's second tile reads its ancestors' K/V from the slots
+the q/k projection wrote before the attention. After acceptance the cycle moves
+each lane's accepted path's K/V to the slots of their depths in every attention
+layer (`ops::PagedAttention::addPathCommit`, reading acceptance's
 `RetainedRows`), which moves nothing for a chain's path. Qwen3.8-Flash-Next's
 block indexer reads the same layout and keeps each row to its path
 ([Sparse attention](#sparse-attention)).

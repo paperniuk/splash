@@ -159,9 +159,10 @@ struct GdnDecodeBuffers final {
   NormWeights mixerNorm;
   metal::MetalBuffer hidden;
   // The step's rows' places in their blocks' trees (SplashTreeRow, a row of
-  // the step's rows each): a chain's rows run the sequential recurrence,
-  // another tree's rows each read the state before the block along their
-  // own path, and every row's convolution reads its path's tokens.
+  // the step's rows each): the rows of a chain of up to four advance the state
+  // in turn, a longer one's and another tree's each read the state before the
+  // block along their own path, and every row's convolution reads its path's
+  // tokens.
   metal::MetalBuffer tree;
   LinearScratch linearScratch{};
 };
