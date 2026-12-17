@@ -70,7 +70,8 @@ inline uint32_t moe_matmul_rows(uint32_t rows, uint32_t tile_rows) {
 // expert's only tile of at most GGUF_COLUMN_ROWS live rows on the column tile
 // (metal/abi/Gguf.h), which reads those rows alone, and every other tile on
 // the staged tile's matmuls (moe_column_tile): a route's output depends on its
-// expert's rows in the step.
+// expert's rows in the step. The staged oQh passes
+// (kernels/shared/trellis_moe.metal) choose the same way.
 
 // Whether the staged expert passes run tile t of `tiles`, the grouping's
 // MoeTileDescriptors (on the GPU in device memory), on the column tile: at

@@ -580,6 +580,11 @@ void checkRefusals(metal::MetalBackend &backend) {
   BlockMoeWeights small = block.weights;
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
+  MoeConfig staged = plan.configuration();
+  staged.trellisStaged = true;
+  staged.expertTile = MoeExpertTile::M64;
+  test::rejects([&] { static_cast<void>(MoE::plan(block.shape, 2048, staged)); }, "64-row ones in registers alone",
+                "planned staged trellis tiles of 64 rows");
 }
 } // namespace
 
@@ -590,8 +595,9 @@ int main(int argc, char **argv) {
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
-    // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and prompt
-    // chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one to four fragments.
+    // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and where those
+    // decode the weights in registers prompt chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one
+    // to four 16-row fragments.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
     uint32_t fragments[5] = {};
@@ -602,18 +608,31 @@ int main(int argc, char **argv) {
           std::tuple{&small, 256u, false}, std::tuple{&small, 420u, false}, std::tuple{&wide, 1u, false}, std::tuple{&wide, 7u, false},
           std::tuple{&wide, 48u, true}, std::tuple{&wide, 200u, false}})
       for (const uint32_t rows : check(backend, *block, rows, verified)) ++fragments[(rows + 15) / 16];
-    for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
-      for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
-    require(fragments[1] && fragments[2] && fragments[3] && fragments[4], "the steps ran tiles of one to four fragments");
-    // Every tile on the staged instances, as a device without the matrix tile runs them.
+    if (KernelCalibration::of(backend.capabilities()).projection.matrixSplits) {
+      for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
+        for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
+      require(fragments[1] && fragments[2] && fragments[3] && fragments[4],
+              "the steps ran tiles of one to four fragments");
+    }
+    // Every tile on the staged instances, as a device without the matrix tile runs them, in every code: tiles of at most
+    // GGUF_COLUMN_ROWS rows, on column sums, and of each 8 rows up to 32, whose fragments end in one of 8 or of 16.
+    const Block coarse = makeBlock(backend, 1024, 8, 2, TrellisT2, TrellisT2p5, 3);
+    const Block fine = makeBlock(backend, 1024, 8, 2, TrellisT4, TrellisT6, 5);
+    uint32_t staged[5] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 3u, false}, std::tuple{&small, 64u, true}, std::tuple{&small, 129u, false},
-          std::tuple{&wide, 48u, true}})
-      static_cast<void>(check(backend, *block, rows, verified, true));
-    static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
+          std::tuple{&wide, 48u, true}, std::tuple{&fine, 1u, false}, std::tuple{&fine, 64u, true},
+          std::tuple{&fine, 129u, false}, std::tuple{&coarse, 2u, false}, std::tuple{&coarse, 100u, false}})
+      for (const uint32_t live : check(backend, *block, rows, verified, true))
+        ++staged[live <= GGUF_COLUMN_ROWS ? 0 : (live + 7) / 8];
+    require(std::ranges::all_of(staged, [](uint32_t tiles) { return tiles != 0; }),
+            "the staged steps ran tiles on column sums and of each 8 rows up to 32");
     std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS, the largest error "
-              << std::setprecision(2) << std::max(small.worst, wide.worst) << " of its fp32 accumulation bound\n";
+              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments on the device's plans, " << staged[0]
+              << "/" << staged[1] << "/" << staged[2] << "/" << staged[3] << "/" << staged[4]
+              << " staged ones on column sums and of 8, 16, 24 and 32 rows PASS, the largest error "
+              << std::setprecision(2) << std::max({small.worst, wide.worst, coarse.worst, fine.worst})
+              << " of its fp32 accumulation bound\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "trellis-moe: FAIL: " << error.what() << '\n';

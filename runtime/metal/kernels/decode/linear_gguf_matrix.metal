@@ -174,7 +174,7 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
 // (InputRotation), its plan's K partitions (grid.y) as project's and its rows one row group, a threadgroup per output
 // block of TRELLIS_OUTPUT_BLOCK columns of segment `segment` (`block` within it, grid.x over the segments' blocks as a
 // fused projection's, kernels/common/gguf_segments.h), whose output transform mixes the block's columns: a 16-column
-// strip per simdgroup, trellis_tile_parts(Staged) simdgroups along K of each (trellis_strip_sums), each 64-input unit
+// strip per simdgroup, trellis_tile_parts(Staged) simdgroups along K of each (trellis_strip), each 64-input unit
 // decoded once for every fragment of the rows. Unsplit, the threadgroup holds the whole K and transforms each
 // fragment's rows itself; split, it stores its fp32 partials and the last partition to arrive adds them in split
 // order and transforms. The transform adds the rest of the centre times the row's input sum (codes up to T3), scales
@@ -191,7 +191,7 @@ static_assert(alignof(TrellisShared<true>) % alignof(half4) == 0 &&
                   __builtin_offsetof(TrellisShared<true>, stage) % alignof(half4) == 0,
               "the lanes store half4 into the stage");
 
-template <ushort Fragments, class Out, bool Residual, bool Staged>
+template <ushort Rows, class Out, bool Residual, bool Staged>
 inline void project_trellis(device const bfloat *input, device const uint *tiles, device const uint *signs,
                             device const float *scales, device const bfloat *residual, device Out *output,
                             device coherent(device) float *partials, device atomic_uint *counters,
@@ -200,8 +200,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   constexpr uint kParts = trellis_tile_parts(Staged), kThreads = trellis_tile_threads(Staged),
                  kSimdgroups = kThreads / 32;
   const uint tid = sg * 32 + lane, K = p.input_size, units = K / 64;
-  constexpr uint kGroupRows = Fragments * kMatrixFragmentRows;
-  const uint live = min(p.rows, kGroupRows);
+  const uint live = min(p.rows, uint(Rows));
   const uint strip = sg % TRELLIS_TILE_STRIPS, part = sg / TRELLIS_TILE_STRIPS;
   const uint begin = split * units / p.splits, end = (split + 1) * units / p.splits;
   const uint local0 = block * TRELLIS_OUTPUT_BLOCK, block0 = p.offset[segment] + local0, tensor_code = p.code[segment];
@@ -217,9 +216,9 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
     constexpr bool Split = is_same_v<Out, float>;
     device const bfloat *low =
         reinterpret_cast<device const bfloat *>(reinterpret_cast<device const uchar *>(input) + p.low_offset);
-    trellis_strip_sums<Fragments, Staged, Split>(
+    trellis_strip<Rows, Staged, Split>(
         input, low, K, tiles + ulong(local0 / 16 + strip) * strip_words, code, begin + part, end, kParts,
-        ushort(lane), shared.stage[Staged ? strip : 0],
+        ushort(lane), shared.stage[Staged ? strip : 0], live,
         [&](ushort fi, auto elements) __attribute__((always_inline)) {
           const uint first = uint(fi) * kMatrixFragmentRows,
                      rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
@@ -339,32 +338,36 @@ GGUF_MATRIX_ROWS(2, false, m32)
 GGUF_MATRIX_ROWS(2, true, w32)
 #undef GGUF_MATRIX_ROWS
 // An oQh projection (gguf_matrix::project_trellis): grid (its segments' output blocks, K partitions),
-// trellis_tile_threads(Staged) threads; the instances `s` stage their weights (Staged, trellis_strip_sums).
-// Bindings: the rotated rows (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the
-// residual (any buffer but for _r), the partials and counters, then GgufTrellisParams.
-#define GGUF_MATRIX_TRELLIS(Name, Out, Residual, F, Staged)                                                    \
+// trellis_tile_threads(Staged) threads; of up to R rows (_m<R>, ops::trellisKernelRows), the instances `s` staging their
+// weights (Staged), in 8 rows, in 24 and, of one or two, on column sums too (trellis_strip). Bindings: the rotated rows
+// (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the residual (any buffer but for
+// _r), the partials and counters, then GgufTrellisParams.
+#define GGUF_MATRIX_TRELLIS(Name, Out, Residual, R, Staged)                                                    \
   kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]], \
                    device const bfloat *residual [[buffer(11)]], GGUF_MATRIX_SPLIT_ARGS(12),                  \
                    constant GgufTrellisParams &p [[buffer(14)]], GGUF_MATRIX_THREAD_ARGS) {                   \
     threadgroup gguf_matrix::TrellisShared<Staged> shared;                                                     \
     GGUF_SEGMENT_OF(group.x, p.cols, TRELLIS_OUTPUT_BLOCK);                                                    \
-    gguf_matrix::project_trellis<F, Out, Residual, Staged>(                                                    \
+    gguf_matrix::project_trellis<R, Out, Residual, Staged>(                                                    \
         input, reinterpret_cast<device const uint *>(w0), reinterpret_cast<device const uint *>(w1),          \
         reinterpret_cast<device const float *>(meta), residual, output, partials, counters, p, s, local, group.y, \
         sg, lane, shared);                                                                                     \
   }
-#define GGUF_MATRIX_TRELLIS_ROWS(F, R)                                                                         \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_a_m##R, bfloat, false, F, false)                                     \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_a_f32_m##R, float, false, F, false)                                  \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_r_m##R, bfloat, true, F, false)                                      \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sa_m##R, bfloat, false, F, true)                                     \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sa_f32_m##R, float, false, F, true)                                  \
-  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sr_m##R, bfloat, true, F, true)
-GGUF_MATRIX_TRELLIS_ROWS(1, 16)
-GGUF_MATRIX_TRELLIS_ROWS(2, 32)
-GGUF_MATRIX_TRELLIS_ROWS(3, 48)
-GGUF_MATRIX_TRELLIS_ROWS(4, 64)
-#undef GGUF_MATRIX_TRELLIS_ROWS
+#define GGUF_MATRIX_TRELLIS_REGISTERS(R)                                                                       \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_a_m##R, bfloat, false, R, false)                                     \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_a_f32_m##R, float, false, R, false)                                  \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_r_m##R, bfloat, true, R, false)
+#define GGUF_MATRIX_TRELLIS_STAGED(R)                                                                          \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sa_m##R, bfloat, false, R, true)                                     \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sa_f32_m##R, float, false, R, true)                                  \
+  GGUF_MATRIX_TRELLIS(gguf_matrix_trellis_sr_m##R, bfloat, true, R, true)
+GGUF_MATRIX_TRELLIS_REGISTERS(16) GGUF_MATRIX_TRELLIS_REGISTERS(32)
+GGUF_MATRIX_TRELLIS_REGISTERS(48) GGUF_MATRIX_TRELLIS_REGISTERS(64)
+GGUF_MATRIX_TRELLIS_STAGED(2) GGUF_MATRIX_TRELLIS_STAGED(8) GGUF_MATRIX_TRELLIS_STAGED(16)
+GGUF_MATRIX_TRELLIS_STAGED(24) GGUF_MATRIX_TRELLIS_STAGED(32) GGUF_MATRIX_TRELLIS_STAGED(48)
+GGUF_MATRIX_TRELLIS_STAGED(64)
+#undef GGUF_MATRIX_TRELLIS_STAGED
+#undef GGUF_MATRIX_TRELLIS_REGISTERS
 #undef GGUF_MATRIX_TRELLIS
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_AUX

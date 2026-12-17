@@ -1848,7 +1848,8 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         // The family whose checkpoints may be oQh: a class holds one kernel of
         // an oQh projection, which its tile's rows name.
         if (f == "Qwen4-35B-A3B")
-          check("trellis kernels" + at, classes, [](uint32_t rows) { return trellisKernelRows(rows); }, stepRows);
+          check("trellis kernels" + at, classes,
+                [&](uint32_t rows) { return trellisKernelRows(rows, trellisStaged(plans.calibration())); }, stepRows);
       }
       // A start of any lanes measures its measured widths' steps of these
       // classes on the least startup runway its extents give it, from page 5

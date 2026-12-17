@@ -171,9 +171,10 @@ struct MatrixRowGroups final {
   if (2 * matrixRowGroups(rows).groups > cores) return 4;
   return matrixStorageRows(rows) % kMatrixGroupRows && rows > kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
 }
-// The rows an oQh plan stores: its tile's fragments' whole rows, which it
-// reads and no more: 16-row fragments of the matrix tile's one row group
-// (gguf_matrix_trellis_*, up to a decode tile's rows), the prefill tile's
+// The rows an oQh plan stores, of which its tile reads whole fragments and no
+// more: 16-row ones of the matrix tile's one row group (gguf_matrix_trellis_*,
+// up to a decode tile's rows), the last of 8 rows where the strips stage their
+// weights and those hold the rest (TRELLIS_LAST_ROWS), the prefill tile's
 // halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
 [[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
   const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
@@ -181,12 +182,19 @@ struct MatrixRowGroups final {
 }
 // The rows that name an oQh plan's kernel: its one row group's fragments on
 // the matrix tile (_m16 to _m64); none (0) past a decode tile's rows, on the
-// prefill tile.
-// They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
-// starts on every device (ExecutionPlans::decodeRowClasses): the register and
-// staged tiles' stored rows change there too.
-[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
-  return rows <= kMaximumDecodeTileRows ? matrixStorageRows(rows) : 0;
+// prefill tile. Where the strips stage their weights (trellisStaged) a plan of
+// at most GGUF_COLUMN_ROWS runs column sums (_m2), and one of at most the
+// register tile's rows may end in a fragment of 8 (_m8, _m24).
+// They change at the rows where a class of a decode step's rows starts on the
+// device (ExecutionPlans::decodeRowClasses): at 17, 33, 49 and 65 on every one,
+// where the register and staged tiles' stored rows change too, and where the
+// strips stage, on Apple9, also at 3, 9 and 25, where its column and register
+// tiles' do.
+[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows, bool staged) noexcept {
+  if (rows > kMaximumDecodeTileRows) return 0;
+  if (!staged || rows > kMaximumRegisterRows) return matrixStorageRows(rows);
+  return rows <= GGUF_COLUMN_ROWS ? GGUF_COLUMN_ROWS
+                                  : (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS * GGUF_TABLE16_ROWS;
 }
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
 // up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the

@@ -136,7 +136,7 @@ template [[host_name("moe_trellis_rotate_b4096")]] kernel void moe_trellis_rotat
     device const uint *, device const uint *, device uchar *, constant MoeTrellisRotateParams &, constant ulong *, uint3,
     uint);
 
-// An expert pass's threadgroup: its output block's 128 columns as eight 16-column strips (trellis_strip_sums) in
+// An expert pass's threadgroup: its output block's 128 columns as eight 16-column strips (trellis_strip) in
 // trellis_tile_parts(Staged) K parts, as the dense tile's. Its memory: the sums of one fragment's rows,
 // [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights, which the lanes store
 // as half4.
@@ -148,19 +148,19 @@ static_assert(alignof(TrellisPassShared<true>) % alignof(half4) == 0 &&
                   __builtin_offsetof(TrellisPassShared<true>, stage) % alignof(half4) == 0,
               "the lanes store half4 into the stage");
 
-// The matrix sums of a pass's tile (trellis_strip_sums) over output block `local0` (strip_of(strip) its tensor's
-// 16-column strip): strip sg % 8 in K part sg / 8, Fragments fragments of 16 rows. Each fragment's sums meet in
-// shared memory, and finish(row, sum) runs its live rows, row r in simdgroup r % the threadgroup's, sum(j) giving
-// column 32 j + lane of the block summed over the parts.
-template <ushort Fragments, bool Staged, class StripOf, class Finish>
+// The sums of a pass's tile of at most Rows rows (trellis_strip) over output block `local0` (strip_of(strip) its tensor's
+// 16-column strip): strip sg % 8 in K part sg / 8. Each fragment's sums meet in shared memory, and finish(row, sum)
+// runs its live rows, row r in simdgroup r % the threadgroup's, sum(j) giving column 32 j + lane of the block summed
+// over the parts.
+template <ushort Rows, bool Staged, class StripOf, class Finish>
 inline void trellis_matrix_pass(device const bfloat *x, uint input_size, uint code, uint live, uint local0,
                                 StripOf strip_of, uint sg, uint lane, threadgroup TrellisPassShared<Staged> &shared,
                                 Finish finish) {
   constexpr uint Parts = trellis_tile_parts(Staged), Simdgroups = trellis_tile_threads(Staged) / 32;
   const uint strip = sg % TRELLIS_TILE_STRIPS, part = sg / TRELLIS_TILE_STRIPS;
-  trellis_strip_sums<Fragments, Staged, false>(
+  trellis_strip<Rows, Staged, false>(
       x, x, input_size, strip_of((local0 + strip * 16) / 16), code, part, input_size / 64, Parts, ushort(lane),
-      shared.stage[Staged ? strip : 0], [&](ushort fi, auto elements) __attribute__((always_inline)) {
+      shared.stage[Staged ? strip : 0], live, [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint first = uint(fi) * kMatrixFragmentRows,
                    rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -177,25 +177,38 @@ inline void trellis_matrix_pass(device const bfloat *x, uint input_size, uint co
       });
 }
 
-// A pass's tile of `live` rows on the matrix sums of the fragments that hold them (at most TileRows / 16), whatever
-// its rows: an expert's only tile of one or two (most of a decode step's) took twice the time on column sums, a lane
-// per column, whose lanes reload the rows for each of their columns (35B oQ3h, 16-core M5 Pro).
+// A pass's tile of `live` rows on the matmuls of the fragments that hold them, at most TileRows / 16, the last of them of
+// 8 rows on the staged passes where it holds the rest. There an expert's only tile of one or two rows, which most of a
+// decode step's are, runs column sums (`column`, moe_column_tile): a layer took a quarter less time so than with
+// matmuls of 8 (the 35B's shape in T4 and T6, 10-core M4). In registers it keeps the matmul: column sums took twice its
+// time, a lane per column, whose lanes reload the rows for each of their columns (35B oQ3h, 16-core M5 Pro).
 template <ushort TileRows, bool Staged, class StripOf, class Finish>
-inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code, uint live, uint local0,
+inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code, uint live, bool column, uint local0,
                               StripOf strip_of, uint sg, uint lane, threadgroup TrellisPassShared<Staged> &shared,
                               Finish finish) {
   constexpr ushort Most = TileRows / kMatrixFragmentRows;
+  if constexpr (Staged) {
+    static_assert(Most <= 2, "a staged pass's tiles hold 16 or 32 rows");
+    if (column)
+      return trellis_matrix_pass<GGUF_COLUMN_ROWS, true>(x, input_size, code, live, local0, strip_of, sg, lane, shared,
+                                                         finish);
+    if (live <= 8)
+      return trellis_matrix_pass<8, true>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+    if constexpr (Most == 2)
+      if (live > 16 && live <= 24)
+        return trellis_matrix_pass<24, true>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+  }
   const uint fragments = (live + kMatrixFragmentRows - 1) / kMatrixFragmentRows;
   if (Most < 2 || fragments <= 1)
-    return trellis_matrix_pass<1, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+    return trellis_matrix_pass<16, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
   if constexpr (Most >= 2)
     if (Most < 3 || fragments == 2)
-      return trellis_matrix_pass<2, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+      return trellis_matrix_pass<32, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
   if constexpr (Most >= 3)
     if (Most < 4 || fragments == 3)
-      return trellis_matrix_pass<3, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+      return trellis_matrix_pass<48, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
   if constexpr (Most >= 4)
-    trellis_matrix_pass<4, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+    trellis_matrix_pass<64, Staged>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
 }
 
 // An expert pass: threadgroup (x, y) runs output block x % (output_size / 128) of tensor x / (output_size / 128) of
@@ -232,8 +245,10 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, z);
   trellis_codes()(w.code, [&](uint code) {
     const uint strip_words = K / 16 * trellis_words(code);
+    bool column = false;
+    if constexpr (Staged) column = moe_column_tile(tiles, t);
     trellis_tile_sums<TileRows, Staged>(
-        input + ulong(tile.first_row) * K, K, code, tile.rows, local0,
+        input + ulong(tile.first_row) * K, K, code, tile.rows, column, local0,
         [&](uint strip) { return w.tiles + ulong(strip) * strip_words; }, sg, lane, shared,
         [&](uint r, auto sum) {
           const uint row = tile.first_row + r;
@@ -255,11 +270,9 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
       device const float *, device const uchar *, device const uchar *, device const uchar *, device const uchar *,    \
       device const uchar *, device const uchar *, device bfloat *, constant MoeTrellisPassParams &, constant ulong *, \
       uint2, uint, uint);
-#define MOE_TRELLIS_PASSES(R)                                                                                          \
-  MOE_TRELLIS_PASS("moe_trellis_pass_m" #R, R, false)                                                                  \
-  MOE_TRELLIS_PASS("moe_trellis_pass_sm" #R, R, true)
-MOE_TRELLIS_PASSES(16)
-MOE_TRELLIS_PASSES(32)
-MOE_TRELLIS_PASSES(64)
+MOE_TRELLIS_PASS("moe_trellis_pass_m16", 16, false)
+MOE_TRELLIS_PASS("moe_trellis_pass_m32", 32, false)
+MOE_TRELLIS_PASS("moe_trellis_pass_m64", 64, false)
+MOE_TRELLIS_PASS("moe_trellis_pass_sm16", 16, true)
+MOE_TRELLIS_PASS("moe_trellis_pass_sm32", 32, true)
 #undef MOE_TRELLIS_PASS
-#undef MOE_TRELLIS_PASSES

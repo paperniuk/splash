@@ -298,6 +298,10 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
                                config.chainedPasses || config.matrixTile || config.gateUpPartitions != 1 ||
                                config.downPartitions != 1))
     throw std::invalid_argument("invalid trellis MoE plan");
+  // Its staged passes are compiled for tiles of 16 and 32 rows (trellis_moe.metal): no device that runs them takes
+  // wider ones (MoeCalibration::wideTileRoutes).
+  if (config.trellisStaged && config.expertTile == MoeExpertTile::M64)
+    throw std::invalid_argument("invalid trellis MoE tiles: 64-row ones in registers alone");
   workspace_ = workspaceFor(shape, rows, tileRows(), config, readsInPlace());
   maximumTiles_ = moeMaximumTiles(rows, shape, tileRows());
 }
