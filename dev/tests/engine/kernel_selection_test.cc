@@ -84,13 +84,14 @@ constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
     {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20}};
 
-// Each streams 13.5 GB/s a core, the plain read the backend measures on the
-// 12-core M6 (161.9 GB/s), which the matrix tile's split law reads.
+// Each at the memory rate the runtime plans it with, its class's constant
+// (DeviceCapabilities::classMemoryBytesPerSecond; a start measures none), which
+// the matrix tile's split laws read: what a GPU of that size runs.
 DeviceCapabilities device(uint32_t family, uint32_t cores) {
   DeviceCapabilities result;
   result.appleGpuFamily = family;
   result.gpuCoreCount = cores;
-  result.memoryBytesPerSecond = uint64_t{13'500'000'000} * result.plannedGpuCores();
+  result.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(result.gpuClass(), cores);
   return result;
 }
 
