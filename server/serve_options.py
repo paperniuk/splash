@@ -845,7 +845,8 @@ SERVE_OPTIONS = (
             choices=("fp32", "bf16"),
             default="fp32",
             help="recurrent state storage of running requests (default: fp32); "
-            "bf16 halves each one's state, and cached states store int8 codes "
+            "bf16 halves it, so that memory runs more requests at once, and "
+            "rounds it each time it is stored; cached states store int8 codes "
             "in either format unless --cached-states exact",
         ),
         engine=EngineArgument("--state-format"),
@@ -1151,10 +1152,11 @@ SERVE_OPTIONS = (
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
             f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
+            "together, each slower, and take memory for their states and "
+            "arenas: where that streams more of the weights or leaves less "
+            "context than four would, the start logs both, and /status "
+            "reports four's context; for 32 or more, --state-format bf16 "
+            "lets memory run more of them (default: "
             f"{DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),

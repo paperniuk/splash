@@ -225,7 +225,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. Auto serves what the budget holds beside the weights, a MoE target's streamed experts sized for the first 64K tokens; a value past the context Auto serves streams more of them where the budget is short. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
 | `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
-| `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
+| `--state-format` | `fp32` | Recurrent state storage: `fp32`, or `bf16`, half the size, which lets memory run [more requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
@@ -279,6 +279,39 @@ and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 `m` or `h` suffix, such as `90s`, `30m` or `1.5h`; `--idle-release off` turns
 the timer off, and only `POST /v1/memory/release` then frees the weights, the
 steps' scratch and the cache.
+
+### Many requests at once
+
+With a larger `--max-concurrent-requests` more clients get their first token
+soon and the total of tokens a second grows, while each stream runs slower. How
+far the total grows depends on the model. Decoding alone after 2K tokens of
+context on a 16-core M5 Pro, Qwen3.6-35B-A3B in MLX 4-bit goes from about 465
+tokens a second at 4 requests to 1,000 at 24, and Qwen3.8-27B in MLX 4-bit from
+about 245 to 310 at 16 and no further: past that point a dense model's extra
+requests only shorten the wait for a first token.
+
+Each running request holds a state beside its KV: 161 MiB on Qwen4-35B-A3B, 200
+on Qwen3.6-35B-A3B and 394 on Qwen3.8-27B. With many short requests these
+states, not the KV, often fill the memory, which then runs fewer requests than
+`--max-concurrent-requests` allows while the others wait for one to end. The
+start then says how many it runs at 4K, 16K and 32K tokens of context each.
+
+For 32 requests or more on a Mac whose memory limits them, add
+`--state-format bf16`. It halves the recurrent part of that state, which leaves
+101 MiB a request on Qwen4-35B-A3B, 140 on Qwen3.6-35B-A3B and 250 on
+Qwen3.8-27B:
+
+```sh
+splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --max-concurrent-requests 64 --state-format bf16
+```
+
+On a 48 GB M5 Pro, with 64 clients sending short prompts to a 4-bit
+Qwen4-35B-A3B at `--max-concurrent-requests 64`, it brought the median first
+token from about 1.0 s to 0.6, and the 99th percentile after the first wave from
+2 to 3 s to 0.9, at the same tokens a second. What it costs is precision: the
+state is rounded to BF16 each time it is stored
+([state precision](#state-precision)).
 
 ### Network and authentication
 
