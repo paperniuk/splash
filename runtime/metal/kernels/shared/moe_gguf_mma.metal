@@ -229,6 +229,69 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
 
+inline bfloat nemo_clamped_relu2(float v) {
+  const float c = 16.0f * precise::tanh(v * (1.0f / 16.0f));
+  const float r = max(0.0f, c);
+  return bfloat(r * r);
+}
+
+// Single-projection up pass with tanh-clamped squared ReLU (scale=16) for NemoChonk MoE.
+// Uses the same 64-column MMA / column-tile dispatch as moe_expert_gguf_mma_down (projection 1).
+template <ushort Rows, uint Shared>
+kernel void moe_expert_gguf_mma_up_relu2(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                         device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+                                         device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+                                         device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+                                         device const float *expert_scales [[buffer(8)]],
+                                         constant MoeGgufExpertParams &p [[buffer(9)]], constant ulong *chunks [[buffer(10)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint simd_lane [[thread_index_in_simdgroup]],
+                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeGgufSegment s =
+      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                               slots, chunks, p.floor_slots, p.chunk_slots, 1, sw0, sw1, smeta);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+  device bfloat *x = input + ulong(tile.first_row) * p.input_size;
+  const ulong out = ulong(tile.first_row) * p.output_size;
+  const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+      moe_mma_grid_column_format<Rows>(s.format)) {
+    float sums[GGUF_COLUMN_ROWS];
+    moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
+      quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
+      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
+                                                           tile.rows, p.input_size, s.w0, s.w1, s.meta,
+                                                           origin + simd_lane, 0, p.input_size / 32, tl, sums);
+    });
+    for (uint row = 0; row < tile.rows; ++row)
+      output[out + ulong(row) * p.output_size + origin + simd_lane] = nemo_clamped_relu2(sums[row] * scale);
+    return;
+  }
+  moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
+    constexpr uint FM = decltype(fragments)::value;
+    float2 acc[FN][FM];
+    zero(acc);
+    moe_mma_formats<2>()(s.format, [&](auto f) {
+      typedef decltype(f) F;
+      quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
+      accumulate<F, FM>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl,
+                        simd_lane, 0, p.input_size / kStep, acc);
+    });
+    const MoeTileDescriptor dst = tiles[t];
+    const ulong dst_out = ulong(dst.first_row) * p.output_size;
+    moe_mma_store(acc, sgmatrix::lane_map(simd_lane), dst.rows, [&](uint row, uint column, float v) {
+      output[dst_out + ulong(row) * p.output_size + origin + column] = nemo_clamped_relu2(v * scale);
+    });
+  });
+}
+template [[host_name("moe_expert_gguf_mma_m8_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<8, 0>;
+template [[host_name("moe_expert_gguf_mma_m32_up_relu2_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_up_relu2<32, 0>;
+
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate
 // simdgroup parks bf16(gate) in its stage, which it no longer reads, and the up simdgroup writes bf16(up) * silu(gate)

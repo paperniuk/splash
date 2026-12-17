@@ -1,0 +1,204 @@
+#pragma once
+
+#include "metal/CommandGraph.hpp"
+#include "metal/MetalBackend.hpp"
+#include "ops/Linear.hpp"
+#include "ops/MoE.hpp"
+#include "ops/Weights.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace splash::model {
+
+struct NemoChonkConfig final {
+  uint32_t blocks = 0;
+  uint32_t hidden = 0;
+  uint32_t vocab = 0;
+  uint32_t denseFfn = 0;
+  uint32_t attnHeads = 0;
+  uint32_t headDim = 0;
+  uint32_t idxHeads = 0;
+  uint32_t idxDim = 0;
+  uint32_t idxTopK = 0;
+  uint32_t ssmHeads = 0;
+  uint32_t ssmKeyDim = 0;
+  uint32_t ssmValDim = 0;
+  uint32_t ssmInner = 0;
+  uint32_t ssmConvK = 4;
+  uint32_t householder = 3;
+  uint32_t experts = 0;
+  uint32_t expertsPerToken = 0;
+  uint32_t moeLatent = 0;
+  uint32_t moeExpertFfn = 0;
+  float rmsEps = 1e-5f;
+  float lnEps = 1e-6f;
+  float routedScale = 3.16f;
+  float reluClamp = 16.0f;
+};
+
+struct NemoChonkOptions final {
+  uint32_t maxSeqLen = 8192;
+  uint32_t maxChunkRows = 512;
+  ops::Int8Activations int8Activations = ops::Int8Activations::Off;
+};
+
+struct NemoChonkStepStats final {
+  double gpuSeconds = 0.0;
+  double wallSeconds = 0.0;
+};
+
+class NemoChonkModel final {
+public:
+  NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
+                 NemoChonkOptions options = {});
+  ~NemoChonkModel();
+  NemoChonkModel(const NemoChonkModel &) = delete;
+  NemoChonkModel &operator=(const NemoChonkModel &) = delete;
+
+  [[nodiscard]] const NemoChonkConfig &config() const noexcept { return config_; }
+  [[nodiscard]] const NemoChonkOptions &options() const noexcept { return options_; }
+  [[nodiscard]] uint32_t position() const noexcept { return position_; }
+  [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
+  [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
+  [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
+
+  // Reset all recurrent GDP states and DSA KV/IK caches to position 0.
+  void reset();
+
+  // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
+  // Computes FP32 logits for the final token of the sequence.
+  NemoChonkStepStats prefill(std::span<const uint32_t> tokens);
+
+  // Decode a single next token and compute its FP32 logits.
+  NemoChonkStepStats decode(uint32_t token);
+
+  // Host-readable view of the most recently computed FP32 logits [vocab].
+  [[nodiscard]] std::span<const float> logits() const noexcept;
+
+  // Greedy argmax token id from the most recent logits.
+  [[nodiscard]] uint32_t argmaxToken() const noexcept;
+
+private:
+  struct LayerWeights final {
+    bool isDsa = false;
+    bool hasDenseFfn = false;
+    bool hasMoe = false;
+    uint32_t dsaIndex = 0;
+    uint32_t gdpIndex = 0;
+
+    metal::MetalBuffer image;
+    metal::MetalBuffer attnNorm, hcAttnRead, hcAttnWrite, hcAttnMix;
+
+    // GDP mixer
+    ops::Projection qkvg, ba, wo;
+    metal::MetalBuffer ssmConv1d, ssmA, ssmDtB, ssmNorm;
+
+    // DSA mixer
+    ops::Projection dsaQkv, dsaWo, indexerQB, indexerK;
+    ops::QuantizedSegment indexerProj;
+    metal::MetalBuffer idxQNormW, idxQNormB, idxKNormW, idxKNormB;
+
+    // FFN (Dense or MoE)
+    metal::MetalBuffer ffnNorm, hcFfnRead, hcFfnWrite, hcFfnMix;
+    ops::Projection ffnUp, ffnDown;
+
+    // MoE
+    metal::MetalBuffer hcMoeRead, ffnPreExpNorm, ffnRoutedNorm, expProbsB;
+    ops::QuantizedSegment router;
+    ops::Projection latentDown, latentUp, sharedUp, sharedDown;
+    ops::QuantizedSegment routedUp, routedDown;
+    ops::ExpertChunks expertChunks;
+  };
+
+  struct GdpState final {
+    metal::MetalBuffer convState; // FP32 [3, conv_channels]
+    metal::MetalBuffer ssmState;  // FP32 [24, 64, 128]
+  };
+
+  struct DsaState final {
+    metal::MetalBuffer kCache;  // BF16 [maxSeqLen, 256]
+    metal::MetalBuffer vCache;  // BF16 [maxSeqLen, 256]
+    metal::MetalBuffer ikCache; // BF16 [maxSeqLen, 128]
+  };
+
+  void loadWeights(const std::filesystem::path &ggufPath);
+  void allocateStateAndScratch();
+  NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
+  ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                               const ops::Projection &proj, const metal::MetalBuffer &output,
+                               uint32_t rows, ops::PreparedInput prepared = {}) const;
+
+  metal::MetalBackend &backend_;
+  NemoChonkConfig config_{};
+  NemoChonkOptions options_{};
+  ops::Linear linearPrefill_;
+  ops::Linear linearDecode_;
+  bool useMmaMoe_ = true;
+
+  metal::MetalBuffer globalImage_;
+  ops::EmbeddingWeights tokenEmbd_;
+  metal::MetalBuffer outputNorm_;
+  metal::MetalBuffer hcHeadRead_;
+  ops::Projection lmHead_;
+
+  std::vector<LayerWeights> layers_;
+  std::vector<GdpState> gdpStates_;
+  std::vector<DsaState> dsaStates_;
+
+  // Shared constant buffers for MoE.
+  metal::MetalBuffer slotTable_;
+  metal::MetalBuffer expertScales_;
+  metal::MetalBuffer zeroLatent_;
+
+  // Scratch buffers.
+  metal::MetalBuffer tokensBuf_;
+  metal::MetalBuffer streams_;
+  metal::MetalBuffer normOut_;
+  metal::MetalBuffer shortcutOut_;
+  metal::MetalBuffer subUpdate_;
+  metal::MetalBuffer routedOut_;
+  metal::MetalBuffer lastNormOut_;
+  metal::MetalBuffer logitsF32_;
+
+  // GDP scratch.
+  metal::MetalBuffer qkvg_;
+  metal::MetalBuffer ba_;
+  metal::MetalBuffer convOut_;
+  metal::MetalBuffer gdpBeta_;
+  metal::MetalBuffer gdpDecay_;
+  metal::MetalBuffer gdpOutF32_;
+  metal::MetalBuffer gdpGated_;
+
+  // DSA scratch.
+  metal::MetalBuffer dsaQkv_;
+  metal::MetalBuffer dsaIqIn_;
+  metal::MetalBuffer dsaIq_;
+  metal::MetalBuffer dsaIkRaw_;
+  metal::MetalBuffer dsaIw_;
+  metal::MetalBuffer dsaScores_;
+  metal::MetalBuffer dsaTopk_;
+  metal::MetalBuffer dsaPartialM_;
+  metal::MetalBuffer dsaPartialL_;
+  metal::MetalBuffer dsaPartialO_;
+  metal::MetalBuffer dsaAttnOut_;
+
+  // Dense FFN & MoE scratch.
+  metal::MetalBuffer denseInter_;
+  metal::MetalBuffer moeLatent_;
+  metal::MetalBuffer moeRouted_;
+  metal::MetalBuffer moeNormed_;
+  ops::MoeScratch moeScratch_{};
+  ops::LinearScratch linearScratch_{};
+
+  uint32_t position_ = 0;
+  uint64_t weightBytes_ = 0;
+  uint64_t stateBytes_ = 0;
+  uint64_t scratchBytes_ = 0;
+};
+
+} // namespace splash::model

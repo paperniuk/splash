@@ -1,0 +1,90 @@
+#pragma once
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+#else
+#include <stdint.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+  uint32_t rows;
+  uint32_t hidden;
+} NemoWideInitParams;
+
+typedef struct {
+  uint32_t rows;
+  uint32_t hidden;
+  float eps;
+  uint32_t has_shortcut;
+} NemoWideReadParams;
+
+typedef struct {
+  uint32_t rows;
+  uint32_t hidden;
+} NemoWideWriteParams;
+
+typedef struct {
+  uint64_t count;
+  float scale;
+  float inv_scale;
+} NemoClampedRelu2Params;
+
+typedef struct {
+  uint32_t rows;
+  uint32_t width;
+  float eps;
+} NemoNormParams;
+
+typedef struct {
+  uint32_t tokens;
+  uint32_t heads;
+  uint32_t key_dim;
+  uint32_t val_dim;
+  uint32_t householder;
+  uint32_t conv_k;
+  uint32_t conv_channels;
+  uint32_t qkvg_stride;
+  uint32_t ba_stride;
+  float rms_eps;
+} NemoGdpParams;
+
+typedef struct {
+  uint32_t rows;
+  uint32_t first_pos;
+  uint32_t qkv_stride;
+  uint32_t head_dim;
+  uint32_t idx_dim;
+  float k_norm_eps;
+} NemoDsaWriteParams;
+
+typedef struct {
+  uint32_t q_rows;
+  uint32_t first_pos;
+  uint32_t kv_len;
+  uint32_t top_k;
+  uint32_t idx_heads;
+  uint32_t idx_dim;
+  uint32_t score_stride;
+  uint32_t iw_stride;
+  float weight_scale;
+} NemoDsaIndexerParams;
+
+typedef struct {
+  uint32_t q_rows;
+  uint32_t first_pos;
+  uint32_t kv_len;
+  uint32_t top_k;
+  uint32_t n_heads;
+  uint32_t head_dim;
+  uint32_t q_stride;
+  uint32_t splits;
+  float attn_scale;
+} NemoDsaMqaParams;
+
+#ifdef __cplusplus
+}
+#endif
