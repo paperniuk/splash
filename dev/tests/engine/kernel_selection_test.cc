@@ -832,7 +832,8 @@ std::string describe(const MoePlan &plan) {
   std::ostringstream line;
   line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile) << " int8 " << c.int8Passes
        << " partitions " << unsigned(c.gateUpPartitions) << "/" << unsigned(c.downPartitions) << " narrow "
-       << plan.narrow() << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "") << " tiles "
+       << plan.narrow() << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
+       << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;
   return line.str();

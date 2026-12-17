@@ -279,6 +279,12 @@ struct MoeCalibration final {
   // Whether the passes of 32-row expert tiles run the matrix tile
   // (MoeConfig::matrixTile), the family's (KernelCalibration::of).
   bool matrixTile = false;
+  // The down threadgroups a core, of one column tile each over the full
+  // expert tiles a step's routes fill, from which a threadgroup of the matrix
+  // tile runs kMoeDownColumnTiles of them in turn (MoeConfig::downColumnTiles),
+  // and the widest intermediate size, a down tile's walk of K, of which it does.
+  uint32_t wideDownFromThreadgroups = 256;
+  uint32_t wideDownInputs = 1024;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.

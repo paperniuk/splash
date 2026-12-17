@@ -86,7 +86,10 @@ template [[host_name("moe_expert_gguf_m8k2_down_s0")]] kernel MoeExpertGgufKerne
 template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1, 1>;
 template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
 
-// The 32-row down pass on the matrix tile (ops::MoeConfig::matrixTile).
+// The 32-row down pass on the matrix tile (ops::MoeConfig::matrixTile). Its grid may hold fewer threadgroups across
+// than the hidden size has column tiles: each then runs the same number of them in turn
+// (ops::MoeConfig::downColumnTiles). A down tile's walk of K, the intermediate size, is short against what a threadgroup
+// takes to start, which one that runs several tiles pays once.
 template <uint Shared>
 kernel void moe_expert_gguf_matrix_down(
     device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
@@ -94,8 +97,9 @@ kernel void moe_expert_gguf_matrix_down(
     device uchar *smeta [[buffer(5)]], device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
     device const float *expert_scales [[buffer(8)]], constant MoeGgufExpertParams &p [[buffer(9)]],
     constant ulong *chunks [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  // The pair table of the tile's expert's format.
+    uint2 grid [[threadgroups_per_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  // The column tiles are of one tile, whose expert's format fills one pair table for them all.
   threadgroup half2 tl[kQuantPairTableEntries];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
@@ -103,13 +107,23 @@ kernel void moe_expert_gguf_matrix_down(
                    [&](auto f) {
                      quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
                    });
-  moe_gguf_expert_tile<kMoeMatrixRows, Shared, 2, 1, false, true>(
-      input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks, group, simd_lane, simd_group, nullptr,
-      tl, [&](ulong o, float v) { output[o] = bfloat(v); }, moe_formats<2>(), kMoeColumnTiles);
+  const uint across = p.output_size / GGUF_TILE_COLUMNS / grid.x;
+  for (uint tile = 0; tile < across; ++tile)
+    moe_gguf_expert_tile<kMoeMatrixRows, Shared, 2, 1, false, true>(
+        input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks,
+        uint2(group.x * across + tile, group.y), simd_lane, simd_group, nullptr, tl,
+        [&](ulong o, float v) { output[o] = bfloat(v); }, moe_formats<2>(), kMoeColumnTiles);
 }
-template [[host_name("moe_expert_gguf_matrix_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<1>;
-template [[host_name("moe_expert_gguf_matrix_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<2>;
-template [[host_name("moe_expert_gguf_matrix_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<0>;
+using MoeExpertGgufMatrixDownKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
+                                           device uchar *, device uchar *, device uchar *, device bfloat *,
+                                           device const uint *, device const float *, constant MoeGgufExpertParams &,
+                                           constant ulong *, uint2, uint2, uint, uint);
+template [[host_name("moe_expert_gguf_matrix_down")]] kernel MoeExpertGgufMatrixDownKernel
+    moe_expert_gguf_matrix_down<1>;
+template [[host_name("moe_expert_gguf_matrix_down_s2")]] kernel MoeExpertGgufMatrixDownKernel
+    moe_expert_gguf_matrix_down<2>;
+template [[host_name("moe_expert_gguf_matrix_down_s0")]] kernel MoeExpertGgufMatrixDownKernel
+    moe_expert_gguf_matrix_down<0>;
 
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same
 // 32 columns of tile y, grid (N / 32, tiles), each through its own stage in its own pass's formats, as in

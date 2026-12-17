@@ -433,6 +433,12 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // one order.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
+// The column tiles a down threadgroup on the matrix tile runs in turn on a
+// wide grid (selectMoe): a divisor of every hidden size's, a multiple of 256
+// (MoeShape::valid).
+inline constexpr uint8_t kMoeDownColumnTiles = 4;
+static_assert(256 / GGUF_TILE_COLUMNS % kMoeDownColumnTiles == 0, "whole threadgroups span the hidden size");
+
 // The device's policy for a MoE plan, which the execution plans derive.
 struct MoeConfig final {
   // A plan's by its routes per expert (selectMoe).
@@ -464,6 +470,9 @@ struct MoeConfig final {
   // (moe_expert_gguf_matrix_*), the staged passes' bits, which read the
   // step's rows in place (MoePlan::readsInPlace; selectMoe).
   bool matrixTile = false;
+  // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
+  // matrix tile runs in turn, a divisor of the hidden size's (selectMoe).
+  uint8_t downColumnTiles = 1;
   bool operator==(const MoeConfig &) const = default;
 };
 

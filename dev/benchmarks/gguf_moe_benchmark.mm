@@ -18,9 +18,10 @@
 // - steps of 8 to 512 rows on staged 8- and 32-row expert tiles (MoeExpertTile, selectMoe's choice), routed at random
 //   or, per lane of 16 rows, from a pool of three times top-k, with the rows each routed expert takes on average;
 // - prefill chunks of 64 to 2048 rows routed at random on staged 32- and 64-row expert tiles and, on a GPU whose family
-//   has it, on the matrix tile (MoeCalibration::matrixTile), whether or not the plan takes it for the formats, each
-//   timed twice, in the order 32, 64, matrix, matrix, 64, 32, with the chunk's routes per expert and the plan's tile
-//   (no 64-row tiles for Flint, whose routing has no 64-row passes).
+//   has it, on the matrix tile (MoeCalibration::matrixTile), whether or not the plan takes it for the formats, with
+//   down threadgroups of one column tile and of several (MoeConfig::downColumnTiles), each timed twice, in that order
+//   and back, with the chunk's routes per expert and the plan's tile (no 64-row tiles for Flint, whose routing has no
+//   64-row passes).
 // Each command runs layers of their own routes and buffers over one set of weights larger than the system cache, so a
 // layer streams its experts from DRAM: kDecodeLayers per decode step, kPrefillLayers per prefill chunk. Printed are
 // medians of GPU ms per layer over `rounds` (20) commands.
@@ -304,10 +305,12 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       }
       return sum / l.buffers.size();
     };
-    const auto tiled = [&](uint32_t rows, splash::ops::MoeExpertTile tile, bool matrix = false) {
+    const auto tiled = [&](uint32_t rows, splash::ops::MoeExpertTile tile, bool matrix = false,
+                           uint8_t downColumnTiles = 1) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.expertTile = tile;
       config.matrixTile = matrix;
+      config.downColumnTiles = downColumnTiles;
       return MoE::plan(shape, rows, config);
     };
     // Warm the clocks as the default mode's prefill chunks do.
@@ -326,12 +329,14 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     const bool sixtyFourRows = shape.sharedSlices != 2,
                matrixTile = splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
     printf("  rows | routes per expert | M32 ms%s%s | plan's tile\n", sixtyFourRows ? " | M64 ms | M64/M32" : "",
-           matrixTile ? " | matrix ms | matrix/M32" : "");
+           matrixTile ? " | matrix ms | matrix/M32 | matrix, wide down ms | /M32" : "");
     for (const uint32_t rows : {64u, 128u, 256u, 512u, 768u, 1024u, 1536u, 2048u}) {
       std::vector<Layers> runs;
       runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M32), Routing::Random));
       if (sixtyFourRows) runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M64), Routing::Random));
-      if (matrixTile) runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M32, true), Routing::Random));
+      if (matrixTile)
+        for (const uint8_t down : {uint8_t{1}, splash::ops::kMoeDownColumnTiles})
+          runs.push_back(layers(tiled(rows, splash::ops::MoeExpertTile::M32, true, down), Routing::Random));
       std::vector<double> ms(runs.size());
       for (size_t i = 0; i < runs.size(); ++i) ms[i] = time(runs[i]);
       for (size_t i = runs.size(); i-- > 0;) ms[i] = (ms[i] + time(runs[i])) / 2;
@@ -339,7 +344,8 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       for (size_t i = 1; i < runs.size(); ++i) printf(" | %.4f | %.3f", ms[i], ms[i] / ms[0]);
       const splash::ops::MoeConfig plan =
           plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
-      printf(" | M%u%s\n", uint32_t(plan.expertTile), plan.matrixTile ? " matrix" : "");
+      printf(" | M%u%s%s\n", uint32_t(plan.expertTile), plan.matrixTile ? " matrix" : "",
+             plan.downColumnTiles > 1 ? ", wide down" : "");
     }
     return 0;
   }
@@ -347,7 +353,10 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
-      if (on) config.matrixTile = false;
+      if (on) {
+        config.matrixTile = false;
+        config.downColumnTiles = 1;
+      }
       return MoE::plan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).

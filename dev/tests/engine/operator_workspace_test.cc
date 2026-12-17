@@ -201,6 +201,11 @@ void moe() {
     rejects([&] {
       (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .chainedPasses = true, .matrixTile = true});
     }, "invalid MoE matrix tile", "chained passes on the matrix tile were planned");
+    rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .downColumnTiles = 4}); },
+            "invalid MoE down threadgroups", "staged down threadgroups of several column tiles were planned");
+    rejects([&] {
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = 3});
+    }, "invalid MoE down threadgroups", "down threadgroups past the hidden size were planned");
     for (const uint32_t rows : {0U, 2049U})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");

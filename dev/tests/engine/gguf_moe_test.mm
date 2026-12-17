@@ -723,7 +723,8 @@ std::string_view withoutSlices(std::string_view name) {
 // step's rows in place (MoeGgufGateUpParams::input_rows): its two passes read
 // the tiles' grouped rows, which a gather (moe_gather_rows, of `gathers`)
 // writes into `grouped` before them. Passes on the matrix tile
-// (MoeConfig::matrixTile) have the staged 32-row ones for reference.
+// (MoeConfig::matrixTile) have the staged 32-row ones for reference, whose
+// down threadgroups run a column tile each.
 std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const MetalBuffer &gate,
                                                 std::deque<MoeGgufExpertParams> &passes, CommandGraph &gathers,
                                                 const MetalBuffer &grouped) {
@@ -731,8 +732,10 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
   std::vector<ComputeDispatch> dispatches;
   for (ComputeDispatch dispatch : graph.dispatches()) {
     dispatch.indirectThreadgroups = {};
-    if (dispatch.pipelineName.starts_with(kMatrix))
+    if (dispatch.pipelineName.starts_with(kMatrix)) {
       dispatch.pipelineName = std::string(kMerged) + "32" + dispatch.pipelineName.substr(kMatrix.size());
+      if (withoutSlices(dispatch.pipelineName).ends_with("_down")) dispatch.threadgroups.x = kHidden / GGUF_TILE_COLUMNS;
+    }
     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
     if (merged == std::string::npos) {
       dispatches.push_back(std::move(dispatch));
@@ -1461,10 +1464,13 @@ bool matrixTile(const MetalBackend &backend) {
   return splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
 }
 // The passes of 32-row tiles the device's plans run: the staged ones, and on
-// the matrix tile where the family has it.
+// the matrix tile where the family has it, in down threadgroups of one column
+// tile and of several (MoeConfig::downColumnTiles).
 std::vector<MoeConfig> wideTilePasses(const MetalBackend &backend) {
   std::vector<MoeConfig> configs{{MoeExpertTile::M32}};
-  if (matrixTile(backend)) configs.push_back({.expertTile = MoeExpertTile::M32, .matrixTile = true});
+  if (matrixTile(backend))
+    for (const uint8_t tiles : {uint8_t{1}, splash::ops::kMoeDownColumnTiles})
+      configs.push_back({.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = tiles});
   return configs;
 }
 
@@ -1491,8 +1497,9 @@ int moe(MetalBackend &backend) {
   // chained (MoeConfig::chainedPasses), bitwise its passes apart, with down
   // threadgroups that poll and with ones that hand their tile off at once.
   // Where the family selects the matrix tile (matrixTile), every chunk runs on
-  // it too, bitwise the staged passes (compareRepeat) and their two-pass
-  // reference (runPlan).
+  // it too, its down threadgroups of one column tile and of several
+  // (MoeConfig::downColumnTiles), bitwise the staged passes (compareRepeat) and
+  // their two-pass reference (runPlan).
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
                              const std::string &formats) {
     for (const FloatTile router : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
@@ -1520,9 +1527,12 @@ int moe(MetalBackend &backend) {
         if (router == FloatTile::Simdgroup && matrixTile(backend)) {
           MoeConfig matrix = config;
           matrix.matrixTile = true;
-          const std::string name = label + " on the matrix tile";
-          failures +=
-              compareRepeat(result, runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name), name);
+          for (const uint8_t tiles : {uint8_t{1}, splash::ops::kMoeDownColumnTiles}) {
+            matrix.downColumnTiles = tiles;
+            const std::string name = label + " on the matrix tile, " + std::to_string(tiles) + " down column tiles";
+            failures += compareRepeat(
+                result, runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name), name);
+          }
         }
         if (router == FloatTile::Simdgroup && kWideTiles) {
           config.expertTile = MoeExpertTile::M64;
@@ -1762,13 +1772,15 @@ int routingLoads(MetalBackend &backend) {
            sixtyFour, failures > before ? "FAIL" : "ok");
     if (!matrixTile(backend)) continue;
     // Chunks of 1 to 65 rows, whose concentrated rows leave experts 0 and 1 a tile of each count of live rows: the
-    // matrix tile's outputs are the staged tile's, bit for bit, and it gathers no row.
+    // matrix tile's outputs are the staged tile's, bit for bit, in down threadgroups of one column tile at odd rows
+    // and of several at even ones, and it gathers no row.
     uint32_t chunks = 0, differ = 0;
     for (uint32_t rows = 1; rows <= 65; ++rows) {
       std::array<std::vector<uint16_t>, 2> outputs;
       for (const bool matrix : {false, true}) {
-        const MoePlan plan =
-            MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = matrix});
+        const MoePlan plan = MoE::plan(
+            shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = matrix,
+                          .downColumnTiles = matrix && rows % 2 == 0 ? splash::ops::kMoeDownColumnTiles : uint8_t{1}});
         allocate(backend, b, plan);
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
         CommandGraph graph;

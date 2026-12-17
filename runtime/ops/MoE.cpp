@@ -284,6 +284,10 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // The matrix tile is compiled for the 32-row passes apart (moe_gguf.metal), over bf16 rows.
   if (config.matrixTile && (config.expertTile != MoeExpertTile::M32 || config.int8Passes || config.chainedPasses))
     throw std::invalid_argument("invalid MoE matrix tile: no kernel of the plan's tiles and passes");
+  if (config.downColumnTiles != 1 &&
+      (!config.matrixTile || !config.downColumnTiles ||
+       shape.hiddenSize / GGUF_TILE_COLUMNS % config.downColumnTiles))
+    throw std::invalid_argument("invalid MoE down threadgroups: whole column tiles, on the matrix tile alone");
   // A trellis block's passes gather (moe_trellis_rotate) onto tiles of whole 16-row fragments, in one K partition,
   // apart, on bf16 rows.
   if (shape.trellisExperts && (config.expertTile == MoeExpertTile::M8 || config.narrowRows || config.int8Passes ||
@@ -303,7 +307,8 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
   const MoeShape shape = plan.shape();
   const bool trellis = weights.gate.routed.isTrellis();
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
-                       shape.expertIntermediateSize / GGUF_STAGED_COLUMNS, shape.hiddenSize / GGUF_TILE_COLUMNS,
+                       shape.expertIntermediateSize / GGUF_STAGED_COLUMNS,
+                       shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
                        weights.stream != nullptr && !trellis, buffers.lanes,
                        plan.configuration().chainedPasses && !weights.stream && !trellis};
   // The trellis passes' threadgroups each run an output block of a tile (moe_trellis_pass): the gate's and the

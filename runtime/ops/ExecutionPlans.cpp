@@ -173,10 +173,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
 // rows' routes outnumber its experts), its K partitions, its passes chained up
 // to the decode tiles' rows and on the matrix tile past them
-// (MoeConfig::matrixTile) and its router's float tile, and whether the step is
-// narrow (MoePlan::narrow). Its message gates'
-// kernels compute a group of rows of the least power of two that holds a
-// step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
+// (MoeConfig::matrixTile), its down threadgroups of several column tiles from
+// the rows that keep the cores busy so (downColumnTiles), and its router's
+// float tile, and whether the step is narrow (MoePlan::narrow). Its message
+// gates' kernels compute a group of rows of the least power of two that holds
+// a step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
 // first class, its block residual mixes run a threadgroup a row past 64 rows
 // (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's

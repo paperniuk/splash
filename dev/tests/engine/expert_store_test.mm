@@ -195,15 +195,20 @@ StepPlan prefillStep(const MoeShape &shape, uint32_t rows) {
 // `step` as the device's plans run it on the streamed experts of `m`: a
 // prefill chunk on the matrix tile where they take it for the experts' formats
 // (MoeConfig::matrixTile, moeGridLookupExperts), whose passes read the chunk's
-// rows in place, beside the load and after it; any other step as it is.
-StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPlan &step) {
+// rows in place, beside the load and after it, with down threadgroups of
+// `downColumnTiles` column tiles; any other step as it is.
+StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPlan &step, uint8_t downColumnTiles) {
   const BlockMoeWeights *blocks[] = {&m.weights};
   if (step.lanes || !splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile ||
       splash::ops::moeGridLookupExperts(blocks))
     return step;
   return {MoE::plan(m.shape, step.plan.rows(),
-                    {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = true})};
+                    {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = true,
+                     .downColumnTiles = downColumnTiles})};
 }
+// Block `block`'s down column tiles: one in the first's threadgroups, several
+// in the second's.
+constexpr uint8_t downColumnTiles(uint32_t block) { return block ? splash::ops::kMoeDownColumnTiles : uint8_t{1}; }
 
 // A model's routed experts' native rows written to `file`, gate, up and down
 // back to back as a GGUF holds them, and the two blocks of them a store
@@ -501,7 +506,7 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
                                   std::to_string(step.plan.rows()) + " block " + std::to_string(block);
         const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
         const std::vector<uint16_t> got =
-            runWeights(backend, streamed[block], b, streamedStep(backend, m, step));
+            runWeights(backend, streamed[block], b, streamedStep(backend, m, step, downColumnTiles(block)));
         if (got != want) {
           printf("  %s: streamed experts' output differs from the resident experts' FAIL\n", label.c_str());
           ++failures;
@@ -669,7 +674,7 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         const StepPlan resident = prefillStep(shape, kRows[step]);
         want.push_back(runWeights(backend, m.weights, b, resident));
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
-        plans.push_back(streamedStep(backend, m, resident));
+        plans.push_back(streamedStep(backend, m, resident, downColumnTiles(block)));
         allocate(backend, b, plans.back().plan);
       }
       std::vector<MoeLoadPart> parts;

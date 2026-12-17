@@ -1334,7 +1334,9 @@ Q4_K, at every count of live rows). Its lanes load their rows into the left oper
 row through its route, so the pass reads the chunk's rows in place (`MoePlan::readsInPlace`): no gather,
 and the grouped input holds the router's scores alone, 2 MB of scratch rather than 75 at the 35B's 2,048 rows.
 MPP's own read of gathered rows took the gate/up pass 11-24% more at 512 and 2,048 rows on the
-32-core M5 Max.
+32-core M5 Max. A down threadgroup's walk of K, the intermediate size, is short against its start, so on
+a wide grid (`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of
+intermediate sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower grid).
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -1700,7 +1702,8 @@ Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
 Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes were not shorter than the staged ones in
 every run, since the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
 they were (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone, before the bf16 passes ran on the matrix tile). Decode steps, smaller chunks, streamed experts,
+alone, before the bf16 passes ran on the matrix tile; against that they take 8-18% more time from 192 to
+1,024 rows of the 35B's shape on the M5 Max and as long at 2,048). Decode steps, smaller chunks, streamed experts,
 GGUF experts and other formats keep bf16 activations, and Apple9 runs none of the int8 tiles. On the
 35B MLX the passes took a 2,048-row chunk 9% less time than the staged ones on a 32-core M5 Max and 11%
 on a 20-core M5 Pro, 32K tokens of context 5% and 8%. With `--activations bf16` every chunk's experts
