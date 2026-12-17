@@ -171,6 +171,10 @@ void testServerCommandLines(const char *path) {
       {"contended_prefill_rows", [](NativeArguments &read) { read.contendedPrefillRows = 128; }},
       {"prefill_bound_command", [](NativeArguments &read) { read.prefillBoundPerBuffer = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
+      // A looped Qwen3.8 adapter's passes and contrast, which the server
+      // forwards as it reads them.
+      {"loop_passes", [](NativeArguments &read) { read.loopConfig.numPasses = 2; }},
+      {"loop_cd_omega", [](NativeArguments &read) { read.loopConfig.loopCdOmega = 0.15F; }},
       {"activations_bf16", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::Off; }},
       {"verify_rows_all", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::All; }},
       // The defaults the server leaves out are the engine's: each meaning

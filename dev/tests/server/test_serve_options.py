@@ -141,6 +141,12 @@ OPTIONS = {
             "looped:mlx/default_t2",
         ),
     ),
+    "--loop-passes": values(
+        "--loop-passes", {"2": 2, "3": 3}, ("", "1.5", "many")
+    ),
+    "--loop-cd-omega": values(
+        "--loop-cd-omega", {"0.0": 0.0, "0.15": 0.15, "0.25": 0.25}, ("", "many")
+    ),
     "--weights": values(
         "--weights",
         {"original": "original", "auto": "auto"},
