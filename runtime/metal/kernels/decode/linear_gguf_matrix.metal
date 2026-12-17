@@ -200,10 +200,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
     constexpr bool Split = is_same_v<Out, float>;
     device const bfloat *low =
         reinterpret_cast<device const bfloat *>(reinterpret_cast<device const uchar *>(input) + p.low_offset);
-    trellis_strip_sums<Fragments, Staged, Split>(
-        input, low, K, tiles + ulong(local0 / 16 + strip) * strip_words, code, begin + part, end, kParts,
-        ushort(lane), shared.stage[Staged ? strip : 0],
-        [&](ushort fi, auto elements) __attribute__((always_inline)) {
+    const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
           const uint first = uint(fi) * kMatrixFragmentRows,
                      rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
           threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -233,7 +230,16 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
               partials[partial(split, first + r, block0 + c)] = total;
             }
           }
-        });
+        };
+    device const uint *strip_tiles = tiles + ulong(local0 / 16 + strip) * strip_words;
+    // Up to 8 rows on Apple7/8's staged tile: the native 8 x 8 matrices (trellis_strip_sums8) in place of matmul2d.
+    if constexpr (Staged) {
+      if (kTrellisSimdgroupMma && live <= 8)
+        return trellis_strip_sums8<Split>(input, low, K, strip_tiles, code, begin + part, end, kParts, ushort(lane),
+                                          live, shared.stage[strip], fold);
+    }
+    trellis_strip_sums<Fragments, Staged, Split>(input, low, K, strip_tiles, code, begin + part, end, kParts,
+                                                   ushort(lane), shared.stage[Staged ? strip : 0], fold);
   });
   if (p.splits == 1) return;
   // One counter per output block, which every partition reaches.

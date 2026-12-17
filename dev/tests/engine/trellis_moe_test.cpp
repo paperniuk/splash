@@ -406,7 +406,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
               p.routed_code == block.weights.gate.routed.trellisCode && p.shared_code == TrellisT6 &&
               q.routed_code == block.weights.down.routed.trellisCode && q.shared_code == TrellisT5 &&
               p.sums_offset == g.sums_offset && q.sums_offset == d.sums_offset &&
-              gateUp.threadsPerThreadgroup.x == trellis_tile_threads(config.trellisStaged) &&
+              gateUp.threadsPerThreadgroup.x == trellis_moe_threads(config.trellisStaged, config.trellisSimdgroupMma) &&
               gateUp.threadgroups.x == 2 * 512 / TRELLIS_OUTPUT_BLOCK &&
               down.threadgroups.x == block.shape.hiddenSize / TRELLIS_OUTPUT_BLOCK &&
               gateUp.indirectThreadgroups.buffer.sameView(b.scratch.tileCount) &&

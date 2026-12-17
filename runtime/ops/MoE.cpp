@@ -388,10 +388,11 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
-              {trellis_tile_threads(staged), 1, 1});
+              {trellis_moe_threads(staged, plan.configuration().trellisSimdgroupMma), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
                    high = std::max(p.routed.trellisCode, p.shared.trellisCode);
-    graph.specialize(std::array<uint32_t, 3>{low, high, high});
+    static_assert(TRELLIS_SIMDGROUP_MMA_CONSTANT == 3, "the codes take constants 0-2");
+    graph.specialize(std::array<uint32_t, 4>{low, high, high, plan.configuration().trellisSimdgroupMma ? 1u : 0u});
     graph.addresses(weights.chunks.planes());
   };
   rotate(buffers.input, weights.gate, 0, MOE_TRELLIS_GATHER);
