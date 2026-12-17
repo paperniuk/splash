@@ -146,6 +146,19 @@ struct GgufPrefillParams {
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
 };
 static_assert(sizeof(GgufPrefillParams) == 48, "GGUF prefill parameters are 48 bytes on both sides");
+// A fused projection's segments of several formats on the prefill tile
+// (gguf_prefill_fused), as GgufDecodeFusedParams hold them.
+struct GgufPrefillFusedParams {
+  uint32_t input_size;
+  uint32_t rows;
+  uint32_t out_stride;
+  uint32_t cols[3];
+  uint32_t fmt[3];
+  uint32_t offset[3];
+  uint32_t whole_groups;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufPrefillFusedParams) == 56, "GGUF fused prefill parameters are 56 bytes on both sides");
 // A hyper-connection mix's up projection on the prefill tile (gguf_prefill_u).
 struct GgufPrefillMixParams {
   GgufColumnParams column;

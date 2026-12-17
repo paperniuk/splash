@@ -20,9 +20,6 @@ struct UnitFormats final {
   FormatClass formatClass = FormatClass::FourBitsOrMore;
   // Every quantized segment's weights decode for next to nothing (lightDecode).
   bool lightDecode = true;
-  // A projection's quantized segments hold more than one format, each a
-  // dispatch of its own on the prefill tile.
-  bool severalFormats = false;
   // The register tile takes every quantized segment (quant_register_tensor).
   bool registerTakes = true;
   // Their bits per weight in sixteenths (a pair's two projections' mean); 0

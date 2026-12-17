@@ -302,12 +302,13 @@ void matrixAndPrefillLaw() {
           broke("a plan of several row groups splits other than the fewest that fill the cores", c.family, c.cores, w);
       }
   }
-  // A fused projection of several formats, a dispatch for each on the prefill tile, takes it from 50 threadgroups a core.
+  // A fused projection of several formats, one dispatch on either tile, takes the prefill tile as a unit that is light
+  // only where each of them is.
   const Projection several = blockProjection(12288, 5120, std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K});
-  for (const auto &[family, cores, most] : {std::tuple{10U, 32U, 384U}, {10U, 16U, 192U}, {11U, 12U, 128U}})
+  for (const auto &[family, cores, first, last] : {std::tuple{10U, 32U, 33U, 64U}, {10U, 16U, 49U, 64U}, {11U, 12U, 0U, 0U}})
     for (uint32_t rows = kMatrixGroupRows + 1; rows <= kBudget; rows += 16) {
       const LinearPlan plan = Linear(simulatedDevice(family, cores), Int8Activations::Off, StepKind::Prefill).plan(several, rows);
-      if (plan.configuration().tile != (rows <= most ? LinearTile::GgufMatrix : LinearTile::GgufPrefill))
+      if (plan.configuration().tile != (rows >= first && rows <= last ? LinearTile::GgufMatrix : LinearTile::GgufPrefill))
         broke("a projection of several formats runs the tile of the other side of the law's rows", family, cores, plan.workload());
     }
   // All of a matrix plan's row groups walk side by side up to half the cores' count, in blocks of four past them, and on
@@ -1423,6 +1424,67 @@ void prefillDispatches(metal::MetalBackend &backend) {
         broke("a prefill dispatch does not run its plan's row groups", c.family, c.cores, plan.workload());
     }
   }
+  // Segments of several formats run as one dispatch over all their columns, the heaviest first, on a pipeline of their
+  // formats alone, which walks as the heaviest's weights ask; with an epilogue, or into fp32 rows, or where one of the
+  // formats runs on the shared stage, and on Apple9, as one a format.
+  const auto fused = [&](uint32_t family, uint32_t cores, uint32_t rows, std::array<uint32_t, 3> formats,
+                         LinearEpilogue epilogue, FloatOutput destination, bool runs = true) {
+    DeviceCapabilities device = simulatedDevice(family, cores);
+    device.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(device.gpuClass(), cores);
+    const Linear linear(device, Int8Activations::On, StepKind::Prefill);
+    BlockWeights weights;
+    for (const uint32_t format : formats) {
+      const uint32_t offset = uint32_t(weights.segments.size()) * 5120;
+      weights.segments.push_back(QuantizedSegment::planes(format, 5120, 5120, any, any, any));
+      weights.segments.back().columnOffset = offset;
+    }
+    Projection p(15360, 5120, std::move(weights));
+    p.destination = destination;
+    metal::CommandGraph graph;
+    if (!runs) graph.prepareAlternates();
+    (void)linear.add(graph, {.input = any, .output = any, .residual = any, .gateScratch = any}, p,
+                     Linear::plan({{15360, 5120}, rows, epilogue}, {.tile = LinearTile::GgufPrefill}, destination));
+    return std::vector<metal::ComputeDispatch>(graph.dispatches().begin(), graph.dispatches().end());
+  };
+  for (const auto &[formats, rows, whole, groups, walk] :
+       {std::tuple{std::array<uint32_t, 3>{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K}, 144U, 3U, 3U, 2U},
+        {{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q4K}, 144U, 3U, 3U, 3U},
+        {{GGUF_FMT_Q6K, GGUF_FMT_Q5K, GGUF_FMT_Q4K}, 200U, 3U, 5U, 2U}}) {
+    const auto dispatches = fused(10, 32, rows, formats, LinearEpilogue::None, FloatOutput::BFloat16);
+    require(dispatches.size() == 1 && dispatches[0].pipelineName == "gguf_prefill_fused" &&
+                dispatches[0].threadgroups.x == 240 * groups && dispatches[0].threadsPerThreadgroup.x == GGUF_STAGED_THREADS,
+            "segments of several formats are not one prefill dispatch over their columns");
+    const auto &params = *static_cast<const GgufPrefillFusedParams *>(dispatches[0].bytes.front().data);
+    std::array<uint32_t, 3> sorted = formats;
+    std::sort(sorted.begin(), sorted.end());
+    const uint32_t distinct = uint32_t(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+    std::fill(sorted.begin() + distinct, sorted.end(), sorted[distinct - 1]);
+    const auto heaviest = std::max_element(formats.begin(), formats.end(), [](uint32_t a, uint32_t b) {
+      return quant_plane_bytes(a) < quant_plane_bytes(b);
+    });
+    require(params.rows == rows && params.whole_groups == whole && params.walk == walk && params.fmt[0] == *heaviest &&
+                params.offset[0] == uint32_t(heaviest - formats.begin()) * 5120 &&
+                std::ranges::equal(dispatches[0].constants, sorted),
+            "a fused prefill dispatch does not hold its segments, their formats or their row groups");
+  }
+  const std::array<uint32_t, 3> mixed{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q6K};
+  require(fused(10, 32, 144, mixed, LinearEpilogue::Residual, FloatOutput::BFloat16).size() == 2 &&
+              fused(10, 32, 144, mixed, LinearEpilogue::None, FloatOutput::Float32).size() == 2,
+          "the fused prefill kernel took an epilogue or fp32 rows, which it does not write");
+  const auto apple9 = fused(9, 10, 144, mixed, LinearEpilogue::None, FloatOutput::BFloat16);
+  require(apple9.size() == 2 && apple9[0].pipelineName == "gguf_prefill_q4k_a" && apple9[1].pipelineName == "gguf_prefill_q6k_a",
+          "Apple9 runs several formats in one prefill dispatch");
+  const std::array<uint32_t, 3> sharing{GGUF_FMT_Q4K, GGUF_FMT_BF16, GGUF_FMT_Q4K};
+  const auto shared = fused(11, 12, 256, sharing, LinearEpilogue::None, FloatOutput::BFloat16);
+  require(shared.size() == 2 && shared[1].pipelineName == "gguf_prefill_shared_bf16_a",
+          "a format that runs on the shared stage was fused with the others");
+  // A graph of those rows that never runs names what fewer rows run too: the one dispatch, and that format's own stages.
+  std::vector<std::string> named;
+  for (const metal::ComputeDispatch &dispatch : fused(11, 12, 256, sharing, LinearEpilogue::None, FloatOutput::BFloat16, false))
+    named.emplace_back(dispatch.pipelineName);
+  require(named == std::vector<std::string>{"gguf_prefill_fused", "gguf_prefill_q4k_a", "gguf_prefill_shared_bf16_a",
+                                            "gguf_prefill_bf16_a"},
+          "a graph that never runs does not name the kernels of fewer rows of a projection on the shared stage");
 }
 
 // The walk and the row tiles the threadgroups of an int8 prefill dispatch stack, as the dispatch binds them

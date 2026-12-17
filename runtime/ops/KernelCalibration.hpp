@@ -120,10 +120,6 @@ struct MatrixLaw final {
   // as often as this tile's: of at least deepInputs inputs, several groups of
   // either take it from this many.
   uint32_t lightFromThreadgroups, deepInputs;
-  // A projection whose segments hold several formats takes it from this many:
-  // it runs them in one dispatch here, and there in one each, of which the
-  // narrow ones last as long as a threadgroup however few they are.
-  uint32_t severalFromThreadgroups;
   // Up to this many rows a byte of its weights a unit of at least deepInputs
   // inputs stays on this tile whatever its threadgroups: its time is the
   // memory's, of which the prefill tile's few threadgroups a core draw less; 0
@@ -194,6 +190,9 @@ struct ProjectionCalibration final {
   // register and staged tiles none but the int8 decode tiles' (decodeInt8).
   std::optional<MatrixLaw> matrixSplits = std::nullopt;
   SharedStageLaw prefillSharedStage;
+  // The bf16 prefill tile runs a projection of several formats in one dispatch
+  // (gguf_prefill_fused), else in one a format.
+  bool prefillFused;
   // The int8 prefill tile walks 16 row tiles down a column before the next from
   // this many inputs (KernelSelection.cpp int8PrefillWalk); kNever 8 at most.
   uint32_t int8LongWalkInputs = kNever;
@@ -435,18 +434,17 @@ inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 51
 // projection in Q8_0 at 64 rows 53% more on the M5 Pro), and 3%, 5% and 8% less
 // from there (67, 64 and 44). The grids hold 40 to 512 rows, on the M6 to 256.
 // The 27B's fused projections of two and three formats (16640 and 14336 columns
-// in four mixes) took 14% more of 14 to 49 threadgroups a core on the M5 Max,
-// 5% less to 38% more, and 4% less from 50 on; on the M6 4% less of 37 to 43
-// and up to 45% less from 50. What the law picks came within 1.0%, 0.4% and
-// 1.2% of the better tile on the mean of all 684, 308 and 318 grids of one
-// format, 23% at worst.
+// of 5120 inputs, 40 to 512 rows) took 5% less on the M5 Max, its CPU idle, on
+// the mean of 28 grids in three mixes, 18% less to 4% more, and on the M6 11%
+// less on the mean of 24 in one, 6-15% less. What the law picks came within
+// 1.0%, 0.4% and 1.2% of the better tile on the mean of all 684, 308 and 318
+// grids of one format, 23% at worst.
 inline constexpr MatrixLaw kMatrixLaw{.latencyNanoseconds = 600,
                                       .partitionInputs = 512,
                                       .maximumSplits = 8,
                                       .prefillFromThreadgroups = 6,
                                       .lightFromThreadgroups = 28,
-                                      .deepInputs = 4096,
-                                      .severalFromThreadgroups = 50};
+                                      .deepInputs = 4096};
 
 // Apple9's staged tile takes the register tile's tiers of eight partitions:
 // over the 27B and 35B dense shapes they come within 0-9% of each shape's
@@ -572,7 +570,10 @@ inline constexpr uint32_t kPrefillWholeFromThreadgroups = 6;
 // weights: the prefill tile keeps its own stages there, on which they took 3-34%
 // less time than on the shared one on a 10-core M4 (bf16, over the 27B's gate/up
 // and down projections at 144 to 2048 rows; F16 reads as many bytes and was not
-// timed).
+// timed). It keeps a dispatch a format: in one dispatch, under shader validation
+// on that M4, the short row groups of one set of three formats of 55 (Q2_K,
+// IQ2_XS and IQ1_S) summed wrong in every run, as one set's did on the decode
+// tile's row groups (Linear::addGgufStaged), and none did without validation.
 inline constexpr ProjectionCalibration kApple9Projection{
     .operationsPerSecond = 400'000'000'000,
     .columnSplits = kColumnLaw,
@@ -590,6 +591,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
     .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},
+    .prefillFused = false,
 };
 // The int8 prefill tile's stacks (int8PrefillStack), each against one row tile a
 // threadgroup on the 32-core M5 Max, whose widths stand for other core counts.
@@ -647,6 +649,7 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .prefillInt8 = true,
     .matrixSplits = kMatrixLaw,
     .prefillSharedStage = kApple10SharedStage,
+    .prefillFused = true,
     .int8StackWaves = kApple10Int8StackWaves,
     .int8WholeStackWeights = kApple10Int8WholeStackWeights,
     .int8PairStackWeights = kApple10Int8PairStackWeights,

@@ -358,10 +358,8 @@ bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMat
   if (most <= std::max(kMatrixGroupRows, deep ? law.rowsPerByte * unit.weightBits16 / 128 : 0)) return false;
   const uint32_t whole = gguf_prefill_most_whole_groups(most), groups = gguf_prefill_groups(most, whole);
   const bool light = deep && (unit.lightDecode || !whole) && groups > 1;
-  const uint32_t from = unit.severalFormats ? law.severalFromThreadgroups
-                        : light             ? law.lightFromThreadgroups
-                                            : law.prefillFromThreadgroups;
-  return uint64_t{matrix.outputSize / GGUF_TILE_COLUMNS} * groups >= uint64_t{from} * calibration.cores;
+  return uint64_t{matrix.outputSize / GGUF_TILE_COLUMNS} * groups >=
+         uint64_t{light ? law.lightFromThreadgroups : law.prefillFromThreadgroups} * calibration.cores;
 }
 
 bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
@@ -376,11 +374,8 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   for (const Projection *p : projections) {
     if (!p) continue;
     bits += p->shape().weightBits16, ++count;
-    const QuantizedSegment *first = nullptr;
     for (const QuantizedSegment &s : p->blocks().segments) {
       if (s.isFloat()) continue;
-      if (!first) first = &s;
-      unit.severalFormats |= s.formatId != first->formatId;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
       classes.add(s.formatId);
       unit.lightDecode &= lightDecode(s.formatId);

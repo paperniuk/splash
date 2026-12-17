@@ -1085,7 +1085,9 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // two row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike, and of 129-168 rows its three to
 // five unsplit (stagedRowGroups). Every chunk's last 1 and 4 rows, on its tile and splits at their own height, equal
 // its rows bitwise. Each of `formats` ([1024, K]) at each epilogue, a gate/up pair of 40 and 57 rows among them, and a
-// fused projection at its segments' column offsets.
+// projection fused of it and the third and the fifth format after it, at its segments' column offsets, in one dispatch
+// on the prefill tile where the family runs one: Q2_K's, with IQ2_XS and IQ1_S, is the set whose short row groups that
+// dispatch summed wrong on an M4 under shader validation (ProjectionCalibration::prefillFused).
 void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
   constexpr uint32_t kChunks[] = {200, 168, 136};
   // Each chunk runs this often again: a kernel whose sums shader validation loses loses them in a few runs of a hundred.

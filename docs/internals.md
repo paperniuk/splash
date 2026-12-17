@@ -882,17 +882,15 @@ The rules:
    projection (320 columns) past 640 on the M6. Weights of at most four bits
    without a lookup (`ops::lightDecode`) leave less decoding to share, and the
    two row groups of 32 of a plan of 49 to 64 rows share none: of 4096 inputs
-   and more they take it in several row groups from 28 threadgroups a core. A
-   fused projection of several formats, which the matrix tile runs in one
-   dispatch and the prefill tile in one each, takes it from 50. On Apple10 GPUs
-   of 32 cores or more a plan of 4096 inputs or more also stays on the matrix
-   tile up to 80 rows a byte of weight, as long as its time is the memory's.
-   Where the tiles cross they take about as long, and a bound falls on the last
-   rows of a class of a step's rows (`ExecutionPlans::decodeRowClasses`), so
-   that a class runs one set of kernels. With int8 activations on, a prefill
-   chunk's plan of more than 64 rows runs the
-   [int8-activation tile](#int8-activation-prefill) where it takes every
-   quantized segment.
+   and more they take it in several row groups from 28 threadgroups a core. On
+   Apple10 GPUs of 32 cores or more a plan of 4096 inputs or more also stays on
+   the matrix tile up to 80 rows a byte of weight, as long as its time is the
+   memory's. Where the tiles cross they take about as long, and a bound falls on
+   the last rows of a class of a step's rows
+   (`ExecutionPlans::decodeRowClasses`), so that a class runs one set of
+   kernels. With int8 activations on, a prefill chunk's plan of more than 64
+   rows runs the [int8-activation tile](#int8-activation-prefill) where it takes
+   every quantized segment.
 
    Every row group of the prefill tile reads the weights it multiplies. Two lie
    side by side beside each column tile, and all of a plan of three or four
@@ -930,13 +928,14 @@ The rules:
    more (rule 2). A gate/up pair of more than 64 rows runs as
    a gate plan and an up plan that applies silu(gate) (`Linear::addGateUp`),
    the draft's past eight lanes too.
-   A projection of several segments and no epilogue runs those of each format
-   in one dispatch on the prefill tile; the int8 tile runs a GEMM
-   dispatch per format over its segments alike, at every epilogue, beside the
-   quantization of its input, which a SwiGLU's gate and up share. (The
-   segments of a format in one int8 dispatch took the 27B's and 35B's fused
-   inputs 20-43% less time at 65-128 rows on a 32-core M5 Max, and the 27B's
-   GDN in-projection 0.6-1.0% more at 2048; on a 12-core M6 that
+   A projection of several segments and no epilogue runs them in one dispatch on
+   the prefill tile, of one format or several (`gguf_prefill_fused`), but one a
+   format on Apple9 and wherever one of them runs on the shared stage or the
+   rows are fp32; the int8 tile runs a GEMM dispatch per format, at every
+   epilogue, beside the quantization of its input, which a SwiGLU's gate and up
+   share. (The segments of a format in one int8 dispatch took the 27B's and
+   35B's fused inputs 20-43% less time at 65-128 rows on a 32-core M5 Max, and
+   the 27B's GDN in-projection 0.6-1.0% more at 2048; on a 12-core M6 that
    in-projection 6-9% less at 65-128 rows and the same within noise at
    512-2048.)
 2. *Projection, decode tiles.* A plan of up to 64 rows, a decode step's or a

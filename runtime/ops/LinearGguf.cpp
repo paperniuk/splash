@@ -554,10 +554,12 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
 // The prefill tile, which runs plans of more rows than the decode tiles hold
 // (KernelSelection.cpp) in row groups beside its column tiles
 // (prefillWholeGroups): a dispatch per format over its segments' columns
-// (prefillSegments) at every epilogue, a gate/up pair as a gate pass into the
-// gate scratch and an up pass, weights that outrun the device's memory on the
-// shared stage (prefillSharesStage), a hyper-connection mix's up projection
-// with the mix (HyperMix) over tiles of every stream's columns.
+// (prefillSegments) at every epilogue, or one for several formats whose plain
+// rows are bf16 (gguf_prefill_fused, ProjectionCalibration::prefillFused), a
+// gate/up pair as a gate pass into the gate scratch and an up pass, weights
+// that outrun the device's memory on the shared stage (prefillSharesStage), a
+// hyper-connection mix's up projection with the mix (HyperMix) over tiles of
+// every stream's columns.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                             const Projection &p, const LinearPlan &plan, const Projection *gate) const {
   const LinearWorkload w = plan.workload();
@@ -591,7 +593,30 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     specializeFormats(graph, std::array{&s});
     return;
   }
-  for (const PrefillSegments &d : prefillSegments(p, w)) {
+  const auto dispatches = prefillSegments(p, w);
+  const auto shares = [&](const PrefillSegments &d) {
+    return prefillSharesStage(calibration_, d.formatId, w.rows, d.columns, k);
+  };
+  // Several formats whose plain rows are bf16 run as one dispatch unless one of them shares its stage. At fewer rows it
+  // does not, so a graph that never runs names the one dispatch there too.
+  const bool several = calibration_.projection.prefillFused && dispatches.size() > 1 &&
+                       w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16;
+  const bool fused = several && std::none_of(dispatches.begin(), dispatches.end(), shares);
+  if (fused || (several && graph.preparesAlternates())) {
+    // In tile order (heaviestFirst), whose first segment's weights ask the most of the memory.
+    const SegmentOrder order = heaviestFirst(p.blocks().segments);
+    const uint32_t columns = segmentColumns(p), wholeGroups = prefillWholeGroups(calibration_, w.rows, columns);
+    metal::BufferList bindings{b.input};
+    const GgufPrefillFusedParams params =
+        fusedSegments(GgufPrefillFusedParams{k, w.rows, n, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, wholeGroups,
+                                             walk(order.front()->formatId, wholeGroups)},
+                      plan, order, bindings);
+    bindings.push_back(b.output);
+    graph.add("gguf_prefill_fused", std::move(bindings), params, grid(columns, wholeGroups), {GGUF_STAGED_THREADS, 1, 1});
+    specializeFormats(graph, order);
+  }
+  if (fused) return;
+  for (const PrefillSegments &d : dispatches) {
     metal::BufferList bindings{b.input};
     bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue)});
@@ -600,7 +625,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                                    p.planeInputs() ? p.planeInputs() : k};
     const char epilogue = epilogueSuffix(w.epilogue);
     const std::string own = kernelInstance(prefillKernel(d.format, epilogue), plan.destination());
-    if (!prefillSharesStage(calibration_, d.formatId, w.rows, d.columns, k)) {
+    if (!shares(d)) {
       graph.add(own, std::move(bindings), params, grid(d.columns, wholeGroups), {GGUF_STAGED_THREADS, 1, 1});
       continue;
     }

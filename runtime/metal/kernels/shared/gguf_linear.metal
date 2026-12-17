@@ -335,6 +335,31 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
 #undef GGUF_PREFILL
 
+// The plain tile over the segments of a fused projection that hold several formats, in one dispatch: the column tile picks
+// its segment, and the segment's format the decode (fused_formats), as in gguf_decode_fused_m*.
+kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]],
+                               constant GgufPrefillFusedParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {
+  threadgroup half2 tl[kQuantPairTableEntries];
+  alignas(float) threadgroup half stage[kStagedStages];
+  const uint whole_groups = p.whole_groups;
+  const uint2 at = row_group_walk(group.x, grid.x, gguf_prefill_groups(p.rows, whole_groups), p.walk);
+  GGUF_SEGMENT_OF(at.x, p.cols, GGUF_TILE_COLUMNS);
+  const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin;
+  if (at.y != 0) {
+    const ulong first = gguf_prefill_group_row(at.y, whole_groups);
+    input += first * p.input_size;
+    output += first * p.out_stride;
+  }
+  fused_formats()(p.fmt[s], [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+    gguf_prefill_group<F>(at.y < whole_groups, input, w0, w1, meta, p.input_size, origin, stage, tl, simd_lane, simd_group,
+                          [&](uint row, uint column, float v) {
+                            output[ulong(row) * p.out_stride + column0 + column] = bfloat(v);
+                          });
+  });
+}
+
 // The same kernels of formats of 8 bits and more on the shared stage (ops::prefillSharesStage), with the same bindings:
 // grid (the plan's tiles of GGUF_PREFILL_SHARED_ROWS rows, the segments' column tiles). The tile's simdgroups each own
 // GGUF_PREFILL_SHARED_SIMDGROUP_ROWS of its rows, dequantize each step of its 64 columns together and meet at a barrier
