@@ -4,13 +4,13 @@
 // core count, over their formats and loads, with int8 activations on. Each
 // (device, section, group) holds the FNV-1a-64 of its plan lines; the golden
 // file holds one line per group. A bf16 prefill plan's line also names the
-// formats whose dispatch runs the narrow tile (prefillColumns), the shared stage
-// (prefillSharesStage) or short row groups alone (prefillWholeGroups), where any
-// does, and an int8 prefill plan's its walk (int8PrefillWalk) and the formats
-// whose threadgroups stack row tiles (int8PrefillStack). A change of selection
-// shows as the groups it changes, and --dump <dir> writes every plan line to
-// diff them. With int8 activations off every plan must be its golden plan in
-// bf16 activations (int8ActivationsOff). It also checks
+// formats whose dispatch runs on the shared stage (prefillSharesStage) or in
+// short row groups alone (prefillWholeGroups), where any does, and an int8
+// prefill plan's its walk (int8PrefillWalk) and the formats whose threadgroups
+// stack row tiles (int8PrefillStack). A change of selection shows as the groups
+// it changes, and --dump <dir> writes every plan line to diff them. With int8
+// activations off every plan must be its golden plan in bf16 activations
+// (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
@@ -36,7 +36,6 @@
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/StepCosts.hpp"
-#include "ops/AneFfn.hpp"
 #include "ops/BlockResidualMix.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/DenseLinear.hpp"
@@ -428,8 +427,7 @@ std::string describe(const LinearPlan &plan) {
 
 // The formats of a bf16 prefill plan (Linear::addGgufPrefill: a dispatch per
 // format over its quantized segments' columns) whose dispatch runs on the
-// narrow tile (prefillColumns), each as " narrow <format>", the shared stage
-// (prefillSharesStage), each as " shared <format>", or short row
+// shared stage (prefillSharesStage), each as " shared <format>", or short row
 // groups alone where its rows would take whole ones (prefillWholeGroups), each
 // as " short <format>"; none, nothing.
 std::string bf16Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
@@ -440,10 +438,7 @@ std::string bf16Prefill(const KernelCalibration &calibration, const LinearPlan &
     if (!s.isFloat()) columns[s.formatId] += s.outputSize;
   std::string line;
   for (const auto &[format, n] : columns)
-    if (plan.workload().epilogue == LinearEpilogue::None &&
-        prefillColumns(calibration, rows, n, plan.workload().matrix.inputSize) != GGUF_TILE_COLUMNS)
-      line += " narrow " + formatName(format);
-    else if (prefillSharesStage(calibration, format, rows, n, plan.workload().matrix.inputSize))
+    if (prefillSharesStage(calibration, format, rows, n, plan.workload().matrix.inputSize))
       line += " shared " + formatName(format);
     else if (gguf_prefill_most_whole_groups(rows) && !prefillWholeGroups(calibration, rows, n))
       line += " short " + formatName(format);
@@ -1205,21 +1200,18 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
 
 // ---- Int8 activations off -------------------------------------------------
 
-// A configuration in bf16 activations: the int8 prefill tile's chunk on the
-// prefill tile, a decode plan off the int8 decode tiles.
-// A plan's configuration in bf16 activations, but for the int8 prefill tile's,
-// which stands for the bf16 plan of its rows, whatever that is: the staged
-// tile's row groups up to kMaximumStagedRows rows, the prefill tile past them;
-// and an int8 decode plan's of more rows than kMaximumStagedRows (a rotated
-// PQ2_0 unit's, on the staged tile's configuration of 128 rows), which stands
-// for the prefill tile.
+// Whether `plan` is the configuration `int8` in bf16 activations: the int8
+// prefill tile's chunk on the tile a decode step of its rows runs, the matrix
+// or the prefill tile; a decode plan off the int8 decode tiles, but one of more
+// rows than kMaximumStagedRows (a rotated PQ2_0 unit's, on the staged tile's
+// configuration of 128 rows) on the prefill tile.
 LinearConfig bf16(LinearConfig config) {
   config.decodeInt8 = false;
   return config;
 }
 bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan, uint32_t rows) {
   const LinearConfig prefill{.tile = LinearTile::GgufPrefill};
-  if (int8.tile == LinearTile::GgufPrefillInt8) return plan.tile == LinearTile::GgufStaged || plan == prefill;
+  if (int8.tile == LinearTile::GgufPrefillInt8) return plan.tile == LinearTile::GgufMatrix || plan == prefill;
   return plan == bf16(int8) || (int8.decodeInt8 && rows > kMaximumStagedRows && plan == prefill);
 }
 
@@ -1400,8 +1392,8 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // selects creates its kernels while its request waits: 19 s for the 27B's
 // cold 17-row chunk on a 16-core Apple9 plan. So every plan a chunk of 1 to
 // 2048 rows selects is a warmup chunk's: its projections' tile and staged
-// height, whole and of its one read row (Linear::plan), with the Neural
-// Engine split from any of its least rows or without it; its float tiles; its
+// height, whole and of its one read row (Linear::plan), which the Neural
+// Engine split's shares run the kernels of too; its float tiles; its
 // MoE blocks' expert passes (the staged tile's height, the matrix tile and the
 // column tiles its down threadgroups run, the passes chained or apart, or the
 // int8 passes) and
@@ -1473,9 +1465,6 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
       const std::string what = "projection " + set.name + " e" + std::to_string(unsigned(epilogue));
       check(what, noHistory, [&](uint32_t rows, uint32_t) { return whole[rows]; });
       check(what + " read row", noHistory, [&](uint32_t rows, uint32_t) { return read[rows]; });
-      for (uint32_t least = AneFfn::kMinimumRows; least <= AneFfn::kMaximumRows; least += AneFfn::kProgramStep)
-        check(what + " split from " + std::to_string(least), noHistory,
-              [&](uint32_t rows, uint32_t) { return whole[rows] << 1 | (rows >= least); });
     }
   }
   for (const uint32_t format : kFloatFormats)
@@ -1725,7 +1714,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       check("projection " + set.name + " e" + std::to_string(unsigned(epilogue)), dense,
             [&](uint32_t rows) { return tile(linear.plan(*p, rows, epilogue)); });
-    // Ones of few columns and of few inputs, whose tiles change at fewer rows (kNarrowStagedDecodeRows, matrixDecodeRows).
+    // Ones of few columns and of few inputs, whose tiles change at other rows (kNarrowStagedDecodeRows, prefillTakes).
     for (const ProjectionCase &c : {ProjectionCase{"few columns", 320, 10240, 1}, {"few inputs", 10240, 320, 1},
                                     {"1024 inputs", 1024, 1024, 1}}) {
       const Projection few = projection(c, set);
@@ -1845,8 +1834,8 @@ bool exceeds(const LinearScratchSize &need, const LinearScratchSize &bound) {
 // (decodeConfigurations), and the decode arena's bound of the shape over a
 // step of `stepRows` rows (Linear::scratchSize) holds the scratch of every
 // plan of up to those rows, the split partials and counters of the matrix tile
-// among them, which grow with the rows up to the format's most there
-// (matrixDecodeRows) and end past them. Adds each that does not to `misses`.
+// among them, which grow with the rows and end where the prefill tile takes the
+// plan (prefillTakes). Adds each that does not to `misses`.
 void wideDecodePlansHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
   const Linear &linear = plans.decodeLinear();
   for (const ProjectionCase &c : {ProjectionCase{"down", 5120, 17408, 1}, {"output", 2048, 4096, 1},

@@ -92,14 +92,14 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // store such a step in (ops::stagedStorageRows, ops::matrixStorageRows), its
 // rows on the staged tile and its row groups, past 32 rows the int8 tiles'
 // groups of 32 (96 rows at five lanes, 128 at seven), and the matrix tile's
-// 16-row fragments; past the staged tile's rows the prefill tiles' whole 32
-// (ops::prefillStorageRows), which hold the int8 tiles' groups of 32 and the
-// matrix tile's fragments there too: the decode arena's row and target step
-// tensors, and a target's own step scratch (Qwen4Steps).
+// 16-row fragments; past its one row group the prefill tile's whole 32
+// (ops::prefillStorageRows), which hold all of those but the staged tile's
+// groups: the decode arena's row and target step tensors, and a target's own
+// step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t stepStorageRows(uint32_t rows) noexcept {
   if (rows > ops::kMaximumStagedRows) return ops::prefillStorageRows(rows);
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
-                   ops::matrixStorageRows(rows)});
+                   rows > ops::kMatrixGroupRows ? ops::prefillStorageRows(rows) : ops::matrixStorageRows(rows)});
 }
 static_assert(stepStorageRows(ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth)) <=
                   ExecutionLimits::prefillTokenBudget,

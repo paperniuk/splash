@@ -53,7 +53,8 @@ public:
   // Qwen3.6-35B-A3B GGUF, whose own projections never take the tile.
   [[nodiscard]] const Linear &draftLinear() const noexcept { return draftLinear_; }
   // The draft's plans of a decode step's rows (its context projections over the
-  // step's rows, DFlashDraft::addContextCommit): draftLinear's in a decode step.
+  // step's rows, DFlashDraft::addContextCommit): draftLinear's in a decode step,
+  // the same plans on Apple10 and Apple11 (prefillTakes).
   [[nodiscard]] const Linear &draftDecodeLinear() const noexcept { return draftDecodeLinear_; }
   [[nodiscard]] const KernelCalibration &calibration() const noexcept { return linear_.calibration(); }
   // What the target's plans round to int8 activations, as the start's

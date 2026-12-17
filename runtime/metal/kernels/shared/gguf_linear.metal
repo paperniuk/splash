@@ -335,26 +335,25 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
 #undef GGUF_PREFILL
 
-// The same kernels on a stage that GGUF_PREFILL_SHARED_SIMDGROUPS simdgroups share, with the same bindings: grid (the
-// plan's tiles of GGUF_PREFILL_SHARED_ROWS rows, the segments' column tiles). Each simdgroup owns
-// GGUF_PREFILL_SHARED_SIMDGROUP_ROWS of the tile's rows; all of them dequantize each step of its columns and meet at a
-// barrier before its matmuls, so that 128 rows read a weight once, and simdgroups past the plan's rows fill the stage
-// and skip their matmuls and stores. A row is the bits of its row on the tile above. Of formats of 8 bits and more they
-// run tiles of 64 columns (ops::prefillSharesStage), and of any format the plain kernels of narrow ones, _n32, where a
-// grid of few columns leaves cores idle (ops::prefillColumns).
-#define GGUF_PREFILL_SHARED(F, name, Ep, Out, Columns, Step)                                                       \
-  kernel void name(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],           \
-                   device bfloat *aux [[buffer(11)]], constant GgufPrefillParams &params [[buffer(12)]],           \
-                   uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],     \
-                   uint simd_group [[simdgroup_index_in_threadgroup]]) {                                           \
-    constexpr ushort Rows = GGUF_PREFILL_SHARED_SIMDGROUP_ROWS;                                                    \
-    const uint lane = simd_group * 32 + simd_lane;                                                                 \
-    threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                   \
-    quant_pair_table<F>(tl, lane, GGUF_PREFILL_SHARED_THREADS);                                                    \
-    threadgroup half stage[2 * Columns * Step];                                                                    \
+// The same kernels of formats of 8 bits and more on the shared stage (ops::prefillSharesStage), with the same bindings:
+// grid (the plan's tiles of GGUF_PREFILL_SHARED_ROWS rows, the segments' column tiles). The tile's simdgroups each own
+// GGUF_PREFILL_SHARED_SIMDGROUP_ROWS of its rows, dequantize each step of its 64 columns together and meet at a barrier
+// before its matmuls, so that 128 rows read a weight once; simdgroups past the plan's rows fill the stage and skip their
+// matmuls and stores. A row is the bits of its row on the tile above.
+#define GGUF_PREFILL_SHARED(F, f, ep, Ep, Out)                                                                     \
+  kernel void gguf_prefill_shared_##f##_##ep(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                  \
+                                             device Out *output [[buffer(10)]], device bfloat *aux [[buffer(11)]], \
+                                             constant GgufPrefillParams &params [[buffer(12)]],                    \
+                                             uint2 group [[threadgroup_position_in_grid]],                         \
+                                             uint simd_lane [[thread_index_in_simdgroup]],                         \
+                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
+    constexpr ushort Rows = GGUF_PREFILL_SHARED_SIMDGROUP_ROWS, Cols = GGUF_TILE_COLUMNS,                          \
+                     KS = GGUF_PREFILL_SHARED_STEP;                                                                \
+    threadgroup half2 tl[1];                                                                                       \
+    threadgroup half stage[2 * Cols * KS];                                                                         \
     constant GgufPrefillSegmentsParams &p = params.segments;                                                       \
-    GGUF_SEGMENT_OF(group.y, p.cols, Columns);                                                                     \
-    const uint origin = local * Columns, column0 = p.offset[s] + origin,                                           \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
+    const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin,                                 \
                first = group.x * GGUF_PREFILL_SHARED_ROWS + simd_group * Rows;                                     \
     const bool owns_rows = first < p.rows;                                                                         \
     if (first != 0) {                                                                                              \
@@ -363,10 +362,11 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
       aux += ulong(first) * p.out_stride;                                                                          \
     }                                                                                                              \
     if (Ep == EpResidual) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);     \
-    auto acc = staged_accumulator<Rows, Columns, Step>(input, p.input_size, stage);                                \
+    auto acc = staged_accumulator<Rows, Cols, KS>(input, p.input_size, stage);                                     \
     gguf_zero(acc);                                                                                                \
-    gguf_staged_steps<F, Rows, Columns, Step, GGUF_PREFILL_SHARED_THREADS>(                                        \
-        input, w0, w1, meta, p.input_size, origin, stage, tl, lane, 0, p.input_size / Step, 0, owns_rows, acc);    \
+    gguf_staged_steps<F, Rows, Cols, KS, GGUF_PREFILL_SHARED_THREADS>(                                             \
+        input, w0, w1, meta, p.input_size, origin, stage, tl, simd_group * 32 + simd_lane, 0, p.input_size / KS, 0, \
+        owns_rows, acc);                                                                                           \
     if (!owns_rows) return;                                                                                        \
     gguf_elements(acc, [&](uint row, uint column, float v) {                                                       \
       const ulong o = ulong(row) * p.out_stride + column0 + column;                                                \
@@ -374,17 +374,10 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
     });                                                                                                            \
   }
 #define GGUF_PREFILL_SHARED_FORMAT(F, f)                                                                           \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_shared_##f##_a, EpNone, bfloat, GGUF_TILE_COLUMNS, GGUF_PREFILL_SHARED_STEP) \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_shared_##f##_a_f32, EpNone, float, GGUF_TILE_COLUMNS, GGUF_PREFILL_SHARED_STEP) \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_shared_##f##_r, EpResidual, bfloat, GGUF_TILE_COLUMNS, GGUF_PREFILL_SHARED_STEP) \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_shared_##f##_g, EpUpWithGate, bfloat, GGUF_TILE_COLUMNS, GGUF_PREFILL_SHARED_STEP)
+  GGUF_PREFILL_SHARED(F, f, a, EpNone, bfloat) GGUF_PREFILL_SHARED(F, f, a_f32, EpNone, float)                     \
+  GGUF_PREFILL_SHARED(F, f, r, EpResidual, bfloat) GGUF_PREFILL_SHARED(F, f, g, EpUpWithGate, bfloat)
 QUANT_WIDE_FORMATS(GGUF_PREFILL_SHARED_FORMAT)
 #undef GGUF_PREFILL_SHARED_FORMAT
-#define GGUF_PREFILL_NARROW(F, f)                                                                                  \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_##f##_a_n32, EpNone, bfloat, GGUF_PREFILL_NARROW_COLUMNS, GGUF_PREFILL_NARROW_STEP) \
-  GGUF_PREFILL_SHARED(F, gguf_prefill_##f##_a_n32_f32, EpNone, float, GGUF_PREFILL_NARROW_COLUMNS, GGUF_PREFILL_NARROW_STEP)
-QUANT_FORMATS(GGUF_PREFILL_NARROW)
-#undef GGUF_PREFILL_NARROW
 #undef GGUF_PREFILL_SHARED
 
 // A hyper-connection mix's up projection with the mix as its epilogue (ops::LinearEpilogue::HyperMix) on the prefill

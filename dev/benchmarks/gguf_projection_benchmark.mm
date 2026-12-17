@@ -7,8 +7,8 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
-// at each, the staged tile's row groups up to 192, and past 64 rows, where a gate/up pair runs as two plans, the bf16
-// prefill tile (prefill) beside them. mix and low are a hyper-connection mix's up projection of four streams of
+// at each, the staged tile's row groups up to 192, and past 32 rows the bf16 prefill tile (prefill) beside them; past
+// 64 a gate/up pair runs as two plans. mix and low are a hyper-connection mix's up projection of four streams of
 // columns with the stream average as its epilogue, and its down projection with the low step (LinearEpilogue::HyperMix
 // and HyperLow), on the tiles that apply them, and on each tile followed by the step's own dispatch (+apart).
 // With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), for R up to
@@ -389,11 +389,11 @@ int main(int argc, char **argv) {
             cases.push_back({line, label, Linear::plan(w, config, FloatOutput::BFloat16), config == policy, {}});
           cases.push_back({line, label + " +apart", plain, config == policy && !takes, {}, false, {}, true});
         };
-        // Past one decode tile's rows the prefill tile too.
-        if (rows > kMaximumDecodeTileRows && !logits) {
+        // Past the matrix tile's one row group the prefill tile too.
+        if (rows > kMatrixGroupRows) {
           const LinearConfig whole{.tile = LinearTile::GgufPrefill};
           if (hyper) addHyper("prefill", whole);
-          else cases.push_back({line, "prefill", Linear::plan(w, whole, FloatOutput::BFloat16), whole == policy, {}});
+          else cases.push_back({line, "prefill", Linear::plan(w, whole, destination), whole == policy, {}});
         }
         // The column tile at every K split that keeps a group per simdgroup.
         for (uint32_t splits = 1; rows <= GGUF_COLUMN_ROWS && splits <= LinearConfig::kMaximumSplits &&

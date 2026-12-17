@@ -18,8 +18,11 @@ namespace splash::ops {
 // projection or a gate/up pair's two.
 struct UnitFormats final {
   FormatClass formatClass = FormatClass::FourBitsOrMore;
-  // The most work a quantized segment's weights take to decode (DecodeWork).
-  DecodeWork decodeWork = DecodeWork::Light;
+  // Every quantized segment's weights decode for next to nothing (lightDecode).
+  bool lightDecode = true;
+  // A projection's quantized segments hold more than one format, each a
+  // dispatch of its own on the prefill tile.
+  bool severalFormats = false;
   // The register tile takes every quantized segment (quant_register_tensor).
   bool registerTakes = true;
   // Their bits per weight in sixteenths (a pair's two projections' mean); 0
@@ -64,12 +67,17 @@ struct SplitChoice final {
   return !calibration.projection.matrixSplits;
 }
 
-// The most rows `step`'s plans run on the decode tiles on the device row `p`
-// (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
-// prefill tiles, but a decode step's up to its law's rows the matrix tile
-// (matrixDecodeRows) and on Apple9 up to kMaximumStagedDecodeRows the staged
-// tile's row groups (KernelSelection.cpp, bf16Projection).
+// The most rows `step`'s plans of units the matrix tile does not take run on
+// the decode tiles on the device row `p`
+// (ProjectionCalibration::prefillDecodeTileRows), past which a prefill chunk's
+// plan may run the int8 prefill tile, whatever its unit.
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
+// Whether a bf16 plan of `rows` rows of `matrix` runs the prefill tile rather
+// than the matrix tile, on a device whose row has that one
+// (ProjectionCalibration::matrixSplits), a decode step's or a prompt chunk's
+// alike (MatrixLaw): never in one row group of the matrix tile.
+[[nodiscard]] bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMatrix matrix,
+                                const UnitFormats &unit) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
 // rotation blocks, and whole 128-input PQ2_0 blocks per partition.
 [[nodiscard]] bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept;
@@ -111,15 +119,6 @@ struct SplitChoice final {
 // (metal/abi/Gguf.h), for the same bits (SharedStageLaw).
 [[nodiscard]] bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, uint32_t rows,
                                       uint32_t columns, uint32_t k) noexcept;
-// The column tile of a plain prefill dispatch (Linear::addGgufPrefill: one
-// format's segments of a projection without an epilogue) of `rows` rows over
-// `columns` columns and `k` inputs: the narrow shared tile's
-// GGUF_PREFILL_NARROW_COLUMNS where the device takes it
-// (ProjectionCalibration::narrowPrefillWaves), a grid of 64 columns by
-// GGUF_PREFILL_SHARED_ROWS rows holds fewer threadgroups than that many per
-// core and K whole narrow steps; else GGUF_TILE_COLUMNS.
-[[nodiscard]] uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
-                                      uint32_t k) noexcept;
 // The row tiles (GGUF_PREFILL_INT8_ROWS rows) down a column that the
 // threadgroups of an int8 prefill dispatch of `rows` rows take before the next
 // column, over `k` inputs; a dispatch binds at least its stack's

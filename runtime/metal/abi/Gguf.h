@@ -64,11 +64,6 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 #define GGUF_PREFILL_SHARED_STEP 64u
 #define GGUF_PREFILL_SHARED_ROWS (GGUF_PREFILL_SHARED_SIMDGROUP_ROWS * GGUF_PREFILL_SHARED_SIMDGROUPS)
 #define GGUF_PREFILL_SHARED_THREADS (GGUF_PREFILL_SHARED_SIMDGROUPS * 32u)
-// The shared tile over GGUF_PREFILL_NARROW_COLUMNS columns in steps of
-// GGUF_PREFILL_NARROW_STEP inputs, a stage of the same bytes, for plain
-// dispatches of few columns (ops::prefillColumns).
-#define GGUF_PREFILL_NARROW_COLUMNS 32u
-#define GGUF_PREFILL_NARROW_STEP 128u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)

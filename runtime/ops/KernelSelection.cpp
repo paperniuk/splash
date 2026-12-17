@@ -98,22 +98,32 @@ constexpr uint64_t trellisBytesInFlight(uint32_t bits16, bool staged) noexcept {
   return uint64_t{trellis_tile_threads(staged) / 32} * 16 * 64 * bits16 / (16 * 8);
 }
 
-// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
-// device of `bytesPerSecond` (MatrixLaw).
-uint32_t lawSplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
-  const uint64_t need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
+// The fewest partitions of `k` inputs at which `have` a partition reach
+// `need`, or the most `law` allows.
+uint32_t splitsFrom(const MatrixLaw &law, uint64_t have, uint64_t need, uint32_t k) {
   uint32_t splits = 1;
-  while (splits < law.maximumSplits && bytes * splits < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < law.maximumSplits && have * splits < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
 }
 
-// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
-// weight (MatrixLaw); a unit of no known bits as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  return lawSplits(law, n / GGUF_COLUMN_COLUMNS * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k,
-                   bytesPerSecond);
+// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
+// device of `bytesPerSecond` (MatrixLaw).
+uint32_t latencySplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
+  return splitsFrom(law, bytes, bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000, k);
+}
+
+// The matrix tile's split of a plan of `rows` rows of a unit of `bits16`
+// sixteenths of a bit per weight (MatrixLaw): one row group's by the bytes its
+// grid keeps in flight, a unit of no known bits as the most a format stores;
+// several groups', whose products take longer than the weights they share, by
+// the threadgroups it gives the cores.
+uint32_t matrixSplits(const MatrixLaw &law, LinearWorkload w, uint32_t bits16, uint32_t cores, uint64_t bytesPerSecond) {
+  const auto [n, k] = w.matrix;
+  const uint32_t tiles = n / GGUF_COLUMN_COLUMNS, groups = matrixRowGroups(w.rows).groups;
+  if (groups > 1) return splitsFrom(law, uint64_t{2} * tiles * groups, uint64_t{3} * cores, k);
+  return latencySplits(law, tiles * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k, bytesPerSecond);
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
@@ -249,34 +259,36 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   return config;
 }
 
-// A dense GGUF projection's configuration in bf16 activations. A plan of more
-// rows than `step`'s decode tiles hold (decodeTileRows) runs the prefill tile
-// unsplit, but for a decode step's: on the matrix tile it stays there up to
-// its law's rows of the unit's decode work and inputs (matrixDecodeRows), and
-// on a device without that tile (Apple9) it runs up to
-// kMaximumStagedDecodeRows the staged tile's row groups, unsplit too, whose
-// rows are the prefill tile's bits, but past kNarrowStagedDecodeRows only
-// where they are two threadgroups a core or more. On the decode tiles, a plan
-// runs the column tile at up to GGUF_COLUMN_ROWS rows; else the matrix tile
-// where the device's row has it (ProjectionCalibration::matrixSplits), K holds
-// a group for each of its simdgroups and the unit takes no int8 decode tile,
-// in its row groups (matrixRowGroups), a gate/up pair in two passes, splitting
-// by its law; else the register or staged tile (stagedProjection), a plan of
-// more rows than one staged tile holds the staged tile's two row groups.
+// Whether a unit's plans of K inputs run the matrix tile and the prefill tile
+// by prefillTakes: the device's row has the first
+// (ProjectionCalibration::matrixSplits), and K holds a group for each of its
+// simdgroups. A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged
+// and register tiles, which host those tiles, in either activations: the matrix
+// tile runs bf16 activations alone, unmeasured against them.
+bool runsMatrix(const ProjectionCalibration &p, uint32_t k, const UnitFormats &unit) noexcept {
+  return p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
+}
+
+// A dense GGUF projection's configuration in bf16 activations. Where its unit
+// takes the matrix tile (runsMatrix), a plan of one or two rows runs the column
+// tile, and of more the prefill tile, unsplit, where that takes it
+// (prefillTakes), else the matrix tile in its row groups (matrixRowGroups), a
+// gate/up pair in two passes, splitting by its law, whether a decode step's or
+// a prompt chunk's. Any other unit's plan of at most `step`'s decode tile rows
+// (decodeTileRows) runs the column tile at up to GGUF_COLUMN_ROWS rows and else
+// the register or staged tile (stagedProjection), past one staged tile's rows
+// its two row groups; of more the prefill tile, but for a decode step's on a
+// device without the matrix tile (Apple9), which runs up to
+// kMaximumStagedDecodeRows the staged tile's row groups, unsplit too, past
+// kNarrowStagedDecodeRows only where they are two threadgroups a core or more.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                             const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
-  // register tiles, which host those tiles, in either activations: the matrix
-  // tile runs bf16 activations alone, unmeasured against them.
-  const bool matrix = p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
-  const bool decode = step == StepKind::Decode;
-  const uint32_t mostRows = matrix && decode ? matrixDecodeRows(*p.matrixSplits, unit.decodeWork, k)
-                                             : decodeTileRows(p, step);
-  if (w.rows > mostRows) {
-    const bool staged = decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
+  const bool matrix = runsMatrix(p, k, unit);
+  if (matrix ? prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > decodeTileRows(p, step)) {
+    const bool staged = step == StepKind::Decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
                         (w.rows <= kNarrowStagedDecodeRows ||
                          n / GGUF_TILE_COLUMNS * stagedRowGroups(w.rows).groups >= 2 * cores);
     return {.tile = staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill};
@@ -294,7 +306,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
             .oneGateUpPass = gateUp};
   if (matrix)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, w, unit.weightBits16, cores, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -303,12 +315,10 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // and formats do: a prefill chunk's, with int8 activations on, on a device
 // whose row has prefillInt8 (Apple10, Apple11). A decode step's never,
 // whatever its rows: a request's decode keeps bf16 activations however many
-// requests share its step, its rows past one decode tile's 64 (five to eight
-// lanes) on the decode tiles' row groups, past those (decodeTileRows,
-// matrixDecodeRows) on the bf16 prefill tile, and on the bf16 expert passes. A
-// decode step rounds where its units take the int8 decode tiles at any of its
-// rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16 rows or
-// more (decodeInt8).
+// requests share its step, at any rows on the tiles of bf16Projection, and on
+// the bf16 expert passes. A decode step rounds where its units take the int8
+// decode tiles at any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at
+// every plan of 16 rows or more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                       StepKind step) noexcept {
   return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
@@ -331,12 +341,27 @@ bool decodeInt8(const ProjectionCalibration &p, StepKind step, LinearWorkload w,
 
 } // namespace
 
-// A decode step's up to the staged tile's two row groups (stagedRowGroups),
-// past which bf16Projection says which of its plans stay on the matrix tile
-// and on Apple9's staged tile; a prefill chunk's up to its device row's
-// prefillDecodeTileRows.
+// A decode step's up to the staged tile's two row groups (stagedRowGroups); a
+// prefill chunk's up to its device row's prefillDecodeTileRows.
 uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept {
   return step == StepKind::Decode ? kMaximumStagedRows : p.prefillDecodeTileRows;
+}
+
+// By the last rows of the plan's class of a decode step's rows
+// (ExecutionPlans::decodeRowClasses: the staged tile's heights up to 128 rows,
+// then every 64), so that no class holds both tiles.
+bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMatrix matrix,
+                  const UnitFormats &unit) noexcept {
+  const MatrixLaw &law = *calibration.projection.matrixSplits;
+  const uint32_t most = rows <= kMaximumStagedRows ? stagedTileRows(rows) : (rows + 63) / 64 * 64;
+  const bool deep = matrix.inputSize >= law.deepInputs;
+  if (most <= std::max(kMatrixGroupRows, deep ? law.rowsPerByte * unit.weightBits16 / 128 : 0)) return false;
+  const uint32_t whole = gguf_prefill_most_whole_groups(most), groups = gguf_prefill_groups(most, whole);
+  const bool light = deep && (unit.lightDecode || !whole) && groups > 1;
+  const uint32_t from = unit.severalFormats ? law.severalFromThreadgroups
+                        : light             ? law.lightFromThreadgroups
+                                            : law.prefillFromThreadgroups;
+  return uint64_t{matrix.outputSize / GGUF_TILE_COLUMNS} * groups >= uint64_t{from} * calibration.cores;
 }
 
 bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
@@ -351,11 +376,14 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   for (const Projection *p : projections) {
     if (!p) continue;
     bits += p->shape().weightBits16, ++count;
+    const QuantizedSegment *first = nullptr;
     for (const QuantizedSegment &s : p->blocks().segments) {
       if (s.isFloat()) continue;
+      if (!first) first = &s;
+      unit.severalFormats |= s.formatId != first->formatId;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
       classes.add(s.formatId);
-      unit.decodeWork = std::max(unit.decodeWork, decodeWork(s.formatId));
+      unit.lightDecode &= lightDecode(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
       prefillInt8 &= quant_prefill_int8_format(s.formatId);
       quantized = true;
@@ -376,7 +404,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
 
 UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
   return {.formatClass = shape.formatClass,
-          .decodeWork = shape.decodeWork,
+          .lightDecode = shape.lightDecode,
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
@@ -430,9 +458,9 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
   const auto [n, k] = w.matrix;
   if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
   return {.tile = LinearTile::GgufMatrix,
-          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
-                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
-                              calibration.memoryBytesPerSecond)};
+          .splits = latencySplits(p.matrixSplits.value_or(kMatrixLaw),
+                                  n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)),
+                                  k, calibration.memoryBytesPerSecond)};
 }
 
 // The plan of the shape's flags; where the register tile may run (it runs a
@@ -457,13 +485,17 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores, n = w.matrix.outputSize, k = w.matrix.inputSize;
   std::vector<LinearConfig> configurations{bf16Projection(calibration, step, w,
-                                                          {.decodeWork = unit.decodeWork,
+                                                          {.lightDecode = unit.lightDecode,
                                                            .registerTakes = unit.registerTakes,
                                                            .decodeInt8Takes = unit.decodeInt8Takes},
                                                           {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
   // per weight; the matrix tile runs every plan it takes, but for the one-pass
-  // pair's on the column tile.
+  // pair's on the column tile. Past its first row group it or the prefill tile
+  // does, by the bits of the unit's weights and by what the other tensor of a
+  // pair holds (prefillTakes), neither of which the flags tell: both.
+  if (runsMatrix(p, k, unit) && w.rows > kMatrixGroupRows)
+    configurations = {{.tile = LinearTile::GgufMatrix}, {.tile = LinearTile::GgufPrefill}};
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
@@ -472,7 +504,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                               .oneGateUpPass = true});
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+        matrixSplits(*p.matrixSplits, w, kLeastWeightBits16, cores, calibration.memoryBytesPerSecond);
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -534,15 +566,6 @@ bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, u
                                          groups > 2 * tiles;
   return again && quant_wide_format(format) &&
          uint64_t{tiles} * (columns / GGUF_TILE_COLUMNS) >= uint64_t{law.fromThreadgroups} * calibration.cores;
-}
-
-uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k) noexcept {
-  const uint64_t groups =
-      uint64_t{(rows + GGUF_PREFILL_SHARED_ROWS - 1) / GGUF_PREFILL_SHARED_ROWS} * (columns / GGUF_TILE_COLUMNS);
-  return k % GGUF_PREFILL_NARROW_STEP == 0 &&
-                 groups < uint64_t{calibration.projection.narrowPrefillWaves} * calibration.cores
-             ? GGUF_PREFILL_NARROW_COLUMNS
-             : GGUF_TILE_COLUMNS;
 }
 
 // By K: 4 row tiles to 2048 inputs, 8 past them and 16 from the calibration's

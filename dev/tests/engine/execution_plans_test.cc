@@ -246,9 +246,9 @@ void draftPlans() {
 
 // A decode step's plans take no int8 prefill path whatever its rows
 // (StepKind): at 65, 96, 128 and 192 rows, five lanes or more, a 27B-shaped
-// af4g64 projection runs the matrix tile's row groups in bf16 activations in
-// each epilogue where a prefill chunk of those rows runs the int8 prefill tile
-// on Apple10 and Apple11, and a
+// af4g64 projection runs in each epilogue the plan a prefill chunk of those
+// rows takes with int8 activations off, where the chunk with them on runs the
+// int8 prefill tile on Apple10 and Apple11, and a
 // block of top 8 of 128 experts, six routes an expert from 96 rows, the
 // staged passes where a chunk runs the int8 passes. A rotated PQ2_0 unit's
 // decode plans take the int8 decode tiles as a chunk's of their rows do.
@@ -259,11 +259,12 @@ void decodeStepsRoundNoActivations() {
   shape.int8Experts = true;
   const UnitFormats rotated{.registerTakes = false, .weightBits16 = 34, .decodeInt8Takes = true};
   for (uint32_t family : {10U, 11U}) {
-    const ExecutionPlans plans(device(family), Int8Activations::On);
+    const ExecutionPlans plans(device(family), Int8Activations::On), bf16(device(family), Int8Activations::Off);
     for (const uint32_t rows : {65U, 96U, 128U, 192U}) {
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         require(plans.linear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
-                    plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
+                    plans.decodeLinear().plan(af4, rows, epilogue).configuration() ==
+                        bf16.linear().plan(af4, rows, epilogue).configuration(),
                 "a decode step's projection took the int8 prefill tile, or a chunk's did not");
       require(plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).configuration().int8Passes == (rows >= 96) &&
                   !plans.moe(shape, kRouterFormat, rows, StepKind::Decode).configuration().int8Passes,
@@ -589,10 +590,13 @@ void draftGateUpScratch() {
           const uint64_t bound =
               plans.draftLinear().gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
           // No more than the staged tile of the lanes' rows, 16 at the fewest, where they pair (past one row group
-          // a pair runs two plans of the device's tiles).
-          require(lanes * SPLASH_DRAFT_QUERY_ROWS > kMaximumDecodeTileRows ||
-                      bound == uint64_t{stagedStorageRows(lanes * SPLASH_DRAFT_QUERY_ROWS, true)} * matrix.outputSize * 2,
-                  "the gate/up workspace is not the staged tile's rows of a draft's lanes");
+          // a pair runs two plans of the device's tiles), or past the matrix tile's row group the prefill tile's.
+          const uint32_t most = lanes * SPLASH_DRAFT_QUERY_ROWS;
+          require(most > kMaximumDecodeTileRows ||
+                      bound == uint64_t{family != 9 && most > kMatrixGroupRows ? prefillStorageRows(most)
+                                                                               : stagedStorageRows(most, true)} *
+                                   matrix.outputSize * 2,
+                  "the gate/up workspace is not its tile's rows of a draft's lanes");
           for (const uint32_t step : checkedLanes(lanes)) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
             // A pair on the decode tiles, past them the gate pass, which writes the gate scratch's rows, and the

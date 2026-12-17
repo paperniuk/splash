@@ -107,21 +107,18 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // (kernels/decode/linear_gguf_column.metal), split across threadgroups where
 // its grid leaves cores short (ColumnLaw), a gate/up pair of one format in one
 // pass.
-// GgufMatrix: a decode step's plan of up to its law's rows (matrixDecodeRows),
-// or a prompt chunk's of a decode tile's, on the column tile's grid whose
+// GgufMatrix: a plan of 32 rows or fewer, or of more that the prefill tile does
+// not take (KernelSelection.cpp prefillTakes), on the column tile's grid whose
 // simdgroups run matmul2d on 16-row fragments from registers
 // (kernels/decode/linear_gguf_matrix.metal), in row groups walked beside its
 // column tiles (matrixRowGroups), split across threadgroups as the column tile is.
 enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
 // One staged tile's most rows, and the register and column tiles' (the decode
-// tiles): a plan of more runs a decode step's row groups of the matrix tile
-// (matrixRowGroups) up to its law's rows (matrixDecodeRows), or of the staged
-// tile (stagedRowGroups) up to kMaximumStagedRows, a step of eight lanes, and
-// on Apple9 to kMaximumStagedDecodeRows, and a prefill chunk's the staged
-// tile's two up to its device row's prefillDecodeTileRows (Apple9's
-// kMaximumStagedRows), past them the prefill tiles, the int8 one where its
-// paths take it (selectProjection); a gate/up pair of more runs as a gate plan
-// and an up plan (LinearEpilogue).
+// tiles): a plan of more on a device without the matrix tile runs the staged
+// tile's two row groups up to kMaximumStagedRows, a decode step's or a prefill
+// chunk's of up to its device row's prefillDecodeTileRows, and past them the
+// prefill tile; a chunk whose paths take it (selectProjection) the int8 one; a
+// gate/up pair of more runs as a gate plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
@@ -148,7 +145,6 @@ inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABL
 // 2-7% more, and Q4_K's gate 15%.
 inline constexpr uint32_t kMatrixFragmentRows = 16;
 inline constexpr uint32_t kMatrixGroupRows = 2 * kMatrixFragmentRows;
-inline constexpr uint32_t kMaximumMatrixRows = SPLASH_MAXIMUM_STEP_ROWS;
 struct MatrixRowGroups final {
   uint32_t groups;
   uint32_t rows;   // a group's: its fragments' rows
@@ -162,26 +158,17 @@ struct MatrixRowGroups final {
   return (rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows;
 }
 // The row groups a block of a matrix plan's walk over K inputs holds, 0 all of
-// them: two from the law's inputs where the last group runs one fragment
-// (MatrixLaw::pairedTailFromInputs).
-[[nodiscard]] constexpr uint32_t matrixWalkGroups(const MatrixLaw &law, uint32_t rows, uint32_t k) noexcept {
-  return matrixStorageRows(rows) % kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
-}
-// The most rows of a decode step's plan on the matrix tile of a unit of k
-// inputs whose weights take `work` to decode: the law's (MatrixLaw::decodeRows)
-// from 2048 inputs, at most 192 from 512 and 128 of fewer. A row group starts
-// and ends its walk over K once for 32 rows and the prefill tile once for 128,
-// which weighs the more the fewer the inputs: over [8192 x K] in Q8_0 and MLX's
-// 4-bit on a 32-core M5 Max the tile took 11-28% more time than the prefill
-// tile at 192 rows of 256 and 320 inputs (a hyper-connection mix's up
-// projection); 5-21% less at 192 but mostly 12-22% more from 256 of 512 and
-// 1024; and 18-27% less at 192 and 4-14% less at 448 of 2048 and 4096. On a
-// 12-core M6 it took 13-33% more, 2-18% less and 9-20% less at 192. Formats of
-// dearer weights (DecodeWork::Split, Q5_K's and 16-bit values' among them) take
-// these bounds too, unmeasured past 128 rows at fewer than 5120 inputs.
-[[nodiscard]] constexpr uint32_t matrixDecodeRows(const MatrixLaw &law, DecodeWork work, uint32_t k) noexcept {
-  const uint32_t most = k < 512 ? kMaximumStagedRows : k < 2048 ? 192 : kMaximumMatrixRows;
-  return std::min(law.decodeRows[size_t(work)], most);
+// them: all side by side while they are at most half the GPU's cores, whose
+// threadgroups then still hold several column tiles that read the same rows, but
+// two from the law's inputs where the last group runs one fragment
+// (MatrixLaw::pairedTailFromInputs). With more groups the rows stream from memory
+// again for every few column tiles: against blocks of four, all of them took up
+// to 4% less time at 144 to 384 rows on a 32-core M5 Max, as long at 512, but
+// 5-28% more at 1024 and 1.8-2.8x at 2048, and on a 12-core M6 as long at 256,
+// 1.4-1.9x at 512 and 3.8-4.2x past it.
+[[nodiscard]] constexpr uint32_t matrixWalkGroups(const MatrixLaw &law, uint32_t rows, uint32_t k, uint32_t cores) noexcept {
+  if (2 * matrixRowGroups(rows).groups > cores) return 4;
+  return matrixStorageRows(rows) % kMatrixGroupRows && rows > kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
 }
 // The rows an oQh plan stores: its tile's fragments' whole rows, which it
 // reads and no more: 16-row fragments of the matrix tile's one row group
@@ -282,14 +269,12 @@ static_assert(GGUF_PREFILL_SHORT_ROWS == GGUF_PREFILL_INT8_ROWS && 2 * GGUF_PREF
   return (rows + GGUF_PREFILL_SHORT_ROWS - 1) / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
 }
 // The rows of each pass of a vocabulary head of `rows` rows whose one plan
-// runs `whole` (Linear::addHead): all of them on the matrix tile, whose row
-// groups share one pass over the weights at any rows (matrixRowGroups). Off
-// it one plan up to a decode tile's rows; past them, up to the staged tile's,
-// passes of a decode tile's rows, each reading the weights again, which run a
-// head of those rows no slower than the staged tile's row groups; past those
-// one plan, as a projection's.
+// runs `whole` (Linear::addHead): all of them, but on the staged tile past a
+// decode tile's rows and up to its two row groups', where passes of a decode
+// tile's rows, each reading the weights again, run a head no slower than the
+// groups.
 [[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows, LinearTile whole) noexcept {
-  return whole != LinearTile::GgufMatrix && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
+  return whole == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
              ? kMaximumDecodeTileRows : rows;
 }
 
@@ -639,7 +624,7 @@ private:
                      const Projection &projection, const LinearPlan &plan,
                      const Projection *gate) const;
   void addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                      const Projection &projection, const LinearPlan &plan) const;
+                      const Projection &projection, const LinearPlan &plan, const Projection *gate) const;
   void addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers &buffers,
                           const Projection &projection, const LinearPlan &plan) const;
   void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,

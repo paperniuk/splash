@@ -92,31 +92,46 @@ struct ColumnLaw final {
   uint32_t maximumSplits;
 };
 
-// The matrix tile's K splits (decode plans of more rows than the column tile
-// holds, on the GPUs whose row has the tile). A threadgroup keeps its
-// threads' chunks in flight, eight weights of each of four columns a thread:
+// The matrix tile's K splits and its rows (bf16 plans of more rows than the
+// column tile holds, on the GPUs whose row has the tile). A threadgroup keeps
+// its threads' chunks in flight, eight weights of each of four columns a thread:
 // GGUF_COLUMN_THREADS * 32 weights, 64 bytes a sixteenth of a bit per weight
-// (matrixBytesInFlight). A grid of g threadgroups splits while g times those
-// bytes fall short of what the device's DRAM delivers in latencyNanoseconds
-// (KernelCalibration::memoryBytesPerSecond), into partitions of at least
-// partitionInputs inputs, maximumSplits at most; the oQh tile's threadgroups
-// each keep a unit of 64 inputs of 16 columns in flight a simdgroup
-// (KernelSelection.cpp trellisBytesInFlight); a device that reports no
+// (matrixBytesInFlight). A grid of g threadgroups of one row group splits while
+// g times those bytes fall short of what the device's DRAM delivers in
+// latencyNanoseconds (KernelCalibration::memoryBytesPerSecond), one of several,
+// whose products take longer than the weights they share, while it holds fewer
+// than 1.5 threadgroups a core (KernelSelection.cpp matrixSplits), into
+// partitions of at least partitionInputs inputs, maximumSplits at most; the oQh
+// tile's threadgroups each keep a unit of 64 inputs of 16 columns in flight a
+// simdgroup (KernelSelection.cpp trellisBytesInFlight); a device that reports no
 // core count, which has no rate (DeviceCapabilities::classMemoryBytesPerSecond),
 // runs unsplit.
 struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // A plan of more rows than one of this tile's row groups runs the prefill
+  // tile where that tile's row groups hold at least this many threadgroups a
+  // core (prefillTakes): each of its simdgroups decodes a weight once for 48
+  // rows and waits for no other, but its threadgroups are few and long.
+  uint32_t prefillFromThreadgroups;
+  // A unit whose weights decode for next to nothing (lightDecode) gains the
+  // less by that, and one of 49 to 64 rows, whose two groups of 32 decode them
+  // as often as this tile's: of at least deepInputs inputs, several groups of
+  // either take it from this many.
+  uint32_t lightFromThreadgroups, deepInputs;
+  // A projection whose segments hold several formats takes it from this many:
+  // it runs them in one dispatch here, and there in one each, of which the
+  // narrow ones last as long as a threadgroup however few they are.
+  uint32_t severalFromThreadgroups;
+  // Up to this many rows a byte of its weights a unit of at least deepInputs
+  // inputs stays on this tile whatever its threadgroups: its time is the
+  // memory's, of which the prefill tile's few threadgroups a core draw less; 0
+  // none.
+  uint32_t rowsPerByte = 0;
   // From this many inputs a plan whose last row group runs one fragment walks
   // its groups in blocks of two (matrixWalkGroups); kNever all in one.
-  uint32_t pairedTailFromInputs;
-  // The most rows of a decode step's plan on the tile by its unit's DecodeWork
-  // (matrixDecodeRows, which holds a unit of few inputs to fewer); past them it
-  // runs the prefill tile, which decodes a weight once for 128 rows where this
-  // tile's groups decode it once for 32 each, but computes its last 128 rows
-  // whole.
-  std::array<uint32_t, kDecodeWorks> decodeRows;
+  uint32_t pairedTailFromInputs = kNever;
 };
 
 // Where the bf16 prefill tile runs weights of 8 bits and more on a stage that
@@ -163,10 +178,10 @@ struct ProjectionCalibration final {
   // (UnitFormats::decodeInt8Takes) runs them where it stores at least this
   // many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
-  // A prefill chunk's plans of up to this many rows run the decode tiles at a
-  // decode step's configuration of their rows (past 64 the staged tile's two
-  // row groups, stagedRowGroups, or the matrix tile's, matrixRowGroups),
-  // and plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
+  // A prefill chunk's plans of up to this many rows, of units the matrix tile
+  // does not take, run the decode tiles at a decode step's configuration of
+  // their rows (past 64 the staged tile's two row groups, stagedRowGroups), and
+  // plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
   // GGUF_ROW_GROUP_ROWS or GGUF_STAGED_ROWS.
   uint32_t prefillDecodeTileRows;
   // Longer prefill chunks of a unit the int8 prefill tile takes
@@ -174,15 +189,11 @@ struct ProjectionCalibration final {
   // matmul is faster than its bf16 one.
   bool prefillInt8;
   // The matrix tile's law where the device runs it (Apple10 and Apple11,
-  // whose matmul2d operand layout it is written for): there it takes every
-  // decode-tile plan of more rows than the column tile holds, and the
+  // whose matmul2d operand layout it is written for): there it and the prefill
+  // tile take every bf16 plan of more rows than the column tile holds, and the
   // register and staged tiles none but the int8 decode tiles' (decodeInt8).
   std::optional<MatrixLaw> matrixSplits = std::nullopt;
   SharedStageLaw prefillSharedStage;
-  // A plain bf16 prefill dispatch whose grid of 64-column tiles of
-  // GGUF_PREFILL_SHARED_ROWS rows would hold fewer threadgroups than this many
-  // per core runs the narrow shared tile (prefillColumns); 0 never.
-  uint32_t narrowPrefillWaves = 0;
   // The int8 prefill tile walks 16 row tiles down a column before the next from
   // this many inputs (KernelSelection.cpp int8PrefillWalk); kNever 8 at most.
   uint32_t int8LongWalkInputs = kNever;
@@ -408,27 +419,34 @@ inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 51
 // Mini of 32 threadgroups or more ran fastest or within 2% of it unsplit at 3
 // to 16 rows, its k (32 threadgroups) in IQ3_XXS among them (100 KB in
 // flight), where two partitions took 17% more. Partitions keep two groups a
-// simdgroup.
+// simdgroup. Over several row groups the best split took 14% more time than
+// none on the mean of 122 grids of 1.5 threadgroups a core or more on a 32-core
+// M5 Max and 18% more of 59 on a 12-core M6, and on 15 smaller ones on the M5
+// Max the fewest partitions that reach 1.5 a core took 2% more than the best,
+// none up to 88% more.
 //
-// A decode step's plans of Light formats stay on the tile up to 192 rows, of
-// the others up to 128: over the 27B's af4g64 projections it took 22-38% less
-// time than the bf16 prefill tile at 144 to 192 rows on a 32-core M5 Max. On a
-// 16-core M5 Pro it took 5-45% less there in af4g64 and Q8_0 and up to 40% less
-// in Q4_K, level with it only in that format's gate and up at 192 rows; at 224
-// rows 2-19% less, at 256 between 10% less and 6% more. Its Split formats have
-// no one limit: Q5_K's and Q6_K's gate and up (17408 x 5120) took 1-18% more at
-// 96 to 128 rows and 8-16% less at 144, their down (5120 x 17408) 2-15% more
-// and 13-32% less at 144 to 192. On a 12-core M6 af4g64 took 23% less at 160
-// rows and 15% at 192, and from 256 rows on it gained nothing there (Q4_K's
-// gate took 5-8% more). The M6 has a cliff past 192 rows, so a law that raises
-// its rows takes a walk in blocks first: down, its row groups walked all at
-// once, took 22% less time than the prefill tile at 192 rows, 20% more at 256
-// and 3.6 times as long at 384, and with at most 5 MB of its inputs walked at a
-// time 18% and 13% less at 256 and 384. The Split formats are unmeasured there,
-// and the Heavy ones there and on the M5 Pro.
-inline constexpr MatrixLaw kMatrixLaw{
-    .latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8, .pairedTailFromInputs = kNever,
-    .decodeRows = {192, 128, 128}};
+// The prefill tile's threadgroups fill the cores from six a core, as the staged
+// tile's do (StagedOccupancy::saturating): on smaller grids it took 1.9, 2.3
+// and 2.0 times as long as this tile on the mean of 138 on a 32-core M5 Max, 36
+// on a 16-core M5 Pro and 46 on a 12-core M6. From six on it took 7%, 13% and
+// 9% less on the mean of 343, 169 and 177, several groups of 4096 inputs and
+// more aside that hold light units or 49 to 64 rows: those took 2%, 6% and 5%
+// more on 6 to 28 threadgroups a core (136, 39 and 51 grids; the 27B's down
+// projection in Q8_0 at 64 rows 53% more on the M5 Pro), and 3%, 5% and 8% less
+// from there (67, 64 and 44). The grids hold 40 to 512 rows, on the M6 to 256.
+// The 27B's fused projections of two and three formats (16640 and 14336 columns
+// in four mixes) took 14% more of 14 to 49 threadgroups a core on the M5 Max,
+// 5% less to 38% more, and 4% less from 50 on; on the M6 4% less of 37 to 43
+// and up to 45% less from 50. What the law picks came within 1.0%, 0.4% and
+// 1.2% of the better tile on the mean of all 684, 308 and 318 grids of one
+// format, 23% at worst.
+inline constexpr MatrixLaw kMatrixLaw{.latencyNanoseconds = 600,
+                                      .partitionInputs = 512,
+                                      .maximumSplits = 8,
+                                      .prefillFromThreadgroups = 6,
+                                      .lightFromThreadgroups = 28,
+                                      .deepInputs = 4096,
+                                      .severalFromThreadgroups = 50};
 
 // Apple9's staged tile takes the register tile's tiers of eight partitions:
 // over the 27B and 35B dense shapes they come within 0-9% of each shape's
@@ -532,16 +550,12 @@ inline constexpr uint32_t kApple9SmallGpuCores = 10;
 // GPU leaves more of its cores idle under the prefill tile's grid, so the GPUs
 // between take it.
 inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
-// Apple10 and Apple11 keep chunks of more than 64 rows on the prefill tiles:
-// their decode step's plan of 65-128 rows, the matrix tile's, ran 1.3-4.5x
-// faster than the prefill tiles on projections of 640 columns or fewer but took
-// up to 1.6x as long on wider ones (Q8_0 on the int8 prefill tile from 2048
-// columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster to 1.4x as long;
-// 12-core M6), so no one row count holds there. Those ratios are of both sides
-// as they were: the matrix tile in two row groups of half the rows, before its
-// groups of 32 (matrixRowGroups), and the int8 prefill tile before af4g64's
-// early loads, its walk (int8PrefillWalk) and its stacks (int8PrefillStack).
-// Both sides' times have changed, and have not been compared again.
+// On Apple10 and Apple11 a chunk of more than 64 rows runs the int8 prefill tile
+// where that takes its unit, and the few units the matrix tile does not take
+// the bf16 one. At 65 to 128 rows the matrix tile ran Q8_0 projections of 640
+// columns or fewer faster than the int8 tile and took 1.1-1.6x as long from
+// 2048 (12-core M6), so no one row count holds for every width; both have
+// changed since and have not been compared again.
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 // A bf16 prefill dispatch whose row groups would hold fewer threadgroups a core
@@ -654,27 +668,17 @@ inline constexpr ProjectionCalibration kApple10Projection{
 // Inkling's 3072 x 2304 Q8_0 projections at 56 and 64 rows. The 40-core M5 Max,
 // unmeasured, takes the 32-core one's.
 inline constexpr uint32_t kApple10LargeGpuCores = 32;
-// On the 40-core M5 Max a plain prefill dispatch of fewer than two
-// threadgroups a core runs the narrow tile (prefillColumns), whose 32-column
-// tiles in 128-input steps double the grid of the shared tile at the same stage
-// bytes: on 22 Q8_0 shapes of 64 to 2048 columns and K 2048 to 8192, at 256 to
-// 2048 rows, whose 64-column grids held 2 to 64 threadgroups, it took 22-42%
-// less time (Qwen4-35B-A3B's hyper-connection down projection, 256 x 8192, 37%
-// less at 512 rows; its GDN beta/alpha segment, 64 x 2048, 41% less), and
-// nowhere more. The tile of own stages took up to 1.46x its time there on the
-// 32-core M5 Max.
-inline constexpr uint32_t kApple10LargeNarrowPrefillWaves = 2;
 inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   ProjectionCalibration row = kApple10Projection;
   WaveLaw law = kApple10StagedLaw;
   law.wideSaturating = 4;
   row.stagedSplits = law;
-  row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
-  // Past 192 rows the 32-core M5 Max's matrix tile still took less time in the
-  // Light formats up to 448 rows (the 27B's af4g64 projections 15% less at
-  // 224, 5% at 256 and 11% at 448, the same at 512), and in the Split ones up
-  // to 192 (DecodeWork).
-  row.matrixSplits->decodeRows = {448, 192, 128};
+  // Within 80 rows a byte units of 5120 inputs and of six bits a weight and more
+  // took 25% more time on the prefill tile on a 32-core M5 Max, on the mean of 6
+  // grids that fill the cores, 10-36% (the 27B's gate/up in Q8_0 at 48 rows the
+  // most). Of 256 to 3072 inputs they took 6% less on the mean of 40, 31% less to
+  // 8% more, the less the fewer their inputs.
+  row.matrixSplits->rowsPerByte = 80;
   return row;
 }();
 
@@ -703,17 +707,17 @@ inline constexpr uint32_t kApple11Int8PairQ80Inputs = 8192;
 inline constexpr SharedStageLaw kApple11SharedStage{
     .ownGroups = 1, .cachedRowBytes = 8192, .fromThreadgroups = 6};
 
-// Apple11 takes Apple10's row but for four values: those two, the 16-row lane
-// from 4.5 bits and the matrix tile's walk of a deep K. The M6's 16-row tile
-// takes as long a wave as its 8-row tile from there (5120-input Q4_K, 12-core
-// M6), so its lanes keep 8 rows; 16 took 10% more on the 27B UD-IQ3_XXS's Q4_K
-// out-projections. Its matrix tile's walk of a deep K
-// pairs the groups of a plan whose last runs one fragment: that group takes less
-// time a weight than the others, and walked beside two or three of them the
-// 27B's down projection (5120 x 17408, af4g64) took 9-11% longer at 80 rows and
-// 13-17% at 112 than the groups before them on the M6, in blocks of two 1-2%
-// and 18-20% less; at 5120 and 6144 inputs, and on the 32-core M5 Max, one
-// block takes no longer than two.
+// Apple11 takes Apple10's row but for its matmul rate, the shared stage and
+// four values: those two, the 16-row lane from 4.5 bits and the matrix tile's
+// walk of a deep K. The M6's 16-row tile takes as long a wave as its 8-row tile
+// from there (5120-input Q4_K, 12-core M6), so its lanes keep 8 rows; 16 took
+// 10% more on the 27B UD-IQ3_XXS's Q4_K out-projections. Its matrix tile's walk
+// of a deep K pairs the groups of a plan whose last runs one fragment: that
+// group takes less time a weight than the others, and walked beside two or three
+// of them the 27B's down projection (5120 x 17408, af4g64) took 9-11% longer at
+// 80 rows and 13-17% at 112 than the groups before them on the M6, in blocks of
+// two 1-2% and 18-20% less; at 5120 and 6144 inputs, and on the 32-core M5 Max,
+// one block takes no longer than two.
 inline constexpr uint32_t kApple11PairedTailInputs = 8192;
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;

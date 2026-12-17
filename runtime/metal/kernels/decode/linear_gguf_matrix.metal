@@ -1,6 +1,6 @@
-// Decode projections of 3 to 448 rows (ops::LinearTile::GgufMatrix): the column tile's grid, a threadgroup of
-// GGUF_COLUMN_SPLITS simdgroups along K over GGUF_COLUMN_COLUMNS columns of one K partition (grid.y), whose
-// simdgroups run matmul2d on 16-row fragments with the weights decoded into registers (kernels/common/
+// Projections of 3 rows and more, a decode step's or a prompt chunk's (ops::LinearTile::GgufMatrix): the column tile's
+// grid, a threadgroup of GGUF_COLUMN_SPLITS simdgroups along K over GGUF_COLUMN_COLUMNS columns of one K partition
+// (grid.y), whose simdgroups run matmul2d on 16-row fragments with the weights decoded into registers (kernels/common/
 // gguf_matrix_tile.h), in the format its tensor holds at run time (fused_formats, kernels/common/gguf_segments.h).
 // The staged tile stages each 32-input step in threadgroup memory behind a barrier; the matrix tile streams the planes
 // as the column tile does and keeps every simdgroup's chain to its share of K.

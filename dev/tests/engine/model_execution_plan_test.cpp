@@ -8,6 +8,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "ops/BlockIndexer.hpp"
+#include "ops/KernelSelection.hpp"
 #include "ops/Lora.hpp"
 
 #include "metal/abi/Gguf.h"
@@ -239,8 +240,9 @@ void checkGateUpLayers() {
                 "the decode arena is below a gate/up layer's scratch");
         require(model::DecodeArena::gateScratchBytes(geometry, plans) >= gate, "the gate/up workspace is too small");
         // The F16 and Q8_0 pair stages on Apple9 and runs the matrix tile on
-        // Apple10 and Apple11, at rows the storage of the target's projections
-        // over a step's rows holds (ops::Linear::storageRows).
+        // Apple10 and Apple11, past its row group the prefill tile where that
+        // fills the cores, at rows the storage of the target's projections over
+        // a step's rows holds (ops::Linear::storageRows).
         if (rows > ops::kMaximumDecodeTileRows) continue;
         const auto pair = plans.decodeLinear().plan(mixed.upProjection, rows,
                                                     ops::LinearEpilogue::GateUp, &mixed.gateProjection);
@@ -248,8 +250,12 @@ void checkGateUpLayers() {
         uint32_t storage = 0;
         for (const auto &shape : geometry.target.decodeProjections)
           storage = std::max(storage, plans.decodeLinear().storageRows(rows, shape));
-        require(pair.configuration().tile ==
-                        (family == 9 ? ops::LinearTile::GgufStaged : ops::LinearTile::GgufMatrix) &&
+        const std::array<const ops::Projection *, 2> tensors{&mixed.upProjection, &mixed.gateProjection};
+        const bool prefill = family != 9 && ops::prefillTakes(plans.calibration(), rows, pair.workload().matrix,
+                                                              ops::unitFormats(tensors));
+        require(pair.configuration().tile == (family == 9 ? ops::LinearTile::GgufStaged
+                                              : prefill   ? ops::LinearTile::GgufPrefill
+                                                          : ops::LinearTile::GgufMatrix) &&
                     pair.storageRows() <= storage,
                 "a gate/up pair with an F16 gate did not run its device's tile within the decode storage");
         require(scratch.input >= paired.input && scratch.sums >= paired.sums && scratch.partials >= paired.partials &&
@@ -583,8 +589,9 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
                                                          lanes);
       const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
       const uint32_t held = model::decodeTargetRows(geometry, plans).rows;
+      // Up to four lanes its own, but three lanes' 48, which the prefill tile stores in whole 32.
       require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
-                  (lanes > 4 || held == rows),
+                  (lanes > 4 || held == (lanes == 3 ? 64 : rows)),
               "a decode step of " + std::to_string(lanes) +
                   " lanes holds other rows than its step's (ExecutionLimits::stepRows)");
       require(storage(geometry, rows) <= held, "the decode arena does not hold the storage of a step of " +
@@ -1325,16 +1332,16 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {139'706'368, 120'979'456},
-                              {467'058'688, 448'331'776, 448'331'776});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 102'481'920},
-                              {295'256'064, 231'063'552, 231'063'552});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 102'449'152},
-                              {316'522'496, 303'693'824, 303'480'832});
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {139'706'368, 120'586'240},
+                              {467'058'688, 447'807'488, 447'807'488});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 101'957'632},
+                              {295'256'064, 230'539'264, 230'539'264});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
+                              {316'522'496, 303'169'536, 302'956'544});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {233'897'984, 225'968'128}, {786'153'472, 670'531'584, 670'531'584});
+                              {233'897'984, 225'312'768}, {786'153'472, 669'876'224, 669'876'224});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'205'888, 179'879'936}, {571'015'168, 489'422'848, 489'422'848});
+                              {183'205'888, 178'831'360}, {571'015'168, 488'374'272, 488'374'272});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
