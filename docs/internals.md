@@ -945,16 +945,17 @@ The rules:
    route alike); otherwise on 8-row tiles while a step's routes average at
    most one row per expert (a decode step's of up to 32 rows of every family)
    and 32-row tiles beyond. On the M5 Pro
-   (Apple10, 16 to 31 cores) a prefill chunk on the staged passes whose
-   routes average `ops::MoeCalibration::wideTileRoutes` or more an expert
-   runs 64-row tiles, which dequantize an expert's weights once for up to 64
-   of its rows. From 20 cores that is 64 routes: from 1024 rows on
-   Inkling-2-Mini, at 2048 on Qwen3.6-35B-A3B and Qwen3.5-122B-A10B; never
-   on Flint (48 at 2048 rows), whose routing of two shared slices has no
-   64-row passes (`ops::MoePlan` refuses them). The 16-core takes 128,
-   where 64-row tiles took the 35B's prefill 1.5-2.5% longer and Inkling's
-   1024- and 1536-row chunks no shorter: at 2048 rows on Inkling-2-Mini
-   alone. The matrix tile (`MoeConfig::matrixTile`) takes the 32-row tiles
+   (Apple10, 16 to 31 cores) a prefill chunk of experts that keep the staged
+   passes (grid lookups', below, and oQh's) whose routes average
+   `ops::MoeCalibration::wideTileRoutes` or more an expert runs 64-row tiles,
+   which dequantize an expert's weights once for up to 64 of its rows. From 20
+   cores that is 64 routes: from 1024 rows at Inkling-2-Mini's shape, at 2048
+   at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's; never at Flint's (48 at 2048
+   rows), whose routing of two shared slices has no 64-row passes
+   (`ops::MoePlan` refuses them). The 16-core takes 128, where 64-row tiles
+   took the 35B's prefill 1.5-2.5% longer and Inkling's 1024- and 1536-row
+   chunks no shorter: at 2048 rows at Inkling-2-Mini's shape alone. The
+   matrix tile (`MoeConfig::matrixTile`) takes the 32-row tiles
    of a prefill chunk and of a decode step of more than 64 rows on bf16 rows,
    which it reads in place, unless most expert tensors decode by grid lookups
    (IQ3_XXS, IQ2 and IQ1; `ops::moeGridLookupExperts`) or the target holds oQh
@@ -1032,9 +1033,10 @@ every projection
   (`ops::selectMoe`), each a class: the 32-row passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
-  64-row passes from the rows whose routes average its `wideTileRoutes` an
-  expert (from 20 cores 1024 on Inkling-2-Mini and 2048 on the 35B and the
-  122B, on the 16-core 2048 on Inkling-2-Mini; a class of 2048 rows is the
+  64-row passes of experts that keep the staged tile from the rows whose
+  routes average its `wideTileRoutes` an expert (from 20 cores 1024 at
+  Inkling-2-Mini's shape and 2048 at the 35B's and the 122B's, on the
+  16-core 2048 at Inkling-2-Mini's; a class of 2048 rows is the
   prefill of the most rows', which warms it, no chunk of its own repeating
   it), and the int8 passes where they run (from 192, 256 and 308 rows); and
   the rows from which Inkling-2-Mini's relative attention after no history,

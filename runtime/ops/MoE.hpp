@@ -426,9 +426,10 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // M32 tiles on the matrix tile (MoeConfig::matrixTile). Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe), whose passes a routing of one
-// shared slice or none compiles: a plan of two slices (Flint's, whose chunks
-// average at most 48 routes an expert) on M64 tiles throws. A row's bits are
+// MoeCalibration::wideTileRoutes and the matrix tile does not take them
+// (selectMoe), whose passes a routing of one shared slice or none compiles: a
+// plan of two slices (Flint's, whose chunks average at most 48 routes an
+// expert) on M64 tiles throws. A row's bits are
 // the same on every tile: the staged tiles' 8-, 16-, 32- and 64-row matmuls
 // (moe_live_rows) and the matrix tile's 16-row fragments sum its products in
 // one order.

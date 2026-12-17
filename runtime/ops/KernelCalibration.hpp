@@ -285,9 +285,9 @@ struct MoeCalibration final {
   // and the widest intermediate size, a down tile's walk of K, of which it does.
   uint32_t wideDownFromThreadgroups = 256;
   uint32_t wideDownInputs = 1024;
-  // A prefill chunk on the staged expert passes whose routes average at least
-  // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
-  // never.
+  // A prefill chunk on the staged expert passes (not on the matrix tile) whose
+  // routes average at least this many an expert runs 64-row expert tiles
+  // (MoeExpertTile::M64); kNever never.
   uint32_t wideTileRoutes;
 };
 
@@ -810,6 +810,13 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 // 1.5-2.2% more (2048-row chunks, 64 an expert). So the 16-core runs them
 // from 128 routes an expert: Inkling-2-Mini's 2048-row chunks, never the
 // 35B's or the 122B's (8 of 256 experts: 64 at most).
+// Those chunks gathered their rows; the matrix tile (MoeCalibration::matrixTile)
+// reads them in place on 32-row tiles and took 12-14% less time than the 64-row
+// staged tiles at 1024 to 2048 rows of Inkling-2-Mini's shape (NVFP4, random
+// routes) and 16-19% less at the 35B's 2048 (a real prompt's routes) on a
+// 32-core M5 Max, and on the 16-core M5 Pro 5-9% less at Inkling's 2048 in
+// NVFP4, Q2_K and Q3_K, so the 64-row tiles are left to the experts it does not
+// take. The 20-core M5 Pro is unmeasured.
 // 128-row tiles took 19% more time over Inkling's 4K prefill, their passes'
 // synchronization outweighing the dequantization they save. The 12-core M6
 // keeps 32-row tiles: there 64-row ones took 3-6% more on the 35B's formats at

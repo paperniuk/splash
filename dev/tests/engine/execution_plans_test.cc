@@ -322,11 +322,14 @@ void ggufMoePlans() {
   // The M5 Pro (Apple10, 16 to 31 cores) runs a prefill chunk whose routes
   // average MoeCalibration::wideTileRoutes or more an expert on 64-row tiles:
   // from 20 cores 64 (2048 rows of 8 of 256 experts, 1024 of 8 of 128), on the
-  // 16-core 128 (2048 rows of 8 of 128 alone). Its decode steps and shorter
-  // chunks run as every GPU's do; the 10-core M5, the M5 Max, the M6 and
-  // Apple9 keep 32-row tiles. The prefill bound holds the 64-row plans.
-  MoeShape eightOf128 = shape;
-  eightOf128.experts = 128;
+  // 16-core 128 (2048 rows of 8 of 128 alone), where its experts keep the
+  // staged passes (MoeShape::gridLookupExperts); others' run the matrix tile on
+  // 32-row ones. Its decode steps and shorter chunks run as every GPU's do; the
+  // 10-core M5, the M5 Max, the M6 and Apple9 keep 32-row tiles. The prefill
+  // bound holds the 64-row plans.
+  MoeShape lookups = shape, eightOf128 = shape, codes = shape;
+  lookups.gridLookupExperts = eightOf128.gridLookupExperts = true;
+  eightOf128.experts = codes.experts = 128;
   // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
   // shared slices), whose chunks average at most 48 routes an expert, takes
   // 64-row tiles on no device, and a plan of it on them throws: its passes
@@ -343,8 +346,9 @@ void ggufMoePlans() {
     const ExecutionPlans plans(capabilities, Int8Activations::On);
     const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
     for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
-      for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
-                                        {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
+      for (const auto &[block, wide] : {std::pair{lookups, sixtyFour && rows == 2048},
+                                        {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)},
+                                        {codes, false}})
         require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
@@ -353,7 +357,7 @@ void ggufMoePlans() {
       require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
               "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
                   " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
-    for (const MoeShape &block : {shape, eightOf128}) {
+    for (const MoeShape &block : {lookups, eightOf128, codes}) {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
                 "a GGUF MoE decode plan runs 64-row tiles");
