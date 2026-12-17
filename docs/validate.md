@@ -28,7 +28,18 @@ a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
 `ane-ffn` checks that an updated dense FFN stays on the GPU.
 
 `make check-native-build` builds every native test, benchmark and tool and
-runs none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+runs none, then reads the compiled kernels (`make kernel-memory-check`). A
+threadgroup sees what another one of its dispatch wrote only where both reach
+the memory through `coherent(device)` pointers. A GPU of one die shows the write
+without them, so no test on such a Mac finds the fault, and the two dies of an
+M3 Ultra read what lay there before (#96, #1201).
+`dev/tools/check_kernel_memory.py` lists the memory that kernels read and write
+plainly, with the reason why no threadgroup hands anything over there. It does
+not see two arguments of a dispatch, or two entries of its table of addresses,
+that are bound to the same memory. Bind none to memory that the kernel writes
+through another, unless the kernel does not use it.
+
+Hosted CI runs the CPU checks and `check-native-build` in one job,
 `check-app` in another and `test-sanitizers` in four beside them, a part
 each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
 `test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
