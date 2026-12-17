@@ -858,8 +858,11 @@ void preparedPipelinesCompileAhead(const std::string &metallibPath) {
             "submitting a prepared dispatch compiled its pipeline again");
     ComputeDispatch oversized = dispatch;
     oversized.threadsPerThreadgroup = {4096, 1, 1};
+    // Apple7/8 name the dispatch and the pipeline; Apple9 and later give upstream's words.
     rejects([&] { backend.preparePipelines({&oversized, 1}); },
-            "threadsPerThreadgroup 4096 exceeds pipeline 'test_add_u32' capability",
+            backend.capabilities().isApple7Or8()
+                ? "threadsPerThreadgroup 4096 exceeds pipeline 'test_add_u32' capability"
+                : "threadsPerThreadgroup exceeds pipeline capability",
             "a dispatch past its pipeline's thread limit was prepared");
     ComputeDispatch missing = dispatch;
     missing.pipelineName = "does_not_exist";
