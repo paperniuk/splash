@@ -3725,23 +3725,36 @@ unanswered for 5 s fails that request with the retryable `mask_timeout` (HTTP
 Prefill takes the ready lanes of the most urgent priority. Within it the lane
 of the fewest remaining rows leads, then in submission order, but for an
 overdue request, which leads, the oldest first. A request is overdue once
-prefill commands of its priority that served later arrivals and not it, whether
-it has a lane or waits for one, took the time of a full batch's other lanes'
-units of G from it, seven at most (`Scheduler::kOvertakeLanes`): 1.5 s at the
-default's four lanes and G's 500 ms, 3.5 s from eight lanes on, where 64
-lanes' 63 would hold a prompt back 31.5 s, and none at one lane, where every
-request is overdue and prompts start in arrival order, never the shortest
-first. Each such command adds its time, and a command that serves it, a
-joiner too, takes back its rows' share of its own, so a join of a few rows
-leaves most of the wait standing. That threshold counts
+later arrivals' turns took the time of a full batch's other lanes' turns from
+it, seven at most (`Scheduler::kOvertakeLanes`), each a unit of G and the
+decode it owes: 2.25 s at the default's four lanes, G's 500 ms and the decode
+share's half of that, 5.25 s from eight lanes on, where 64 lanes' 63 would hold
+a prompt back 47 s, and none at one lane, where every request is overdue and
+prompts start in arrival order, never the shortest first. A turn is a prefill
+command of its priority and the decode cycles of that priority since the turn
+before, those that ended while the request waited, with a lane or for one. A
+turn that serves later arrivals and not it adds its time, and one that serves
+it, a joiner too, takes back its rows' share of its own, so a join of a few
+rows leaves most of the wait standing. The decode counts because the request
+waits it out, and beside many lanes it is most of the time: counted in commands
+alone, 3.5 s lasted 18 to 21 s beside some 53 decoding lanes of Qwen4-35B-A3B
+on a 48 GB M5 Pro, whose memory held no more of its 64 for 64 clients' prompts
+of 86 to 334 tokens, and the longest of those waited up to 23 s while shorter
+ones took each lane that ended. Such prompts wait for a lane, not for prefill,
+so their order shares the wait out and does not change its mean: in
+engine-sim's replay of that load the first tokens' p95 falls from 24 to 15 s
+and their p50 rises from 0.5 to 3 s, at a mean of 6.2 s. Under a backlog the
+decode between units is about what they owe, which the threshold holds too, so
+the order follows the units as it would counted in commands. The threshold counts
 G, not the time contended units are cut to, so where the fixed share below
 makes units longer than G, fewer of them make a request overdue. It decides
 when a request passed over by later arrivals with fewer rows left leads, as an
 agent's turn passed over by chats does: that request's first token against
 the shortest-first order, which answers the later arrivals sooner. It has
 no option of its own: `--decode-gap` sets it through G, as it sets the units G
-bounds, and the long-prompt share below, not it, bounds what overdue
-long prompts take. A lane a command is planned without is blocked, not passed
+bounds, and `--decode-share` through the decode they owe, and the long-prompt
+share below, not it, bounds what overdue long prompts take. A lane a command is
+planned without is blocked, not passed
 over. Time is counted, not commands: on 1.8.2 as many commands of cache hits
 a few hundred rows each made a long uncached prompt overdue as long commands
 did, so its share of prefill followed the units' sizes, 37% of the 48 GB M5
@@ -3752,7 +3765,8 @@ would lead them otherwise stay within the long-prompt share of prefill time,
 35% unless `--long-prompt-share` sets it (`EngineConfig::longPromptShare`):
 every prefill command adds that share of the time it took to a credit, whether
 or not that time prices later commands, as a command whose completion ran the
-Neural Engine's FFN again does not, and one such unit takes all of it back.
+Neural Engine's FFN again does not, and one such unit takes all of it back;
+the decode in a turn adds nothing and takes nothing, as the share is prefill's.
 Such a lane is a ready one or a start admission left waiting for scheduling
 with a lane free for it or a lower priority's to take, as admission starts
 a prompt only for a command that serves it (below); one that waits for a
