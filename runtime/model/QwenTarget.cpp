@@ -400,9 +400,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   } else {
     historyTables = addPrefillHistories(step, layer, histories, blocks);
   }
-  // Only each sequence's last row is read (planOutputRows): the tile that
-  // holds it attends as in the chunk (lastTiles), and its gated row is
-  // written row `index`.
+  // Only each sequence's last row is read (planOutputRows): the tile or the
+  // part of the chunk that holds it attends alone (lastTiles), and its gated
+  // row is written row `index`.
   const bool lastRows = !step.readRows.empty();
   const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
   const ops::LinearPlan outputPlan =

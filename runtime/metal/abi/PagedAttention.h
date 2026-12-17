@@ -33,6 +33,16 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 #define SPLASH_ATTENTION_TILE_PARTS(group) \
   ((group) <= 8u ? 1u : (group) <= 16u ? 2u : (group) <= 32u ? 4u : 8u)
 
+// A prompt chunk's attention over every page of its history
+// (kernels/common/chunk_attention_tile.h): a sequence's fused rows, a row of
+// each query head of a KV head's group after another, run in parts of
+// SPLASH_ATTENTION_CHUNK_PART_ROWS, a threadgroup of the split each, wherever
+// its rows' bounds fall, so that one shape, which the accelerator's products
+// set, serves every geometry and only a sequence's last part holds fewer.
+#define SPLASH_ATTENTION_CHUNK_PART_ROWS 32u
+#define SPLASH_ATTENTION_CHUNK_PARTS(rows, group) \
+  (((rows) * (group) + SPLASH_ATTENTION_CHUNK_PART_ROWS - 1u) / SPLASH_ATTENTION_CHUNK_PART_ROWS)
+
 // Sparse attention (kernels/shared/sparse_attention.metal,
 // ops::AttentionBlocks): a query row attends only to the blocks of
 // SPLASH_ATTENTION_BLOCK_TOKENS tokens its block mask names, within its causal
@@ -280,6 +290,37 @@ static_assert(SPLASH_MAXIMUM_BATCH_WIDTH <= 256, "a tile's sequence is a byte");
 static_assert(sizeof(SplashAttentionParams) ==
                   32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
+
+// A prompt chunk's dispatches (SPLASH_ATTENTION_CHUNK_PARTS): `attention` with
+// no tiles of its own. The split's grid is one-dimensional. A sequence has a
+// threadgroup of every KV head for each of its places, its parts times its
+// splits, from place first_tile on, where the sequence before it ends: the
+// first splits of its parts of a KV head, then of the next head's, then every
+// head's second splits, and so on (splash_attention_chunk_phase). So the grid
+// holds no threadgroup that reads nothing: the GPU gives a dispatch's
+// threadgroups to its cores partly by their place, and empty ones among them
+// left cores idle (with a sequence's places rounded up to eight, 16 sequences
+// of 5 rows of the 35B's after 8K tokens took a 32-core M5 Max 1.12 ms against
+// 0.49). place_sequence names the sequence of every place, or of every 1 <<
+// entry_shift where the dispatch holds more than
+// SPLASH_ATTENTION_CHUNK_ENTRIES, whose sequences then begin at an entry's
+// first place each. A sequence of one split writes its output rows itself; the
+// others' splits leave partials, which a reduce of its own combines for each
+// sequence, `sequence` of the dispatch. first_slot counts the INT8 query codes
+// of a part, which take a quarter of its partials' bytes: all a part that
+// writes its rows takes of the workspace. It is a multiple of
+// SPLASH_ATTENTION_CHUNK_CODE_SLOTS, a slot of partials.
+#define SPLASH_ATTENTION_CHUNK_ENTRIES 896u
+#define SPLASH_ATTENTION_CHUNK_CODE_SLOTS 4u
+struct SplashAttentionChunkParams {
+  SplashAttentionParams attention;
+  uint32_t sequence;
+  uint32_t entry_shift;
+  uint8_t place_sequence[SPLASH_ATTENTION_CHUNK_ENTRIES];
+};
+
+static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 8 + SPLASH_ATTENTION_CHUNK_ENTRIES,
+              "Chunk attention parameters are the same size on both sides");
 
 // The commit of each lane's accepted path after a decode step
 // (ops::PagedAttention::addPathCommit): a step stores a lane's rows at the

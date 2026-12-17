@@ -42,11 +42,14 @@ void attention() {
       for (const uint32_t history : {0U, 65536U, 1'000'000U}) {
         const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
                                                                    (history + rows + 31) / 32)};
-        const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout, ops::kApple10Attention,
-                                                    ops::Int8Activations::Off, chunk, ops::StepKind::Prefill);
-        require(plan.dispatches().size() == 1 && plan.workspace().partialsBytes <= chunk.partialsBytes &&
-                    plan.workspace().statisticsBytes <= chunk.statisticsBytes,
-                "a prompt chunk's workspace omitted the plan of a sequence of its rows");
+        for (const uint32_t cores : {10U, 40U, 80U}) {
+          const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout,
+                                                      splash::test::onCores(ops::kApple10Attention, cores),
+                                                      ops::Int8Activations::Off, chunk, ops::StepKind::Prefill);
+          require(plan.dispatches().size() == 1 && plan.workspace().partialsBytes <= chunk.partialsBytes &&
+                      plan.workspace().statisticsBytes <= chunk.statisticsBytes,
+                  "a prompt chunk's workspace omitted the plan of a sequence of its rows");
+        }
       }
     // A decode step's lanes over the longest histories, where they take the
     // most splits, attend in one dispatch of stepSlots, on GPUs of few cores

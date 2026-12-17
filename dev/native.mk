@@ -228,10 +228,11 @@ TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
 TEST_KV_NVFP4_AIR := $(ENGINE_TEST_BUILD)/kv-nvfp4-test.air
 TEST_MIX_CONV_PRECISION_AIR := $(ENGINE_TEST_BUILD)/mix-conv-precision-test.air
 TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
-# Both Q8 tests share the attention kernels, the sparse ones included, and the
-# path commit, beside the tests' store.
+# Both Q8 tests share the attention kernels, a prompt chunk's and the sparse
+# ones included, and the path commit, beside the tests' store.
 TEST_Q8_KERNEL_SOURCES := \
 	runtime/metal/kernels/shared/paged_attention.metal \
+	runtime/metal/kernels/prefill/chunk_attention.metal \
 	runtime/metal/kernels/shared/attention_splits.metal \
 	runtime/metal/kernels/shared/kv_path_commit.metal \
 	runtime/metal/kernels/shared/sparse_attention.metal

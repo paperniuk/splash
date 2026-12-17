@@ -1777,7 +1777,7 @@ void producerTableContract(metal::MetalBackend &backend) {
     const AttentionRows rows{laneRows, kRows};
     const AttentionPlan plan = PagedAttention::plan(lane, 24, layout, kApple10Attention, Int8Activations::Off,
                                                     PagedAttention::workspace(kv::kAttentionMaximumSplits, 24, layout),
-                                                    StepKind::Prefill);
+                                                    StepKind::Decode);
     const metal::MetalBuffer partials = allocate(backend, plan.workspace().partialsBytes),
                              statistics = allocate(backend, plan.workspace().statisticsBytes);
     const LaneTable tables = laneTable({std::array{allocate(backend, sizeof(SplashKvPage))}});

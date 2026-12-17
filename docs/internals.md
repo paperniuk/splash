@@ -633,12 +633,14 @@ the exact rule.
 A prefill command's last layer outputs only the rows something reads: one row
 per sequence, its last (the head's input and the finiteness check), unless the
 draft reads that layer. Every row still writes its KV. The tile that holds each
-read row attends on its sequence's split count and kernels
-(`PagedAttention::lastTiles`), its reduce writes the read rows compacted
-(`AttentionOutput::Last`), and its o-projection, norm and FFN run on them,
-on the chunk's projection configurations
-(`Linear::plan` of a chunk's rows), so a dense target's read rows keep
-their bits where the GPU runs the layer. A MoE block runs the plan of the read
+read row attends on its sequence's split count and kernels, or of a dense chunk
+in parts (kernel selection, rule 5) the part of its last rows alone, in the
+splits a chunk of one row takes (`PagedAttention::lastTiles`); the attention
+writes the read rows compacted (`AttentionOutput::Last`), and its o-projection,
+norm and FFN run on them, on the chunk's projection configurations
+(`Linear::plan` of a chunk's rows). So a dense target's read rows keep their bits
+where the GPU runs the layer and the chunk attends in tiles; a part's splits sum
+its rows in another order. A MoE block runs the plan of the read
 rows, whose routes then see
 fewer rows of their experts and sum in another order (abi/MoE.h), so a MoE
 target's read rows are not bitwise the whole chunk's: their next-token KL is
@@ -1062,19 +1064,27 @@ The rules:
    Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
    bf16 activations.
 5. *Attention.* The kernels follow how a layout reads its pages
-   (`kv::Layout::reads`, below). A sequence of one tile, a decode lane's of
-   up to 8 rows, takes one history split per 16 pages its rows read, between
-   32 and 128. Each tile of a longer sequence, a decode lane's of 9 to 16
-   rows too (two tiles), takes one per
+   (`kv::Layout::reads`, below). On Apple10 and Apple11 a prompt chunk over
+   every page of its history runs in parts of 32 fused rows, each in the
+   history splits whose modeled time is least on the device
+   (`AttentionPlanning.hpp` `chunkSplits`, of a part's costs there,
+   `AttentionCalibration::chunkPart`). These GPUs keep two of its threadgroups
+   a core resident, so a chunk of fewer parts, all its sequences' counted, takes
+   the splits that fill them, and one of more reads each history in one split,
+   or in the few that round its last wave. Every other sequence runs in tiles of
+   8 rows. One of a single tile, a decode lane's of up to 8 rows, takes one
+   history split per 16 pages its rows read, between 32 and 128; each tile of a
+   longer one, a decode lane's of 9 to 16 rows too (two tiles), one per
    `AttentionCalibration::pagesPerSplit` pages its rows read (32, and
    64 on Apple9 GPUs of 10 cores or fewer, where 32 made one measured case
    slower than the shared splits), at least 32 shared out over the
    sequence's tiles and at most 32, nor 256 over its tiles
    (`AttentionPlanning.hpp` `attentionSplits`): as many as a tile alone takes
-   made sequences of two to four tiles slower. A sparse sequence of more than one tile reads its
-   lists' blocks and keeps the shared splits. A prompt chunk's sequences so
-   attend as each does alone, whatever its batch, and so does a lane alone in
-   its decode step. The several dense lanes of a step share the device's
+   made sequences of two to four tiles slower. A sparse sequence of more than
+   one tile reads its lists' blocks and keeps the shared splits. A prompt
+   chunk's sequences in tiles attend as each does alone, whatever its batch, and
+   so does a lane alone in its decode step. The several dense lanes of a step
+   share the device's
    cores, and the draft's selector gives each its rows on the device, of which
    the host knows the cap alone: a lane of 5 rows at a cap of 16 leaves its
    second tile empty. So the device picks their splits, once a step for every
@@ -1097,9 +1107,10 @@ The rules:
    none of them longer. The list takes the GPU 11 to 33 us a step of 2 to 24
    lanes. With int8 activations on, over INT8 pages a dense split scores INT8
    queries (`q8q`) from `AttentionCalibration::int8QueriesFromPages` pages a
-   split of the command's longest tile would read at its own splits (8 on
-   Apple10; never on Apple9, whose matrix operations share the FP32 pipe); a
-   command's sequences share the choice.
+   split of the command's longest tile would read at the splits
+   `attentionSplits` gives it, a chunk's parts too (8 on Apple10; never on
+   Apple9, whose matrix operations share the FP32 pipe); a command's sequences
+   share the choice.
 
 6. *GDN.* A prompt's scan runs in blocks ([Kernels](#kernels)) over each run of
    a chunk's rows, up to a state captured inside them or their end, of two rows
@@ -1684,7 +1695,7 @@ reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `Spla
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's
 as its selector writes them on the device (`DecodeTensor::LaneLayout`), each within its bound, its
 chunk's `chunk_tokens` (a prompt sequence's rows, a decode lane's cap), which sizes everything
-the host lays out for it: its staging, page table, tiles of 8 rows, partial slots and lists. The
+the host lays out for it: its staging, page table, tiles of 8 rows or parts, partial slots and lists. The
 per-row kernel (q/k norm and RoPE) takes a grid of each sequence's rows up to the largest bound, a
 threadgroup reading its sequence's layout entry once, and a row or tile past its sequence's rows
 writes nothing. The projection's K-head threadgroups also store their row's key
@@ -1701,17 +1712,37 @@ or a window of the keys before it (`…_w512`: a row at position p attends p −
 windowed split and reduce start at the page of their tile's first row's window start
 (`splash_attention_first_page`), each row masking the keys before its own, and a windowed tile's
 splits stop at the 18 pages such a window reads
-(`kv::windowAttentionPages`). Over INT8 pages each dense split kernel (`…q8_split…`) also has a
+(`kv::windowAttentionPages`). On Apple10 and Apple11 a dense prompt chunk runs kernels of its own
+(`kernels/common/chunk_attention_tile.h`, `…_chunk…` and `attention_chunk_reduce…`), over the same pages
+and masks, in a shape the accelerator's products set: a sequence's fused rows, a row of each
+query head of a KV head's group after another, in parts of 32 (`SPLASH_ATTENTION_CHUNK_PARTS`), a
+threadgroup of a simdgroup per 32 dimensions of a head each. A step takes a page a simdgroup: each
+scores the part's rows against its page, takes their softmax in registers and leaves FP16 weights in
+threadgroup memory, and then every simdgroup adds the step's pages to its 32 dimensions of the running
+output, two barriers for eight pages where the decode tile takes three a page. A row's weights are
+powers of two from a reference its split's first step sets and a later score raises only as FP16's
+range asks, so its bits follow its own scores, whatever rows share its part. The split's grid is the
+parts and splits its sequences take and no more, and it writes the rows of a sequence of one split
+itself, which then holds none of the workspace but its INT8 query codes; a reduce combines each other
+sequence's splits. Every part reads all its split's pages, so a tall chunk over a long history asks
+for many times what the memory gives, and reaches the accelerator's rate only where its threadgroups
+share what they read. They run split by split and in each KV head by KV head, so that those of a
+moment read the same pages. A layer of the 27B took 32 ms for 2,048 rows after 32K tokens on a
+32-core M5 Max, where tiles of 8 rows took 49. Apple9's matmul2d leaves a simdgroup's lanes other
+elements of a product, so its chunks attend in the tiles.
+Over INT8 pages each dense split kernel (`…q8_split…`) also has a
 `…q8q_split…` entry, `q8q` for INT8 queries: it quantizes its tile's queries once (absmax / 127
 per row, by the int8-activation rule) and scores them against the INT8 keys (kernel selection,
 rule 5). A geometry
-with learned sinks (`reduce…_sinks`) binds the layer's, an F32 per query head, to the reduce,
-which adds each to its row's softmax after the splits, in their order, as a key with no value.
-Each reduce writes its rows as the out-projection's input (`ops::AttentionOutputRows`,
+with learned sinks (`reduce…_sinks`) binds the layer's, an F32 per query head, to the reduce (and
+to a chunk's split), which adds each to its row's softmax after the splits, in their order, as a key
+with no value.
+Each reduce, and a chunk's split, writes its rows as the out-projection's input (`ops::AttentionOutputRows`,
 `splash_attention_output_row`): each row of a geometry with an output gate times the sigmoid of
 its query head's gate in its packed row, of one without as it is, at its packed row, or of a
 prefill's last layer each sequence's last row alone as row s; and where the out-projection reads
-a table (`…_table16`), the table and its sums too. No attention row is staged, and no gate runs.
+a table (`…_table16`), the table and its sums too, but for a chunk's in parts, of whose rows the
+projection prepares its own. No attention row is staged, and no gate runs.
 The RoPE tables are of the target geometry's pairs (`rope_build_tables`, or
 `rope_build_tables_p64` for 64; a decode cycle's `rope_build_tree_tables*`). `make test-engine-metal`
 runs `attention-variants`, every

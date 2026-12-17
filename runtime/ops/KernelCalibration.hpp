@@ -253,6 +253,22 @@ struct DecodeTileCosts final {
   uint32_t queuePages = 0;
 };
 
+// A prompt chunk's part on a GPU family, of heads of 256 dimensions
+// (chunk_attention_tile.h), fitted to forced splits (chunkSplits,
+// AttentionPlanning.hpp): its threadgroups the GPU keeps resident, every four
+// cores; and in ns a split's fixed time, a page's for a threadgroup alone on
+// its core and what each other one there adds to it, the combine of a split in
+// its rows' reduce, and that reduce's dispatch, which the chunk's others wait
+// for.
+struct ChunkPartCosts final {
+  uint32_t residentPerFourCores = 0;
+  uint32_t splitNs = 0;
+  uint32_t pageNs = 0;
+  uint32_t corePageNs = 0;
+  uint32_t combineNs = 0;
+  uint32_t reduceNs = 0;
+};
+
 struct AttentionCalibration final {
   // A dense tile of a sequence of tiles, a prompt chunk's or a 9- to 16-row
   // lane's, takes one history split per this many pages its rows read.
@@ -260,6 +276,10 @@ struct AttentionCalibration final {
   // From this many pages each split of the longest tile or lane reads, a
   // dense split over INT8 pages scores INT8 queries (PagedAttention.cpp).
   uint32_t int8QueriesFromPages;
+  // A part's costs (chunk_attention_tile.h), of heads of 256 dimensions, which
+  // the splits of a dense prompt chunk's sequences follow (chunkSplits). A GPU
+  // without them runs the chunk in the decode step's tiles.
+  std::optional<ChunkPartCosts> chunkPart;
   // Relative attention's tile shapes (RelativeAttention.cpp): a prompt
   // chunk's direct tiles take directRows rows, and a tile of at most
   // boundedRescaleRows fused rows (3 a row) bounds its running output's
@@ -848,12 +868,29 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // them, and over the long histories 0.3%, at most 3%. On a 16-core M5 Pro,
 // which the fit did not see, 84 steps of 2 to 24 lanes of 8 rows took 13-56%
 // less time at them than at each lane's own; other core counts are unmeasured.
+// A dense prompt chunk's parts (chunkPart) are fitted to forced splits of
+// chunks of 1 to 512 rows after none to 128K tokens, INT8 and BF16 pages: 630
+// of the 27B's and the 35B's shapes on each of a 32-core M5 Max, a 16-core M5
+// Pro and a 12-core M6, and on the last two 392 of the 122B's and Flint's.
+// These GPUs keep two of a part's threadgroups a core resident. The law's
+// splits took 1.0% longer than the fastest forced ones on average, 7% at the
+// 95th percentile and 32% at the worst (24 rows of Flint's after 8K tokens on
+// the M6, 27 us against 20), and 39% less time than the decode step's tiles,
+// 3 us a layer more at the most (1 to 8 rows of the 35B's after 256 tokens on
+// the M5 Max, 16 us against 13). A split's pages counted in whole steps of a
+// page a simdgroup, as it reads them, fitted them worse.
 // A sparse verify step's splits fill four threadgroups a core: past them a
 // step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
 // 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
 // faster than at two on a 32-core M5 Max).
 inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .int8QueriesFromPages = 8,
+                                                        .chunkPart = ChunkPartCosts{.residentPerFourCores = 8,
+                                                                                    .splitNs = 20'000,
+                                                                                    .pageNs = 1'000,
+                                                                                    .corePageNs = 700,
+                                                                                    .combineNs = 200,
+                                                                                    .reduceNs = 2'000},
                                                         .directRows = 21,
                                                         .boundedRescaleRows = 48,
                                                         .decodeThreadgroupsPerFourCores = 19,
@@ -888,6 +925,7 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
+  row.chunkPart = std::nullopt;
   row.directRows = 16;
   row.boundedRescaleRows = 24;
   row.decodeThreadgroupsPerFourCores = kNever;

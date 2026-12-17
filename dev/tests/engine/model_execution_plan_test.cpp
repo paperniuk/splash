@@ -1278,7 +1278,7 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
 } // namespace
 
 // A prefill chunk's attention plan follows the history its chunk committed:
-// a short chunk after a long cached prefix shares its tiles' pages out over
+// a short chunk after a long cached prefix shares its parts' pages out over
 // more splits than the same chunk after none.
 void checkPrefillAttentionHistory() {
   const auto geometry = model::RuntimeGeometry::from(loadedModel<model::Qwen3_6MoeWeights>(), kv::Format::Int8,
@@ -1291,7 +1291,7 @@ void checkPrefillAttentionHistory() {
   const uint32_t heads = geometry.target.attentionQueryHeads;
   const kv::Layout &layout = geometry.target.kvLayout;
   const auto splitsAfter = [&](uint32_t history) {
-    const std::array chunk{ops::PagedAttention::chunkParams(history, 300, 320, (history + 300 + 31) / 32)};
+    const std::array chunk{ops::PagedAttention::chunkParams(history, 24, 32, (history + 24 + 31) / 32)};
     return plans.attention(chunk, heads, layout, plans.sequenceAttentionWorkspace(heads, layout), ops::StepKind::Prefill)
         .sequences()[0]
         .splits;

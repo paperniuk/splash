@@ -118,7 +118,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " reduce, a dispatch later, reads the partials and writes over the queries",
     ),
     (
-        "attention_q8q_split* relative_attention_q8q_split*"
+        "attention_q8q_split* attention_q8q_chunk* relative_attention_q8q_split*"
         " relative_attention_q8q_direct*",
         "partials",
         "a split's query codes lie in its own slot, which its partials then take",

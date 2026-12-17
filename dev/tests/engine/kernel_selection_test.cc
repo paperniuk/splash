@@ -196,11 +196,12 @@ public:
   // A kernel a plan names alone, as a dense projection's (ops::DenseLinear).
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
   // An attention plan's split and reduce kernels; the reduce also writes the
-  // out-projection's register-tile table wherever that plan reads one.
+  // out-projection's register-tile table wherever that plan reads one, but for a
+  // chunk's in parts, of whose rows the projection prepares its own.
   void attention(const std::string &where, const AttentionPlan &plan) {
-    for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline(),
-                                    plan.reducePipeline() + tableSuffix(LinearInput::Table16)})
+    for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline()})
       if (!name.empty()) names_.try_emplace(name, where);
+    if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
   }
   // A relative attention plan's (ops::RelativeAttention) split and reduce
@@ -963,9 +964,17 @@ std::string describe(const AttentionPlan &plan) {
   std::string line = plan.splitPipeline() + " " + plan.reducePipeline() + " splits ";
   for (const AttentionPlan::Sequence &sequence : plan.sequences())
     line += std::to_string(sequence.splits) + (&sequence == &plan.sequences().back() ? "" : ",");
-  for (const AttentionPlan::Dispatch &dispatch : plan.dispatches())
+  for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
     line += " [" + std::to_string(dispatch.sequences) + " tiles " + std::to_string(dispatch.tiles) + " groups " +
-            describe(plan.splitGroups(dispatch)) + " " + describe(plan.reduceGroups(dispatch)) + "]";
+            describe(plan.splitGroups(dispatch));
+    if (!plan.chunk) line += " " + describe(plan.reduceGroups(dispatch));
+    // A chunk's reduces: one of each sequence of several splits.
+    for (const AttentionPlan::Sequence &sequence :
+         plan.sequences().subspan(dispatch.first, plan.chunk ? dispatch.sequences : 0))
+      if (sequence.splits > 1) line += " " + describe(plan.chunkReduceGroups(sequence));
+    line += "]";
+  }
+  if (plan.chunk) line += " last row splits " + std::to_string(plan.sequences().back().lastSplits);
   // What the device picks a decode step's splits by, and its picks of lanes
   // that hold every row of their cap, and of one that does beside others of a
   // row or two, as paged-attention-plan checks them against the device's.
@@ -1525,13 +1534,24 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       kv::Layout layout = family.kvLayout();
       layout.format = facts.format;
-      for (const AttentionVariant &v : attentionVariants(family))
-        check("attention " + f + " " + std::string(facts.name) + " window " +
-                  std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope"),
-              kAttentionHistories, [&](uint32_t rows, uint32_t history) {
-                const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
-                return plan.splitPipeline() + " " + plan.reducePipeline();
-              });
+      for (const AttentionVariant &v : attentionVariants(family)) {
+        const std::string what = "attention " + f + " " + std::string(facts.name) + " window " +
+                                 std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope");
+        const auto planned = [&](uint32_t rows, uint32_t history) {
+          return chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+        };
+        check(what, kAttentionHistories,
+              [&](uint32_t rows, uint32_t history) { return planned(rows, history).splitPipeline(); });
+        // A dense chunk in parts runs its reduce only where it takes several
+        // splits of its history, as warmup's of one row does after the longest.
+        check(
+            what + " reduce", kAttentionHistories,
+            [&](uint32_t rows, uint32_t history) {
+              const AttentionPlan plan = planned(rows, history);
+              return plan.chunk && plan.sequences()[0].splits == 1 ? std::string() : plan.reducePipeline();
+            },
+            family.nativeContextTokens);
+      }
     }
     // Relative attention's kernels as a chunk runs them, a dispatch's direct
     // kernel, which writes plain rows alone, or its split and reduce, the

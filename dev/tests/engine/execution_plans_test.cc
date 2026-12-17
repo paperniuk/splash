@@ -124,19 +124,19 @@ void baselinePlans() {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const std::array<uint32_t, 4> histories{0, 31, 2048, 8192};
         const auto chunks = lanesAfter(std::span(histories).first(lanes));
-        // A prompt chunk's sequences split as each does alone, as do a decode
-        // step's dense lanes at most, which the device then splits by the rows
-        // they hold (checkListedSplits of paged-attention-plan).
-        const auto apart = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes), StepKind::Prefill);
-        require(std::ranges::all_of(apart.sequences(), [](const auto &one) { return one.splits == 32; }) &&
-                    apart.dispatches().size() == 1,
-                "a chunk's short sequences no longer attend in one dispatch of 32 splits each");
+        // A prompt chunk's sequences attend in one dispatch, as do a decode
+        // step's dense lanes, which plan the splits each takes alone and which
+        // the device then splits by the rows they hold (checkListedSplits of
+        // paged-attention-plan).
+        const auto arena = plans.sequenceAttentionWorkspace(queryHeads, kvLayout);
+        const auto apart = plans.attention(chunks, queryHeads, kvLayout, arena, StepKind::Prefill);
+        require(apart.dispatches().size() == 1, "a chunk's short sequences no longer attend in one dispatch");
         const auto workspace = plans.stepAttentionWorkspace(queryHeads, kvLayout, lanes);
         const auto step = plans.attention(chunks, queryHeads, kvLayout, workspace, StepKind::Decode);
         require(std::ranges::all_of(step.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
                     step.stepSplits().has_value() == (lanes > 1) && step.dispatches().size() == 1,
                 "a decode step's lanes do not share the device in one dispatch");
-        covers(stride, apart.workspace(), lanes, attentionFields);
+        covers(arena, apart.workspace(), 1, attentionFields);
         covers(workspace, step.workspace(), 1, attentionFields);
       }
       {
@@ -383,29 +383,28 @@ void ggufMoePlans() {
             "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 64-row tiles was accepted");
 }
 
-// A dense tile of a sequence of more than one tile takes a history split per
-// the device's pages per split (KernelCalibration.hpp): one per 64 pages on
-// Apple9 GPUs of 10 cores or fewer, one per 32 elsewhere. Qwen3.6-35B-A3B's
-// attention: a 512-row chunk after 4K tokens (144 pages), at most 4 splits a
-// tile of its 64, and a 64-row chunk after 32K (1026 pages), at most 32.
-void prefillSplitsFollowTheDeviceRow() {
+// A dense decode lane of two tiles takes a history split per the device's
+// pages per split (KernelCalibration.hpp): one per 64 pages on Apple9 GPUs of
+// 10 cores or fewer, one per 32 elsewhere, 16 to 32 a tile. Qwen3.6-35B-A3B's
+// attention: a 16-row lane after 24K tokens (769 pages) and 32K (1025).
+void laneSplitsFollowTheDeviceRow() {
   const kv::Layout layout{1, 2, 256};
   struct Expected final {
     uint32_t rows, history, small, other;
   };
-  for (const auto [rows, history, small, other] : {Expected{512, 4096, 2, 4}, Expected{64, 32768, 16, 32}})
-    for (const auto [family, cores] :
-         {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {9U, 80U}, {10U, 12U}, {10U, 32U}, {10U, 80U}}) {
+  for (const auto [rows, history, small, other] : {Expected{16, 24576, 16, 24}, Expected{16, 32768, 16, 32}})
+    for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {9U, 60U}, {9U, 80U},
+                                       {10U, 12U}, {10U, 32U}, {10U, 64U}, {10U, 80U}}) {
       DeviceCapabilities capabilities = device(family);
       capabilities.gpuCoreCount = cores;
       const ExecutionPlans plans(capabilities, Int8Activations::On);
       const std::array sequence{sequenceOf(history, rows)};
       const uint32_t splits =
-          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill)
+          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout), StepKind::Decode)
               .sequences()[0]
               .splits;
       require(splits == (family == 9 && cores <= 10 ? small : other),
-              "a prefill attention plan of family " + std::to_string(family) + ", " + std::to_string(cores) +
+              "a 16-row lane's attention plan of family " + std::to_string(family) + ", " + std::to_string(cores) +
                   " cores took " + std::to_string(splits) + " splits");
     }
 }
@@ -527,19 +526,15 @@ void invalidLookupsAndContextEdges() {
   const auto workspace = workspaceOf(plans.stepAttentionWorkspace(24, kvLayout, 1), SPLASH_MAXIMUM_BATCH_WIDTH);
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH + 1> histories{};
   for (uint32_t lane = 0; lane < histories.size(); ++lane) histories[lane] = lane;
-  for (const size_t lanes : {size_t{0}, histories.size()})
-    rejects([&] {
-      (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace, StepKind::Decode);
-    },
-            "invalid attention sequences", "an attention of no sequences or past a batch was accepted");
-  rejects([&] {
-    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace, StepKind::Decode);
-  },
-          "no KV store kernel for layout", "an attention plan of an empty KV layout was accepted");
-  rejects([&] {
-    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}, StepKind::Decode);
-  },
-          "the attention workspace holds no sequence's splits", "an attention plan without a workspace was accepted");
+  for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
+    for (const size_t lanes : {size_t{0}, histories.size()})
+      rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace, step); },
+              "invalid attention sequences", "an attention of no sequences or past a batch was accepted");
+    rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace, step); },
+            "no KV store kernel for layout", "an attention plan of an empty KV layout was accepted");
+    rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}, step); },
+            "the attention workspace holds no sequence's splits", "an attention plan without a workspace was accepted");
+  }
   rejects([&] { (void)PagedAttention::workspace(0, 24, kvLayout); }, "invalid attention workspace slots",
           "a workspace of no tile splits was accepted");
   for (const uint32_t rows : {UINT32_MAX, 0U})
@@ -719,7 +714,7 @@ int main() {
     decodeStepsRoundNoActivations();
     unknownCoreCount();
     memoryRates();
-    prefillSplitsFollowTheDeviceRow();
+    laneSplitsFollowTheDeviceRow();
     workspaceBounds();
     draftGateUpScratch();
     invalidLookupsAndContextEdges();
