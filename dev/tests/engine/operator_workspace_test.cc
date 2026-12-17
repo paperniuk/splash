@@ -54,7 +54,7 @@ void attention() {
     std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
     for (uint32_t lane = 0; lane < lanes.size(); ++lane)
       lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, 32, (1'000'008 + 31) / 32);
-    for (const uint32_t cores : {10U, 32U, 80U})
+    for (const uint32_t cores : {10U, 32U, 60U, 64U, 80U})
       for (const uint32_t count : splash::test::checkedLanes(lanes.size())) {
         const uint32_t most = ops::PagedAttention::stepSlots(queryHeads, layout, count, cores);
         const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,

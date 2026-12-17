@@ -365,7 +365,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
       require(single.sequences()[0].splits == alone && !single.stepSplits(),
               "a decode step of one lane does not take its own splits");
       for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
-        for (const uint32_t cores : {10U, kCores, 80U}) {
+        for (const uint32_t cores : {10U, kCores, 60U, 64U, 80U}) {
           const std::vector<kv::ChunkedPrefillParams> equal(lanes, one[0]);
           const auto step = plan(equal, ops::StepKind::Decode, cores);
           require(step.splitPipeline() == plan(equal, ops::StepKind::Prefill, cores).splitPipeline(),
@@ -2499,24 +2499,27 @@ void checkListedSplits(metal::MetalBackend &backend) {
     }
     return layout;
   };
-  const auto planned = [&](const Geometry &geometry, uint32_t cores, uint32_t cap, std::span<const uint32_t> histories,
-                           std::span<const uint32_t> rows) {
+  const auto planned = [&](const Geometry &geometry, const ops::AttentionCalibration &gpu, uint32_t cap,
+                           std::span<const uint32_t> histories, std::span<const uint32_t> rows) {
     std::vector<kv::ChunkedPrefillParams> lanes;
     for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, cap));
     const auto plan = planOf(lanes, ops::StepKind::Decode, geometry.queryHeads, geometry.layout(kv::Format::Int8), kInt8,
-                             SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits,
-                             test::onCores(cores < 12 ? ops::kApple9Attention : kApple10Row, cores));
+                             SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits, gpu);
     SplashAttentionStepParams params = *plan.stepSplits();
     params.rows = std::accumulate(rows.begin(), rows.end(), 0U);
     return Step{params, packed(rows), std::to_string(geometry.queryHeads) + " heads over " +
-                                          std::to_string(geometry.kvHeads) + ", " + std::to_string(cores) +
+                                          std::to_string(geometry.kvHeads) + ", " + std::to_string(gpu.cores) +
                                           " cores, " + std::to_string(rows.size()) + " lanes of " +
                                           std::to_string(cap) + " rows at most after " + std::to_string(histories[0])};
   };
   std::mt19937 random(11);
   for (const Geometry geometry : kGeometries) {
     if (selectsBlocks(geometry.layout(kv::Format::Int8))) continue;
-    for (const uint32_t cores : {10U, kCores, 80U})
+    // The GPUs a step's splits are measured on, and those of two dies.
+    for (const ops::AttentionCalibration &gpu :
+         {test::onCores(ops::kApple9Attention, 10), test::onCores(kApple10Row, kCores),
+          test::onCores(ops::kApple9Attention, 60), test::onCores(ops::kApple9Attention, 80),
+          test::onCores(kApple10Row, 64), test::onCores(kApple10Row, 80)})
       for (uint32_t lanes = 2; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         for (const uint32_t cap : {3U, kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
           for (const uint32_t history : {0U, 2048U, 200'000U}) {
@@ -2526,10 +2529,10 @@ void checkListedSplits(metal::MetalBackend &backend) {
               own[lane] = random() % (history + 1);
               some[lane] = random() % (cap + 1);
             }
-            steps.push_back(planned(geometry, cores, cap, same, full));
-            steps.push_back(planned(geometry, cores, cap, same, few));
-            steps.push_back(planned(geometry, cores, cap, own, some));
-            steps.push_back(planned(geometry, cores, cap, own, std::vector<uint32_t>(lanes, 0)));
+            steps.push_back(planned(geometry, gpu, cap, same, full));
+            steps.push_back(planned(geometry, gpu, cap, same, few));
+            steps.push_back(planned(geometry, gpu, cap, own, some));
+            steps.push_back(planned(geometry, gpu, cap, own, std::vector<uint32_t>(lanes, 0)));
           }
   }
   // The picks themselves, the same for every lane of a history: full lanes of
@@ -2599,7 +2602,9 @@ void checkListedSplits(metal::MetalBackend &backend) {
     const auto geometry = std::ranges::find_if(kGeometries, [&](const Geometry &one) {
       return one.queryHeads == pick.heads && !selectsBlocks(one.layout(kv::Format::Int8));
     });
-    steps.push_back(planned(*geometry, pick.cores, pick.cap, std::vector<uint32_t>(pick.rows.size(), pick.history), pick.rows));
+    steps.push_back(planned(*geometry,
+                            test::onCores(pick.cores < 12 ? ops::kApple9Attention : kApple10Row, pick.cores), pick.cap,
+                            std::vector<uint32_t>(pick.rows.size(), pick.history), pick.rows));
   }
   const size_t real = steps.size();
   for (uint32_t round = 0; round < 2000; ++round) {

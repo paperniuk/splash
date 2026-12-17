@@ -77,11 +77,13 @@ using namespace splash::ops;
 using splash::test::checkedLanes;
 
 // The devices: each class at the core counts the plans tell apart and the CI
-// runners' Apple9 sizes. Zero cores is a device that reports none, planned at
-// kAssumedGpuCores (32) on every family, so Apple9's alone.
+// runners' Apple9 sizes. The laws by core count do not end at 40 cores, so the
+// M3 Ultra's 60 and 80 and the M5 Ultra's 64 and 80 have plans of their own,
+// which no release check runs on. Zero cores is a device that reports none,
+// planned at kAssumedGpuCores (32) on every family, so Apple9's alone.
 constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
-    {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},
-    {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {11, 12}, {11, 20}};
+    {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
+    {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20}};
 
 // Each streams 13.5 GB/s a core, the plain read the backend measures on the
 // 12-core M6 (161.9 GB/s), which the matrix tile's split law reads.

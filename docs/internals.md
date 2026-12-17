@@ -1041,7 +1041,7 @@ cost model: the wave law, which describes the Apple10 staged tiles, does not
 describe the register tile (`KernelCalibration.hpp`). `kernel-selection`
 (`dev/tests/engine/kernel_selection_test.cc`) pins every plan of every
 family's projections (a rotated PQ2_0 unit's with its int8 activations), float
-tiles, MoE blocks and attention on fifteen device classes and core counts, with
+tiles, MoE blocks and attention on nineteen device classes and core counts, with
 int8 activations on, as a golden of one FNV-1a-64 per device, section and
 group, and `--dump <dir>` writes the plan lines; a change of a rule or an entry
 shows as the groups it changes. Kernels and their instances do not depend on
@@ -1101,7 +1101,7 @@ every projection
   one row and of the most take both
   sides. `kernel-selection` checks that
   every projection, float and MoE tile a chunk of 1 to 2048 rows selects on
-  its fifteen devices, and the kernels its prefill attention runs after each
+  its nineteen devices, and the kernels its prefill attention runs after each
   history it plans, are these chunks', and that no class's chunk repeats the
   most rows'. Each prefill also creates, without running them, its chunk's
   kernels after the longest history the target serves, the

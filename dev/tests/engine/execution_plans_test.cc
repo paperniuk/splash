@@ -290,7 +290,8 @@ void decodeStepsRoundNoActivations() {
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
   // A GPU family and the cores its device reports (none: kAssumedGpuCores).
-  for (const auto [family, reportedCores] : {std::pair{9U, 0U}, {9U, 11U}, {9U, 10U}, {10U, 0U}, {11U, 0U}}) {
+  for (const auto [family, reportedCores] :
+       {std::pair{9U, 0U}, {9U, 11U}, {9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 0U}, {11U, 0U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = reportedCores;
     ExecutionPlans plans(capabilities, Int8Activations::On);
@@ -349,7 +350,7 @@ void ggufMoePlans() {
   flint.sharedSlices = 2;
   flint.sharedGate = false;
   for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 19U}, {10U, 20U}, {10U, 31U}, {10U, 10U}, {10U, 32U},
-                                     {10U, 40U}, {11U, 20U}, {9U, 20U}}) {
+                                     {10U, 40U}, {10U, 64U}, {10U, 80U}, {11U, 20U}, {9U, 20U}, {9U, 80U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
@@ -392,7 +393,8 @@ void prefillSplitsFollowTheDeviceRow() {
     uint32_t rows, history, small, other;
   };
   for (const auto [rows, history, small, other] : {Expected{512, 4096, 2, 4}, Expected{64, 32768, 16, 32}})
-    for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {10U, 12U}, {10U, 32U}}) {
+    for (const auto [family, cores] :
+         {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {9U, 80U}, {10U, 12U}, {10U, 32U}, {10U, 80U}}) {
       DeviceCapabilities capabilities = device(family);
       capabilities.gpuCoreCount = cores;
       const ExecutionPlans plans(capabilities, Int8Activations::On);
@@ -577,7 +579,7 @@ void draftGateUpScratch() {
   };
   bool tallerTile = false;
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 80U}) {
+    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities value = device(family);
       value.gpuCoreCount = cores;
       const ExecutionPlans plans(value, Int8Activations::On);
@@ -633,8 +635,8 @@ void precisionLineNamesWhatThePlansSelect() {
   const auto names = [](const std::string &line, const char *clause) {
     return line.find(clause) != std::string::npos;
   };
-  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 7>{
-           {{9, 40}, {10, 10}, {10, 16}, {10, 32}, {11, 12}, {11, 20}, {10, 20}}}) {
+  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 9>{
+           {{9, 40}, {9, 80}, {10, 10}, {10, 16}, {10, 32}, {10, 80}, {11, 12}, {11, 20}, {10, 20}}}) {
     DeviceCapabilities gpu = device(family);
     gpu.gpuCoreCount = cores;
     model::forEachFamily([&](const auto &model) {

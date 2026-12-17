@@ -1175,7 +1175,7 @@ void checkPlans() {
     // of its own pages.
     const ops::AttentionWorkspace twoLanes = RelativeAttention::stepWorkspace(layout, 2);
     for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-      for (const uint32_t cores : {kCores, 32U})
+      for (const uint32_t cores : {kCores, 32U, 60U, 64U, 80U})
         for (const auto variant : {kSliding, kFull}) {
           const std::array steps{ops::PagedAttention::chunkParams(5000, cap, kPageTokens, (5000 + cap + 31) / 32),
                                  ops::PagedAttention::chunkParams(70, cap, kPageTokens, (70 + cap + 31) / 32)};
@@ -1268,8 +1268,21 @@ void checkPlans() {
               RelativeAttention::decodeMostSplits(kLaneRows, 8, on(20)) == 1 &&
               RelativeAttention::decodeMostSplits(kLaneRows, 1, on(1000)) == SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS,
           "a decode step's most splits follow another rule");
+  // The GPUs of two dies: an M5 Ultra's 64 and 80 cores, and an M3 Ultra's 60 and 80, whose lanes share no bound.
+  for (const auto &[cores, narrowMost, wideMost, narrowFour, wideFour] :
+       {std::array{64U, 26U, 18U, 10U, 7U}, std::array{80U, 32U, 22U, 12U, 9U}})
+    require(RelativeAttention::decodeMostSplits(kLaneRows, 1, on(cores)) == narrowMost &&
+                RelativeAttention::decodeMostSplits(wide, 1, on(cores)) == wideMost &&
+                RelativeAttention::decodeMostSplits(kLaneRows, 4, on(cores)) == narrowFour &&
+                RelativeAttention::decodeMostSplits(wide, 4, on(cores)) == wideFour,
+            "a decode step's most splits on an M5 Ultra follow another rule");
+  for (const auto &[cores, narrowMost, wideMost] : {std::array{60U, 25U, 17U}, std::array{80U, 32U, 22U}})
+    for (const uint32_t lanes : {1U, 4U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}})
+      require(RelativeAttention::decodeMostSplits(kLaneRows, lanes, on(cores, Tiles::Apple9)) == narrowMost &&
+                  RelativeAttention::decodeMostSplits(wide, lanes, on(cores, Tiles::Apple9)) == wideMost,
+              "a decode step's most splits on an M3 Ultra follow another rule");
   bool pageEach = true;
-  for (const uint32_t cores : {20U, 32U})
+  for (const uint32_t cores : {20U, 32U, 60U, 64U, 80U})
     for (const uint32_t cap : {kLaneRows, wide})
       for (uint32_t pages = 1; pages <= (cores + 8) / 4; ++pages)
         pageEach = pageEach && RelativeAttention::decodeSplits(pages, cap, 1, on(cores)) == pages;

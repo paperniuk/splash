@@ -30,6 +30,10 @@ namespace {
 // The devices stream 13.5 GB/s a core, the plain read the backend measures on the 12-core M6 (161.9 GB/s), which
 // the matrix tile's split law reads (KernelCalibration::memoryBytesPerSecond).
 constexpr uint64_t kBytesPerSecondPerCore = 13'500'000'000;
+// The devices, by GPU family and cores, whose arenas are checked against the plans of every step: a GPU of 20 cores of
+// each family, and those of two dies, the M3 Ultra's 60 and 80 cores and the M5 Ultra's 64 and 80.
+constexpr std::pair<uint32_t, uint32_t> kDevices[] = {{9, 20},  {9, 60},  {9, 80}, {10, 20},
+                                                      {10, 64}, {10, 80}, {11, 20}};
 
 using namespace splash;
 
@@ -306,7 +310,7 @@ void checkDraftGateScratch(const model::LoadedModel &loaded) {
                                                                             d.hiddenSize, {}, {}, {})}});
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 80U}) {
+    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities device;
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
@@ -433,43 +437,55 @@ void checkFamilyActivations() {
 // own, and a staged plan's partials grow with its rows. It must hold every lane's plan of every target
 // projection and the draft's context projections, over a lane's most rows,
 // and of the draft's own and of its head over its subset of the vocabulary
-// (DFlashDraft), over its block's, at the measured core counts and an M3
-// Ultra's 80: there the register tile splits K for the subset head's 2,322
-// column tiles and not for the whole head's 3,880, whose plan takes no
-// partials.
+// (DFlashDraft), over its block's, at the measured core counts and those of
+// the M3 Ultra and the M5 Ultra: on the M3 Ultra's 80 the register tile splits
+// K for the subset head's 2,322 column tiles and not for the whole head's
+// 3,880, whose plan takes no partials.
 void checkLaneScratch(const model::LoadedModel &loaded) {
   for (const uint32_t runtimeLanes : {model::ExecutionLimits::defaultLanes, model::kLaneCount}) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                      model::StreamedParts::loaded(loaded), runtimeLanes);
   const auto &d = geometry.draft;
   const auto &target = geometry.target;
-  // Each matrix with the rows a lane gives it.
-  std::vector<std::pair<ops::LinearMatrix, uint32_t>> matrices{
+  // Each matrix with the rows a lane gives it, and the output columns its plans are selected for where they are another
+  // view's of the head (ops::ProjectionShape::planOutputs).
+  struct LaneMatrix {
+    ops::LinearMatrix matrix;
+    uint32_t rows = 0, planOutputs = 0;
+  };
+  std::vector<LaneMatrix> matrices{
       {{d.dynamicSize, d.hiddenSize}, model::kDraftRows},       {{d.qkvSize, d.hiddenSize}, model::kDraftRows},
       {{d.hiddenSize, d.attentionSize}, model::kDraftRows},     {{d.intermediateSize, d.hiddenSize}, model::kDraftRows},
       {{d.hiddenSize, d.intermediateSize}, model::kDraftRows},  {{d.selectorRank, d.hiddenSize}, model::kDraftRows},
       {{d.contextKvSize(), d.hiddenSize}, model::kDecodeRows}, {{d.hiddenSize, d.targetHiddenSize()}, model::kDecodeRows},
       {{target.draftVocabulary.columns(target.vocabularySize), target.hiddenSize}, model::kDraftRows}};
   for (const auto &p : target.decodeProjections)
-    matrices.push_back({{p.outputSize, p.inputSize}, model::kDecodeRows});
+    matrices.push_back({{p.outputSize, p.inputSize}, model::kDecodeRows, p.planOutputs});
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {12U, 20U, 40U, 80U}) {
+    for (uint32_t cores : {12U, 20U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities device;
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
       device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
       const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
       const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
-      for (const auto &[matrix, laneRows] : matrices)
+      for (const auto &[matrix, laneRows, planOutputs] : matrices)
         for (const uint32_t lanes : checkedLanes(runtimeLanes))
           for (auto epilogue : {ops::LinearEpilogue::None, ops::LinearEpilogue::Residual,
                                 ops::LinearEpilogue::GateUp}) {
             const uint32_t rows = std::min(lanes * laneRows, geometry.target.stepRows());
             if (epilogue == ops::LinearEpilogue::GateUp && rows > ops::kMaximumDecodeTileRows) continue;
-            const auto need = plans.decodeLinear().plan({matrix, rows, epilogue}).scratchSize();
+            const ops::LinearMatrix planned{planOutputs ? planOutputs : matrix.outputSize, matrix.inputSize};
+            const auto need = ops::Linear::plan({matrix, rows, epilogue},
+                                                plans.decodeLinear().plan({planned, rows, epilogue}).configuration(),
+                                                ops::FloatOutput::BFloat16)
+                                  .scratchSize();
             require(scratch.input >= need.input && scratch.sums >= need.sums && scratch.partials >= need.partials &&
                         scratch.counters >= need.counters,
-                    "decode arena scratch below a lane's plan");
+                    "decode arena scratch of " + std::to_string(runtimeLanes) + " lanes below a lane's plan: Apple" +
+                        std::to_string(family) + ", " + std::to_string(cores) + " cores, N " +
+                        std::to_string(matrix.outputSize) + ", K " + std::to_string(matrix.inputSize) + ", " +
+                        std::to_string(rows) + " rows, epilogue " + std::to_string(unsigned(epilogue)));
           }
     }
   }
@@ -487,7 +503,7 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
   const uint32_t narrow = target.narrowDraftVocabulary.columns(target.vocabularySize),
                  subset = target.draftVocabulary.columns(target.vocabularySize);
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {10U, 20U, 80U}) {
+    for (uint32_t cores : {10U, 20U, 60U, 64U, 80U}) {
       DeviceCapabilities device;
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
@@ -510,18 +526,18 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
     }
 }
 
-// A decode step of any rows its lanes may give it, up to 128 at eight lanes,
-// finds its MoE plan's workspace in the decode arena: past 32 rows the 35B's
-// and the 122B's plans take 32-row expert tiles, whose 274 tiles at 64 rows a
-// bound of four lanes of 8 rows did not hold.
+// A decode step of any rows its lanes may give it, up to 128 at eight lanes and
+// a step's most at 32, finds its MoE plan's workspace in the decode arena: past
+// 32 rows the 35B's and the 122B's plans take 32-row expert tiles, whose 274
+// tiles at 64 rows a bound of four lanes of 8 rows did not hold.
 void checkDecodeStepMoe(const model::LoadedModel &loaded) {
-  for (const auto &[lanes, stepRows] : {std::pair{4U, 64U}, {8U, 128U}})
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto &[lanes, stepRows] : {std::pair{4U, 64U}, {8U, 128U}, {32U, SPLASH_MAXIMUM_STEP_ROWS}})
+  for (const auto [family, cores] : kDevices) {
     const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                        model::StreamedParts::loaded(loaded), lanes);
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const model::TargetRows step = model::decodeTargetRows(geometry, plans);
@@ -545,10 +561,10 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
 // vocabulary head and the draft's context projections, on every device family.
 void checkDecodeStepRows(const model::LoadedModel &loaded) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     // The most rows the plans over a step of `rows` rows store.
@@ -702,10 +718,10 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
 // use (RuntimeArenas.cpp, decodeArenaBytes).
 void checkDecodeArenaPages(const model::LoadedModel &loaded) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const ops::LinearScratchSize linear = model::DecodeArena::linearScratchSize(geometry, plans);
@@ -769,11 +785,13 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                 std::to_string(model::plannedDecodeBytes(four, familyPlans)) + " and " +
                 std::to_string(model::plannedPrefillBytes(four, familyPlans)) + " bytes)");
   }
-  // The checked lane counts on every device family: arenas that grow with the
+  // The checked lane counts on every device: arenas that grow with the
   // lanes, the draft's row tensors of at least the lanes (the default's four
   // at four), and a step of its most rows (ExecutionLimits::stepRows).
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     device.appleGpuFamily = family;
+    device.gpuCoreCount = cores;
+    device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
     const ops::ExecutionPlans familyPlans(device, ops::Int8Activations::On);
     uint64_t fewer = 0;
     for (const uint32_t lanes : checkedLanes(model::ExecutionLimits::maximumBatchWidth)) {
@@ -785,7 +803,7 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                   (lanes != model::ExecutionLimits::defaultLanes || held == lanes) &&
                   model::decodeTargetRows(geometry, familyPlans).rows >= geometry.target.stepRows(),
               std::string(name) + "'s arenas of " + std::to_string(lanes) + " lanes on Apple" +
-                  std::to_string(family) + " do not hold their lanes");
+                  std::to_string(family) + ", " + std::to_string(cores) + " cores, do not hold their lanes");
       fewer = decode;
     }
   }

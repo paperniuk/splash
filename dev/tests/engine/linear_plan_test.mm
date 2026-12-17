@@ -141,7 +141,7 @@ void floatOutputPlans() {
 void matrixTileFamilies() {
   uint32_t planned = 0, plans = 0;
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 64U, 80U, 128U})
+    for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U, 128U})
       for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
         const Linear linear = gpu(family, cores, step);
         const bool law = linear.calibration().projection.matrixSplits.has_value();
@@ -176,7 +176,7 @@ void matrixTileFamilies() {
 // kApple9PrefillDecodeTileRows); past 128 rows the 128-row prefill tile.
 void apple9StagesPastTheRegisterTile() {
   const Projection down = blockProjection(5120, 17408, 1);
-  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 80U})
+  for (const uint32_t cores : {1U, 10U, 11U, 14U, 40U, 60U, 80U})
     for (const uint32_t rows : {32U, 33U, 48U, 64U, 65U, 96U, 97U, 128U, 129U}) {
       const LinearPlan plan =
           gpu(9, cores).plan({{5120, 17408}, rows, LinearEpilogue::Residual}, down);
@@ -209,7 +209,8 @@ void decodeStepsRunRowGroups() {
     const bool large = family == 10 && cores >= 32;
     return &p == &grid || &p == &mixUp ? 128U : &p == &five ? (large ? 192U : 128U) : large ? 448U : 192U;
   };
-  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
+  for (const auto [family, cores] :
+       {std::pair{9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 16U}, {10U, 32U}, {10U, 64U}, {10U, 80U}, {11U, 12U}})
     for (const Projection *p : {&down, &gdn, &mixDown, &mixUp, &five, &grid})
       for (const uint32_t rows : {65U, 80U, 81U, 96U, 97U, 112U, 113U, 128U, 129U, 144U, 145U, 160U, 161U, 192U, 193U,
                                   448U, 449U}) {
@@ -233,7 +234,8 @@ void decodeStepsRunRowGroups() {
       }
   // A mix's up projection applies the mix on the tile its plain plan runs where that takes it, Apple9's decode step's past
   // 160 rows on the prefill tile in place of the staged one, and none on the staged tile (Linear::hyperMixPlan).
-  for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 16U}, {10U, 32U}, {11U, 12U}})
+  for (const auto [family, cores] :
+       {std::pair{9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 16U}, {10U, 32U}, {10U, 64U}, {10U, 80U}, {11U, 12U}})
     for (uint32_t rows = 1; rows <= SPLASH_MAXIMUM_STEP_ROWS; ++rows) {
       const Linear step = gpu(family, cores, StepKind::Decode);
       const LinearConfig plain = step.plan(mixUp, rows).configuration();
@@ -282,7 +284,7 @@ void decodeStepsRunRowGroups() {
 void chunkRowPlans() {
   const Projection q4k = blockProjection(5120, 17408, 1), af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U}) {
+    for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U}) {
       const Linear linear = gpu(family, cores);
       for (const Projection *weights : {&q4k, &af4})
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
@@ -370,7 +372,7 @@ void sideBySidePlans() {
                   side->blocks().segments.back().columnOffset == (count - 1) * 1024,
               "tensors of one shape and format stand side by side");
       for (const uint32_t family : {9U, 10U, 11U})
-        for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U})
+        for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U})
           for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
             const Linear linear(simulatedDevice(family, cores), Int8Activations::On, step);
             for (const uint32_t rows : {1U, 2U, 3U, 8U, 9U, 16U, 24U, 32U, 33U, 48U, 64U, 65U, 96U, 128U, 129U, 2048U}) {
@@ -811,7 +813,7 @@ void ggufPlans() {
   // whose fragments hold 16 rows, and Apple9 never took the lane. A projection of float segments alone takes the
   // float tiles, its quantized plan none.
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {0U, 10U, 12U, 16U, 20U, 32U, 40U, 80U}) {
+    for (const uint32_t cores : {0U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U}) {
       const Linear device = gpu(family, cores);
       for (const auto [n, k] : {std::pair{17408U, 5120U}, {5120U, 17408U}, {248320U, 5120U}, {1024U, 5120U}})
         for (const uint32_t format : {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ4XS, GGUF_FMT_Q4K, GGUF_FMT_AF4G64, GGUF_FMT_Q80}) {
@@ -864,7 +866,7 @@ void ggufPlans() {
   // as every plan past the decode tiles does.
   const Projection iq = blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS);
   for (const uint32_t family : {9U, 10U, 11U})
-    for (const uint32_t cores : {8U, 12U, 15U, 16U, 20U, 40U}) {
+    for (const uint32_t cores : {8U, 12U, 15U, 16U, 20U, 40U, 60U, 64U, 80U}) {
       const Linear device = gpu(family, cores);
       for (const uint32_t rows : {8U, 33U, 64U}) {
         const LinearConfig decode =
