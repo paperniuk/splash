@@ -2015,7 +2015,7 @@ order, each entry a block and the rows of the part that attend it
 The split kernels (`kernels/shared/sparse_attention.metal`) share a list out
 among their splits in units of 8 blocks, at least 48 a split
 (`SPLASH_SPARSE_SPLIT_BLOCKS`), so that a lane's split count follows its own
-list; each step gathers 8 blocks of keys (4 in BF16), and then their values,
+list; each step gathers 8 blocks of keys (4 of Flash-Next's in BF16), and then their values,
 into threadgroup memory for the MPP QK and PV of the page loop, and the
 softmax masks each row's tokens in blocks the row does not attend and past its
 causal end. A tile without a list attends every block of its history.
