@@ -1341,7 +1341,7 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
                               {233'897'984, 225'312'768}, {786'153'472, 669'876'224, 669'876'224});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'205'888, 178'831'360}, {571'015'168, 488'374'272, 488'374'272});
+                              {180'584'448, 176'209'920}, {465'420'288, 382'779'392, 382'779'392});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

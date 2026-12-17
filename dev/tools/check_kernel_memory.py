@@ -91,24 +91,9 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " the run's last row",
     ),
     (
-        "block_residual_mix block_residual_mix_f32 block_residual_mix_rows*",
-        "output0, output1",
-        "a threadgroup reads back the rows it wrote",
-    ),
-    (
         "block_residual_mix_convolved block_residual_mix_norm_convolved",
         "current",
         "a threadgroup reads back the row it wrote",
-    ),
-    (
-        "block_residual_mix_convolved",
-        "out",
-        "a threadgroup reads back the row it wrote",
-    ),
-    (
-        "message_gate_rows_*",
-        "gated0, gated1, gated2",
-        "a threadgroup reads back the rows it wrote",
     ),
     (
         "block_indexer_select block_indexer_select_tree",

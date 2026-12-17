@@ -218,7 +218,7 @@ TEST_ATTENTION_STORE_AIR := $(ENGINE_TEST_BUILD)/attention-store-test.air
 # library.
 TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
 # The message gate's reference path (message_gate_test.metal), which
-# convolution-mix-kernels checks the fused gates against: in the
+# convolution-mix-kernels checks the gates' kernels against: in the
 # production-and-test library.
 TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
 TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air

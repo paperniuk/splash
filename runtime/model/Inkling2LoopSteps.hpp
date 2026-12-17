@@ -21,24 +21,17 @@ namespace splash::model {
 // rows of hiddenSize unless said: the block stack's planes and the pass
 // before's (planes of a step's most rows each); the residual inside a layer
 // (fp32), which the FFN's routed work reads after the layer's load; the
-// mixes' outputs, up to three queries a row (fp32, [rows][3][hiddenSize]),
-// and the messages, four a row (fp32, [rows][4][hiddenSize]); the k and v
-// inputs (the q input is buffers.normalized); the key and value projections
-// and their convolved rows (kvWidth each), a decode step's of one row side by
-// side (2 kvWidth, keys then values: model/Inkling2Loop.hpp
+// mixes' outputs a layer's message gates read, up to three queries a row
+// (fp32, [rows][3][hiddenSize]), and the scalars they leave the gates, one
+// MessageGateRow a row, which live across the attention into the FFN's; the k
+// and v inputs (the q input is buffers.normalized); the key and value
+// projections and their convolved rows (kvWidth each), a decode step's of one
+// row side by side (2 kvWidth, keys then values: model/Inkling2Loop.hpp
 // keyValueProjection), and a full layer's dynamic taps of each (KV heads x
-// taps a row); a prompt chunk's relative states and row
-// sinks the attention's projection stages for its split (fp32, in the
-// queries' staged rows); the mixes' and the messages' rows normalized for the
-// fused gates (bf16, of their layouts, for up to ops::MessageGate::kFusedRows
-// rows), a message gate's rank values (loopGateRank, three gates' in a row, up
-// to ops::MessageGate::kFusedRows rows), forget and gain rows (fp32; the
-// fused gates' forget rows their three gated rows and their gain rows their
-// partial sums; a step of more rows' forget, gain and concatenation rows, the
-// last its alone (2 hiddenSize bf16) sharing bytes with normalizedMixed and
-// gateLow, its three tiled gates' gated rows, fp32 of hiddenSize each),
-// and the fused gates' counters (ops::MessageGate::kCountersBytes, zero
-// between calls); zero rows, which the MoE adds its weighted sum to
+// taps a row); a prompt chunk's relative states and row sinks the attention's
+// projection stages for its split (fp32, in the queries' staged rows); the
+// message gates' scratch (ops::MessageGate::scratchBytes), its counters zero
+// between calls; zero rows, which the MoE adds its weighted sum to
 // (ops::MoeBuffers::residual); and a decode step's convolution inputs of every
 // application, rows of stateColumns() values, which its commit reads, and its
 // relative attention's counters (ops::RelativeAttention::kCountersBytes, zero
@@ -49,7 +42,7 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer previous;
   metal::MetalBuffer residual;
   metal::MetalBuffer mixed;
-  metal::MetalBuffer messages;
+  metal::MetalBuffer gateRows;
   metal::MetalBuffer keyInput;
   metal::MetalBuffer valueInput;
   metal::MetalBuffer keys;
@@ -61,12 +54,9 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer convolvedValues;
   metal::MetalBuffer relativeStates;
   metal::MetalBuffer rowSinks;
-  metal::MetalBuffer normalizedMixed;
-  metal::MetalBuffer normalizedMessages;
-  metal::MetalBuffer gateConcat;
-  metal::MetalBuffer gateLow;
-  metal::MetalBuffer gateForget;
-  metal::MetalBuffer gateGain;
+  metal::MetalBuffer gateSums;
+  metal::MetalBuffer gatedRows;
+  metal::MetalBuffer gateSquares;
   metal::MetalBuffer gateCounters;
   metal::MetalBuffer zeros;
   metal::MetalBuffer tape;

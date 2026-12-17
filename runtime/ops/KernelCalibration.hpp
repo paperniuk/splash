@@ -356,6 +356,21 @@ struct HyperNormCalibration final {
   uint32_t rowThreadgroupsPerCore;
 };
 
+// The message gates' kernels, splits and tiles (ops::MessageGate::plan), by a
+// call's gated rows a core: its rows times its gates.
+struct MessageGateCalibration final {
+  // BF16 gates run on the neural accelerators' kernels from these rows.
+  uint32_t matrixFromRows;
+  // The down projection's splits: as many as bring its workers, a threadgroup
+  // of the simdgroup matrix kernels or a simdgroup of the accelerators', to
+  // this many a core, up to the most that few rows repay.
+  uint32_t workersPerCore;
+  uint32_t mostSplits;
+  // From these rows the simdgroup matrix kernels run the rest in whole tiles
+  // of 16 rows, below them in slices of tiles of 8.
+  uint32_t wholeFromRows;
+};
+
 // Every measured constant of kernel selection for one device.
 struct KernelCalibration final {
   // DeviceCapabilities::plannedGpuCores.
@@ -368,6 +383,7 @@ struct KernelCalibration final {
   DraftKernelCalibration draft;
   GdnKernelCalibration gdn;
   HyperNormCalibration hyperNorm;
+  MessageGateCalibration messageGate;
   // The memory rate of the device's class (DeviceCapabilities::memoryBytesPerSecond: a plain read in bytes a
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
@@ -1030,6 +1046,35 @@ inline constexpr GdnKernelCalibration kApple9Gdn{
 // injection weights once a row and waits on them. Apple9 takes it unmeasured.
 inline constexpr HyperNormCalibration kHyperNorm{.rowThreadgroupsPerCore = 4};
 
+// ---- Message gates ------------------------------------------------------------
+
+// Inkling-2-Mini's calls of three gates and of one, both passes, each kernel
+// timed over its 24 calls of a cycle (median of five; synthetic rows).
+//
+// Few rows wait on the weights, which a simdgroup's products read one after
+// another, many rows on the multiplications: a call of three BF16 gates took
+// these us on the accelerators / on the simdgroup matrix kernels, by its gated
+// rows a core, and one gate's call crossed between 3 and 4:
+//
+//   gated rows a core    1.5 (M6: 2)     3               4 to 4.5        6
+//   M5 Max, 32 cores     25.7 / 18.5     25.3 / 23.4     25.5 / 32.3     26.0 / 41.0
+//   M5 Pro, 16 cores     27.5 / 19.3     30.6 / 25.8     28.0 / 37.2     29.8 / 42.8
+//   M6, 12 cores         33.7 / 31.5                     34.6 / 37.5     35.2 / 46.7
+//
+// One row's down projection of one gate took 4.4 us in 18 splits on the M5 Max
+// (12: 5.7, 8: 8.3, 4: 14.6) and 7.2 on a 10-core M4 (8.0, 10.0, 18.3); 512
+// rows' of three 43.5 us in 8, 24 workers a core, on the M5 Max (4: 59.1, 18:
+// 53.8). On the simdgroup matrix kernels whole tiles of 16 rows catch up with
+// slices of 8 rows at about 8 gated rows a core on the M5 GPUs (F32 gates,
+// which alone run so many there: 128 rows of one gate 38.3 us whole and 35.7
+// sliced on the M5 Pro, of three 38.8 and 64.3 on the M5 Max) and at about 24
+// on the M4 (BF16, three gates: 64 rows 84.1 and 67.2, 96 rows 85.8 and 95.0).
+inline constexpr MessageGateCalibration kApple10MessageGate{
+    .matrixFromRows = 4, .workersPerCore = 24, .mostSplits = 18, .wholeFromRows = 8};
+// Apple9 has no accelerators. Larger Apple9 GPUs are unmeasured.
+inline constexpr MessageGateCalibration kApple9MessageGate{
+    .matrixFromRows = kNever, .workersPerCore = 24, .mostSplits = 18, .wholeFromRows = 24};
+
 // ---- The device's row ------------------------------------------------------
 
 // Apple11 takes the rows measured on the 12-core M6 (kApple11Projection and
@@ -1052,9 +1097,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
-            device.memoryBytesPerSecond};
+            kApple10MessageGate, device.memoryBytesPerSecond};
   return {cores, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
-          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
+          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
+          device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops

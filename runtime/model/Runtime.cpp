@@ -901,7 +901,6 @@ struct Runtime::Impl {
         [](const ops::ProjectionShape &shape) { return ops::unitFormats(shape).decodeInt8Takes; });
     const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
-                                   .blockResidualMixes = layout.blockResidualMixes(),
                                    .relativeAttention = !layout.relativeAttention().empty(),
                                    .hyperNorms = layout.hyperConnected(),
                                    .decodeInt8 = decodeInt8};

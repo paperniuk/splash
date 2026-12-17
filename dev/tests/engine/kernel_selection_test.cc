@@ -36,7 +36,6 @@
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/StepCosts.hpp"
-#include "ops/BlockResidualMix.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/DenseLinear.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -1670,8 +1669,7 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
 // pick: its projections' tile and staged height in each set of formats
 // the plans tell apart, its float tiles, a MoE target's plan (MoeConfig)
 // and whether it is narrow (MoePlan::narrow), and a target's message
-// gates' group of rows (MessageGate::groupRows), block residual mixes'
-// launch (BlockResidualMix::rowKernels), relative attention's tile
+// gates' kernels (MessageGate::plan), relative attention's tile
 // (RelativeAttention::decodeTileRows), hyper-connection mix norms' kernel
 // (ExecutionPlans::hyperNormGroupRows), a rotated PQ2_0 unit's plan up to a
 // step's most rows where a target's projections take the int8 decode tiles,
@@ -1768,11 +1766,18 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         return std::pair{tile(Linear::plan(w, config, FloatOutput::BFloat16)), config.decodeInt8};
       }, SPLASH_MAXIMUM_STEP_ROWS);
   }
-  const auto gateGroup = [](uint32_t rows) { return MessageGate::groupRows(rows); };
-  const auto mixLaunch = [](uint32_t rows) { return BlockResidualMix::rowKernels(rows); };
-  const std::vector<uint32_t> looped = plans.decodeRowClasses(most, std::nullopt, {true, true});
-  check("message gates", looped, gateGroup);
-  check("block residual mixes", looped, mixLaunch);
+  // The kernels of a layer's calls of message gates, its mixer's three and
+  // its FFN's one, of weights of either format.
+  const auto gateKernels = [&](uint32_t rows) {
+    std::vector<std::pair<bool, bool>> kernels;
+    for (const uint32_t format : {QuantizedSegment::kFloat32, uint32_t{GGUF_FMT_BF16}})
+      for (const uint32_t gates : {3u, 1u}) {
+        const MessageGatePlan plan = plans.messageGate(format, gates, rows);
+        kernels.emplace_back(plan.matrix, plan.slices > 1);
+      }
+    return kernels;
+  };
+  check("message gates", plans.decodeRowClasses(most, std::nullopt, {.messageGates = true}), gateKernels);
   const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
   check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
   // Relative attention's tile at each lane cap a step of `lanes` lanes runs
@@ -1808,7 +1813,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         widths.push_back(plans.decodeRowClasses(
             model::ExecutionLimits::stepRows(lanes), std::pair{shape, routerFormat},
-            {family.messageGates(), family.blockResidualMixes(), attends, family.hyperConnected()}, lanes));
+            {family.messageGates(), attends, family.hyperConnected()}, lanes));
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
         const uint32_t stepRows = model::ExecutionLimits::stepRows(lanes);
         const std::vector<uint32_t> &classes = widths[lanes - 1];
@@ -1817,8 +1822,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
           const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Decode);
           return std::pair{plan.configuration(), plan.narrow()};
         }, stepRows);
-        if (family.messageGates()) check("message gates" + at, classes, gateGroup, stepRows);
-        if (family.blockResidualMixes()) check("block residual mixes" + at, classes, mixLaunch, stepRows);
+        if (family.messageGates()) check("message gates" + at, classes, gateKernels, stepRows);
         if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup, stepRows);
         if (attends) attentionTilesHold(at, classes, lanes);
         // The family whose checkpoints may be oQh: a class holds one kernel of

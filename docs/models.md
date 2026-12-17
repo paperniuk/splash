@@ -448,7 +448,7 @@ layer's (`middle_cycle_cross_pass_queries`, its q and FFN rows, and
 `_kv_queries`, its k and v rows), its block mix queries in lists of every
 layer's (`attn_res.attn_queries`, `mlp_queries`). A loop layer's message
 gates load as stored, F32 or BF16, an F32 one of BF16's values as BF16
-([GGUF targets](#gguf-targets)). The fused kernels take a call's gates (its
+([GGUF targets](#gguf-targets)). The gates' kernels take a call's gates (its
 q, k and v gates, or its FFN gate) in one format, so a call that mixes the
 two has its BF16 rows widened to F32, exactly: mlx-vlm's conversions keep a
 gate's down projection BF16 and its forget and gain F32, of the release's

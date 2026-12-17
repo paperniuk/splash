@@ -58,7 +58,7 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
   // rows passed into its applications and its normed token rows.
   requireDraftRows(true, true);
   // A loop layer's calls of message gates (kInkling2LoopGateCalls), its q, k
-  // and v gates and its FFN gate, take the fused kernels (ops::MessageGate),
+  // and v gates and its FFN gate, take the gates' kernels (ops::MessageGate),
   // checked here rather than by a step's first call.
   for (size_t index = 0; index < weights_.layers.size(); ++index) {
     const Inkling2LoopLayerWeights &layer = weights_.layers[index];
@@ -188,16 +188,13 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
                                           .output = s.residual};
   const ops::ShortConvShape convolutionShape{.channels = hidden};
   std::optional<ops::ShortConvVerify> convolved;
-  // A decode step's mix runs the convolution itself where a threadgroup mixes a row and query; a step of more
-  // rows, whose mix is a threadgroup a row, runs the convolution's dispatch as a prompt chunk does
-  // (ops::BlockResidualMix::convolves).
-  if (const QwenTargetDecodeBuffers *d = step.decode; d && ops::BlockResidualMix::convolves(step.rows)) {
+  // A decode step's mix runs the convolution itself.
+  if (const QwenTargetDecodeBuffers *d = step.decode) {
     convolved.emplace(ops::ShortConvVerify{
         .buffers = convolution,
         .shape = convolutionShape,
         .matrices = step.auxiliary,
-        .state = {.column = schedule_.convolutionColumn(application, Inkling2LoopConvolution::Mixer),
-                  .stride = schedule_.stateColumns()},
+        .state = convolutionState(application, Inkling2LoopConvolution::Mixer),
         .layout = b.laneRows,
         .rows = step.layoutRows,
         .tree = d->tree,
@@ -213,15 +210,8 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
                                         .convolution = convolved ? &*convolved : nullptr};
   const ops::BlockResidualShape shape{.hidden = hidden, .stack = schedule_.ffnStates(application), .queries = 1};
   if (schedule_.gated(application)) {
-    // Its gate reads the mix's rows normalized where the mix writes them.
-    const ops::BlockResidualMixInput mix{
-        .states = states,
-        .queries = layer.ffnQuery,
-        .shape = shape,
-        .output = s.mixed,
-        .normalized = ops::MessageGate::readsNormalized(step.rows) ? s.normalizedMixed : metal::MetalBuffer{}};
-    ops::BlockResidualMix::addMix(step.graph, std::span(&mix, 1), step.rows);
-    const Gate gate{.message = 3, .column = 0, .norm = layer.ffnNorm, .output = b.normalized};
+    ops::BlockResidualMix::addMix(step.graph, states, layer.ffnQuery, s.mixed, s.gateRows, shape, step.rows);
+    const Gate gate{.message = 3, .input = 0, .norm = layer.ffnNorm, .output = b.normalized};
     addGates(step, application, 1, std::span(&gate, 1));
   } else {
     ops::BlockResidualMix::addMixNorm(step.graph, states, layer.ffnQuery, std::span(&layer.ffnNorm, 1),
@@ -241,8 +231,8 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
 // one norm takes for its q, k and v inputs alike; a full layer three, each
 // through its own norm. In a later pass each input is first gated by its
 // message, the pass before's states mixed by the layer's message queries
-// (Inkling2LoopTextModel.forward's message_input), the two mixes, which read
-// nothing of each other's, in one dispatch.
+// (Inkling2LoopTextModel.forward's message_input), the two mixes in one
+// dispatch.
 std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep &step, uint32_t application,
                                                                     metal::MetalBuffer input) const {
   const uint32_t weightLayer = schedule_.weightLayer(application);
@@ -265,28 +255,18 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
   const ops::BlockResidualShape shape{.hidden = hidden, .stack = schedule_.mixerStates(application),
                                       .queries = queries};
   if (schedule_.gated(application)) {
-    // The messages mix the pass before's block states, then its output, the
-    // mix's current rows; the gates read both mixes' rows normalized where the
-    // mixes write them.
-    const uint32_t planes = schedule_.previousPlanes();
-    const bool normalize = ops::MessageGate::readsNormalized(step.rows);
-    const std::array<ops::BlockResidualMixInput, 2> mixes{
-        {{.states = {.stack = s.previous,
-                     .planeRows = s.planeRows,
-                     .current = rows(step, {Inkling2LoopRowsKind::Previous, planes - 1})},
-          .queries = layer.messages->queries,
-          .shape = {.hidden = hidden, .stack = planes - 1, .queries = 4},
-          .output = s.messages,
-          .normalized = normalize ? s.normalizedMessages : metal::MetalBuffer{}},
-         {.states = states,
-          .queries = layer.mixerQueries,
-          .shape = shape,
-          .output = s.mixed,
-          .normalized = normalize ? s.normalizedMixed : metal::MetalBuffer{}}}};
-    ops::BlockResidualMix::addMix(step.graph, mixes, step.rows);
+    // The messages mix the pass before's block states and then its output, the
+    // last of the previous planes.
+    static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
+    if (schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
+      throw std::logic_error("Inkling-2-Mini's messages are of two states of the pass before");
+    const ops::BlockResidualMessages messages{
+        .states = s.previous, .planeRows = s.planeRows, .queries = layer.messages->queries};
+    ops::BlockResidualMix::addMix(step.graph, states, layer.mixerQueries, s.mixed, s.gateRows, shape, step.rows,
+                                  &messages);
     std::array<Gate, 3> gates;
     for (uint32_t index = 0; index < 3; ++index)
-      gates[index] = {.message = index, .column = full ? index : 0, .norm = norms[index], .output = separate[index]};
+      gates[index] = {.message = index, .input = full ? index : 0, .norm = norms[index], .output = separate[index]};
     addGates(step, application, queries, gates);
     return separate;
   }
@@ -303,31 +283,28 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                                   std::span<const Gate> gates) const {
   const Inkling2LoopMessageWeights &messages = *weights_.layers[schedule_.weightLayer(application)].messages;
   const Inkling2LoopScratch &s = step.scratch;
-  const uint32_t hidden = geometry_.hiddenSize;
   std::array<ops::MessageGateInput, ops::MessageGate::kMaximumGates> inputs;
   if (gates.size() > inputs.size()) throw std::logic_error("more Inkling-2-Mini gates than a call takes");
   for (size_t index = 0; index < gates.size(); ++index) {
     const Gate &gate = gates[index];
     inputs[index] = {.weights = gateWeights(messages.gates[gate.message]),
                      .norm = gate.norm,
-                     .xColumn = gate.column * hidden,
-                     .messageColumn = gate.message * hidden,
+                     .input = gate.input,
+                     .message = gate.message,
                      .output = gate.output};
   }
-  const bool normalized = ops::MessageGate::readsNormalized(step.rows);
-  ops::MessageGate::add(step.graph,
-                        {.x = s.mixed,
-                         .xStride = queries * hidden,
-                         .message = s.messages,
-                         .messageStride = 4 * hidden,
-                         .normalizedX = normalized ? s.normalizedMixed : metal::MetalBuffer{},
-                         .normalizedMessage = normalized ? s.normalizedMessages : metal::MetalBuffer{},
-                         .concat = s.gateConcat,
-                         .low = s.gateLow,
-                         .forget = s.gateForget,
-                         .gain = s.gateGain,
-                         .counters = s.gateCounters},
-                        std::span(inputs).first(gates.size()), hidden, step.rows);
+  const ops::MessageGateBuffers buffers{.x = s.mixed,
+                                        .inputs = queries,
+                                        .states = s.previous,
+                                        .planeRows = s.planeRows,
+                                        .rows = s.gateRows,
+                                        .sums = s.gateSums,
+                                        .gated = s.gatedRows,
+                                        .squares = s.gateSquares,
+                                        .counters = s.gateCounters};
+  const auto count = static_cast<uint32_t>(gates.size());
+  ops::MessageGate::add(step.graph, buffers, std::span(inputs).first(count), geometry_.hiddenSize, step.rows,
+                        operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows));
 }
 
 // A prompt sequence's history through the command's reads of spilled K/V

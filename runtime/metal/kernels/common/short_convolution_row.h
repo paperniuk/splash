@@ -6,18 +6,17 @@
 #include <metal_stdlib>
 
 // A row's output of the short convolution (metal/abi/ShortConvolution.h) at
-// channel c, as short_convolution and moe_combine_convolution write it: its
-// static taps (and with p.heads the row's head's dynamic taps, `dynamic`)
-// times its inputs k rows back, a verify block's (p.tree) along its path
-// (`path`, `depth`), each read by `at` (a row's input by its place in the
-// sequence, before its first row its state's), plus its own input `own`,
-// over the divisor, rounded to bf16, then onto the residual where p.residual
-// adds one, into the row's output (`packed`, its place in the command's rows).
-// Its sums keep their order (reassociate(off)) and each tap's product and
-// sum are one fma, which the compiler would otherwise contract or not by the
-// kernel around it, so that every kernel that runs it, short_convolution's
-// and the kernels it runs inside (moe_combine_convolution,
-// block_residual_mix_convolved), writes the same bits.
+// channel c, as moe_combine_convolution writes it: its static taps (and with
+// p.heads the row's head's dynamic taps, `dynamic`) times its inputs k rows
+// back, a verify block's (p.tree) along its path (`path`, `depth`), each read
+// by `at` (a row's input by its place in the sequence, before its first row
+// its state's), plus its own input `own`, over the divisor, rounded to bf16,
+// then onto the residual where p.residual adds one, into the row's output
+// (`packed`, its place in the command's rows). Its sums keep their order
+// (reassociate(off)) and each tap's product and sum are one fma, which the
+// compiler would otherwise contract or not by the kernel around it, so that it
+// writes the bits of short_convolution's, which takes four channels at a time
+// (short_convolution_quad).
 template <class Out, class Residual, class At>
 inline void short_convolution_output(At at, device const float *taps, device const bfloat *dynamic,
                                      device const Residual *residual, device Out *output,
@@ -54,10 +53,11 @@ struct ShortConvolutionTaps {
 };
 
 // short_convolution_output's bf16(y) of four channels, the bits of each
-// channel's own: from their inputs of the row (`own`) and of the three rows
-// back, and the row's dynamic taps of their head by lag, zeros without. With
-// contraction on the compiler took the rounding to bf16 and back for nothing
-// and left y as it was.
+// channel's own, as short_convolution's kernels and the mixes that convolve
+// (block_residual_mix_convolved) take it: from their inputs of the row (`own`)
+// and of the three rows back, and the row's dynamic taps of their head by lag,
+// zeros without. With contraction on the compiler took the rounding to bf16
+// and back for nothing and left y as it was.
 __attribute__((always_inline)) inline float4 short_convolution_quad(ShortConvolutionTaps taps, float4 dynamic,
                                                                     bfloat4 own, bfloat4 back1, bfloat4 back2,
                                                                     bfloat4 back3, float divisor) {

@@ -327,11 +327,9 @@ struct QwenHybridLayout : QwenTargetDimensions {
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 0> relativeAttention() const noexcept {
     return {};
   }
-  // Its layers run no message gates (ops::MessageGate) and no block
-  // residual mixes (ops::BlockResidualMix), whose decode kernels follow a
-  // step's rows (ops::ExecutionPlans::decodeRowClasses).
+  // Its layers run no message gates (ops::MessageGate), whose decode kernels
+  // follow a step's rows (ops::ExecutionPlans::decodeRowClasses).
   [[nodiscard]] constexpr bool messageGates() const noexcept { return false; }
-  [[nodiscard]] constexpr bool blockResidualMixes() const noexcept { return false; }
 
   // The KV pages, which also hold a QSA indexer's pooled keys; a QSA target's
   // attention reads the blocks its indexer selects, in the value order that

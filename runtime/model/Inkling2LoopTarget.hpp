@@ -120,17 +120,16 @@ private:
   // buffers.attentionOutput, its output projection's rows.
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
   // One of an application's message gates: `message` (0 to 3: q, k, v, FFN)
-  // of its fp32 mix rows, query `column`'s, by its message, into `output`
+  // of its fp32 mix rows, query `input`'s, by its message, into `output`
   // through `norm`.
   struct Gate final {
     uint32_t message = 0;
-    uint32_t column = 0;
+    uint32_t input = 0;
     ops::NormWeights norm;
     metal::MetalBuffer output;
   };
   // The application's gates `gates` of its mix rows of `queries` queries, one
-  // call (ops::MessageGate::add), which reads the mixes' rows normalized
-  // where the mixes wrote them (ops::MessageGate::readsNormalized).
+  // call (ops::MessageGate::add).
   void addGates(const PrefillStep &step, uint32_t application, uint32_t queries, std::span<const Gate> gates) const;
   // The states captured inside a prompt chunk's sequences, as its
   // convolutions take them, and the columns of a convolution of the

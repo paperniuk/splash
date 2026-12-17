@@ -323,7 +323,7 @@ or beta beside one of another format or an unquantized one, an MLX target's
 or fine-grained FP8 target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
 another type, its quantized shared-expert gate and hyper-connection injection
 weights, and its quantized tensors of a float projection (Inkling 2's
-message gates, which its fused gate kernels read as F32 rows, and its sink
+message gates, which its gates' kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
 safetensors target's RMSNorm weight `w` stored 1 below the weight the norm
@@ -545,39 +545,37 @@ trees, in the combine's dispatch, a lane's rows a threadgroup's, which pass
 their combined values through threadgroup memory
 (`ops::MoeCombineConvolution`): the bits the combine and the convolution
 write apart. Its FFN mix likewise runs the mixer's output convolution, each
-row's threadgroup its row's before it mixes it, a thread the columns it then
-mixes (`ops::BlockResidualStates::convolution`, the `_convolved` kernels):
-the bits of that convolution's dispatch, which a prompt chunk still runs, and
-48 dispatches fewer a cycle. A step of more than 64 rows, whose mix is a
-threadgroup a row, runs the convolution's dispatch as a prompt chunk does
-(`ops::BlockResidualMix::convolves`): the many-row mix that convolved its rows
-wrote its gate's rows a last bit off the two dispatches' on Apple11, whose
-compiler contracted its sums otherwise than the mix's own, so a row's bits
-depended on how many rows shared its step. A later pass's application mixes the pass before's messages and
-its mixer's inputs in one dispatch, whose threadgroups run side by side
-(`ops::BlockResidualMix::addMix`), and a decode step's mixes also write the
-rows their message gates read normalized, which the gates' own dispatch
-normalized: 72 dispatches and a read and write of those rows fewer a cycle.
-The mix normalizes from its own fp32 sums, so a normalized value may round to
-the other bf16 neighbour (3 of 147,456 at 16 rows). A row and query's mix
-takes a barrier a reduction, where totals parked by single threads took two
-more: every simdgroup's partials by simd_sum into a slot, then simdgroup 0
-adds the norms' and scores' slots and takes the softmax in its lanes,
-parked past one more barrier, and every simdgroup adds an output's squares
-itself; a convolved mix's threads mix the columns they convolved, with no
-barrier between (barriers a mix: plain 3 to 2, through its norms 5 to 3,
-its gates' normalized rows 6 to 3, and a convolved mix the same, where it
-took one more). Every simdgroup taking the softmax itself, with no barrier
-after it, took longer. A decode step's message
-gates take a call's rows in one group, of the least power of two that holds
-them, up to 4, and more in groups of 4 (`ops::MessageGate::groupRows`):
-each group reads each gate's weights once and computes no row past its own
-power of two (one group of 8 rows, or of 16 as two halves of 8 in one
-threadgroup, took a decode step of 5 to 16 rows 0.1 to 2.4% longer on an M5
-Max, an M5 Pro and an M6; groups of 2 rows gained nothing more on two of the
-three). The decode step
-classes split where a step's group changes, where
-its mixes change launch past 64 rows (`ops::BlockResidualMix::rowKernels`)
+row's threadgroup its row's before it mixes it, a thread the four columns it
+then mixes (`ops::BlockResidualStates::convolution`, the `_convolved`
+kernels): the bits of that convolution's dispatch, which a prompt chunk still
+runs, and 48 dispatches fewer a cycle. The mixes and the gates spell their
+contraction, which Apple11's compiler otherwise chose differently in two
+kernels of the same sums.
+
+Every mix runs a threadgroup a row, a thread four of its columns, which holds
+its four values of each state in registers through the row's three passes
+(`kernels/shared/block_residual_mix.metal`): it reads a state once, where a
+thread of many columns read each a pass. A later pass's application's mix also
+mixes the pass before's two states into its four messages, which it does not
+store: it leaves each row's scalars, the messages' coefficients of the two
+states and the inverse RMS of each message and mixed input
+(`MessageGateRow`, 64 bytes a row), and the message gates mix the messages
+again from the states' bf16 rows. Stored as fp32 rows, the messages took four
+times the states' bytes to write and then to read, and a 2,048-row chunk's
+scratch held 75 MB of them.
+
+A call of message gates runs in two dispatches (`ops::MessageGate`), the down
+projection and the rest, each in tiles of rows on simdgroup matrix products
+or, of BF16 gates, on the neural accelerators of Apple10 and Apple11. Few rows
+read as many bytes of weights as a tile's, so their down projection's inputs
+are shared among up to eighteen workers and the rest's columns among six
+threadgroups, or four, the last of which to finish writes the rows; many rows
+keep a tile's gated values in one threadgroup's registers until their norm is
+known. The plan (`ops::MessageGate::plan`) takes the kernels, the splits and
+the slices from the device's row (`MessageGateCalibration`) by the call's
+gated rows a core, so that a lane's gates, as its relative attention, may add
+their sums in another order as other lanes join its step. The decode step
+classes split where a step's gates change kernels
 and, each width's, where relative attention's decode tile changes
 (`ops::RelativeAttention::decodeTileRows`), as its layout states them
 (`ops::DecodeRowKernels`, `ops::ExecutionPlans::decodeRowClasses`): the
@@ -1174,10 +1172,8 @@ every projection
   over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
-  tile, the staged norm, the GDN scan in blocks, the block
-  residual mix's kernel of a threadgroup a row from 65 rows, Inkling-2-Mini's
-  message gates' `message_gate_rows` from 129 rows, where 128 and fewer run a
-  decode step's two fused kernels on the rows their mixes normalized, and the
+  tile, the staged norm, the GDN scan in blocks, each of the two kernels of a
+  call of Inkling-2-Mini's message gates (`ops::MessageGate::plan`), and the
   Neural Engine split, which takes no class's first chunk), so the chunks of
   one row and of the most take both
   sides. `kernel-selection` checks that

@@ -2,10 +2,8 @@
 
 #include "metal/abi/GDN.h"
 #include "metal/abi/Gguf.h"
-#include "ops/BlockResidualMix.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/HyperConnection.hpp"
-#include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
 
 #include <algorithm>
@@ -122,10 +120,8 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // kernel a chunk's rows pick today changes once along them (selectFloatTile,
 // a MoE router's among them, the GDN scan, which runs in blocks from
 // gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
-// the device's MoeCalibration::narrowRows, the staged norm, the block
-// residual mix's, a threadgroup
-// a row from BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's
-// message gates', message_gate_rows from MessageGate::kFusedRows + 1 (129),
+// the device's MoeCalibration::narrowRows, the staged norm, each of the two
+// kernels of a call of Inkling-2-Mini's message gates (MessageGate::plan)
 // and the Neural Engine split, which takes no class's first chunk:
 // AneFfn::kMinimumRows), so a chunk of one row and one of the most take both
 // sides. A class no warmup ran created its kernels while its request waited:
@@ -186,13 +182,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // (MoeConfig::matrixTile), its down threadgroups of several column tiles from
 // the rows that keep the cores busy so (downColumnTiles), and its router's
 // float tile and the way that one's grid lies (floatRowsFirst), and whether the
-// step is narrow (MoePlan::narrow). Its message
-// gates' kernels compute a group of rows of the least power of two that holds
-// a step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
-// first class, its block residual mixes run a threadgroup a row past 64 rows
-// (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
-// threadgroup per stream of one row, of two once the rows outnumber the GPU's
-// cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
+// step is narrow (MoePlan::narrow). The kernels of a call of its message gates
+// change once along the rows, both passes' at one (MessageGate::plan), and its
+// hyper-connection mix norms run a threadgroup per stream of one row, of two
+// once the rows outnumber the GPU's cores, and past 64 rows a threadgroup a row
+// (HyperConnection::normGroupRows).
 // The matrix tile's time steps at every 16 rows past 64 inside these classes,
 // which start none for it: a class is priced at its last row, so 80 rows of a
 // 27B's 24 lanes at 96's 171 ms, not their 158 (32-core M5 Max), but a row
@@ -208,11 +202,25 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     throw std::invalid_argument("a decode step holds at most SPLASH_MAXIMUM_STEP_ROWS rows");
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("a decode step takes one to the most lanes");
+  // The message gates' kernels of a step's rows (the accelerators', and the
+  // slices' tiles), by the calls a layer makes of them, its mixer's three
+  // gates and its FFN's one, in either format of their weights.
+  using GateKernels = std::array<std::pair<bool, bool>, 4>;
+  const auto gateKernels = [&](uint32_t rows) {
+    GateKernels names;
+    size_t index = 0;
+    for (const uint32_t format : {QuantizedSegment::kFloat32, uint32_t{GGUF_FMT_BF16}})
+      for (const uint32_t gates : {3u, 1u}) {
+        const MessageGatePlan plan = messageGate(format, gates, rows);
+        names[index++] = {plan.matrix, plan.slices > 1};
+      }
+    return names;
+  };
   // A unit of one rotation block the int8 decode tiles take, whose plan's
   // storage rows name their row groups where it runs them.
   const UnitFormats int8Unit{.registerTakes = false, .decodeInt8Takes = true};
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, uint32_t, bool, uint32_t, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, GateKernels, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     // Past the staged tile's rows a projection of two threadgroups a core, whose tile changes wherever a narrower one's
     // does (bf16Projection).
@@ -235,8 +243,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
                          floatTileRows(calibration().floatTile, rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
-                         kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
-                         kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
+                         kernels.messageGates ? gateKernels(rows) : GateKernels{},
                          kernels.relativeAttention
                              ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
                              : 0u,
@@ -280,6 +287,10 @@ GdnPrefillPlan ExecutionPlans::gdnPrefill() const {
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
   return HyperConnection::normGroupRows(rows, calibration().cores, calibration().hyperNorm.rowThreadgroupsPerCore);
+}
+
+MessageGatePlan ExecutionPlans::messageGate(uint32_t formatId, uint32_t gates, uint32_t rows) const {
+  return MessageGate::plan(calibration(), formatId, gates, rows);
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {

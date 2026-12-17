@@ -4,6 +4,7 @@
 #include "ops/GDN.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
+#include "ops/MessageGate.hpp"
 #include "ops/MoE.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/RelativeAttention.hpp"
@@ -20,16 +21,15 @@ namespace splash::ops {
 
 // The kernels whose choice a decode step's rows move, where a target's
 // layers run them (ExecutionPlans::decodeRowClasses), beside its projections'
-// plans and MoE blocks': message gates (MessageGate::groupRows), block
-// residual mixes (BlockResidualMix::rowKernels), relative attention's decode
-// tile (RelativeAttention::decodeTileRows), which its rows and lanes move
-// both, and hyper-connection mix norms (HyperConnection::normGroupRows), as
-// its layout states them; and the int8 decode tiles where its projections'
+// plans and MoE blocks': message gates (MessageGate::plan), relative
+// attention's decode tile (RelativeAttention::decodeTileRows), which its rows
+// and lanes move both, and hyper-connection mix norms
+// (HyperConnection::normGroupRows), as its layout states them; and the int8
+// decode tiles where its projections'
 // plans run them (UnitFormats::decodeInt8Takes: rotated PQ2_0), whose row
 // groups grow with a step's rows past the decode tiles' (stagedStorageRows).
 struct DecodeRowKernels final {
   bool messageGates = false;
-  bool blockResidualMixes = false;
   bool relativeAttention = false;
   bool hyperNorms = false;
   bool decodeInt8 = false;
@@ -98,8 +98,7 @@ public:
   // plan (selectMoe), its router's float tile among it, and whether the
   // step is narrow (MoePlan::narrow) where `moe` names its blocks' shape and
   // router format, and the kernels `kernels` says its layers run that follow
-  // its rows: its message gates' group of rows (MessageGate::groupRows), its
-  // block residual mixes' launch (BlockResidualMix::rowKernels), its relative
+  // its rows: its message gates' tiles (MessageGate::plan), its relative
   // attention's tile (RelativeAttention::decodeTileRows of the step at the
   // wide cap, whose classes hold one tile at the narrow cap too) and its
   // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
@@ -136,6 +135,9 @@ public:
   // The rows each threadgroup of a hyper-connection mix norm of `rows` rows
   // takes (HyperConnection::normGroupRows).
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
+  // The plan of a call of `gates` message gates of `rows` rows of weights in
+  // `formatId` (MessageGate::plan).
+  [[nodiscard]] MessageGatePlan messageGate(uint32_t formatId, uint32_t gates, uint32_t rows) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
