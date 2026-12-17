@@ -276,6 +276,9 @@ struct MoeCalibration final {
   // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
   // also the default, as MoeConfig's.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // Whether the passes of 32-row expert tiles run the matrix tile
+  // (MoeConfig::matrixTile), the family's (KernelCalibration::of).
+  bool matrixTile = false;
   // A prefill chunk on the staged expert passes whose routes average at least
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
@@ -933,6 +936,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  moe.matrixTile = gpu != GpuClass::Apple9;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection

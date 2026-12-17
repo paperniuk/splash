@@ -1,5 +1,6 @@
 #pragma once
 #include "metal/kernels/common/gguf_column_tile.h"
+#include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
@@ -15,6 +16,16 @@ __attribute__((noinline)) void moe_expert_column(uint format, Input x, uint rows
                                                  Formats formats) {
   column_dot_any<GGUF_COLUMN_ROWS>(format, x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
                                    thread_index, threads, sums, formats);
+}
+// As moe_expert_column over all of K, for a pass that filled the pair table `tl` before its tiles (a Matrix pass's).
+template <class Formats, class Input>
+__attribute__((noinline)) void moe_filled_column(uint format, Input x, uint rows, uint input_size, device uchar *w0,
+                                                 device uchar *w1, device uchar *meta, uint column,
+                                                 threadgroup half2 *tl, thread float (&sums)[GGUF_COLUMN_ROWS],
+                                                 Formats formats) {
+  formats(format, [&](auto f) {
+    column_dot<decltype(f), GGUF_COLUMN_ROWS>(x, rows, input_size, w0, w1, meta, column, 0, input_size / 32, tl, sums);
+  });
 }
 
 // A tile's K partitions (MoeConfig::gateUpPartitions, downPartitions): a threadgroup of 2 * Partitions simdgroups, simdgroup s summing
@@ -43,6 +54,48 @@ inline auto moe_tile_input_rows(uint live) {
   else return extents<int, Rows>{};
 }
 
+// The matrix tile of an expert pass (MoeConfig::matrixTile; kernels/common/gguf_matrix_tile.h): a simdgroup's sums over
+// all of K of 32 columns from column0, for a tile of at most kMoeMatrixRows live rows, live row `row` at row_at(row).
+// Up to 16 rows run one fragment and more run two; a fragment's rows past the live ones are the last live row again.
+// The sums stay in the lane's registers, where the pass meets its simdgroups after the format's switch, and are the
+// bits of the staged tile's, which sums the same products in the same order.
+constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * kMatrixFragmentRows;
+typedef float MoeMatrixSums[kMoeMatrixFragments][16];
+template <class F, class RowAt>
+inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSegment s, uint column0,
+                            threadgroup half2 *table, ushort lane, thread MoeMatrixSums &sums) {
+  const ushort2 coord = matrix_coord(lane);
+  const auto run = [&](auto fragments) {
+    constexpr ushort Fragments = decltype(fragments)::value;
+    MatrixRows<Fragments> x;
+#pragma unroll
+    for (ushort fi = 0; fi < Fragments; ++fi)
+#pragma unroll
+      for (ushort r = 0; r < 2; ++r)
+        x.rows[fi][r] = reinterpret_cast<device const uint2 *>(
+            row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) + coord.x);
+    matrix_sums<F, Fragments>(x, input_size, s.w0, s.w1, s.meta, column0, 0, input_size / 32, 1, table, lane,
+                              [&](ushort fi, auto elements) __attribute__((always_inline)) {
+                                ushort e = 0;
+                                elements([&](uint, uint, float v) { sums[fi][e++] = v; });
+                              });
+  };
+  if (rows <= kMatrixFragmentRows) run(integral_constant<ushort, 1>());
+  else run(integral_constant<ushort, kMoeMatrixFragments>());
+}
+// fn(row, column, sum) for the lane's sums of the tile's live rows.
+template <class Fn>
+inline void moe_matrix_elements(uint rows, ushort lane, thread const MoeMatrixSums &sums, Fn fn) {
+  const ushort2 coord = matrix_coord(lane);
+#pragma unroll
+  for (ushort fi = 0; fi < kMoeMatrixFragments; ++fi)
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) {
+      const uint row = fi * kMatrixFragmentRows + matrix_row(coord, e);
+      if (row < rows) fn(row, matrix_column(coord, e), sums[fi][e]);
+    }
+}
+
 // A GGUF expert pass of projection Projection (metal/abi/MoE.h: 0 gate, 1 up, 2 down) over the grouped tiles: the
 // down pass (kernels/shared/moe_gguf.metal), and the gate and up passes apart of gguf-moe's reference. Threadgroup
 // (x, y) computes 64 columns of tile y with the weights of the tile's expert (moe_gguf_segment), the routed ones in the
@@ -60,9 +113,11 @@ inline auto moe_tile_input_rows(uint live) {
 // rounds to bf16 first: a partial staged tile hands it the sum it parked as bf16. `formats` switches to the formats the
 // pass decodes (moe_gguf.metal's moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile
 // runs the staged tile (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection
-// (moe_expert_scale) times the products'.
-template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false, class Store,
-          class Formats = any_quant_format, class Input>
+// (moe_expert_scale) times the products'. A Matrix pass, of 32-row tiles on Apple10 and Apple11 (ops::selectMoe), runs
+// the matrix tile (moe_matrix_sums) where the staged one would run, without `stage`, and reads the pair table its kernel
+// filled in `tl`.
+template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false, bool Matrix = false,
+          class Store, class Formats = any_quant_format, class Input>
 inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
                                  device uchar *smeta, device const uint *slots, device const float *expert_scales,
@@ -87,8 +142,11 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
   threadgroup float *parked = reinterpret_cast<threadgroup float *>(my);
   if (column_tiles && moe_column_tile(tiles, t)) {
     float sums[GGUF_COLUMN_ROWS];
-    moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, first, last, tl,
-                      simd_group * 32 + simd_lane, Partitions * GGUF_STAGED_THREADS, sums, formats);
+    if constexpr (Matrix)
+      moe_filled_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, tl, sums, formats);
+    else
+      moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, first, last, tl,
+                        simd_group * 32 + simd_lane, Partitions * GGUF_STAGED_THREADS, sums, formats);
     if constexpr (Partitions > 1) {
       for (uint row = 0; row < tile.rows; ++row) parked[row * GGUF_STAGED_COLUMNS + simd_lane] = sums[row];
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -100,6 +158,18 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     }
     for (uint row = 0; row < tile.rows; ++row)
       store(out + ulong(row) * p.output_size + origin + simd_lane, sums[row] * scale);
+    return;
+  }
+  if constexpr (Matrix) {
+    static_assert(Rows == kMoeMatrixRows && Partitions == 1, "the matrix tile's rows, over all of K");
+    MoeMatrixSums sums;
+    formats(s.format, [&](auto format) {
+      moe_matrix_sums<decltype(format)>([&](uint row) { return x + ulong(row) * p.input_size; }, tile.rows,
+                                        p.input_size, s, origin, tl, ushort(simd_lane), sums);
+    });
+    moe_matrix_elements(tile.rows, ushort(simd_lane), sums, [&](uint row, uint column, float v) {
+      store(out + ulong(row) * p.output_size + origin + column, v * scale);
+    });
     return;
   }
   const auto run = [&](auto rows) {

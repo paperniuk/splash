@@ -679,14 +679,16 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // and Apple11's, are what model::plannedDecodeBytes and plannedPrefillBytes
 // give a runtime of four lanes on 20 cores, which the planning of more lanes
 // leaves as they are. A dense target's prefill arena holds its two half
-// chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). The
-// 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
-// 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
-// holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB).
-// Apple9's prefill arena holds the split partials of its chunks' staged plans
-// of up to 128 rows (kApple9PrefillDecodeTileRows), against 64 on Apple10 and
-// Apple11: 6.4 MB more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on
-// Inkling-2-Mini and none on the 27B than at 64 rows. Flash-Next's decode
+// chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). A MoE
+// target's chunks gather their routes' rows on Apple9 (75 MB at the 35B's 2048
+// rows), on the 20-core Apple10 (an M5 Pro) where those average 64 an expert
+// and run on 64-row tiles, and on every GPU where its experts decode by grid
+// lookups; Apple10's and Apple11's others read them in place
+// (MoePlan::readsInPlace). Apple9's prefill arena also holds the split partials
+// of its chunks' staged plans of up to 128 rows (kApple9PrefillDecodeTileRows),
+// against 64 on Apple10 and Apple11: 6.4 MB more on the 35B, 8.5 MB on
+// Flash-Next, 4.7 MB on Inkling-2-Mini and none on the 27B than at 64 rows.
+// Flash-Next's decode
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
@@ -1259,13 +1261,13 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {215'171'072, 196'444'160},
                               {467'058'688, 448'331'776, 448'331'776});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {159'399'936, 152'780'800},
-                              {295'256'064, 282'378'240, 282'214'400});
+                              {295'256'064, 282'378'240, 231'063'552});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of IQ3_XXS experts", lookupExperts(), {159'399'936, 152'780'800},
                               {295'256'064, 282'378'240, 282'214'400});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {233'897'984, 225'968'128}, {786'153'472, 769'769'472, 769'769'472});
+                              {233'897'984, 225'968'128}, {786'153'472, 670'531'584, 670'531'584});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'205'888, 179'879'936}, {571'015'168, 563'183'616, 562'970'624});
+                              {183'205'888, 179'879'936}, {571'015'168, 563'183'616, 489'422'848});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

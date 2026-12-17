@@ -15,9 +15,10 @@
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
 // MoE step reads its rows in place up to the device's narrow rows
-// (narrowMoeSteps), and that a rotated PQ2_0 unit's decode plans run int8
-// activations from 16 rows, at any rows a step holds, within the decode
-// arena's bound (rotatedDecodePlansHold).
+// (narrowMoeSteps) and on the matrix tile (matrixMoeSteps), and that a
+// rotated PQ2_0 unit's decode plans run int8 activations from 16 rows, at any
+// rows a step holds, within the decode arena's bound
+// (rotatedDecodePlansHold).
 // With --library, every pipeline those plans name on each device, with int8
 // activations on and off, must be a function of the metallib (Pipelines).
 //
@@ -638,8 +639,9 @@ void denseProjections(Golden &golden, const std::string &name, const DeviceCapab
 // ---- MoE ------------------------------------------------------------------
 
 // The formats of a target's MoE blocks, whose plans follow the routers'
-// alone (moeRouterFormat): Q4_K experts under F32 routers, and routers in
-// BF16, in quantized rows and of mixed formats.
+// (moeRouterFormat) and little of their experts' (int8ExpertRoutings,
+// matrixMoeSteps): Q4_K experts under F32 routers, and routers in BF16, in
+// quantized rows and of mixed formats.
 struct BlockFormats final {
   uint32_t gate, up, down, shared, router;
 };
@@ -666,7 +668,7 @@ std::vector<MoeFormatSet> moeFormatSets() {
   // device's plans run int8 activations and the family's routing has them
   // (moeInt8Experts); MLX 3-bit ones (Flint's), Q8_0 ones (which the dense
   // projections' int8 tile takes) and 4-bit experts beside other shared
-  // experts keep the staged passes.
+  // experts keep bf16 activations.
   for (const uint32_t format : {GGUF_FMT_AF3G64, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_Q80})
     sets.push_back(
         {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
@@ -703,13 +705,15 @@ std::vector<BlockMoeWeights> moeBlocks(const MoeShape &shape, const MoeFormatSet
   return blocks;
 }
 
-// The router format of the target's MoE blocks of `shape` and whether their
-// experts take the int8 prefill passes, as its loaded weights give them
+// The router format of the target's MoE blocks, and `shape` with what their
+// experts' formats decide, as its loaded weights give them
 // (QwenTargetGeometry::finish).
-std::pair<uint32_t, bool> routerFormatOf(const MoeShape &shape, const std::vector<BlockMoeWeights> &blocks) {
+uint32_t takeFormats(MoeShape &shape, const std::vector<BlockMoeWeights> &blocks) {
   std::vector<const BlockMoeWeights *> pointers;
   for (const BlockMoeWeights &block : blocks) pointers.push_back(&block);
-  return {moeRouterFormat(pointers), moeInt8Experts(shape, pointers)};
+  shape.int8Experts = moeInt8Experts(shape, pointers);
+  shape.gridLookupExperts = moeGridLookupExperts(pointers);
+  return moeRouterFormat(pointers);
 }
 
 // moeInt8Experts takes the routings the int8 passes compile alone: a block
@@ -788,12 +792,47 @@ void chainedMoeSteps() {
   }
 }
 
+// On Apple10 and Apple11 the passes of 32-row tiles run the matrix tile
+// (MoeConfig::matrixTile) wherever they run apart on bf16 rows: every prefill
+// chunk on those tiles and the decode steps past the chained ones, which then
+// gather nothing. Not on Apple9, nor where most expert tensors decode by grid
+// lookups (moeGridLookupExperts): IQ3_XXS gate and up in every block are, in
+// half the blocks are not.
+void matrixMoeSteps() {
+  constexpr uint32_t f32 = QuantizedSegment::kFloat32;
+  constexpr BlockFormats kLookups{GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K, GGUF_FMT_Q80, f32},
+      kCodes{GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, GGUF_FMT_Q80, f32};
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      for (const MoeFormatSet &set : {MoeFormatSet{"iq3_xxs", {kLookups, kLookups}},
+                                      MoeFormatSet{"iq3_xxs in half", {kLookups, kCodes}}}) {
+        MoeShape shape = f.moeBlockShape();
+        const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
+        const bool takes = family >= 10 && set.name != "iq3_xxs";
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
+          for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 64) {
+            const MoePlan plan = plans.moe(shape, routerFormat, rows, step);
+            const MoeConfig c = plan.configuration();
+            const bool matrix = takes && c.expertTile == MoeExpertTile::M32 && !c.chainedPasses;
+            test::require(c.matrixTile == matrix && plan.readsInPlace() == (matrix || plan.narrow()),
+                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + " " +
+                              set.name + ": a " + (step == StepKind::Decode ? "decode step" : "prefill chunk") +
+                              " of " + std::to_string(rows) + " rows " + (c.matrixTile ? "runs" : "misses") +
+                              " the matrix tile");
+          }
+      }
+    });
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
   line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile) << " int8 " << c.int8Passes
        << " partitions " << unsigned(c.gateUpPartitions) << "/" << unsigned(c.downPartitions) << " narrow "
-       << plan.narrow() << " chained " << c.chainedPasses << " tiles "
+       << plan.narrow() << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "") << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;
   return line.str();
@@ -811,8 +850,7 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
     for (const MoeFormatSet &set : sets) {
       const std::string f = std::string(family.family) + set.groups;
       MoeShape shape = family.moeBlockShape();
-      const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
-      shape.int8Experts = int8Experts;
+      const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
       Group &decode = golden.group(name, "moe-decode", f);
       Group &prefill = golden.group(name, "moe-prefill", f);
       Group &workspace = golden.group(name, "moe-workspace", f);
@@ -1364,13 +1402,15 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     if (family.ffnKind == model::QwenFfnKind::SparseMoe) {
       for (const MoeFormatSet &set : moeFormatSets()) {
         MoeShape shape = family.moeBlockShape();
-        const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
-        shape.int8Experts = int8Experts;
+        const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
         const std::vector<uint32_t> chunks =
             warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}, {}, {}, family.hyperConnected()));
         const auto config = [&](uint32_t rows) { return plans.moe(shape, routerFormat, rows, StepKind::Prefill).configuration(); };
         check("moe experts " + f + " " + set.name, noHistory,
-              [&](uint32_t rows, uint32_t) { return std::pair{config(rows).expertTile, config(rows).int8Passes}; },
+              [&](uint32_t rows, uint32_t) {
+                const MoeConfig c = config(rows);
+                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile};
+              },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
@@ -1577,8 +1617,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     const std::string f(family.family);
     for (const MoeFormatSet &set : moeFormatSets()) {
       MoeShape shape = family.moeBlockShape();
-      const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
-      shape.int8Experts = int8Experts;
+      const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
       // Each width's classes (a kernel may pick by a step's rows and lanes)
       // up to its step's most rows, checked at the checked widths.
       const bool attends = !family.relativeAttention().empty();
@@ -1811,6 +1850,7 @@ int main(int argc, char **argv) {
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
               << std::size(kDevices) << " devices\n";
     chainedMoeSteps();
+    matrixMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
                  "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
               << std::size(kDevices) << " devices\n";

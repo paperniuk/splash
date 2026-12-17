@@ -86,6 +86,31 @@ template [[host_name("moe_expert_gguf_m8k2_down_s0")]] kernel MoeExpertGgufKerne
 template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1, 1>;
 template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
 
+// The 32-row down pass on the matrix tile (ops::MoeConfig::matrixTile).
+template <uint Shared>
+kernel void moe_expert_gguf_matrix_down(
+    device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]], device uchar *sw1 [[buffer(4)]],
+    device uchar *smeta [[buffer(5)]], device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+    device const float *expert_scales [[buffer(8)]], constant MoeGgufExpertParams &p [[buffer(9)]],
+    constant ulong *chunks [[buffer(10)]], uint2 group [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  // The pair table of the tile's expert's format.
+  threadgroup half2 tl[kQuantPairTableEntries];
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  moe_formats<2>()(moe_shared_slice(tiles[t].expert, p.experts) < Shared ? p.shared_format : p.routed_format,
+                   [&](auto f) {
+                     quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+                   });
+  moe_gguf_expert_tile<kMoeMatrixRows, Shared, 2, 1, false, true>(
+      input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks, group, simd_lane, simd_group, nullptr,
+      tl, [&](ulong o, float v) { output[o] = bfloat(v); }, moe_formats<2>(), kMoeColumnTiles);
+}
+template [[host_name("moe_expert_gguf_matrix_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<1>;
+template [[host_name("moe_expert_gguf_matrix_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<2>;
+template [[host_name("moe_expert_gguf_matrix_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_matrix_down<0>;
+
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same
 // 32 columns of tile y, grid (N / 32, tiles), each through its own stage in its own pass's formats, as in
 // moe_gguf_expert_tile. Every pass ends in a tail that leaves cores idle; one pass of gate and up has one tail, which
@@ -102,8 +127,8 @@ template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel
 struct MoeSiluGate {
   static float value(float up, float gate) { return up * splash_silu(gate); }
 };
-// The input rows of a column tile's live rows: its grouped rows, or a narrow step's rows in place
-// (moe_expert_gguf_gate_up).
+// The input rows of a column tile's live rows: its grouped rows, or the step's rows in place where the pass reads them
+// there (MoeGgufGateUpParams::input_rows).
 struct MoeColumnRows {
   device bfloat *row[GGUF_COLUMN_ROWS];
 };
@@ -148,8 +173,11 @@ __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegme
 // simdgroup parks bf16 of the partitions' sum in order times its scale past the sums it read (`gate`, a stage's
 // second half), and after another the partition-0 up simdgroup writes the activation of its partitions' sum.
 // moe_gguf_gate_up_tile runs threadgroup (x, y)'s tile of the pass, in the stage and tables its kernel declares
-// (moe_expert_gguf_gate_up, moe_expert_gguf_chained below).
-template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions, class Output>
+// (moe_expert_gguf_gate_up, moe_expert_gguf_chained below). A Matrix pass runs the matrix tile for the staged one
+// (moe_matrix_sums), its stage the parked gate alone; it loads each live row where it lies, so a step's rows in place
+// cost it nothing.
+template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions, bool Matrix = false,
+          class Output>
 inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
                                   device const uint *tile_count, device uchar *gsw0, device uchar *gsw1,
                                   device uchar *gsmeta, device uchar *usw0, device uchar *usw1, device uchar *usmeta,
@@ -185,7 +213,8 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   const uint K = p.input_size, N = p.output_size;
   const uint steps = K / GGUF_STAGED_STEP, first = moe_partition_first(steps, partition, Partitions),
              last = moe_partition_first(steps, partition + 1, Partitions);
-  // The input row of the tile's live row `row`: of its grouped row, or a narrow step's row of its route in place.
+  // The input row of the tile's live row `row`: of its grouped row, or where the pass reads the step's rows in place
+  // the row of its route.
   const auto input_row = [&](uint row) -> uint {
     return p.input_rows ? grouped_routes[tile.first_row + row] / p.routes_per_row : tile.first_row + row;
   };
@@ -223,6 +252,26 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
     }
     return;
   }
+  if constexpr (Matrix) {
+    static_assert(Rows == kMoeMatrixRows && Partitions == 1, "the matrix tile's rows, over all of K");
+    MoeMatrixSums sums;
+    moe_formats<4>()(s.format, [&](auto f) {
+      moe_matrix_sums<decltype(f)>([&](uint row) { return input + ulong(input_row(row)) * K; }, tile.rows, K, s, origin,
+                                   table, ushort(simd_lane), sums);
+    });
+    // The simdgroups meet here, outside the switch, whose formats may differ.
+    if (!up)
+      moe_matrix_elements(tile.rows, ushort(simd_lane), sums, [&](uint row, uint column, float v) {
+        gate[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
+      });
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (up)
+      moe_matrix_elements(tile.rows, ushort(simd_lane), sums, [&](uint row, uint column, float v) {
+        output[out + ulong(row) * N + origin + column] = bfloat(
+            Activation::value(float(bfloat(v * scale)), float(gate[row * GGUF_STAGED_COLUMNS + column])));
+      });
+    return;
+  }
   // The staged tile's matmul runs the tile's grouped rows, or a narrow step's input rows, all of them in one 8- or
   // 16-row matmul, of which the up simdgroup stores its routes' rows: a row's sums are the same bits on every tile's
   // matmul (moe_live_rows).
@@ -255,7 +304,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   else
     moe_live_rows<Rows>(tile.rows, run);
 }
-template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions>
+template <ushort Rows, ushort Tables, uint Shared, class Activation, ushort Partitions, bool Matrix = false>
 kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
                                     device const MoeTileDescriptor *tiles [[buffer(1)]],
                                     device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]],
@@ -270,11 +319,11 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint simd_lane [[thread_index_in_simdgroup]],
                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  alignas(16) threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[Tables * kQuantPairTableEntries];
-  moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation, Partitions>(input, tiles, tile_count, gsw0, gsw1, gsmeta,
-                                                                      usw0, usw1, usmeta, output, slots, expert_scales,
-                                                                      grouped_routes, p, chunks, group, simd_lane,
-                                                                      simd_group, stage, tl);
+  alignas(16) threadgroup half stage[Matrix ? kMoeMatrixRows * GGUF_STAGED_COLUMNS : Partitions * kStagedStages];
+  threadgroup half2 tl[Tables * kQuantPairTableEntries];
+  moe_gguf_gate_up_tile<Rows, Tables, Shared, Activation, Partitions, Matrix>(
+      input, tiles, tile_count, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, output, slots, expert_scales, grouped_routes, p,
+      chunks, group, simd_lane, simd_group, stage, tl);
 }
 using MoeExpertGgufGateUpKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                        device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,
@@ -328,6 +377,19 @@ template [[host_name("moe_expert_gguf_m64_gate_up_s0_softcap4_25")]] kernel MoeE
     moe_expert_gguf_gate_up<64, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m64_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<64, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
+// The 32-row pass on the matrix tile (ops::MoeConfig::matrixTile).
+template [[host_name("moe_expert_gguf_matrix_gate_up")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 1, MoeSiluGate, 1, true>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 1, MoeSiluGate, 1, true>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_s2")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 2, MoeSiluGate, 1, true>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 2, MoeSiluGate, 1, true>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 0, SoftcappedSwiglu<4, 25>, 1, true>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>, 1, true>;
 // The 8-row passes of two K partitions, decode steps' (ops::MoeConfig::gateUpPartitions, downPartitions).
 template [[host_name("moe_expert_gguf_m8k2_gate_up")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 1, MoeSiluGate, 2>;

@@ -188,6 +188,19 @@ void moe() {
                       {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
                        .chainedPasses = true});
     }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
+    // A plan on the matrix tile reads its rows in place at any count: its
+    // grouped input holds the router's scores alone, and it reads no row more.
+    for (const uint32_t rows : {17U, 64U, 2048U}) {
+      const MoePlan plan = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .matrixTile = true});
+      require(plan.readsInPlace() && !plan.narrow() && plan.inputRows() == rows &&
+                  plan.workspace().groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float),
+              "a step on the matrix tile holds grouped rows");
+    }
+    rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M8, .matrixTile = true}); },
+            "invalid MoE matrix tile", "8-row tiles on the matrix tile were planned");
+    rejects([&] {
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .chainedPasses = true, .matrixTile = true});
+    }, "invalid MoE matrix tile", "chained passes on the matrix tile were planned");
     for (const uint32_t rows : {0U, 2049U})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");

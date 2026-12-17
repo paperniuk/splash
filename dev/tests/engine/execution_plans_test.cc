@@ -272,11 +272,11 @@ void decodeStepsRoundNoActivations() {
   }
 }
 
-// MoE plans run the three expert passes on staged tiles on every GPU: a
-// verify block's 9 to 16 rows in place on 16-row tiles on Apple10 and
-// Apple11, each expert's routes one tile; otherwise, Apple9's verify block
-// among them, 8-row tiles while a step's routes average at most one row per
-// expert, as a decode step's of up to four lanes do, 32-row tiles past that.
+// MoE plans' expert tiles on every GPU: a verify block's 9 to 16 rows in
+// place on 16-row tiles on Apple10 and Apple11, each expert's routes one
+// tile; otherwise, Apple9's verify block among them, 8-row tiles while a
+// step's routes average at most one row per expert, as a decode step's of up
+// to four lanes do, 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
   // A GPU family and the cores its device reports (none: kAssumedGpuCores).

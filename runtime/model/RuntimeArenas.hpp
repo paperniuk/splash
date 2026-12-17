@@ -132,7 +132,7 @@ struct RuntimeGeometry final {
     result.target.ropeScaling = descriptor.ropeScaling;
     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
     result.streamedExperts = parts.experts;
-    // Streamed experts run the staged passes on the slots their load fills
+    // Streamed experts run the bf16 passes on the slots their load fills
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
@@ -300,7 +300,8 @@ struct TargetRows final {
 // RoPE), those of the FFN its routed experts read after the layer's load
 // (input, the mixer's output they add to, the MoE's routing and its copy of
 // the slot table). The chunks share the rest of the MoE scratch, which each
-// chunk's expert passes use from its gather through its combine, one chunk's
+// chunk's routed work uses from its gather, or its first expert pass where
+// those read the chunk's rows in place, through its combine, one chunk's
 // after another's (QwenTarget::addPrefillLayers).
 [[nodiscard]] constexpr bool targetGroupTensor(TargetTensor tensor) noexcept {
   switch (tensor) {
@@ -329,8 +330,9 @@ struct TargetRows final {
 // attention mixer, then a dense FFN (whose GPU channels complete before AneFfn
 // returns) or a MoE block (its routing scores and expert passes). The phases'
 // tensors share one page-aligned region past the carried ones, each phase's
-// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B), so a
-// later phase writes over an earlier one's tensors. A tensor read after its
+// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B, 193.3
+// where its expert passes read a chunk's rows in place), so a later phase
+// writes over an earlier one's tensors. A tensor read after its
 // phase, by a later one or, in a prefill group, by its chunk's expert passes
 // once the other chunks' mixers ran, must not be overlaid: it is Carried, a
 // group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch

@@ -36,11 +36,15 @@
 //   packed in tile order, every route's grouped row naming it back in a tile
 //   of its expert, and the rows past the tiles' unwritten, though a last
 //   tile's matmul reads them. A prefill chunk's every row on 64-row tiles
-//   bitwise its row on 32-row tiles. Concentrated and skewed router loads on
+//   bitwise its row on 32-row tiles, and on the matrix tile
+//   (MoeConfig::matrixTile, on Apple10 and Apple11), whose steps run no
+//   gather, bitwise its row on the staged one, with tiles of every count of
+//   live rows. Concentrated and skewed router loads on
 //   the staged 32- and 64-row tiles of one format, at ragged row counts. A
 //   decode step that routes its lanes' rows alone, no row of no lane, whether
 //   its rows of no lane follow the lanes' or lie around them, every lane's row
-//   bitwise the all-rows step's.
+//   bitwise the all-rows step's, on the matrix tile too where a step of its rows
+//   runs it.
 // - The router and the shared expert's slices are the build's
 //   (ops::kCompiledMoeRoutings): softmax weights and one gated shared slice by
 //   default; gguf-moe-sigmoid builds Flint's, sigmoid weights over the sum of
@@ -715,17 +719,20 @@ std::string_view withoutSlices(std::string_view name) {
 // could fill, with a gate/up pass split into the gate and up passes
 // (gguf_moe_test.metal's gguf_moe_test_m<rows>_gate and _up, on the down
 // pass's expert tile), the gate parked in `gate`, of the intermediate's size;
-// the passes' parameters live in `passes`. A narrow step's gate/up pass reads
-// its rows in place (MoeGgufGateUpParams::input_rows): its two passes read
+// the passes' parameters live in `passes`. A gate/up pass that reads its
+// step's rows in place (MoeGgufGateUpParams::input_rows): its two passes read
 // the tiles' grouped rows, which a gather (moe_gather_rows, of `gathers`)
-// writes into `grouped` before them.
+// writes into `grouped` before them. Passes on the matrix tile
+// (MoeConfig::matrixTile) have the staged 32-row ones for reference.
 std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const MetalBuffer &gate,
                                                 std::deque<MoeGgufExpertParams> &passes, CommandGraph &gathers,
                                                 const MetalBuffer &grouped) {
-  constexpr std::string_view kMerged = "moe_expert_gguf_m";
+  constexpr std::string_view kMerged = "moe_expert_gguf_m", kMatrix = "moe_expert_gguf_matrix";
   std::vector<ComputeDispatch> dispatches;
   for (ComputeDispatch dispatch : graph.dispatches()) {
     dispatch.indirectThreadgroups = {};
+    if (dispatch.pipelineName.starts_with(kMatrix))
+      dispatch.pipelineName = std::string(kMerged) + "32" + dispatch.pipelineName.substr(kMatrix.size());
     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
     if (merged == std::string::npos) {
       dispatches.push_back(std::move(dispatch));
@@ -1449,6 +1456,18 @@ void sharedOutputScatter(MetalBackend &backend) {
   }
 }
 
+// Whether the device's plans run the matrix tile (MoeConfig::matrixTile).
+bool matrixTile(const MetalBackend &backend) {
+  return splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
+}
+// The passes of 32-row tiles the device's plans run: the staged ones, and on
+// the matrix tile where the family has it.
+std::vector<MoeConfig> wideTilePasses(const MetalBackend &backend) {
+  std::vector<MoeConfig> configs{{MoeExpertTile::M32}};
+  if (matrixTile(backend)) configs.push_back({.expertTile = MoeExpertTile::M32, .matrixTile = true});
+  return configs;
+}
+
 int moe(MetalBackend &backend) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
@@ -1471,6 +1490,9 @@ int moe(MetalBackend &backend) {
   // ones. A chunk of at most the decode tiles' 64 rows also runs its passes
   // chained (MoeConfig::chainedPasses), bitwise its passes apart, with down
   // threadgroups that poll and with ones that hand their tile off at once.
+  // Where the family selects the matrix tile (matrixTile), every chunk runs on
+  // it too, bitwise the staged passes (compareRepeat) and their two-pass
+  // reference (runPlan).
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
                              const std::string &formats) {
     for (const FloatTile router : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
@@ -1494,6 +1516,13 @@ int moe(MetalBackend &backend) {
                 result, runPlan(backend, m, b, MoE::plan(shape, rows, chain), products, stats, chained, false, polls),
                 chained);
           }
+        }
+        if (router == FloatTile::Simdgroup && matrixTile(backend)) {
+          MoeConfig matrix = config;
+          matrix.matrixTile = true;
+          const std::string name = label + " on the matrix tile";
+          failures +=
+              compareRepeat(result, runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name), name);
         }
         if (router == FloatTile::Simdgroup && kWideTiles) {
           config.expertTile = MoeExpertTile::M64;
@@ -1731,6 +1760,32 @@ int routingLoads(MetalBackend &backend) {
            formats.c_str(), name.c_str(), 100.0 * stats.gateUpFlips / (stats.outputs / 2),
            100.0 * stats.downFlips / stats.outputs, stats.gateUpWorst, stats.downWorst, compared, acrossKinds,
            sixtyFour, failures > before ? "FAIL" : "ok");
+    if (!matrixTile(backend)) continue;
+    // Chunks of 1 to 65 rows, whose concentrated rows leave experts 0 and 1 a tile of each count of live rows: the
+    // matrix tile's outputs are the staged tile's, bit for bit, and it gathers no row.
+    uint32_t chunks = 0, differ = 0;
+    for (uint32_t rows = 1; rows <= 65; ++rows) {
+      std::array<std::vector<uint16_t>, 2> outputs;
+      for (const bool matrix : {false, true}) {
+        const MoePlan plan =
+            MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = matrix});
+        allocate(backend, b, plan);
+        std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+        CommandGraph graph;
+        splash::test::addMoeStep(graph, b.moe, m.weights, plan);
+        require(std::ranges::any_of(graph.dispatches(), [](const ComputeDispatch &d) {
+                  return d.pipelineName == "moe_gather_rows";
+                }) != matrix, name + ": a chunk gathers its rows on the staged tile alone");
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
+        outputs[matrix].assign(output, output + uint64_t{rows} * kHidden);
+      }
+      ++chunks;
+      differ += outputs[0] != outputs[1];
+    }
+    printf("%-20s matrix   prefill 1-65 (%s routing): %u of %u chunks bitwise the staged tile's %s\n", formats.c_str(),
+           name.c_str(), chunks - differ, chunks, differ ? "FAIL" : "ok");
+    failures += differ != 0;
   }
   return failures;
 }
@@ -1853,15 +1908,18 @@ int permutedSlots(MetalBackend &backend) {
     return std::vector<uint16_t>(output, output + uint64_t{plan.rows()} * kHidden);
   };
   int failures = 0;
-  for (const MoePlan &plan : {MoE::plan(shape, SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_DRAFT_QUERY_ROWS,
-                                        MoeConfig{MoeExpertTile::M8}),
-                              MoE::plan(shape, kRaggedChunkRows, MoeConfig{MoeExpertTile::M32})})
+  std::vector<MoePlan> plans{
+      MoE::plan(shape, SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8})};
+  for (const MoeConfig &config : wideTilePasses(backend)) plans.push_back(MoE::plan(shape, kRaggedChunkRows, config));
+  for (const MoePlan &plan : plans)
     if (run(m, plan) != run(permuted, plan)) {
-      printf("  permuted slots, %u rows: the output differs from the identity table's FAIL\n", plan.rows());
+      printf("  permuted slots, %u rows%s: the output differs from the identity table's FAIL\n", plan.rows(),
+             plan.configuration().matrixTile ? " on the matrix tile" : "");
       ++failures;
     }
-  printf("%-20s staged   permuted slot table, decode B%u and prefill %u: %s\n", formatNames(m).c_str(),
-         SPLASH_MAXIMUM_BATCH_WIDTH, kRaggedChunkRows, failures ? "FAIL" : "ok");
+  printf("%-20s %s permuted slot table, decode B%u and prefill %u: %s\n", formatNames(m).c_str(),
+         matrixTile(backend) ? "both    " : "staged  ", SPLASH_MAXIMUM_BATCH_WIDTH, kRaggedChunkRows,
+         failures ? "FAIL" : "ok");
   return failures;
 }
 
@@ -1912,16 +1970,17 @@ int chunkedSlots(MetalBackend &backend) {
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
         plans.push_back(MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}));
       for (const uint32_t rows : {33u, kRaggedChunkRows})
-        plans.push_back(MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M32}));
+        for (const MoeConfig &config : wideTilePasses(backend)) plans.push_back(MoE::plan(shape, rows, config));
       int tileFailures = 0;
       for (const MoePlan &plan : plans)
         if (run(m.weights, plan) != run(chunked, plan)) {
-          printf("  chunked slots, %u rows: the output differs from one chunk's FAIL\n", plan.rows());
+          printf("  chunked slots, %u rows%s: the output differs from one chunk's FAIL\n", plan.rows(),
+                 plan.configuration().matrixTile ? " on the matrix tile" : "");
           ++tileFailures;
         }
-      printf("%-20s staged   a floor of %u slots and chunks of %u, permuted slots, decode at the checked lanes of "
+      printf("%-20s %s a floor of %u slots and chunks of %u, permuted slots, decode at the checked lanes of "
              "B1-%u and prefill 33/%u: %s\n",
-             formatNames(m).c_str(), kMultiChunkFloorSlots, kMultiChunkSlots, SPLASH_MAXIMUM_BATCH_WIDTH, kRaggedChunkRows,
+             formatNames(m).c_str(), matrixTile(backend) ? "both    " : "staged  ", kMultiChunkFloorSlots, kMultiChunkSlots, SPLASH_MAXIMUM_BATCH_WIDTH, kRaggedChunkRows,
              tileFailures ? "FAIL" : "ok");
       failures += tileFailures;
     }
@@ -1944,9 +2003,12 @@ int chunkedSlots(MetalBackend &backend) {
 // packed from row 0, as the selector lays them out, and their rows of no lane
 // follow them: eight lanes of 8, 5, 2, 1, 7, 3, 8 and 1 rows of a step of
 // 64, its last 29 rows of no lane; and three lanes of 6, 2 and 3 rows
-// of a step of 60, its last 49.
+// of a step of 60, its last 49. And the eight lanes of a step of 96 rows, past
+// the chained steps', on the passes `config` names: the matrix tile's, whose
+// lanes read their rows through the grouping's routes, against the all-rows
+// run of the staged ones.
 int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
-                  const std::vector<SplashLaneRows> &lanes) {
+                  const std::vector<SplashLaneRows> &lanes, const MoeConfig &config = {MoeExpertTile::M8}) {
   constexpr uint32_t kMostLanes = 8;
   const MoeShape shape = kShape;
   static_assert(kTopK + kMostLanes <= std::min(kExperts, kHidden) && kExperts <= 2 * kHidden,
@@ -1965,7 +2027,7 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
     m.bias.assign(kExperts, 0.0f);
     m.weights.selectionBias = moe_fixture::upload(backend, m.bias.data(), m.bias.size() * sizeof(float), "zero-bias");
   }
-  const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M8});
+  const MoePlan plan = MoE::plan(shape, rows, config), staged = MoE::plan(shape, rows, {config.expertTile});
   const uint32_t tileRows = plan.tileRows();
   // Each row's lane, or none.
   constexpr uint32_t kNoLane = UINT32_MAX;
@@ -1999,7 +2061,7 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
   b.moe.output = zeros(backend, uint64_t{rows} * kHidden * 2, "moe-output");
   // A run's output rows and, per route, its tile kind: column or not,
   // UINT32_MAX where the run left it out. Without lanes every row routes.
-  const auto run = [&](const std::vector<SplashLaneRows> &layout) {
+  const auto run = [&](const std::vector<SplashLaneRows> &layout, const MoePlan &plan) {
     allocate(backend, b, plan);
     std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
     b.moe.lanes = uint32_t(layout.size());
@@ -2018,9 +2080,9 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
                                                     : uint32_t(moe_column_tile(tiles, tileOf[routeRows[route]]));
     return std::pair{std::vector<uint16_t>(output, output + uint64_t{rows} * kHidden), kinds};
   };
-  const auto [allOutput, allKinds] = run({});
-  const auto [fullOutput, fullKinds] = run(every);
-  const auto [output, kinds] = run(lanes);
+  const auto [allOutput, allKinds] = run({}, staged);
+  const auto [fullOutput, fullKinds] = run(every, plan);
+  const auto [output, kinds] = run(lanes, plan);
   const auto fail = [&](const std::string &what) {
     printf("  %s: %s FAIL\n", name.c_str(), what.c_str());
     ++failures;
@@ -2078,8 +2140,8 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
   if (compared != expected || column != lanes.size())
     fail(std::to_string(compared) + " of " + std::to_string(expected) + " lane rows kept their tile kinds, " +
          std::to_string(column) + " of them on the column tile, not every one and " + std::to_string(lanes.size()));
-  printf("%-20s staged   %s, lanes of every row: %s; %u lane rows bitwise, %u with a column-tile route: %s\n",
-         formatNames(m).c_str(), name.c_str(), fullBitwise ? "bitwise" : "differs", compared, column,
+  printf("%-20s %s %s, lanes of every row: %s; %u lane rows bitwise, %u with a column-tile route: %s\n",
+         formatNames(m).c_str(), config.matrixTile ? "matrix  " : "staged  ", name.c_str(), fullBitwise ? "bitwise" : "differs", compared, column,
          failures ? "FAIL" : "ok");
   return failures;
 }
@@ -2364,6 +2426,9 @@ int main(int argc, const char *argv[]) {
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "lanes of 6/2/3 rows, 49 of no lane", 60, {{0, 6}, {6, 2}, {8, 3}}) +
+                           laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 61 of no lane", 96,
+                                         {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}},
+                                         wideTilePasses(backend).back()) +
                            chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";

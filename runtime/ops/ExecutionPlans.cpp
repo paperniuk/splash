@@ -97,7 +97,8 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe: the 8-, 32- or 64-row
-// staged passes, or the int8 passes), each a class. A relative-attention
+// bf16 passes, the 32-row ones all staged or all on the matrix tile by the
+// device and the experts' formats, or the int8 passes), each a class. A relative-attention
 // target's chunk picks its attention's kernels by its rows too: after no
 // history a split and a reduce up to 128 rows, and from 129 the direct
 // kernel, its one split reading the chunk's pages (RelativeAttention::plan),
@@ -171,8 +172,9 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // a class on Apple10 and Apple11 (from 129, 193, 257, 321, 385 and 449 rows);
 // and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
 // rows' routes outnumber its experts), its K partitions, its passes chained up
-// to the decode tiles' rows and its router's float tile, and whether the step
-// is narrow (MoePlan::narrow), which runs no gather. Its message gates'
+// to the decode tiles' rows and on the matrix tile past them
+// (MoeConfig::matrixTile) and its router's float tile, and whether the step is
+// narrow (MoePlan::narrow). Its message gates'
 // kernels compute a group of rows of the least power of two that holds a
 // step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
 // first class, its block residual mixes run a threadgroup a row past 64 rows

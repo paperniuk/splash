@@ -26,37 +26,64 @@ inline ushort2 matrix_coord(ushort lane) {
   return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
 
+// The row and the column, in its fragment, of destination element e of a lane at `coord`, in the order matrix_sums
+// hands a fragment's elements to its fold.
+inline uint matrix_row(ushort2 coord, ushort e) { return uint(coord.y + 8 * ((e >> 2) & 1)); }
+inline uint matrix_column(ushort2 coord, ushort e) { return uint(coord.x + 16 * (e >> 3) + (e & 3)); }
+
+// The rows of a tile's fragments wherever they lie, one a pointer, which the lanes load into the left operand: lane
+// (x, y) = matrix_coord holds inputs x .. x + 3 of a step in rows y and y + 8 of a fragment, rows[fi][r] row y + 8 r of
+// fragment fi from its input x on. Rows of one matrix run as its pointer instead, which MPP reads (matrix_sums). For
+// Apple10 and Apple11 alone: Apple9's left operand lies otherwise, and its plans take no pass that loads one
+// (ops::MoeCalibration::matrixTile).
+template <ushort Fragments> struct MatrixRows {
+  device const uint2 *rows[Fragments][2];
+};
+
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
-// for Fragments (one or two) fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which MPP reads from
-// device memory), fragment by fragment: fold(f, elements) for each, where elements(write) hands write(row, column,
-// sum) the lane's sums of fragment f (row within the fragment), so the caller can meet its simdgroups' barriers around
-// them. Every row's sums are its own. Per group a lane loads and decodes the chunk of each of its four columns its
-// elements hold (dequant_chunk). Measured against this on a 12-core M6 (Inkling-2-Mini's k, o and k|v at 3 to 16
-// rows): the rows loaded into the left operand from registers, live rows alone and the next group's chunks loaded
-// ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
-// one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
-// four plane addresses a lane rather than one 8% more.
-template <class F, ushort Fragments, class Fold>
-inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
+// for Fragments (one or two) fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which
+// MPP reads from device memory, or the MatrixRows<Fragments> of rows that lie apart), fragment by fragment: fold(f,
+// elements) for each, where elements(write) hands write(row, column, sum) the lane's sums of fragment f (row within the
+// fragment), so the caller can meet its simdgroups' barriers around them. Every row's sums are its own, and the same
+// bits from either source. Per group a lane loads and decodes the chunk of each of its four columns its elements hold
+// (dequant_chunk). Measured against this on a 12-core M6 (Inkling-2-Mini's k, o and k|v at 3 to 16 rows): a matrix's
+// rows loaded into the left operand from registers, live rows alone and the next group's chunks loaded ahead took
+// 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding one
+// column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more; four
+// plane addresses a lane rather than one 8% more.
+template <class F, ushort Fragments, class Rows, class Fold>
+inline void matrix_sums(Rows x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
+  constexpr bool kApart = is_same_v<Rows, MatrixRows<Fragments>>;
   constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
-  // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
-  device bfloat *rows = const_cast<device bfloat *>(x);
+  // A step's 16 inputs of a fragment's 16 rows: of a matrix, a tensor of static extents at its offset (no bounds to
+  // check); of rows that lie apart, the left operand, the lane's elements of which it loads.
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+    if constexpr (kApart) {
+      auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+#pragma unroll
+      for (ushort r = 0; r < 2; ++r) {
+        const bfloat4 v = as_type<bfloat4>(x.rows[fi][r][input / 4]);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i) left[4 * r + i] = v[i];
+      }
+      return left;
+    } else {
+      return tensor(const_cast<device bfloat *>(x) + input + ulong(fi) * kMatrixFragmentRows * input_size,
+                    extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+    }
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto slice = step(0, 0);
+  using Left = decltype(step(0, 0));
   // A cooperative tensor is no array element: the fragments' sums are two tensors, the second unused at one fragment.
   static_assert(Fragments == 1 || Fragments == 2, "a simdgroup holds one or two fragments' sums");
-  auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
-  auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  auto s0 = op.template get_destination_cooperative_tensor<Left, decltype(first), float>();
+  auto s1 = op.template get_destination_cooperative_tensor<Left, decltype(first), float>();
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     fn(ushort(0), s0);
     if constexpr (Fragments > 1) fn(ushort(1), s1);
@@ -100,6 +127,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
     fold(fi, [&](auto write) __attribute__((always_inline)) {
+      // matrix_row and matrix_column, written out: called here they change the compiled code of the dense kernels.
 #pragma unroll
       for (ushort e = 0; e < 16; ++e)
         write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));

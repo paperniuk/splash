@@ -41,8 +41,8 @@ public:
     if (any_ && grid_) return q2k_ ? FormatClass::GridLookupOrQ2K : FormatClass::GridLookup;
     return fourBits_ ? FormatClass::FourBitsOrMore : FormatClass::UnderFourBits;
   }
-
-private:
+  // Whether `format`, of any value, decodes by a grid lookup
+  // (FormatClass::GridLookup's formats).
   [[nodiscard]] static constexpr bool gridLookup(uint32_t format) noexcept {
     switch (format) {
     case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
@@ -50,6 +50,8 @@ private:
     default: return false;
     }
   }
+
+private:
   bool grid_ = true, q2k_ = false, fourBits_ = true, any_ = false;
 };
 

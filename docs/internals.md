@@ -936,7 +936,8 @@ The rules:
 3. *Float projection.* The accelerator tile runs where the device has one,
    from `minimumRows` rows and a grid of its tiles of at least half the class's
    half tiles per core for BF16 values, F32 values or a quantized format's rows.
-4. *MoE.* Every GPU runs the experts on the staged tile: a decode step of
+4. *MoE.* The experts run the staged tile, and on Apple10 and Apple11 the
+   matrix tile where their passes of 32-row tiles run apart: a decode step of
    9 rows to `ops::MoeCalibration::narrowRows` (16 on Apple10 and Apple11, a
    verify block; 8 on Apple9, so none) on 16-row tiles, where an expert takes at
    most one route a row, so its routes are one tile and its weights are read
@@ -953,11 +954,14 @@ The rules:
    64-row passes (`ops::MoePlan` refuses them). The 16-core takes 128,
    where 64-row tiles took the 35B's prefill 1.5-2.5% longer and Inkling's
    1024- and 1536-row chunks no shorter: at 2048 rows on Inkling-2-Mini
-   alone. A row's result is the same bits on every tile. One
-   plan per step serves every block, so its router follows rule 3 in the
-   format of most blocks' routers
-   (`ops::moeRouterFormat`). Every tile's grouped rows are the step's
-   routes', packed (`ops::MoeScratch`). With int8 activations
+   alone. The matrix tile (`MoeConfig::matrixTile`) takes the 32-row tiles
+   of a prefill chunk and of a decode step of more than 64 rows on bf16 rows,
+   which it reads in place, unless most expert tensors decode by grid lookups
+   (IQ3_XXS, IQ2 and IQ1; `ops::moeGridLookupExperts`) or the target holds oQh
+   experts. A row's result is the same bits on every tile. One plan per step
+   serves every block, so its router follows rule 3 in the format of most
+   blocks' routers (`ops::moeRouterFormat`). Every tile's grouped rows are
+   the step's routes', packed (`ops::MoeScratch`). With int8 activations
    on, a prefill chunk whose dense projections run the
    [int8-activation tile](#int8-activation-prefill) runs its experts on int8
    passes too where every block's experts are resident, its routing is one
@@ -968,7 +972,7 @@ The rules:
    (`ops::selectMoe`, `MoeConfig::int8Passes`): from 192 rows on
    Qwen3.6-35B-A3B and Qwen3.5-122B-A10B, 256 on Flint's shape and 308 on
    Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
-   the staged passes.
+   bf16 activations.
 5. *Attention.* The kernels follow how a layout reads its pages
    (`kv::Layout::reads`, below). A sequence of one tile, a decode lane's of
    up to 8 rows, takes one history split per 16 pages its rows read, between
@@ -1025,7 +1029,7 @@ every projection
   from the rows that outnumber the GPU's cores (13 rows on 12 cores; 17 on 16
   and 33 on 32, where a decode tile's class starts too); a MoE target's
   expert passes
-  (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
+  (`ops::selectMoe`), each a class: the 32-row passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
   64-row passes from the rows whose routes average its `wideTileRoutes` an
@@ -1293,7 +1297,8 @@ threadgroups per core into sixteen while partitions keep 512 inputs (Qwen3.8-Fla
 hyper-connection down projection, 320 columns over 10240 inputs; measured on Apple10, and on Apple9
 by width on the 10-core M4, where eight instead took up to 21% more). The MoE experts
 (`runtime/ops/MoE.cpp`) run the staged tile's numerics over the grouped rows on every GPU
-(`kernels/shared/moe_gguf.metal`). A block routes as one of the routings the kernels compile
+(`kernels/shared/moe_gguf.metal`), on the staged tile or the matrix tile (below), the same bits. A
+block routes as one of the routings the kernels compile
 (`ops::kCompiledMoeRoutings`): its router weights a row's top k experts by the softmax of their
 scores (`MoeRouter::Softmax`, the Qwen families) or by each one's sigmoid over the sum of theirs
 (`SigmoidNormalized`, Flint), and every row also visits the `MoeShape::sharedSlices` slices of the
@@ -1320,6 +1325,16 @@ copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-M
 of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
 dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
 the merged kernel's added work.
+On the matrix tile (`MoeConfig::matrixTile`, `moe_expert_gguf_matrix_*`; Apple10 and Apple11, the
+32-row passes of prefill chunks and of decode steps past 64 rows) a gate and an up simdgroup, or two
+of the down pass, each walk all of K for 32 columns of an expert tile in 16-row fragments, one or
+two, the weights decoded into registers as the dense matrix tile does (`matrix_sums`), without its
+partitions of K: the sums are the staged tile's, bit for bit (gguf-moe, in every format and, in
+Q4_K, at every count of live rows). Its lanes load their rows into the left operand themselves, each
+row through its route, so the pass reads the chunk's rows in place (`MoePlan::readsInPlace`): no gather,
+and the grouped input holds the router's scores alone, 2 MB of scratch rather than 75 at the 35B's 2,048 rows.
+MPP's own read of gathered rows took the gate/up pass 11-24% more at 512 and 2,048 rows on the
+32-core M5 Max.
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -1473,10 +1488,11 @@ finite, and a plan of one or two rows on the column tile in every format and in 
 triples within the bound, a fused triple's segments bitwise each one's projection alone, the
 rows past its own unread and unwritten; and
 `gguf-moe`: the float projections on both float tiles and the MoE layer on every GGUF
-plan, the staged 8-, 32- and 64-row tiles, in every format as each routed and shared expert tensor,
-against fp64, bitwise against the full grids and two gate/up passes, every row of the 64-row tiles
-bitwise its row of the 32-row tiles (also over four whole 64-row tiles an expert), a decode step
-routing its lanes' rows alone, no row of no lane, and with the experts in
+plan, the staged 8-, 32- and 64-row tiles and, on Apple10 and Apple11, the matrix tile, in every
+format as each routed and shared expert tensor, against fp64, bitwise against the full grids and two
+gate/up passes, every row of the 64-row tiles and of the matrix tile bitwise its row of the staged
+32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of live
+rows), a decode step routing its lanes' rows alone, no row of no lane, and with the experts in
 permuted slots across a floor chunk and elastic chunks of other, few slots, the last of fewer,
 bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a malformed chunk list
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
@@ -1512,7 +1528,9 @@ instead, marking `selectFloatTile`'s pick; `make benchmark-gguf-moe` times one M
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
 expert passes alone stream its distinct experts at (`'partitions …'`: each decode pass in one and
-two K partitions by rows and threadgroups a core, the numbers behind `MoeCalibration`'s law); `GGUF_MOE_ARGS='repack'` times the repack of
+two K partitions by rows and threadgroups a core, the numbers behind `MoeCalibration`'s law;
+`'tiles …'`: prefill chunks on the staged 32- and 64-row tiles and on the matrix tile);
+`GGUF_MOE_ARGS='repack'` times the repack of
 streamed experts into their slots (`moe_expert_load`, 1 to 32 jobs) and of tensors into an image
 (`gguf_repack`) in the streamed formats, each plane checked bytewise against the reference repack.
 
@@ -1669,7 +1687,7 @@ resident, its routing is one the passes compile (one or two shared slices and Si
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and
 shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`, `quant_moe_int8_format`;
 Qwen3.6-35B-A3B MLX 4-bit, not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
-experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep the staged passes,
+experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep bf16 activations,
 though the tile takes Q8_0 dense projections: no real model has run them on these passes, whose
 rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds
 the chunk's MoE input rows once,
@@ -1679,14 +1697,15 @@ each tile's expert reached as the staged passes reach it, with the SwiGLU interm
 same rule before down. A chunk takes these passes once its routes average six or more an expert
 (`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B and
 Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
-Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes are not shorter in every run, since
-the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
-they are (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone). Decode steps, smaller chunks, streamed experts, GGUF experts and other formats keep the
-staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX the passes take a 2,048-row
-chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context 5% and
-8%. With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
-projections already round, the next-token KL over 96 prefixes of six greedy transcripts is 1.3e-3
+Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes were not shorter than the staged ones in
+every run, since the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
+they were (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
+alone, before the bf16 passes ran on the matrix tile). Decode steps, smaller chunks, streamed experts,
+GGUF experts and other formats keep bf16 activations, and Apple9 runs none of the int8 tiles. On the
+35B MLX the passes took a 2,048-row chunk 9% less time than the staged ones on a 32-core M5 Max and 11%
+on a 20-core M5 Pro, 32K tokens of context 5% and 8%. With `--activations bf16` every chunk's experts
+run the bf16 passes, bit for bit. Against 1.7.0, whose dense projections already round, the next-token
+KL over 96 prefixes of six greedy transcripts is 1.3e-3
 (the same prefixes scored four at a time: 6.9e-4), the most likely token unchanged at every prefix;
 at 2K and 32K tokens of real text it is about that of a cache hit against a cold prefill (1.7e-2
 against 1.3e-2 at 2K, 6.7e-2 against 6.2e-2 at 32K), and a second turn does not add to it. The

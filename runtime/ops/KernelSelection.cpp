@@ -290,7 +290,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // whatever its rows: a request's decode keeps bf16 activations however many
 // requests share its step, its rows past one decode tile's 64 (five to eight
 // lanes) on the staged tile's two row groups (decodeTileRows), past 128 (more
-// than eight lanes) on the prefill tile, and on the staged expert passes. A
+// than eight lanes) on the prefill tile, and on the bf16 expert passes. A
 // decode step rounds where its units take the int8 decode tiles at any of its
 // rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16 rows or
 // more (decodeInt8).
@@ -550,8 +550,16 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   });
 }
 
-// Every GPU runs the experts on the staged tile: against the register tile, a
-// 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
+bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept {
+  size_t lookups = 0;
+  for (const BlockMoeWeights *block : blocks)
+    for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down})
+      lookups += FormatClassifier::gridLookup(projection->routed.formatId);
+  return 2 * lookups > 3 * blocks.size();
+}
+
+// The experts run the staged tile, or the matrix tile below: against the
+// register tile, a 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
 // decode lanes of random routes; Apple9 GPUs of 11 to 40 cores are
 // unmeasured. Plans run 8-row tiles while a step's routes average at most one
 // row per expert (rows * topK <= experts), where 8- and 32-row tiles take the
@@ -576,6 +584,26 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // Flint's routing, of two shared slices, has no 64-row passes (MoePlan
 // refuses them). The int8 passes, whose tile holds 32 rows
 // (GGUF_PREFILL_INT8_ROWS), keep 32-row tiles.
+//
+// The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's
+// and a decode step's past the decode tiles' 64 rows, run the matrix tile on
+// Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh experts
+// excepted, the same bits: its lanes load
+// each route's row where the step holds it, so no gather writes a row a route
+// first (75 MB at the 35B's 2,048 rows) for every column tile to read back.
+// Routes of real prompts, one 35B UD-Q4_K_M layer against the staged passes
+// (IQ4_XS gate and up, Q5_K down), at 64, 128, 256, 512, 1,024 and 2,048
+// rows: 5, 8, 13, 19, 19 and 17% less time on a 32-core M5 Max and 6, 9, 13,
+// 18, 24 and 27% on a 12-core M6. In 26 other formats it took 7-20% less at
+// 512 and 2,048 rows on the M5 Max. On a 16-core M5 Pro, random routes at 64
+// to 2,048 rows, Q4_K with Q5_K took 4-16% less, NVFP4 at Inkling-2-Mini's
+// shape 11-19% and Q2_K 2-13%, but Q3_K 2% less to 5% more (2% less at 2,048 on
+// the M5 Max), which is not worth a rule. The grid lookups' (IQ3_XXS, IQ2, IQ1),
+// whose decode bounds the pass and whose groups each of a column's four lanes
+// decodes whole on the matrix tile, took up to 12% more, so blocks of them
+// (MoeShape::gridLookupExperts) keep the staged tile. So does Apple9, whose
+// matmul runs on the shader cores: the matrix tile over gathered rows took 3%
+// more at 2,048 rows and 45% at 64 on a 10-core M4.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
 // int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
@@ -683,6 +711,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   if (chainable) config.gateUpPartitions = config.downPartitions;
   config.chainedPasses = chainable;
+  config.matrixTile = calibration.moe.matrixTile && !shape.gridLookupExperts &&
+                      config.expertTile == MoeExpertTile::M32 && !config.int8Passes && !config.chainedPasses;
   // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
   // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
   // of up to 16 rows as one tile.
@@ -691,6 +721,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.narrowRows = 0;
     config.int8Passes = false;
     config.chainedPasses = false;
+    config.matrixTile = false;
     config.gateUpPartitions = config.downPartitions = 1;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
   }

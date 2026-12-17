@@ -89,6 +89,10 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
+  // Whether most of the blocks' routed expert tensors decode by grid lookups
+  // (moeGridLookupExperts), which bound their passes: the matrix tile's
+  // lanes decode them slower than the staged tile's (selectMoe).
+  bool gridLookupExperts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.
@@ -359,11 +363,12 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). An oQh block's passes
-  // rotate each pass's grouped rows into the grouped input, which holds them
-  // with their block sums (trellisGroupedBytes).
+  // may read past its live rows (moe_expert_slab.h); a step whose passes read
+  // its rows in place (MoePlan::readsInPlace) has no grouped inputs. An oQh
+  // block's passes rotate each pass's grouped rows into the grouped input,
+  // which holds them with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather
-  // claims it. A narrow step stores only scores and reads inputs in place.
+  // claims it. A step that reads its rows in place stores only the scores.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -416,14 +421,16 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 }();
 
 // The tile applies to grouping, gather and the expert passes together;
-// changing it never changes the physical rows in a command. Plans run their
+// changing it never changes the physical rows in a command, nor does running
+// M32 tiles on the matrix tile (MoeConfig::matrixTile). Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
 // MoeCalibration::wideTileRoutes (selectMoe), whose passes a routing of one
 // shared slice or none compiles: a plan of two slices (Flint's, whose chunks
 // average at most 48 routes an expert) on M64 tiles throws. A row's bits are
-// the same on every tile: the tiles' 8-, 16-, 32- and 64-row matmuls sum its
-// products in one order (moe_live_rows).
+// the same on every tile: the staged tiles' 8-, 16-, 32- and 64-row matmuls
+// (moe_live_rows) and the matrix tile's 16-row fragments sum its products in
+// one order.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The device's policy for a MoE plan, which the execution plans derive.
@@ -453,6 +460,10 @@ struct MoeConfig final {
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
+  // The gate/up and down passes of 32-row tiles on the matrix tile
+  // (moe_expert_gguf_matrix_*), the staged passes' bits, which read the
+  // step's rows in place (MoePlan::readsInPlace; selectMoe).
+  bool matrixTile = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -475,6 +486,11 @@ public:
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  // Whether the gate/up pass reads the step's rows in place, through the
+  // grouped routes, and the step runs no gather: a narrow step's, and one on
+  // the matrix tile (MoeConfig::matrixTile), whose lanes load each live row
+  // where it lies.
+  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
@@ -548,8 +564,8 @@ struct MoE final {
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
-  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
-  // and the combine). A streamed block's runs the gather and the passes over
+  // work (the gather unless the passes read the step's rows in place,
+  // MoePlan::readsInPlace, the expert passes and the combine). A streamed block's runs the gather and the passes over
   // the tiles of experts resident before the load beside it (addResident, as
   // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
   // resident block's runs all of it after the routing (addRouted). Steps
