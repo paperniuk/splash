@@ -1336,6 +1336,13 @@ void ggufCoreLaws() {
       }
 }
 
+// What a staged decode dispatch's pipeline stores of its sums
+// (GGUF_DECODE_EPILOGUE); plain for a dispatch without that constant.
+uint32_t decodeEpilogue(const metal::ComputeDispatch &dispatch) {
+  return dispatch.constants.size() > GGUF_DECODE_EPILOGUE ? dispatch.constants[GGUF_DECODE_EPILOGUE]
+                                                          : GGUF_DECODE_PLAIN;
+}
+
 metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {
   if (!bytes) return {};
   auto buffer = test::sharedBuffer(backend, bytes);
@@ -1684,22 +1691,46 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                        allocate(backend, size.counters)};
     metal::CommandGraph each;
     (void)linear.add(each, tensors, fused, plan);
-    const std::string kernel = config.tile == LinearTile::GgufStaged ? "gguf_decode_q4k_m8_a_f32"
-                                                                     : "gguf_decode_sg_q4k_l1_a_f32";
+    const bool staged = config.tile == LinearTile::GgufStaged;
+    const std::string kernel = staged ? "gguf_decode_q4k_m8" : "gguf_decode_sg_q4k_l1";
     std::vector<uint32_t> offsets;
     for (const metal::ComputeDispatch &dispatch : each.dispatches())
-      if (dispatch.pipelineName == kernel)
+      if (dispatch.pipelineName == kernel && decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32)
         offsets.push_back(static_cast<const GgufDecodeParams *>(dispatch.bytes.front().data)->out_offset);
     require(offsets == std::vector<uint32_t>{0, 2560},
             "an fp32 projection of two tensors did not run " + kernel + " into each one's columns");
   }
+  // What each dispatch of one tensor stores is its pipeline's constant on both decode tiles: the sum, with the residual,
+  // and of a gate/up pair the gate's sum, then the up value times silu of it.
+  const Projection up(5120, 17408, BlockWeights{{segment(5120, 0)}});
+  for (const LinearTile tile : {LinearTile::GgufStaged, LinearTile::GgufRegister})
+    for (const auto &[epilogue, stores] :
+         {std::pair{LinearEpilogue::None, std::vector<uint32_t>{GGUF_DECODE_PLAIN}},
+          {LinearEpilogue::Residual, {GGUF_DECODE_RESIDUAL}},
+          {LinearEpilogue::GateUp, {GGUF_DECODE_PLAIN, GGUF_DECODE_UP_WITH_GATE}}}) {
+      const LinearPlan each = Linear::plan({{5120, 17408}, 8, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
+      const LinearScratchSize size = each.scratchSize();
+      LinearBuffers tensors = buffers;
+      tensors.residual = allocate(backend, uint64_t{each.storageRows()} * 5120 * 2);
+      tensors.gateScratch = allocate(backend, each.gateScratchBytes());
+      tensors.scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
+                         allocate(backend, size.counters)};
+      metal::CommandGraph graph;
+      (void)linear.add(graph, tensors, up, each, epilogue == LinearEpilogue::GateUp ? &matching : nullptr);
+      std::vector<uint32_t> constants;
+      for (const metal::ComputeDispatch &dispatch : graph.dispatches())
+        if (dispatch.pipelineName.starts_with("gguf_decode_")) constants.push_back(decodeEpilogue(dispatch));
+      require(constants == stores, std::string(tile == LinearTile::GgufStaged ? "staged" : "register") +
+                                       " dispatches of epilogue " + std::to_string(unsigned(epilogue)) +
+                                       " do not store what it asks");
+    }
   // A vocabulary head past a decode tile's rows in a decode step: one plan on the matrix or prefill tile, whose row groups
   // share a pass over the weights, and on Apple9's staged tile passes of 64 rows and the rest (headPassRows), one or two
   // rows on the column tile. Its storage reaches the rows its plans store, whole 32 where the prefill tile may run them,
   // and its input is plain where it runs passes. On four Apple10 cores the prefill tile takes it from 65 rows.
   for (const auto &[family, cores, headRows, kernels, storage] :
-       {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_m64_a_f32", "gguf_column_a_f32"}, 66U},
-        {9U, 16U, 100U, {"gguf_decode_q4k_m64_a_f32", "gguf_decode_q4k_m48_a_f32"}, 112U},
+       {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_m64", "gguf_column_a_f32"}, 66U},
+        {9U, 16U, 100U, {"gguf_decode_q4k_m64", "gguf_decode_q4k_m48"}, 112U},
         {10U, 16U, 40U, {"gguf_matrix_a_f32_w32"}, 64U}, {10U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U},
         {10U, 4U, 66U, {"gguf_prefill_q4k_a_f32"}, 96U}, {10U, 4U, 128U, {"gguf_prefill_q4k_a_f32"}, 128U},
         {10U, 16U, 200U, {"gguf_prefill_q4k_a_f32"}, 224U}, {11U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U}}) {
@@ -1713,7 +1744,11 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     metal::CommandGraph graph;
     (void)step.addHead(graph, backend, tensors, head, headRows);
     std::vector<std::string> ran;
-    for (const metal::ComputeDispatch &dispatch : graph.dispatches()) ran.emplace_back(dispatch.pipelineName);
+    for (const metal::ComputeDispatch &dispatch : graph.dispatches()) {
+      ran.emplace_back(dispatch.pipelineName);
+      require(!ran.back().starts_with("gguf_decode_q4k_m") || decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32,
+              "a staged pass of a vocabulary head does not store fp32 rows");
+    }
     const std::string what = "a vocabulary head of " + std::to_string(headRows) + " rows on Apple" + std::to_string(family);
     require(ran == kernels, what + " ran " + std::to_string(ran.size()) + " dispatches, the first " +
                                 (ran.empty() ? "none" : ran.front()));

@@ -1572,9 +1572,11 @@ on in NaN as it would in bf16: a projection's outputs are not finite, and an
 attention row's softmax statistics are NaN, which the reduce writes as zeros.
 
 A GGUF kernel of one quantized tensor names its epilogue last: `a` none, `r` residual, `g` the
-up pass with the silu gate. The staged ones are `gguf_decode_<format>_m<rows>_<e>`, with gate and
-up in one pass `gguf_decode_<format>_m<rows>_gate_up`, and
-`gguf_prefill_<format>_<e>`, the register ones `gguf_decode_sg_<format>_l<lanes>_<e>`, and the
+up pass with the silu gate. The staged decode ones are `gguf_decode_<format>_m<rows>` and the
+register ones `gguf_decode_sg_<format>_l<lanes>`, whose pipelines take their epilogue, or the
+logits' fp32 rows, as a function constant (`GGUF_DECODE_EPILOGUE`), so that the library holds each
+tile once, with gate and up in one pass `gguf_decode_<format>_m<rows>_gate_up`, the prefill ones
+`gguf_prefill_<format>_<e>`, and the
 experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their down pass
 `moe_expert_gguf_m<rows>_down`; the fused projections run
 `gguf_column_fused` on the column tile, `gguf_decode_fused_m<rows>` and

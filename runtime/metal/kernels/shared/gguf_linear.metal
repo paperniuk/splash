@@ -131,12 +131,12 @@ inline void gguf_prefill_group(bool whole, device bfloat *input, device uchar *w
 // plan of at most 8 may run the 16-row tile (LinearPlan::storageRows); the padding rows are computed and discarded.
 // Rows are independent, so every active row is the bits of any other tile height (gguf-projection checks it); the
 // 32-row tile at 24 rows costs what it costs at 32, 3-15% less than a 16-row plus an 8-row matmul per stage.
-// Gate/up runs as a gate pass (a) into the gate scratch and an up pass (g) whose epilogue applies silu(gate) to the bf16
-// up value, as the Apple9 register kernels do. The destination's type Out is bf16, or fp32 for the plain epilogue's
-// logits (a_f32, ops::Projection::destination). Each column tile walks its partition from the step staged_first_step
+// Gate/up runs as a gate pass into the gate scratch and an up pass whose epilogue applies silu(gate) to the bf16 up
+// value, as the Apple9 register kernels do. Each column tile walks its partition from the step staged_first_step
 // gives it (kernels/common/gguf_staged_tile.h): in lockstep, or spread when p.spread is set.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
-inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
+constant uint kDecodeEpilogue [[function_constant(GGUF_DECODE_EPILOGUE)]];
+template <class F, ushort Rows>
+inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
                              device coherent(device) float *partials, device atomic_uint *counters, device bfloat *aux,
                              constant GgufDecodeParams &p, uint2 group, uint simd_lane, uint simd_group,
                              threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival) {
@@ -149,8 +149,7 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
                                           staged_first_step(group.x, sb, se, p.spread), acc);
   gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0,
                         simd_group * 32 + simd_lane, arrival, [&](uint row, uint column, float v) {
-    const ulong o = ulong(row) * p.out_stride + column0 + column;
-    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+    gguf_decode_store(output, v, aux, ulong(row) * p.out_stride + column0 + column, kDecodeEpilogue);
   });
 }
 // The staged decode kernels: grid (column tiles, K partitions, row groups), two simdgroups. A plan of more rows than
@@ -161,9 +160,9 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
 // 48 rows and 1.12 at 97-128 on two of 64, against 1.07 and 1.32 on the prefill tile then, of 128 rows, and 0.90-0.96 and
 // 1.04-1.19 as two dispatches of the decode tiles (64 rows and the rest), in one run. The groups of a
 // column tile in one threadgroup, whose simdgroups then wait on each other, were no faster.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
+template <class F, ushort Rows>
 kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
-                        device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
+                        device uchar *meta [[buffer(3)]], device bfloat *output [[buffer(4)]],
                         device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
                         device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
                         uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
@@ -179,29 +178,23 @@ kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[b
   if (group.z != 0) {
     const ulong rows = ulong(group.z) * Rows;
     input += rows * p.input_size;
-    output += rows * p.out_stride;
+    output += rows * p.out_stride * (kDecodeEpilogue == GGUF_DECODE_FLOAT32 ? sizeof(float) / sizeof(bfloat) : 1);
     partials += rows * p.splits * p.out_stride;
     counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
     aux += rows * p.out_stride;
   }
-  gguf_decode_tile<F, Rows, Ep>(input, w0, w1, meta, output, partials, counters, aux, p, group.xy, simd_lane, simd_group,
+  gguf_decode_tile<F, Rows>(input, w0, w1, meta, output, partials, counters, aux, p, group.xy, simd_lane, simd_group,
                                 stage, tl, &arrival);
 }
-template <class Out>
-using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device Out *,
+using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device bfloat *,
                               device coherent(device) float *, device atomic_uint *, device bfloat *,
                               constant GgufDecodeParams &, uint3, uint, uint);
-#define GGUF_DECODE(F, f, R, ep, Ep, Out) \
-  template [[host_name("gguf_decode_" #f "_m" #R "_" #ep)]] kernel GgufDecodeKernel<Out> gguf_decode<F, R, Ep, Out>;
-#define GGUF_DECODE_ROWS(F, f, ep, Ep, Out)                                                                     \
-  GGUF_DECODE(F, f, 8, ep, Ep, Out) GGUF_DECODE(F, f, 16, ep, Ep, Out) GGUF_DECODE(F, f, 32, ep, Ep, Out)       \
-  GGUF_DECODE(F, f, 48, ep, Ep, Out) GGUF_DECODE(F, f, 64, ep, Ep, Out)
+#define GGUF_DECODE(F, f, R) \
+  template [[host_name("gguf_decode_" #f "_m" #R)]] kernel GgufDecodeKernel gguf_decode<F, R>;
 #define GGUF_DECODE_FORMAT(F, f)                                                                                  \
-  GGUF_DECODE_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_ROWS(F, f, a_f32, EpNone, float)                          \
-  GGUF_DECODE_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_ROWS(F, f, g, EpUpWithGate, bfloat)
+  GGUF_DECODE(F, f, 8) GGUF_DECODE(F, f, 16) GGUF_DECODE(F, f, 32) GGUF_DECODE(F, f, 48) GGUF_DECODE(F, f, 64)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
 #undef GGUF_DECODE_FORMAT
-#undef GGUF_DECODE_ROWS
 #undef GGUF_DECODE
 
 // Gate/up in one dispatch, where gate and up share their format (ops::Linear, LinearConfig::oneGateUpPass): grid

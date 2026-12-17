@@ -26,6 +26,18 @@
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)
+// What a staged or register decode dispatch of one tensor stores of its sums,
+// function constant GGUF_DECODE_EPILOGUE of its pipeline
+// (gguf_decode_<format>_m<rows>, gguf_decode_sg_<format>_l<lanes>): bf16 of the
+// sum, of the sum plus the residual, or of its bf16 value times silu of the
+// gate, or the sum itself in fp32 rows (the logits). The function holds all
+// four, which a function each would repeat the tile for: 29 KB a format and
+// height of the staged tile, 12 KB a format and lane count of the register tile.
+#define GGUF_DECODE_EPILOGUE 4
+#define GGUF_DECODE_PLAIN 0u
+#define GGUF_DECODE_RESIDUAL 1u
+#define GGUF_DECODE_UP_WITH_GATE 2u
+#define GGUF_DECODE_FLOAT32 3u
 // Decode tile of a gate/up pair of one format in one pass
 // (LinearConfig::oneGateUpPass): one simdgroup staging the same
 // GGUF_STAGED_COLUMNS columns of both tensors.
