@@ -1073,7 +1073,8 @@ what memory needs now or writes a spilling request's KV, and while a request
 waits for that memory, and take at most a quarter of its writes in flight. The
 [persistent cache](#persistent-cache) copies points by progress instead,
 whether memory has run short or not and while their requests run too, and makes
-room for them only from copies no state needs and history.
+room for them only from copies no state needs, history and conversations memory
+has let go that no request has used for six hours.
 
 Once a conversation goes on, the restore points of its earlier turns are
 history. As they leave memory the cache writes a conversation's first one and
@@ -1300,29 +1301,33 @@ memory lets them go or a crash comes) together, the least recently used first,
 and the only copies of a prefix memory no longer holds, which cost a hit, last. A
 write takes room only from what is worth less than what it writes. A point's
 copies, being copies of what memory holds, take room only from copies no state
-needs and history: under a full quota a conversation's newer point is refused
-(`write_behind.refused`) rather than take another resident conversation's
-point, which that conversation's next point would write again whole, and so
-on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes before
-this rule). A point's chain is copied before its state, so a refused point
-leaves no state copy, only copies its next attempt goes on from, and an
-attempt that finds no room writes nothing: with nobody new arriving, a full
-quota writes nothing. Memory letting pages go writes them as before, taking
-the room of history and of copies of what memory holds, those of the
-conversation used longest ago first.
+needs, from history, and then from the conversation unused longest that memory
+has let go, once that is six hours. A quota that holds no such conversation
+refuses a newer point (`write_behind.refused`) rather than take that of another
+conversation memory holds, which the other's next point would write again whole,
+and so on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes
+before this rule). A point's chain is copied before its state, so a refused
+point leaves no state copy, only copies its next attempt goes on from, and an
+attempt that finds no room writes nothing: conversations that memory holds write
+nothing once the quota is full, with nobody new arriving. Memory letting pages
+go writes them as before, taking the room of history and of copies of what
+memory holds, those of the conversation used longest ago first.
 
 What a crash takes back depends on which of three states the cache is in:
 
 - While the quota has room, every conversation's newest point within a stride
   is on the SSD, and the crash bound above holds.
-- Once the quota is full, new points are refused: each conversation keeps the
-  last point it had copied, or none, and a crash loses everything past it,
-  more than a stride, up to the whole conversation. The quota does not turn
-  over by recency here: a conversation nobody has used for hours keeps its
-  point's room while memory holds it, so a restart may take that conversation
-  back whole and the one in use only up to an older point. The log says so
-  when a copy ahead first finds the quota full, and again each time one does
-  after another found room.
+- Once the quota is full, a new point takes the room of the conversation unused
+  longest that memory has let go, and the crash bound still holds for the
+  conversations memory has. Where none is unused for six hours, as in a quota
+  that fills sooner, or while memory holds every conversation that fills it, new
+  points are refused: each conversation keeps the last point it had copied, or
+  none, and a crash loses everything past it, more than a stride, up to the
+  whole conversation. The log says so when a copy ahead first finds no room, and
+  again each time one does after another found room. What a restart takes back
+  counts as unused for six hours until a request uses it, as nothing records
+  when it last was, and goes in the order it was last used, or after a crash in
+  the order its points were written.
 - Once memory has let go more than the quota holds, the SSD holds what memory
   let go, which this process reads back as hits, and a crash may take back
   nothing: each demotion takes the room of the copies of the conversation used

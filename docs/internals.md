@@ -4650,14 +4650,29 @@ refused, and once the quota is full a reclaim writes what it takes, as for any
 victim without a copy, in the one replacement order below. A persistent tier copies its points, whether memory has run short or
 not and in use too, so that a start after a crash takes them back, makes room
 for it only from what is worth less than a copy of what memory holds: window
-parts no point needs, copies no state needs and history, never another
-resident conversation's point nor an only copy (`nextDiskReplacement`'s
-`ahead`). A point that finds no such room is refused and asks again at its
-next stride; had it taken a resident conversation's point, that
-conversation's next stride would have copied its chain again whole and taken
-another's, so that conversations taking turns at a full quota rewrote each
-other's chains without end (on Inkling-2-Mini at a 7G quota 96 % of the pages
-copied ahead had been copied before). `Cache::persist` copies the chain first
+parts no point needs, copies no state needs, history and then the point only
+the SSD holds that no request has used for six hours
+(`WriteBehind::kIdleMilliseconds`), never a copy of what memory holds nor a
+point used since (`nextDiskReplacement`'s `ahead`). A point that finds no such
+room is refused and asks again at its next stride; had it taken a resident
+conversation's point, that conversation's next stride would have copied its
+chain again whole and taken another's, so that conversations taking turns at a
+full quota rewrote each other's chains without end (on Inkling-2-Mini at a 7G
+quota 96 % of the pages copied ahead had been copied before), however long each
+takes to return. The six hours tell a conversation that ended from one that
+comes back: on a quota full of ended ones a point would else be refused for as
+long as the process runs, and a restart would take back those and not the ones
+in use. Write-behind notes the recency order's value each minute, by the awake
+clock, and names the one of six hours ago (`Cache::idleSince`), so an age is
+never overstated; what a restart takes back was last used at a time nothing
+records and is idle until a request uses it, so a quota that was full turns
+over from the start. A demotion keeps an idle point until the copies of what
+memory holds are gone: it would cost a hit, and they are only written again as
+memory lets their pages go. Each copy a point writes counts as used as it is
+written (`KvCache::refreshCopies`, as a restore does): by their blocks'
+publication the first copies of a conversation that began hours ago would be
+the oldest, and the next demotion would break the point just written.
+`Cache::persist` copies the chain first
 and the state last, so a refused point leaves no state copy, only copies of
 resident K/V that its next attempt goes on from, and an attempt that finds no
 room writes nothing. A conversation whose point is refused keeps its older
@@ -4786,8 +4801,9 @@ point restored through needs nothing (rank 0); 3, a request: the only copy of
 a state in use. A state on the SSD is history only where a deeper state of its
 chain supersedes it and holds an SSD copy itself. A write takes room only from
 what is worth less than what it writes, its worth the rank of what it writes
-and its last use (`Cache::writeWorth`): a persistent copy ahead from rank 0 and
-history; a demotion or a state's write of a point from ranks 0 and 1 and the
+and its last use (`Cache::writeWorth`): a persistent copy ahead from rank 0,
+history and then the only copy of a point idle for six hours and used before
+its own; a demotion or a state's write of a point from ranks 0 and 1 and the
 points used before its own; a write sparse history makes of history, the
 state's and its window parts', from rank 0 and the rank-1 copies used before
 its own, never a point's only copy; a Spill lane's active KV, and the limit as
