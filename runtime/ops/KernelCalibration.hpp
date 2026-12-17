@@ -601,9 +601,11 @@ inline constexpr uint32_t kPrefillWholeFromThreadgroups = 6;
 // less time than on the shared one on a 10-core M4 (bf16, over the 27B's gate/up
 // and down projections at 144 to 2048 rows; F16 reads as many bytes and was not
 // timed). It keeps a dispatch a format: in one dispatch, under shader validation
-// on that M4, the short row groups of one set of three formats of 55 (Q2_K,
-// IQ2_XS and IQ1_S) summed wrong in every run, as one set's did on the decode
-// tile's row groups (Linear::addGgufStaged), and none did without validation.
+// on that M4, two sets of three formats summed wrong. Q2_K, IQ2_XS and IQ1_S, one
+// set of 55, did in the short row groups of every run, as one set did on the
+// decode tile's row groups (Linear::addGgufStaged); Q8_0, BF16 and Q4_K did in 47
+// of 3,216 cases, in whole groups of 48 rows too. None of the 55 did without
+// validation.
 inline constexpr ProjectionCalibration kApple9Projection{
     .operationsPerSecond = 400'000'000'000,
     .columnSplits = kColumnLaw,
