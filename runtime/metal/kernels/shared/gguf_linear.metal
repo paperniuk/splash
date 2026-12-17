@@ -199,12 +199,13 @@ QUANT_FORMATS(GGUF_DECODE_FORMAT)
 #undef GGUF_DECODE_FORMAT
 #undef GGUF_DECODE
 
-// Gate/up in one dispatch, where gate and up share their format (ops::Linear, LinearConfig::oneGateUpPass): grid
-// (32-column tiles, K partitions), threadgroups of one simdgroup that stages the gate's and the up's same 32 columns
-// (gguf_staged_pair_steps), so the per-step latency of a tile's chain serves both tensors. Its simdgroup holds both
-// tensors' sums of every row, so the pair holds up to 32 rows (kMaximumPairRows); 64 run two passes. Each walks from the step its
-// 64-column tile walks from in the two passes, so at the same K split gate and up are the bits of the gate pass's and
-// of the up pass's sums, and the output is bf16(up) * silu(bf16(gate)) as the up pass writes it (gguf_store_gate_up).
+// Gate/up in one dispatch (ops::Linear, LinearConfig::oneGateUpPass), where gate and up share their format: PQ2_0 alone,
+// whose rotated pairs stay on the staged tile on every GPU. Grid (32-column tiles, K partitions), threadgroups of one
+// simdgroup that stages the gate's and the up's same 32 columns (gguf_staged_pair_steps), so the per-step latency of a
+// tile's chain serves both tensors. Its simdgroup holds both tensors' sums of every row, so the pair holds up to 32 rows
+// (kMaximumPairRows); 64 run two passes. Each walks from the step its 64-column tile walks from in the two passes, so at
+// the same K split gate and up are the bits of the gate pass's and of the up pass's sums, and the output is bf16(up) *
+// silu(bf16(gate)) as the up pass writes it (gguf_store_gate_up).
 template <class F, ushort Rows>
 kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
                                 device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
@@ -232,12 +233,9 @@ kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar
 using GgufDecodeGateUpKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device uchar *,
                                     device uchar *, device uchar *, device bfloat *, device coherent(device) float *,
                                     device atomic_uint *, constant GgufDecodeParams &, uint2, uint);
-#define GGUF_DECODE_GATE_UP(F, f, R) \
-  template [[host_name("gguf_decode_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<F, R>;
-#define GGUF_DECODE_GATE_UP_FORMAT(F, f) GGUF_DECODE_GATE_UP(F, f, 8) GGUF_DECODE_GATE_UP(F, f, 16) GGUF_DECODE_GATE_UP(F, f, 32)
-QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
-#undef GGUF_DECODE_GATE_UP_FORMAT
-#undef GGUF_DECODE_GATE_UP
+template [[host_name("gguf_decode_pq20_m8_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 8>;
+template [[host_name("gguf_decode_pq20_m16_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 16>;
+template [[host_name("gguf_decode_pq20_m32_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 32>;
 
 // Fused projections (kernels/common/gguf_segments.h) on the staged tile: the threadgroup's column tile picks its
 // segment, and the segment's format picks the decode; every segment takes the same K splits, and its tiles walk as its

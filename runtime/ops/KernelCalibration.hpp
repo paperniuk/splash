@@ -56,7 +56,7 @@ struct WaveLaw final {
   // gguf_decode_<format>_m<rows>_<e> and gguf_decode_fused_m<rows>: two
   // simdgroups, 64 columns.
   StagedOccupancy tile;
-  // gguf_decode_<format>_m<rows>_gate_up: one simdgroup, 32 columns of each
+  // gguf_decode_pq20_m<rows>_gate_up: one simdgroup, 32 columns of each
   // tensor.
   StagedOccupancy gateUpPair;
   // From wideBits16 sixteenths of a bit per weight `tile`'s first wave
@@ -164,7 +164,8 @@ struct ProjectionCalibration final {
   RegisterBoundary decodeRegister;
   // From this many cores the staged decode walks spread (LinearConfig::spread).
   uint32_t spreadFromCores;
-  // From this many cores a gate/up pair of one format may run in one pass.
+  // From this many cores a rotated PQ2_0 gate/up pair, which no matrix tile
+  // takes, may run in one pass.
   uint32_t onePassFromCores;
   // One unsplit table tile of rows (at most 8) of fewer bits per weight than
   // this, in sixteenths, runs the staged 16-row tile; 0 never.
@@ -530,9 +531,10 @@ inline constexpr RegisterBoundary kApple10DecodeRegister{{{
 // and 20.
 inline constexpr uint32_t kApple10SpreadFromCores = 16;
 
-// From as many cores a gate/up pair of one format may run in one pass, each
-// simdgroup staging both tensors, where the wave law takes it: the 27B pair
-// takes 8-9% less time on a 40-core M5 Max, 2-11% more on a 12-core M6.
+// From as many cores a rotated PQ2_0 gate/up pair may run in one pass, each
+// simdgroup staging both tensors, where the wave law takes it: measured on the
+// 27B's pair in bf16 activations, which took 8-9% less time on a 40-core M5
+// Max, 2-11% more on a 12-core M6.
 inline constexpr uint32_t kApple10OnePassFromCores = 16;
 
 // One lane of a projection whose quantized segments store fewer than 4.5

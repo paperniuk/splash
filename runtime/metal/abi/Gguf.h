@@ -39,7 +39,7 @@
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
 #define GGUF_DECODE_FLOAT32 3u
-// Decode tile of a gate/up pair of one format in one pass
+// Decode tile of a PQ2_0 gate/up pair in one pass
 // (LinearConfig::oneGateUpPass): one simdgroup staging the same
 // GGUF_STAGED_COLUMNS columns of both tensors.
 #define GGUF_GATE_UP_THREADS 32u

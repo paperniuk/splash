@@ -154,12 +154,10 @@ uint64_t stagedTime(uint64_t groups, uint32_t steps, uint32_t splits, uint32_t r
 // may run in one pass), and passes, of least time; ties keep fewer
 // partitions, then one pass. A `wide` unit's tile saturates from
 // law.wideSaturating threadgroups per core. The law tells the pass modes
-// apart only where a last wave falls below its floor (the 27B pair's 17
-// one-pass threadgroups per core on a 32-core M5 Max: the 17th runs a second
-// wave alone, 333 us against 245 in two passes). Elsewhere it ties, and one
-// pass takes up to 22% less time in 133 of the 152 tied cases measured. Below
-// ProjectionCalibration::onePassFromCores a pair runs two passes whatever the
-// law.
+// apart only where a last wave falls below its floor. Elsewhere it ties, and
+// one pass took up to 22% less time in 133 of the 152 tied cases measured, of
+// MLX 4-bit pairs. Below ProjectionCalibration::onePassFromCores a pair runs
+// two passes whatever the law.
 SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                        Passes passes, bool wide) {
   const uint32_t tileRows = stagedTileRows(rows);
@@ -240,7 +238,8 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   const uint32_t cores = calibration.cores;
   const uint32_t tiles = tableTiles(w.rows);
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp,
-             onePass = gateUp && unit.oneFormat && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows;
+             onePass = gateUp && unit.oneFormat && unit.decodeInt8Takes && cores >= p.onePassFromCores &&
+                       w.rows <= kMaximumPairRows;
   if (unit.registerTakes &&
       registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
                 cores))
@@ -467,14 +466,14 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
 // rises with the rows (a split's partials grow with its rows alone, the same
 // in either pass mode);
 // and a gate/up pair of one format, which its shape does not tell from one of
-// two, in one pass: on the column tile at the rows that holds, else on the
-// staged one-pass tile where it may and that holds its rows. With int8
-// activations on, a unit the int8 decode tiles take also has each staged
-// configuration's int8 form where decodeInt8 takes it at its splits, or at the
-// most fewer that keep whole PQ2_0 blocks, as a plan of the unit's own bits per
-// weight may split; past the decode tiles' rows, where its plans stage in int8
-// alone (selectProjection), the int8 form of its rows' staged configuration,
-// whose row groups grow with the rows.
+// two, in one pass: on the column tile at the rows that holds, else, a rotated
+// PQ2_0 one, on the staged one-pass tile where it may and that holds its rows.
+// With int8 activations on, a unit the int8 decode tiles take also has each
+// staged configuration's int8 form where decodeInt8 takes it at its splits, or
+// at the most fewer that keep whole PQ2_0 blocks, as a plan of the unit's own
+// bits per weight may split; past the decode tiles' rows, where its plans stage
+// in int8 alone (selectProjection), the int8 form of its rows' staged
+// configuration, whose row groups grow with the rows.
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
@@ -507,7 +506,8 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   // One of several tensors may run the prefill tile where the shape's stages.
   const LinearConfig fused = bf16Projection(calibration, step, w, {.lightDecode = unit.lightDecode, .fused = true}, {});
   if (fused.tile == LinearTile::GgufPrefill && fused != configurations.front()) configurations.push_back(fused);
-  if (w.epilogue == LinearEpilogue::GateUp && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows)
+  if (w.epilogue == LinearEpilogue::GateUp && unit.decodeInt8Takes && cores >= p.onePassFromCores &&
+      w.rows <= kMaximumPairRows)
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::One));
   if (int8Activations == Int8Activations::On && unit.decodeInt8Takes) {
     const std::vector<LinearConfig> stagedForms =

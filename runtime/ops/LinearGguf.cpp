@@ -484,9 +484,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
 // up to kMaximumFineStagedRows: every row of the plan's storage in each
 // threadgroup's tile, grid (64-column tiles, K splits), or past one tile's
 // rows its row groups, grid (64-column tiles, K splits, row groups). A gate/up
-// runs as two passes, or, where
-// selectProjection sets LinearConfig::oneGateUpPass, as one pass over
-// 32-column threadgroups of one simdgroup each. In int8 activations
+// runs as two passes, or, a rotated PQ2_0 one where selectProjection sets
+// LinearConfig::oneGateUpPass, as one pass over 32-column threadgroups of one
+// simdgroup each. In int8 activations
 // (LinearConfig::decodeInt8) the same dispatches run the int8 tiles of the
 // segments' one format over the int8 rows of b.input, each K split holding
 // whole blocks of it, at any rows in their row groups (int8RowGroups).
@@ -542,6 +542,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
+    if (!quant_decode_int8_format(u.formatId))
+      throw std::invalid_argument("the staged block tile runs gate and up in one pass in PQ2_0 alone");
     graph.add(decodeKernel(config.decodeInt8, u.name(), rows, "gate_up"),
               {b.input, g.plane0, g.plane1Slot(), g.meta, u.plane0, u.plane1Slot(), u.meta, b.output, partials,
                counters},

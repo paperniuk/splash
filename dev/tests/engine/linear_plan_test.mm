@@ -1742,6 +1742,15 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                                        " dispatches of epilogue " + std::to_string(unsigned(epilogue)) +
                                        " do not store what it asks");
     }
+  // Gate and up share a pass of the staged tile in PQ2_0 alone, the one format it is compiled for.
+  {
+    const LinearPlan one = Linear::plan({{5120, 17408}, 8, LinearEpilogue::GateUp},
+                                        {.tile = LinearTile::GgufStaged, .oneGateUpPass = true}, FloatOutput::BFloat16);
+    metal::CommandGraph graph;
+    rejects([&] { (void)linear.add(graph, bound(one), up, one, &matching); },
+            "runs gate and up in one pass in PQ2_0 alone", "a Q4_K pair shared a pass of the staged tile");
+    require(graph.empty(), "a refused one-pass pair encoded a dispatch");
+  }
   // A dispatch of several tensors holds their formats alone, each once and ascending, the last repeated to three.
   const Projection mixed(5120, 17408,
                          BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q80, 4096, 17408, 0),

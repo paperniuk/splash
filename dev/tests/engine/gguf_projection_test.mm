@@ -15,8 +15,8 @@
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
 //   decode step's rows on Apple9's, Apple10's and Apple11's rows, each its tensors' own configuration and each
 //   tensor's columns bit for bit its own projection's;
-// - gate/up: each format's gate with the next format the tile takes as up, and, where the family plans it, in one pass
-//   (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
+// - gate/up: each format's gate with the next format the tile takes as up, and PQ2_0's, where the family plans it, in
+//   one pass (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
 // - prefill: the prefill tile with each epilogue, the same bits from run to run and nothing past its storage rows, and
 //   chunks of 8 to 168 rows on the staged tile, unsplit, equal to it bitwise; fused segments at their column offsets;
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
@@ -1029,16 +1029,18 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
           " gate and up format pairs at N 256 and 4 at N 1024, 1-4 lanes, within fp64");
 }
 
-// Gate/up in one pass (LinearConfig::oneGateUpPass) on the staged tile, gate and up in each format ([768, K]), and in
-// Q4_K and MLX 4-bit at the 27B's [17408, 5120]: at every lane count, K split the tile takes and walk, and for one
-// lane on the 16-row tile too, bitwise the output of the gate and up passes, whatever the partials held before.
+// Gate/up in one pass (LinearConfig::oneGateUpPass) on the staged tile, gate and up in PQ2_0, the one format it is
+// compiled for (linear-plan holds the refusal of any other), at [768, K] and the 27B's [17408, 5120]: at every lane
+// count, K split the tile takes and walk, and for one lane on the 16-row tile too, bitwise the output of the gate and up
+// passes, whatever the partials held before.
 void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
   if (!onePassRuns(linear) || (spread && !spreadRuns(linear))) {
     section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: skipped, the family never plans it");
     return;
   }
   uint32_t mostSplits = 1;
-  const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
+  const auto pairs = [&](uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
+    constexpr Fmt f = Fmt(GGUF_FMT_PQ20);
     const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
     const Projection gate = projection({&g}, columns), up = projection({&u}, columns);
     const std::vector<float> x = activations(Inputs::Dense, kMaximumRows, K);
@@ -1070,12 +1072,11 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
   };
   const uint32_t K = decodeInputs(spread);
   constexpr uint32_t kAllLanes[] = {1, 2, 3, 4}, kEndLanes[] = {1, kMaximumLanes};
-  for (int fi = 0; fi < FMT_COUNT; ++fi)
-    if (testedFormat(fi)) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
-  for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndLanes);
-  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + formatCount() +
-          " formats at 768x" + std::to_string(K) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, "
-          "S 1-" + std::to_string(mostSplits) + ", one lane on the 16-row tile too, bitwise the two passes");
+  pairs(768, K, 768 + kPadding, kAllLanes);
+  pairs(17408, 5120, 17408, kEndLanes);
+  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: PQ2_0 at 768x" + std::to_string(K) +
+          ", 1-4 lanes, and at 17408x5120, 1 and 4 lanes, S 1-" + std::to_string(mostSplits) +
+          ", one lane on the 16-row tile too, bitwise the two passes");
 }
 
 // ---------------------------------------------------------------- prefill

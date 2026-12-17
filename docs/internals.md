@@ -996,7 +996,7 @@ The rules:
    counting both tensors'. It splits by `registerSplits`. Otherwise the staged
    tile runs at the fewest of 8, 16, 32, 48 or 64 rows (on Apple9 whole 8 up to
    56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
-   pair of one format from `onePassFromCores`), its walks spread from
+   rotated PQ2_0 pair from `onePassFromCores`), its walks spread from
    `spreadFromCores`, and a plan of one table tile unsplit on the 16-row tile
    below `sixteenRowBelowBits16` sixteenths of a bit per weight, and from
    there under the wave law where its grid runs in as many waves of that tile
@@ -1309,7 +1309,7 @@ its meta unit when it enters a new one, load while the previous step's matmul ru
 column tile of a decode projection starts its walk over its K partition at its own step
 (`staged_first_step`, `LinearConfig::spread`), so the tiles do not all wait on the same freshly
 written slice of the input at once; the MoE experts, prefill, Apple9 and fewer cores walk in
-lockstep. There a dense gate/up pair whose tensors share their format may also decode in one
+lockstep. There a rotated PQ2_0 gate/up pair may also decode in one
 dispatch (`LinearConfig::oneGateUpPass`), each simdgroup staging both tensors' columns, where
 the staged split law below takes it. Its output is bitwise the two passes' at the same K split;
 where its split differs from the two passes', its sums are reassociated. A plan of 17 to 32 rows
@@ -1330,9 +1330,8 @@ them kernel sweeps alone measured one, 24 threadgroups per core, where Q4_K and 
 1.4-2.8% less time on 16 rows on macOS 27 (16-core M5 Pro, 32-core M5 Max) and Q4_K 1.0% more
 on a 20-core M5 Pro on macOS 26.5. The 27B's 4.5-bit gate/up passes (17 threadgroups per core
 on 16 cores, two waves of either tile; 8.5 on 32, one) take 7.1-8.2% and 0.7-1.2% less time on
-it, its Q5_K passes 2.6-4.4% more on 16 cores; on 20 cores its pair runs in one pass, which
-takes 4.1-4.5% less on 16 rows. A 10240 x 5120 Q4_K (10 per core on 16 cores: one wave of the
-8-row tile, two of the 16-row tile) keeps 8 rows, where 16 take 17.5-18.7% more, and so do the
+it, its Q5_K passes 2.6-4.4% more on 16 cores. A 10240 x 5120 Q4_K (10 per core on 16 cores: one
+wave of the 8-row tile, two of the 16-row tile) keeps 8 rows, where 16 take 17.5-18.7% more, and so do the
 248320-column heads, which run more waves of it (27 against 25 on 16 cores, 14 against 13 on
 32) and took 1.1% less to 2.0% more time on it. Apple11's (the M6's) 16-row tile takes as long
 a wave as its 8-row tile from four and a half bits, so there its lanes keep 8 rows
@@ -1357,7 +1356,7 @@ the storage rows also follow): every tile runs a fused projection's segments at 
 each as its own projection would (gguf-projection), so each tensor's columns are the bits of its
 own plan, in one dispatch where the tile fuses them.
 
-Apple10's staged tile splits K across threadgroups, and runs a gate/up pair in one pass or two,
+Apple10's staged tile splits K across threadgroups, and runs a PQ2_0 gate/up pair in one pass or two,
 by one wave law (`WaveLaw`, `runtime/ops/KernelSelection.cpp`), for decode steps and short
 prefill chunks alike: it takes the split (of at most eight partitions keeping 512 inputs each)
 and passes of least predicted time, ties to fewer partitions, then one pass. Each tile kernel
@@ -1374,10 +1373,10 @@ the register tile's splits and the sampled draw's vocabulary ranges share): ever
 fences its stores at device scope before its threadgroup arrives, and every thread of the
 last one fences again before it reads, since a barrier orders memory for its own threadgroup
 alone. The constants come from sweeps of 2 to 40 threadgroups per core on the
-32-core M5 Max, the 20-core M5 Pro and the 12-core M6 (`gguf-projection-benchmark`, which times
-a gate/up pair in both pass modes; MLX 4-bit and six GGUF formats at 2048 and 5120 inputs,
-gate/up pairs in MLX 4-bit): time per byte steps up past 10 and 16 threadgroups per core at one
-lane (past 8 or 9 of the two-simdgroup tile on the M5 Pro; past 9 on 16 rows, above), and the
+32-core M5 Max, the 20-core M5 Pro and the 12-core M6 (`gguf-projection-benchmark`; MLX 4-bit and
+six GGUF formats at 2048 and 5120 inputs, and MLX 4-bit gate/up pairs): time per byte steps up past
+10 and 16 threadgroups per core at one lane (past 8 or 9 of the two-simdgroup tile on the M5 Pro;
+past 9 on 16 rows, above), and the
 32-row tile of three and four lanes steps past 9 on the M5 Max, 8 on the M5 Pro and 11 on the
 M6, which the law's splits leave out: they take the one-lane residency at every height, as a fit
 per height sped no Mac without slowing some model. The floors are fitted, not measured: a grid
@@ -1398,27 +1397,12 @@ records; the ABBA decode runs and a 16-core emulation are the only out-of-sample
 down projections' 17408 inputs, pairs in other formats and low-bit pairs take the law unmeasured.
 On the 12-core M6 the 35B draft's fc projection (2048 columns over 16384 inputs) runs two
 partitions instead of four at three and four lanes, 1.0-1.2% (2 us a cycle) more, within the
-1.2-1.4% the benchmark varies between repeats; the law keeps it. The benchmark times the 27B's
-IQ4_XS gate/up pair 6.5% slower in two passes than in one at three and four lanes on the M5 Max
-(318.0 against 298.5 us), yet in the 27B UD-Q4_K_M's decode cycles at a 1024-token prompt the
-law's two passes took 0.8-1.2% less time there than a build running IQ4_XS pairs in one pass
-(1.2-1.8% at one and two lanes, six runs each), so the law keeps them.
+1.2-1.4% the benchmark varies between repeats; the law keeps it.
 
-The law tells a gate/up pair's pass modes apart only where a last wave falls below its floor. On
-the M5 Max the 27B gate/up pair runs two passes (one pass would put 17 threadgroups on each
-core, the 17th a second wave alone: 333 us against 245 at one lane). Where both modes' last
-waves clear their floors the law predicts the same time for both, and the tie takes one pass,
-which the sweeps measure faster in 133 of 152 tied cases (by up to 22%) and slower at 20 and 36
-one-pass threadgroups per core (by up to 20%, most at one lane): a 20-core M5 Pro (27.2 per
-core) and a 40-core M5 Max (13.6) run one. A 16-core M5 Pro puts 34 one-pass threadgroups on
-each core (16, 16 and 2), where the law takes two passes at every lane count; emulated by width
-on the M5 Max, two passes take 9-12% less time than one unsplit pass, the earlier rule's plan,
-at one and two lanes but 7% more at three and four (the 32-row tile's lower residency), so there
-the 27B gate/up pair's three- and four-lane steps lose about 7%. The law keeps that loss: a 32-row
-residency of 8, which gives those steps back, sends the 32-core M5 Max's 27B pair to one pass at
-three and four lanes, 19-26% slower than its two passes, and a pair efficiency factor (0.92-0.97)
-fits the sweeps worse; no 16-core Mac has measured the case. Fewer than 16 cores run two
-passes whatever the law (`onePassFromCores`): a 12-core M6 took 2-11% more in one. The law's
+Of the models' gate/up pairs only a rotated PQ2_0 one reaches this tile on Apple10, and it runs in
+one pass from 16 cores (`onePassFromCores`) wherever the law predicts no more time for one than for
+two: MLX 4-bit pairs took up to 22% less in one in 133 of 152 such cases, but 2-11% more on a 12-core
+M6. The law's
 plans depend on the batch width, since partials grow with the rows, so a request's greedy output
 may change with the requests batched with it (the 27B MLX's decode cycles of three and four
 lanes and the 35B MLX's of two to four, and of one at other prompt lengths, yield other tokens per
@@ -1583,7 +1567,7 @@ A GGUF kernel of one quantized tensor names its epilogue last: `a` none, `r` res
 up pass with the silu gate. The staged decode ones are `gguf_decode_<format>_m<rows>` and the
 register ones `gguf_decode_sg_<format>_l<lanes>`, whose pipelines take their epilogue, or the
 logits' fp32 rows, as a function constant (`GGUF_DECODE_EPILOGUE`), so that the library holds each
-tile once, with gate and up in one pass `gguf_decode_<format>_m<rows>_gate_up`, the prefill ones
+tile once, a PQ2_0 gate and up in one pass `gguf_decode_pq20_m<rows>_gate_up`, the prefill ones
 `gguf_prefill_<format>_<e>`, and the
 experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their down pass
 `moe_expert_gguf_m<rows>_down`; the fused projections run
@@ -1677,9 +1661,9 @@ with the weights DRAM-cold (each command of the projection benchmark reads a rin
 of at least 384 MiB, however small the tensor). `make benchmark-gguf-projection
 GGUF_PROJECTION_ARGS='q4k 5120 8192'` times one projection (up to three fused formats and widths,
 then `K` and an optional epilogue) on both decode tiles at one to four lanes (one lane also on the
-staged 16-row tile, `staged16`; a gate/up pair on the staged tile in two passes, `staged`, and where
-the walks spread also in one, `pair` and `pair16`) and every K split, and marks the device policy's
-pick; widths emulate core counts, since the policy counts threadgroups per core. Or, with a trailing
+staged 16-row tile, `staged16`; a gate/up pair on the staged tile in two passes, `staged`, and a rotated
+PQ2_0 one where the walks spread also in one, `pair` and `pair16`) and every K split, and marks the
+device policy's pick; widths emulate core counts, since the policy counts threadgroups per core. Or, with a trailing
 `prefill=R[,R...]` after the epilogue and the round count, one format's bf16 prefill tile at each
 chunk of `R` rows (more than 32), for `R` up to 64 the staged 64-row tile at every K split, and for
 `af4g64`, `af5g64` and `q80` the int8-activation tile (`prefill int8`) and its GEMM alone on codes the

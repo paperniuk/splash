@@ -25,8 +25,9 @@ struct UnitFormats final {
   // Their bits per weight in sixteenths (a pair's two projections' mean); 0
   // unknown, which the staged split law takes for the most a format stores.
   uint32_t weightBits16 = 0;
-  // A gate/up pair of single tensors of one format, which the one-pass
-  // kernels take.
+  // A gate/up pair of single tensors of one format, which the column tile's
+  // one-pass kernels take, and the staged tile's where it is rotated PQ2_0
+  // (decodeInt8Takes).
   bool oneFormat = false;
   // One projection of several quantized tensors into bf16 rows, which the fused
   // kernels run in a dispatch, but for tensors side by side, which keep the

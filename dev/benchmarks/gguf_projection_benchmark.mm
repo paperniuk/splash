@@ -1,8 +1,8 @@
 // GPU time of one GGUF projection through ops::Linear on the decode tiles at the row counts their plans step by: the
 // column tile at one and two rows, and at 8 to 64 rows (R8-R64) the Apple9 register tile where it holds them (up to 32)
 // and the staged tile (on the device policy's walk, a plan of 8 rows on its 8- and 16-row tiles, a gate/up pair in two
-// passes and, where the walks spread and the one-pass tile holds the rows, in one: pair), at every K split, the
-// measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
+// passes and, a rotated PQ2_0 one where the walks spread and the one-pass tile holds the rows, in one: pair), at every
+// K split, the measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup|logits|mix|low] [rounds]
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
@@ -457,10 +457,10 @@ int main(int argc, char **argv) {
               continue;
             }
             // A plan of 8 rows stages on the 8-row tile and on the 16-row tile (staged16); a gate/up pair on the
-            // staged tile runs as two passes and, where the walks spread and the one-pass tile holds the rows, also in
-            // one pass (pair).
+            // staged tile runs as two passes and, a rotated PQ2_0 one where the walks spread and the one-pass tile holds
+            // the rows, also in one pass (pair).
             for (const bool onePass : {false, true}) {
-              if (onePass && (registerTile || !pairGate || !wide.spread || rows > kMaximumPairRows)) continue;
+              if (onePass && (registerTile || !pairGate || !rotated || !wide.spread || rows > kMaximumPairRows)) continue;
               for (const bool sixteenRows : {false, true}) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
