@@ -1591,9 +1591,14 @@ takes NaN scales, so that its row's outputs are not finite, as the bf16 tile's a
 state went bad still fails alone. A row's prefill results therefore depend on whether its chunk,
 with the rows of the lanes prefilling beside it, has more than 64 rows, but not on its neighbours'
 values: a prefill's last layer runs its read rows alone on the chunk's tile and keeps their bits. A
-tile is two simdgroups of 32 rows by 32 columns for every format, and threadgroups take 16 row tiles
-down each column tile before the next (`GGUF_PREFILL_INT8_WALK`), so a column tile's weights stream
-once per 16 row tiles: walking every column tile of a row tile first left the M6's 2048-row down
+tile is two simdgroups of 32 rows by 32 columns for every format. `af4g64`'s walk of K loads each
+64-input group's `s` and `z` and its rows' scales with the group's codes (`prefill_int8_early`):
+loaded at the group's fold they were a second round trip to memory every group, the largest part of
+what the tile lost to a plain int8 GEMM. `af5g64`, `af8g64` and the MoE experts' passes below keep
+loading them at the fold, where holding them over the matmuls took more time, and Q8_0 its `d`, which
+loaded early lost stores under shader validation on macOS 27.0. Threadgroups take 16 row tiles down
+each column tile before the next (`GGUF_PREFILL_INT8_WALK`), so a column tile's weights stream once
+per 16 row tiles: walking every column tile of a row tile first left the M6's 2048-row down
 projections at 0.95-1.12x the bf16 tile's speed. The GEMM's grid is 16 threadgroups wide and takes
 the walk's tiles in order, so each run of 16 along x is one column tile's row tiles of a block
 whatever the segment's column count; a grid of column tiles by row tiles kept that only where the

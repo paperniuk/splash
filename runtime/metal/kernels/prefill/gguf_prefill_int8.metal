@@ -81,10 +81,10 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
                at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
     if (at >= tiles[0] + tiles[1] + tiles[2]) return;                                                                  \
     GGUF_SEGMENT_OF(at, tiles, 1u);                                                                                    \
-    prefill_int8_tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                 \
-                             {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s],                    \
-                              params.plane_input_size},                                                                \
-                             prefill_int8_walk(local, uint2(p.cols[s] / GGUF_TILE_COLUMNS, rows)), lane, simd_group);  \
+    prefill_int8_tile<F, prefill_int8_early(F), Ep>(                                                                   \
+        codes, scales, w0, w1, meta, output, aux,                                                                      \
+        {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
+        prefill_int8_walk(local, uint2(p.cols[s] / GGUF_TILE_COLUMNS, rows)), lane, simd_group);                       \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \
