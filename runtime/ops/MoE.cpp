@@ -100,13 +100,14 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, cons
   const uint64_t matmulRows = routes + tileRows - 1;
   // The router's fp32 scores, a row of routerWidth() expert slots per row,
   // live in the grouped input until the gather overwrites them; where the
-  // passes read the step's rows in place, the grouped input is the scores alone.
+  // passes read the step's rows in place or as int8 codes, gathered apart, the
+  // grouped input is the scores alone.
   const uint64_t scoreBytes = uint64_t{rows} * shape.routerWidth() * sizeof(float);
   // A trellis block's passes rotate each pass's grouped rows into it, with their block sums (trellisGroupedBytes).
   const uint32_t widest = std::max(shape.hiddenSize, shape.expertIntermediateSize);
   const uint64_t groupedBytes = shape.trellisExperts ? std::max(trellisGroupedBytes(shape, rows, tileRows),
                                                                 tableBytes(shape.hiddenSize, matmulRows))
-                                : inPlace ? 0 : tableBytes(shape.hiddenSize, matmulRows);
+                                : inPlace || config.int8Passes ? 0 : tableBytes(shape.hiddenSize, matmulRows);
   // The int8 passes' codes and scales (addGgufPrefillInt8Quantize): the
   // chunk's rows of the hidden size, and a grouped row per route of the
   // larger of it and the intermediate size, the gate/up input's then down's.
@@ -462,6 +463,10 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                      const MoePlan &plan) {
+  // The int8 passes run resident experts (RuntimeGeometry::from plans them for no streamed ones), and their plan holds
+  // no grouped rows for the bf16 passes a streamed block would run.
+  if (plan.configuration().int8Passes && weights.stream)
+    throw std::invalid_argument("a MoE plan on int8 activations has no passes for streamed experts");
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   validate(weights, shape);

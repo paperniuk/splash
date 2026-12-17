@@ -545,6 +545,12 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
   }
 }
 
+// A stream of experts whose loads add nothing.
+struct NoLoads final : ops::MoeExpertStream {
+  void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
+               const std::function<void()> &) const override {}
+};
+
 // Qwen4 oQ6h has both affine and trellis blocks. They share a plan, but
 // only the trellis block may dispatch the matrix kernels.
 void checkMixedTrellisExperts() {
@@ -587,10 +593,7 @@ void checkMixedTrellisExperts() {
   rejects([&] { ops::MoE::addExpertOutputs(graph, {}, plain, mixed); }, "an address table needs a buffer",
           "an affine layer skipped its expert chunks under a mixed plan");
   require(graph.dispatches().back().pipelineName.starts_with("moe_expert_gguf"), "mixed plan lost affine experts");
-  struct Stream final : ops::MoeExpertStream {
-    void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
-                 const std::function<void()> &) const override {}
-  } stream;
+  const NoLoads stream;
   plain.stream = &stream;
   check(&trellis, &plain, true);
   check(&plain, &trellis, true);
@@ -601,9 +604,9 @@ void checkMixedTrellisExperts() {
 // dense prefill runs the int8 tile and the chunk has more rows than the
 // decode tiles' 64. The kernel-selection golden pins the plan lines of each
 // device, format set and row count with them on; this checks what it does
-// not hold: experts streamed take no int8 passes, and `--activations bf16`
-// keeps a chunk the passes would take on its staged experts' exact
-// activations, with no int8 scratch.
+// not hold: experts streamed take no int8 passes, which refuse them, and
+// `--activations bf16` keeps a chunk the passes would take on its experts'
+// exact activations, with no int8 scratch.
 void checkMoeInt8Passes(const model::LoadedModel &loaded) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
   // Experts in the int8 tile's formats take the passes as the start keeps
@@ -639,10 +642,16 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
               "a MoE plan of Apple" + std::to_string(family) + " with bf16 activations of " +
                   std::to_string(rows) + " rows runs int8 passes");
     }
-    require(taken && int8.moe(shape, geometry.target.moeRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, ops::StepKind::Prefill)
-                         .configuration()
-                         .int8Passes,
+    const ops::MoePlan widest =
+        int8.moe(shape, geometry.target.moeRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, ops::StepKind::Prefill);
+    require(taken && widest.configuration().int8Passes,
             "no chunk of Apple" + std::to_string(family) + " takes the int8 passes with int8 activations on");
+    const NoLoads stream;
+    ops::BlockMoeWeights streamed;
+    streamed.stream = &stream;
+    metal::CommandGraph graph;
+    rejects([&] { ops::MoE::addRouting(graph, {}, streamed, widest); }, "has no passes for streamed experts",
+            "an int8 plan routed a streamed block, whose bf16 passes it holds no grouped rows for");
   }
 }
 

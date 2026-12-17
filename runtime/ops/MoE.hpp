@@ -364,7 +364,8 @@ struct MoeScratch final {
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
   // may read past its live rows (moe_expert_slab.h); a step whose passes read
-  // its rows in place (MoePlan::readsInPlace) has no grouped inputs. An oQh
+  // its rows in place (MoePlan::readsInPlace) has no grouped inputs, nor has
+  // one on int8 activations, whose rows are codes (groupedCodes). An oQh
   // block's passes rotate each pass's grouped rows into the grouped input,
   // which holds them with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather

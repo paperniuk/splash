@@ -196,6 +196,11 @@ void moe() {
                   plan.workspace().groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float),
               "a step on the matrix tile holds grouped rows");
     }
+    // An int8 plan gathers codes and scales: its grouped input is the scores alone too.
+    const auto int8 = MoE::plan(shape, 2048, {.expertTile = MoeExpertTile::M32, .int8Passes = true}).workspace();
+    require(int8.groupedInputBytes == uint64_t{2048} * shape.routerWidth() * sizeof(float) &&
+                int8.groupedCodesBytes >= uint64_t{2048} * shape.routesPerToken() * shape.hiddenSize,
+            "an int8 MoE plan holds grouped bf16 rows");
     rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M8, .matrixTile = true}); },
             "invalid MoE matrix tile", "8-row tiles on the matrix tile were planned");
     rejects([&] {
