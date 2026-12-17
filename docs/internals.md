@@ -1373,15 +1373,19 @@ the merged kernel's added work.
 On the matrix tile (`MoeConfig::matrixTile`, `moe_expert_gguf_matrix_*`; Apple10 and Apple11, the
 32-row passes of prefill chunks and of decode steps past 64 rows) a gate and an up simdgroup, or two
 of the down pass, each walk all of K for 32 columns of an expert tile in 16-row fragments, one or
-two, the weights decoded into registers as the dense matrix tile does (`matrix_sums`), without its
-partitions of K: the sums are the staged tile's, bit for bit (gguf-moe, in every format and, in
-Q4_K, at every count of live rows). Its lanes load their rows into the left operand themselves, each
-row through its route, so the pass reads the chunk's rows in place (`MoePlan::readsInPlace`): no gather,
-and the grouped input holds the router's scores alone, 2 MB of scratch rather than 75 at the 35B's 2,048 rows.
-MPP's own read of gathered rows took the gate/up pass 11-24% more at 512 and 2,048 rows on the
-32-core M5 Max. A down threadgroup's walk of K, the intermediate size, is short against its start, so on
-a wide grid (`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of
-intermediate sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower grid).
+two, in the dense matrix tile's matmuls, the weights decoded into registers
+(`kernels/common/moe_matrix_tile.h`): the sums are the staged tile's, bit for bit (gguf-moe, in
+every format and, in Q4_K, at every count of live rows). Four lanes share each column's group of 32
+inputs. Where a super-block's header packs the scales of its eight groups (Q4_K, Q5_K, Q3_K, Q2_K,
+NVFP4, IQ1_M), a lane parses one column's and leaves them for the four in threadgroup memory, 2 KB a
+simdgroup. The lanes load their rows into the left operand themselves, each row through its route,
+so the pass reads the chunk's rows in place (`MoePlan::readsInPlace`): no gather, and the grouped
+input holds the router's scores alone, 2 MB of scratch rather than 75 at the 35B's 2,048 rows. MPP's
+own read of gathered rows took the gate/up pass 11-24% more at 512 and 2,048 rows on the 32-core M5
+Max. A down threadgroup's walk of K, the intermediate size, is short against its start, so on a wide
+grid (`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of
+intermediate sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower
+grid).
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
