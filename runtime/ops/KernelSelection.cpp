@@ -647,18 +647,27 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   });
 }
 
-// The experts run the staged tile, or the matrix tile below: against the
-// register tile, a 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
-// decode lanes of random routes; Apple9 GPUs of 11 to 40 cores are
-// unmeasured. Plans run 8-row tiles while a step's routes average at most one
-// row per expert (rows * topK <= experts), where 8- and 32-row tiles take the
-// same time, and 32-row tiles beyond, which stream an expert's weights once
-// for up to 32 of its rows (its tiles run 8-, 16- or 32-row matmuls by their
-// live rows, moe_live_rows). A decode step of four 16-row lanes routes up to
-// 64 x topK times: past the experts, on 32-row tiles, from 33 rows of the
-// 35B's and 122B's (top 8 of 256), 43 of Flint's (6 of 256) and 52 of
-// Qwen3.8-Flash-Next's (10 of 512); either tile's grouped rows are the
-// step's routes (MoeScratch). The router's float tile follows
+bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept {
+  size_t lookups = 0;
+  for (const BlockMoeWeights *block : blocks)
+    for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down})
+      lookups += gridLookup(projection->routed.formatId);
+  return 2 * lookups > 3 * blocks.size();
+}
+
+// On Apple10 and Apple11 the experts of every step run the matrix tile (below);
+// on Apple9, and on every GPU in a target of oQh experts, the staged one:
+// against the register tile, a 35B-shaped layer takes 16-42% less time on a
+// 10-core M4 at one to four decode lanes of random routes; Apple9 GPUs of 11 to
+// 40 cores are unmeasured. Its plans run 8-row tiles while a step's routes
+// average at most one row per expert (rows * topK <= experts), where 8- and
+// 32-row tiles take the same time, and 32-row tiles beyond, which stream an
+// expert's weights once for up to 32 of its rows (its tiles run 8-, 16- or
+// 32-row matmuls by their live rows, moe_live_rows). A decode step of four
+// 16-row lanes routes up to 64 x topK times: past the experts, on 32-row tiles,
+// from 33 rows of the 35B's and 122B's (top 8 of 256), 43 of Flint's (6 of 256)
+// and 52 of Qwen3.8-Flash-Next's (10 of 512); either tile's grouped rows are
+// the step's routes (MoeScratch). The router's float tile follows
 // selectFloatTile by its rows' format.
 //
 // A prefill chunk on the staged passes whose routes average
@@ -674,10 +683,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // tile holds 32 rows (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row
 // tiles.
 //
-// The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's and
-// a decode step's past the decode tiles' 64 rows, run the matrix tile on
-// Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh experts
-// excepted: its lanes load each route's row where the step holds it, so no
+// Every step of bf16 rows, a prefill chunk's as a decode step's, runs the
+// matrix tile on Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh
+// experts excepted: its lanes load each route's row where the step holds it, so no
 // gather writes a row a route first (75 MB at the 35B's 2,048 rows) for every
 // column tile to read back. Routes of real prompts, one layer of the 35B's
 // shape against the staged passes, at 64, 256, 512, 1,024 and 2,048 rows:
@@ -694,6 +702,23 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // tile's. Apple9 keeps the staged tile, as its matmul runs on the shader cores:
 // the matrix tile over gathered rows took 3% more at 2,048 rows and 45% at 64
 // on a 10-core M4.
+//
+// Up to MoeCalibration::matrixChainedRows (256) rows, of grid lookups
+// gridChainedRows (16 on Apple10, 8 on Apple11), its gate/up and down passes
+// run in one dispatch (MoeConfig::chainedPasses), where the down pass's
+// threadgroups start beside the gate/up pass's last ones. Against the staged
+// tile's passes, which a decode step of up to 64 rows ran chained, a layer of
+// the 35B's shape, its rows blocks of 8 of different texts as lanes hold them,
+// took between 6% less and 2% more time at 1 to 16 rows, 1.5% less on average,
+// and 1-13% less at 20 to 64 in five sets of 3- to 8-bit formats on a 32-core
+// M5 Max, between 9% less and 2% more, 4% less on average, and 1-18% less on a
+// 16-core M5 Pro, and between 3% less and 1% more and 1-4% less on a 12-core
+// M6. In IQ2_XS with IQ3_XXS it took 2-9% less at 1 to 16 rows, but 2-6% (2-6
+// us) more at 2 to 4, and 7-14% less at 20 to 64 on the M5 Max, 3-14% and
+// 11-18% less on the M5 Pro, and 2-7% and 14-19% less on the M6. A prefill
+// chunk of up to 64 rows, whose staged passes ran apart, took 1-14% less in the
+// former on the M5 Max and 2-12% on the M6, and in the latter 5-23% and 5-21%
+// up to 32 rows.
 //
 // Where the full tiles of the step's routes launch 256 down threadgroups a core
 // or more (from 911 rows of the 35B on 32 cores, 342 on 12), each runs four
@@ -740,6 +765,24 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.routerRowsFirst = floatRowsFirst(calibration.floatTile, rows, shape.hiddenSize);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
+  if (calibration.moe.matrixTile && !shape.trellisExperts && !config.int8Passes) {
+    config.expertTile = MoeExpertTile::M32;
+    config.matrixTile = true;
+    config.narrowRows = 0;
+    const uint32_t downColumns = shape.hiddenSize / GGUF_TILE_COLUMNS;
+    config.chainedPasses = chaining == MoeChaining::On &&
+                           rows <= (shape.gridLookupExperts ? calibration.moe.gridChainedRows
+                                                            : calibration.moe.matrixChainedRows) &&
+                           downColumns <= MOE_CHAINED_MAX_DOWN_COLUMNS;
+    // A down threadgroup's walk of K is short against its start: where the
+    // grid keeps the cores busy anyway, each runs several column tiles in turn.
+    const uint64_t downThreadgroups =
+        uint64_t{rows} * shape.routesPerToken() / uint32_t(MoeExpertTile::M32) * downColumns;
+    if (!config.chainedPasses && shape.expertIntermediateSize <= calibration.moe.wideDownInputs &&
+        downThreadgroups >= uint64_t{calibration.moe.wideDownFromThreadgroups} * calibration.cores)
+      config.downColumnTiles = kMoeDownColumnTiles;
+    return config;
+  }
   // A step of at most the device's narrow rows reads its rows in place
   // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
   // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
@@ -748,11 +791,10 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
-  const bool matrix = calibration.moe.matrixTile && !shape.trellisExperts && !config.int8Passes;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes && !matrix &&
+                      : step == StepKind::Prefill && !config.int8Passes &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
@@ -821,14 +863,6 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   if (chainable) config.gateUpPartitions = config.downPartitions;
   config.chainedPasses = chainable;
-  config.matrixTile = matrix && config.expertTile == MoeExpertTile::M32 && !config.chainedPasses;
-  // A down threadgroup's walk of K is short against its start: where the grid
-  // keeps the cores busy anyway, each runs several column tiles in turn.
-  const uint64_t downThreadgroups = uint64_t{rows} * shape.routesPerToken() / uint32_t(MoeExpertTile::M32) *
-                                    (shape.hiddenSize / GGUF_TILE_COLUMNS);
-  if (config.matrixTile && shape.expertIntermediateSize <= calibration.moe.wideDownInputs &&
-      downThreadgroups >= uint64_t{calibration.moe.wideDownFromThreadgroups} * calibration.cores)
-    config.downColumnTiles = kMoeDownColumnTiles;
   // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
   // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
   // of up to 16 rows as one tile.

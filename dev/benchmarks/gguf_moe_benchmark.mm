@@ -135,6 +135,9 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
   const std::array<const BlockMoeWeights *, 1> blocks{&gguf};
   const uint32_t routerFormat = splash::ops::moeRouterFormat(blocks);
+  // The plans follow the experts' formats as a target's do (QwenTargetGeometry::finish), but for the int8 passes,
+  // which the int8 mode alone runs.
+  shape.gridLookupExperts = splash::ops::moeGridLookupExperts(blocks);
   // Rows whose expert e scores 4 x[e]: the first E inputs rank the experts, the row's routes at 1 - 0.05 rank and the
   // others below 0.05.
   const auto input = [&](uint32_t rows, Routing routing, uint32_t laneRows) {
@@ -307,6 +310,8 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.expertTile = tile;
       config.matrixTile = matrix;
+      config.chainedPasses = false;
+      config.narrowRows = matrix ? 0 : MOE_NARROW_ROWS;
       config.downColumnTiles = downColumnTiles;
       return MoE::plan(shape, rows, config);
     };
@@ -351,7 +356,7 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
       if (on) {
-        config.matrixTile = false;
+        config.matrixTile = config.chainedPasses = false;
         config.downColumnTiles = 1;
       }
       return MoE::plan(shape, rows, config);

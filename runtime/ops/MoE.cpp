@@ -168,8 +168,8 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
 // (BlockMoeWeights::expertScales); on the matrix tile (MoeConfig::matrixTile)
 // moe_expert_gguf_matrix_gate_up[_mixed] and _down. A plan's chained passes
 // (MoeConfig::chainedPasses) over all tiles run both in one dispatch
-// (moe_expert_gguf_m<rows>_chained), which writes the same intermediate and
-// outputs.
+// (moe_expert_gguf_m<rows>_chained, moe_expert_gguf_matrix_chained), which
+// writes the same intermediate and outputs.
 void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                 const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range) {
   const MoeScratch &scratch = buffers.scratch;
@@ -285,11 +285,11 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
         config.expertTile != MoeExpertTile::M32) ||
        shape.hiddenSize / GGUF_TILE_COLUMNS > MOE_CHAINED_MAX_DOWN_COLUMNS))
     throw std::invalid_argument("invalid MoE chained passes: no kernel of the plan's tiles and partitions");
-  // The matrix tile is compiled for the 32-row passes apart (moe_gguf.metal), over bf16 rows.
-  if (config.matrixTile && (config.expertTile != MoeExpertTile::M32 || config.int8Passes || config.chainedPasses))
+  // The matrix tile is compiled for the 32-row passes (moe_gguf.metal), over bf16 rows.
+  if (config.matrixTile && (config.expertTile != MoeExpertTile::M32 || config.int8Passes))
     throw std::invalid_argument("invalid MoE matrix tile: no kernel of the plan's tiles and passes");
   if (config.downColumnTiles != 1 &&
-      (!config.matrixTile || !config.downColumnTiles ||
+      (!config.matrixTile || config.chainedPasses || !config.downColumnTiles ||
        shape.hiddenSize / GGUF_TILE_COLUMNS % config.downColumnTiles))
     throw std::invalid_argument("invalid MoE down threadgroups: whole column tiles, on the matrix tile alone");
   // A trellis block's passes gather (moe_trellis_rotate) onto tiles of whole 16-row fragments, in one K partition,

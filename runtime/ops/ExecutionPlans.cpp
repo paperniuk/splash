@@ -98,11 +98,11 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe) where neither a class
 // before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
-// or 64-row bf16 passes, staged or on the matrix tile, whose down pass compiles
-// the column tiles a threadgroup runs, or the int8 passes. A relative-attention
-// target's chunk picks its attention's kernels by its rows too: after no
-// history a split and a reduce up to 128 rows, and from 129 the direct
-// kernel, its one split reading the chunk's pages (RelativeAttention::plan),
+// or 64-row bf16 passes, staged or on the matrix tile, chained or apart, whose
+// down pass compiles the column tiles a threadgroup runs, or the int8 passes. A
+// relative-attention target's chunk picks its attention's kernels by its rows
+// too: after no history a split and a reduce up to 128 rows, and from 129 the
+// direct kernel, its one split reading the chunk's pages (RelativeAttention::plan),
 // over INT8 queries from 225 rows (8 pages) where INT8 pages take them on
 // Apple10 and Apple11. A chunk whose relative attention after no history
 // runs a kernel neither a class before it nor warmup's chunk of the most
@@ -141,7 +141,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.downColumnTiles};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {

@@ -713,6 +713,9 @@ struct BlockFormats final {
 struct MoeFormatSet final {
   std::string name;
   std::vector<BlockFormats> blocks;
+  // The suffix of the golden groups that hold its plans apart from the other
+  // sets'; none: their groups.
+  std::string groups{};
 };
 std::vector<MoeFormatSet> moeFormatSets() {
   constexpr uint32_t f32 = QuantizedSegment::kFloat32;
@@ -736,6 +739,11 @@ std::vector<MoeFormatSet> moeFormatSets() {
         {formatName(format), std::vector<BlockFormats>(4, {format, format, format, format, GGUF_FMT_AF8G64})});
   sets.push_back({"af4g64-shared-q8_0", std::vector<BlockFormats>(4, {GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, GGUF_FMT_AF4G64,
                                                                       GGUF_FMT_Q80, GGUF_FMT_AF8G64})});
+  // Experts that decode by grid lookups (moeGridLookupExperts), whose steps
+  // stop chaining their passes at fewer rows: their groups are their own.
+  sets.push_back({formatName(GGUF_FMT_IQ3XXS),
+                  std::vector<BlockFormats>(4, {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ3XXS, GGUF_FMT_Q80, f32}),
+                  "-" + formatName(GGUF_FMT_IQ3XXS)});
   return sets;
 }
 
@@ -768,6 +776,7 @@ uint32_t takeFormats(MoeShape &shape, const std::vector<BlockMoeWeights> &blocks
   std::vector<const BlockMoeWeights *> pointers;
   for (const BlockMoeWeights &block : blocks) pointers.push_back(&block);
   shape.int8Experts = moeInt8Experts(shape, pointers);
+  shape.gridLookupExperts = moeGridLookupExperts(pointers);
   return moeRouterFormat(pointers);
 }
 
@@ -794,15 +803,13 @@ void int8ExpertRoutings() {
   });
 }
 
-// A MoE step of at most the device's narrow rows reads its rows in place
-// (MoeCalibration::narrowRows): every family's decode step of 9 to 16 rows, a
-// verify block, does on 16-row tiles on Apple10 and Apple11, and on Apple9
-// gathers them onto 8-row tiles, 1.7.3's path, as its rows route at most once
-// per expert; a step of up to 8 rows reads them in place on every GPU, and a
-// prefill chunk of 9 to 16 rows runs 8-row tiles, in place where a decode
-// step of its rows is.
+// On Apple9 a MoE step of at most the device's narrow rows (8) reads its rows
+// in place (MoeCalibration::narrowRows), and one of 9 to 16 rows, a verify
+// block or a short prefill chunk, gathers them onto 8-row tiles, as its rows
+// route at most once per expert.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
+    if (family != 9) continue;
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
@@ -810,9 +817,7 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          const bool inPlace = rows <= 8 || family >= 10;
-          const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
-          test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
+          test::require(plan.narrow() == (rows <= 8) && plan.tileRows() == 8,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                             std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
@@ -822,37 +827,44 @@ void narrowMoeSteps() {
   }
 }
 
-// A MoE decode step of up to the decode tiles' 64 rows chains its expert
-// passes in one dispatch (MoeConfig::chainedPasses), both in one K partition
-// count, the down pass's where the partition law splits them differently: on
-// 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other steps run them
-// apart.
+// A MoE step runs its expert passes chained in one dispatch
+// (MoeConfig::chainedPasses): on Apple9 a decode step of up to the decode
+// tiles' 64 rows, on 32-row tiles and on 8-row ones up to 32 rows; on Apple10
+// and Apple11 any step of up to MoeCalibration::matrixChainedRows rows, of grid
+// lookup experts up to gridChainedRows. Other steps run them apart.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const MoeCalibration &moe = plans.calibration().moe;
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
-      const MoeShape shape = f.moeBlockShape();
-      for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
-        const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
-        const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);
-        test::require(c.chainedPasses == chains && (!chains || c.gateUpPartitions == c.downPartitions),
-                      std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
-                          ": a decode step of " + std::to_string(rows) + " rows on " +
-                          std::to_string(unsigned(c.expertTile)) + "-row tiles in " +
-                          std::to_string(c.gateUpPartitions) + "/" + std::to_string(c.downPartitions) +
-                          " K partitions runs its passes " + (c.chainedPasses ? "chained" : "apart"));
+      MoeShape shape = f.moeBlockShape();
+      for (const bool grid : {false, true}) {
+        shape.gridLookupExperts = grid;
+        const uint32_t most = family < 10 ? kMaximumDecodeTileRows : grid ? moe.gridChainedRows : moe.matrixChainedRows;
+        for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
+          for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
+            const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
+            const bool chains =
+                rows <= most && (family >= 10 || (step == StepKind::Decode &&
+                                                  (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
+            test::require(c.chainedPasses == chains,
+                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                              (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
+                              std::to_string(rows) + " rows of " + (grid ? "grid lookup" : "other") + " experts on " +
+                              std::to_string(unsigned(c.expertTile)) + "-row tiles runs its passes " +
+                              (c.chainedPasses ? "chained" : "apart"));
+          }
       }
     });
   }
 }
 
-// On Apple10 and Apple11 the passes of 32-row tiles run the matrix tile
-// (MoeConfig::matrixTile) wherever they run apart on bf16 rows: every prefill
-// chunk on those tiles and the decode steps past the chained ones, which then
-// gather nothing. Not on Apple9, nor in a target of oQh experts, whose passes
-// rotate each expert's rows (of the one routing such experts have, a softmax
-// router with one shared slice: ops/MoE.cpp, validate).
+// On Apple10 and Apple11 every MoE step runs the matrix tile on bf16 rows
+// (MoeConfig::matrixTile), which it reads in place, a prefill chunk on a decode
+// step's plan of its rows. Not on Apple9, nor in a target of oQh experts, whose
+// passes rotate each expert's rows (of the one routing such experts have, a
+// softmax router with one shared slice: ops/MoE.cpp, validate).
 void matrixMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -862,18 +874,19 @@ void matrixMoeSteps() {
         MoeShape shape = f.moeBlockShape();
         if (oqh && (shape.router != MoeRouter::Softmax || shape.sharedSlices != 1)) continue;
         shape.trellisExperts = oqh;
-        for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
-          for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 64) {
-            const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-            const MoeConfig c = plan.configuration();
-            const bool matrix = family >= 10 && !oqh && c.expertTile == MoeExpertTile::M32 && !c.chainedPasses;
-            test::require(c.matrixTile == matrix && plan.readsInPlace() == (matrix || plan.narrow()),
+        const bool matrix = family >= 10 && !oqh;
+        for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 64) {
+          const MoePlan decode = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode),
+                        prefill = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Prefill);
+          for (const MoePlan &plan : {decode, prefill})
+            test::require(plan.configuration().matrixTile == matrix && plan.readsInPlace() == (matrix || plan.narrow()),
                           std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
-                              (oqh ? " of oQh experts" : "") + ": a " +
-                              (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
-                              std::to_string(rows) + " rows " + (c.matrixTile ? "runs" : "misses") +
-                              " the matrix tile");
-          }
+                              (oqh ? " of oQh experts" : "") + ": a step of " + std::to_string(rows) + " rows " +
+                              (plan.configuration().matrixTile ? "runs" : "misses") + " the matrix tile");
+          test::require(!matrix || decode.configuration() == prefill.configuration(),
+                        std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                            ": a prefill chunk of " + std::to_string(rows) + " rows leaves a decode step's plan");
+        }
       }
     });
   }
@@ -925,7 +938,7 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     for (const MoeFormatSet &set : sets) {
-      const std::string f(family.family);
+      const std::string f = std::string(family.family) + set.groups;
       MoeShape shape = family.moeBlockShape();
       const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
       Group &decode = golden.group(name, "moe-decode", f);
@@ -2100,16 +2113,15 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile "
                  "alone, Q8_0 ones under none\n";
     narrowMoeSteps();
-    std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
-                 "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
-              << std::size(kDevices) << " devices\n";
     routerGrids();
     std::cout << "PASS kernel selection: a MoE step's router lies with its row tiles on x from 2.5 MiB of rows on Apple9 "
                  "GPUs of up to ten cores alone\n";
     chainedMoeSteps();
     matrixMoeSteps();
-    std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
-                 "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
+    std::cout << "PASS kernel selection: every MoE step runs the matrix tile on Apple10 and Apple11, its passes "
+                 "chained up to the calibration's rows; on Apple9 one of up to 8 rows reads them in place and one of "
+                 "9 to 16 gathers them onto 8-row tiles, a decode step's passes chained up to 64 rows, up to 32 on "
+                 "8-row tiles, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

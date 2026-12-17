@@ -151,11 +151,15 @@ struct SplitChoice final {
 // they load. Whether the experts stream is the start's choice
 // (RuntimeGeometry::from takes it); MoeShape::int8Experts is both.
 [[nodiscard]] bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
+// Whether most of the blocks' routed gate, up and down tensors are in grid
+// lookup formats (gridLookup; MoeShape::gridLookupExperts):
+// one plan per step serves every block, as moeRouterFormat says.
+[[nodiscard]] bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // The routes an expert takes on average from which a chunk's experts run the
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
-// Whether a decode step's expert passes chain in one dispatch where a kernel
-// runs their tiles (MoeConfig::chainedPasses): On serves; Off runs every
+// Whether a step's expert passes chain in one dispatch where the rule has them
+// (MoeConfig::chainedPasses): On serves; Off runs every
 // step's passes apart, each in the partition law's own partitions, as
 // gguf-moe-benchmark chained times them against the chained.
 enum class MoeChaining : uint8_t { Off, On };

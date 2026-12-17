@@ -160,19 +160,17 @@ void baselinePlans() {
         for (uint32_t rows = 1; rows <= most; ++rows)
           covers(bound, plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace(), 1, kMoeWorkspaceFields);
       }
-      // A decode step's plan is its rows': a verify block's 9 to 16 rows in
-      // place on 16-row tiles on Apple10 and Apple11, each expert's routes one
-      // tile; otherwise, Apple9's verify block among them (its narrow steps
-      // hold 8 rows), gathered onto 8-row tiles while they route at most once
-      // per expert, as the routed shape's 32 rows do and the tiny shapes' 8 do
-      // not.
+      // A decode step's plan is its rows': in place on the matrix tile on
+      // Apple10 and Apple11; on Apple9 in place up to 8 rows, and on 8-row
+      // tiles while they route at most once per expert, as the routed shape's
+      // 32 rows do and the tiny shapes' 8 do not.
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-        const auto selected = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-        const bool verifyBlock = lanes == 2 && family != 9;
-        require(selected.tileRows() == (verifyBlock                                        ? 16U
-                                        : lanes * 8 * shape.expertsPerToken > shape.experts ? 32U
-                                                                                            : 8U) &&
-                    selected.narrow() == (lanes == 1 || verifyBlock),
+        const uint32_t rows = lanes * 8;
+        const auto selected = plans.moe(shape, kRouterFormat, rows, StepKind::Decode);
+        const bool matrix = family != 9;
+        require(selected.configuration().matrixTile == matrix &&
+                    selected.tileRows() == (matrix || rows * shape.expertsPerToken > shape.experts ? 32U : 8U) &&
+                    selected.readsInPlace() == (matrix || rows == 8),
                 "MoE decode baseline changed");
       }
     }
@@ -283,11 +281,10 @@ void decodeStepsRoundNoActivations() {
   }
 }
 
-// MoE plans' expert tiles on every GPU: a verify block's 9 to 16 rows in
-// place on 16-row tiles on Apple10 and Apple11, each expert's routes one
-// tile; otherwise, Apple9's verify block among them, 8-row tiles while a
-// step's routes average at most one row per expert, as a decode step's of up
-// to four lanes do, 32-row tiles past that.
+// MoE plans' expert tiles on every GPU: 32-row ones, the matrix tile's, on
+// Apple10 and Apple11; on Apple9 8-row tiles while a step's routes average at
+// most one row per expert, as a decode step's of up to four lanes do, and
+// 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
   // A GPU family and the cores its device reports (none: kAssumedGpuCores).
@@ -296,16 +293,15 @@ void ggufMoePlans() {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = reportedCores;
     ExecutionPlans plans(capabilities, Int8Activations::On);
+    const auto tile = [&](uint32_t rows) { return family == 9 && rows <= 32 ? 8U : 32U; };
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
-      const bool verifyBlock = lanes == 2 && family != 9;
-      require(plan.tileRows() == (verifyBlock ? 16U : 8U) && plan.narrow() == (lanes == 1 || verifyBlock) &&
+      require(plan.tileRows() == tile(lanes * 8) && plan.readsInPlace() == (family != 9 || lanes == 1) &&
                   plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
-              "GGUF MoE decode plan left its 8-row tiles");
+              "GGUF MoE decode plan left its tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
     }
-    // Prefill: 8-row tiles while the routes average at most one row per
-    // expert (32 rows of 8 of 256 experts). The router's float tile follows
+    // Prefill chunks take the same tiles. The router's float tile follows
     // selectFloatTile and the router's format (32 assumed cores: the neural
     // accelerator from 321 rows of BF16 values, 449 of F32 values and 705 of
     // a quantized format's rows, never on Apple9).
@@ -316,13 +312,12 @@ void ggufMoePlans() {
       for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
         const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
-        require(plan.tileRows() == (rows <= 32 ? 8U : 32U) && plan.configuration().ggufRouterTile == router,
+        require(plan.tileRows() == tile(rows) && plan.configuration().ggufRouterTile == router,
                 "GGUF MoE prefill plan left its tiles");
         covers(bound, plan.workspace(), 1, kMoeWorkspaceFields);
       }
     }
-    // The prefill bound is the bound of the device's plans: from 33 rows
-    // their 32-row tiles (26624 grouped rows at 2048 rows).
+    // The prefill bound is the bound of the device's plans.
     MoeWorkspace devicePlans;
     for (uint32_t rows = 1; rows <= 2048; ++rows) {
       const MoeWorkspace workspace = plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).workspace();
@@ -494,15 +489,16 @@ void workspaceBounds() {
               verify.statisticsBytes ==
                   uint64_t{8} * kv::kAttentionMaximumSplits * 24 * 2 * 4,
           "a decode lane's workspace does not cover the maximum split count");
-  // A four-lane decode step's, of up to 64 rows: from 33 rows its plans take 32-row
-  // tiles, 274 of them at 64 rows (16 full tiles' routes, a partial tile for
-  // each of 256 experts, and two of the shared expert's), whose grouped rows
-  // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
-  // last tile's may read past its live rows. Its tile count holds the chained
-  // passes' counters of those 274 tiles, 33 words each (a word for a tile's
-  // gate/up arrivals and one a down column tile).
+  // A four-lane decode step's, of up to 64 rows, on the matrix tile: 274 tiles
+  // at 64 rows (16 full tiles' routes, a partial tile for each of 256 experts,
+  // and two of the shared expert's). Its passes read the step's rows in place,
+  // so the grouped input holds the router's fp32 scores alone; the intermediate
+  // holds the 576 routes' rows and the 31 more a staged tile's last matmul may
+  // read. Its tile count holds the chained passes' counters of those 274 tiles,
+  // 33 words each (a word for a tile's gate/up arrivals and one a down column
+  // tile).
   const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
-  require(moe.groupedInputBytes == 607 * 2048 * 2 && moe.expertOutputBytes == 576 * 2048 * 2 &&
+  require(moe.groupedInputBytes == 64 * 256 * 4 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
               moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 92 + 274 * 33 * 4 &&
               moe.expertSlotsBytes == 1024,

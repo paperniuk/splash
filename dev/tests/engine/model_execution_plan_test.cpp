@@ -1335,13 +1335,13 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {139'706'368, 120'586'240},
                               {467'058'688, 447'807'488, 447'807'488});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 101'957'632},
-                              {295'256'064, 230'539'264, 230'539'264});
+                              {295'256'064, 230'572'032, 230'572'032});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
                               {316'522'496, 303'169'536, 302'956'544});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {233'897'984, 225'312'768}, {786'153'472, 669'876'224, 669'876'224});
+                              {233'897'984, 225'312'768}, {786'153'472, 669'974'528, 669'974'528});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {180'584'448, 176'209'920}, {465'420'288, 382'779'392, 382'779'392});
+                              {180'584'448, 176'209'920}, {465'420'288, 382'795'776, 382'795'776});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

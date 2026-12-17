@@ -89,6 +89,10 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
+  // Whether most of the blocks' routed expert tensors decode by grid lookups
+  // (moeGridLookupExperts), whose steps stop chaining their passes at fewer
+  // rows (MoeCalibration::gridChainedRows).
+  bool gridLookupExperts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.
@@ -417,18 +421,18 @@ inline constexpr auto kMoeWorkspaceFields = [] {
   return fields;
 }();
 
-// The tile applies to grouping, gather and the expert passes together;
-// changing it never changes the physical rows in a command, nor does running
-// M32 tiles on the matrix tile (MoeConfig::matrixTile). Plans run their
-// passes on M8 tiles, on M32 tiles where their routes average more than a row
-// per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes and the matrix tile does not take them
-// (selectMoe), in targets of oQh experts, whose routing of one shared slice
-// alone compiles them: a plan of another on M64 tiles throws. A row's bits are
-// the same on every tile: the staged tiles' 8-, 16-, 32- and 64-row matmuls
-// (moe_live_rows) and the matrix tile's 16-row fragments sum its products in
-// one order, but for the grid lookup formats, which the matrix tile reads by
-// entry (kernels/common/quant_entries.h) and sums in an order of its own.
+// The tile applies to grouping, gather and the expert passes together; changing
+// it never changes the physical rows in a command, nor does running M32 tiles
+// on the matrix tile (MoeConfig::matrixTile), as every plan on it does. Staged
+// plans run their passes on M8 tiles, on M32 tiles where their routes average
+// more than a row per expert, and on M64 tiles where a prefill chunk's average
+// the device's MoeCalibration::wideTileRoutes (selectMoe), in targets of oQh
+// experts, whose routing of one shared slice alone compiles them: a plan of
+// another on M64 tiles throws. A row's bits are the same on every tile: the
+// staged tiles' 8-, 16-, 32- and 64-row matmuls (moe_live_rows) and the matrix
+// tile's 16-row fragments sum its products in one order, but for the grid
+// lookup formats, which the matrix tile reads by entry
+// (kernels/common/quant_entries.h) and sums in an order of its own.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The column tiles a down threadgroup on the matrix tile runs in turn on a
@@ -459,9 +463,10 @@ struct MoeConfig final {
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
   // A resident block's gate/up and down passes over all its tiles in one
-  // dispatch (moe_expert_gguf_m<rows>_chained), on 8-, 16- or 32-row tiles of
-  // one K partition count for both passes and at most
-  // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
+  // dispatch (moe_expert_gguf_m<rows>_chained, or on the matrix tile
+  // moe_expert_gguf_matrix_chained), on 8-, 16- or 32-row tiles of one K
+  // partition count for both passes and at most MOE_CHAINED_MAX_DOWN_COLUMNS
+  // down column tiles (selectMoe).
   bool chainedPasses = false;
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
@@ -471,7 +476,8 @@ struct MoeConfig final {
   // (MoePlan::readsInPlace; selectMoe).
   bool matrixTile = false;
   // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
-  // matrix tile runs in turn, a divisor of the hidden size's (selectMoe).
+  // matrix tile runs in turn, a divisor of the hidden size's; one where the
+  // passes chain (selectMoe).
   uint8_t downColumnTiles = 1;
   bool operator==(const MoeConfig &) const = default;
 };

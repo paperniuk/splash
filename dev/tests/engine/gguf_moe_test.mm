@@ -1512,9 +1512,9 @@ int moe(MetalBackend &backend) {
   // threadgroups that poll and with ones that hand their tile off at once.
   // Where the family selects the matrix tile (matrixTile), every chunk runs on
   // it too, its down threadgroups of one column tile and of several
-  // (MoeConfig::downColumnTiles), bitwise the staged passes (compareRepeat) and
-  // their two-pass reference (runPlan), or with experts it reads by entry
-  // bitwise each other.
+  // (MoeConfig::downColumnTiles) and its passes chained, bitwise the staged
+  // passes (compareRepeat) and their two-pass reference (runPlan), or with
+  // experts it reads by entry bitwise each other.
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
                              const std::string &formats) {
     for (const FloatTile router : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
@@ -1529,16 +1529,17 @@ int moe(MetalBackend &backend) {
         const std::string label = formats + " prefill rows=" + std::to_string(rows) +
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
-        if (router == FloatTile::Simdgroup && rows <= splash::ops::kMaximumDecodeTileRows) {
-          MoeConfig chain = config;
+        const auto compareChained = [&](MoeConfig chain, const MoeRun &apart, const std::string &name) {
+          if (!chain.matrixTile && rows > splash::ops::kMaximumDecodeTileRows) return;
           chain.chainedPasses = true;
           for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
-            const std::string chained = label + " chained, " + std::to_string(polls) + " polls";
+            const std::string chained = name + " chained, " + std::to_string(polls) + " polls";
             failures += compareRepeat(
-                result, runPlan(backend, m, b, MoE::plan(shape, rows, chain), products, stats, chained, false, polls),
+                apart, runPlan(backend, m, b, MoE::plan(shape, rows, chain), products, stats, chained, false, polls),
                 chained);
           }
-        }
+        };
+        if (router == FloatTile::Simdgroup) compareChained(config, result, label);
         if (router == FloatTile::Simdgroup && matrixTile(backend)) {
           MoeConfig matrix = config;
           matrix.matrixTile = true;
@@ -1549,6 +1550,7 @@ int moe(MetalBackend &backend) {
             const MoeRun run = runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name);
             if (reference.output.empty()) reference = run;
             else failures += compareRepeat(reference, run, name);
+            if (tiles == 1) compareChained(matrix, run, name);
           }
         }
         if (router == FloatTile::Simdgroup && kWideTiles) {
@@ -1789,14 +1791,16 @@ int routingLoads(MetalBackend &backend) {
            sixtyFour, failures > before ? "FAIL" : "ok");
     if (!matrixTile(backend)) continue;
     // Chunks of 1 to 65 rows, whose concentrated rows leave experts 0 and 1 a tile of each count of live rows: the
-    // matrix tile's outputs are the staged tile's, bit for bit, in down threadgroups of one column tile at odd rows
-    // and of several at even ones, and it gathers no row.
+    // matrix tile's outputs are the staged tile's, bit for bit, its passes chained at odd rows and apart, in
+    // down threadgroups of several column tiles, at even ones, and it gathers no row.
     uint32_t chunks = 0, differ = 0;
     for (uint32_t rows = 1; rows <= 65; ++rows) {
       std::array<std::vector<uint16_t>, 2> outputs;
       for (const bool matrix : {false, true}) {
         const MoePlan plan = MoE::plan(
-            shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = matrix,
+            shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0,
+                          .chainedPasses = matrix && rows % 2,
+                          .matrixTile = matrix,
                           .downColumnTiles = matrix && rows % 2 == 0 ? splash::ops::kMoeDownColumnTiles : uint8_t{1}});
         allocate(backend, b, plan);
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
@@ -1905,6 +1909,30 @@ template <class Sigma> MetalBuffer permutedScales(MetalBackend &backend, const M
   return moe_fixture::upload(backend, scales.data(), scales.size() * sizeof(float), "permuted-scales");
 }
 
+// Draws a row of `input` again while two of its top k + 1 experts' keys (runPlan's) lie closer than fp32 scores may
+// tell apart, 2^-18 of what their products sum to in magnitude. Scores that round alike tie, a selection then takes the
+// lower id, and the same experts under other ids route the row otherwise, rightly: a comparison of the two would fail
+// for that. It did on an M6 where a row's last routed expert and the next scored 2e-7 apart, once another test drew
+// fewer random numbers before this one.
+void rankApart(std::vector<float> &input, const Model &m) {
+  for (uint32_t r = 0; r < kMaximumRows; ++r)
+    for (bool apart = false; !apart;) {
+      float *x = input.data() + uint64_t{r} * kHidden;
+      std::array<std::pair<double, double>, kExperts> keys;   // a key, and how far from it the next has to lie
+      for (uint32_t e = 0; e < kExperts; ++e) {
+        const Dot d = dot(x, m.router.row(e), kHidden);
+        keys[e] = kShape.selectionBias
+                      ? std::pair{1.0 / (1.0 + std::exp(-d.value)) + m.bias[e], std::ldexp(d.magnitude, -20)}
+                      : std::pair{d.value, std::ldexp(d.magnitude, -18)};
+      }
+      std::partial_sort(keys.begin(), keys.begin() + kTopK + 1, keys.end(), std::greater<>());
+      apart = true;
+      for (uint32_t rank = 0; rank < kTopK; ++rank)
+        apart &= keys[rank].first - keys[rank + 1].first > keys[rank].second + keys[rank + 1].second;
+      if (!apart) std::ranges::copy(activations(kHidden), x);
+    }
+}
+
 int permutedSlots(MetalBackend &backend) {
   const MoeShape shape = kShape;
   const auto sigma = [](uint32_t expert) { return (expert * 7 + 3) % kExperts; };
@@ -1923,6 +1951,7 @@ int permutedSlots(MetalBackend &backend) {
   permuted.weights.expertScales = permutedScales(backend, m, sigma);
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
+  rankApart(b.input, m);
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
@@ -1967,7 +1996,6 @@ int chunkedSlots(MetalBackend &backend) {
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
-  b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   const auto run = [&](const BlockMoeWeights &weights, const MoePlan &plan) {
@@ -1983,6 +2011,8 @@ int chunkedSlots(MetalBackend &backend) {
   for (const bool upInGateFormats : {false, true}) {
     for (const int format : {0, int(Q5K)}) {
       const Model m = makeModel(backend, shape, format, upInGateFormats);
+      rankApart(b.input, m);
+      b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
       BlockMoeWeights chunked = chunkedWeights(backend, m, kMultiChunkFloorSlots, kMultiChunkSlots);
       MetalBuffer table = backend.allocateBuffer(uint64_t{kExperts} * sizeof(uint32_t), BufferStorage::Shared,
                                                  "chunked-slots");
@@ -2343,34 +2373,40 @@ std::string chainedExpertDifference(const MoeScratch &apart, const MoeScratch &c
 }
 
 // Compare chained and separate passes on fresh rows, from single-row columns
-// through partial and full staged tiles. Exercise both polling and handoff,
-// one and two K partitions, and mixed codebooks as well as affine experts.
+// through partial and full tiles, on the matrix tile too where the family has
+// it. Exercise both polling and handoff, one and two K partitions, and mixed
+// codebooks and grid lookups as well as affine experts.
 // A race may show in few runs, so count every run that differs and return
 // the iterations that had one.
 int chainedStress(MetalBackend &backend, int iterations) {
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
-  const std::array<std::array<Fmt, 6>, 3> formatSets{
+  const std::array<std::array<Fmt, 6>, 4> formatSets{
       std::array<Fmt, 6>{fitting(fmtNamed("q4k"), H), fitting(fmtNamed("q4k"), H), fitting(fmtNamed("q5k"), I),
                          fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), I)},
       std::array<Fmt, 6>{fitting(fmtNamed("q4k"), H), fitting(fmtNamed("iq4xs"), H), fitting(fmtNamed("iq4nl"), I),
                          fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("iq4nl"), I)},
       std::array<Fmt, 6>{fitting(fmtNamed("af4g64"), H), fitting(fmtNamed("af4g64"), H),
                          fitting(fmtNamed("af4g64"), I), fitting(fmtNamed("af4g64"), H),
-                         fitting(fmtNamed("af4g64"), H), fitting(fmtNamed("af4g64"), I)}};
+                         fitting(fmtNamed("af4g64"), H), fitting(fmtNamed("af4g64"), I)},
+      std::array<Fmt, 6>{fitting(fmtNamed("iq2xs"), H), fitting(fmtNamed("iq2xs"), H), fitting(fmtNamed("iq3xxs"), I),
+                         fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), I)}};
   std::vector<Model> models;
   for (const std::array<Fmt, 6> &formats : formatSets) models.push_back(makeModel(backend, shape, formats));
   MoeConfig split{MoeExpertTile::M8};
   split.gateUpPartitions = split.downPartitions = 2;
   const MoeConfig eight{MoeExpertTile::M8}, sixteen{MoeExpertTile::M16}, thirtyTwo{MoeExpertTile::M32};
+  constexpr uint32_t kRows = splash::ops::kMatrixMoeChainedRows;
   // 64 rows on 8-row tiles add load past production, which chains 8-row tiles up to 32 rows (ops::selectMoe).
-  const std::array<std::pair<uint32_t, MoeConfig>, 15> steps{
+  std::vector<std::pair<uint32_t, MoeConfig>> steps{
       std::pair{1u, eight},    std::pair{2u, eight},     std::pair{3u, eight},
       std::pair{7u, split},    std::pair{33u, thirtyTwo}, std::pair{64u, eight},
       std::pair{8u, eight},    std::pair{16u, eight},    std::pair{32u, eight},
       std::pair{8u, split},    std::pair{16u, split},    std::pair{12u, sixteen},
       std::pair{16u, sixteen}, std::pair{40u, thirtyTwo}, std::pair{64u, thirtyTwo}};
-  constexpr uint32_t kRows = splash::ops::kMaximumDecodeTileRows;
+  if (matrixTile(backend))
+    for (const uint32_t rows : {1u, 3u, 7u, 8u, 17u, 33u, 64u, kRows})
+      steps.emplace_back(rows, MoeConfig{.expertTile = MoeExpertTile::M32, .matrixTile = true});
   Buffers b;
   b.moe.output = zeros(backend, uint64_t{kRows} * H * 2, "moe-output");
   // The output of `plan`'s step, its chained passes' down threadgroups making `polls` loads.
@@ -2432,10 +2468,11 @@ int chainedStress(MetalBackend &backend, int iterations) {
           ++runs;
           if (difference.empty()) return;
           const std::string handoff = takeover ? "a forced takeover" : std::to_string(polls) + " polls";
-          printf("  chained-stress iteration %d: %s, %u rows on %u-row tiles in %u K partitions, %s: the chained "
+          printf("  chained-stress iteration %d: %s, %u rows on %u-row%s tiles in %u K partitions, %s: the chained "
                  "%s differs from the passes' apart FAIL\n",
                  iteration, formatNames(m).c_str(), rows, uint32_t(config.expertTile),
-                 unsigned(config.gateUpPartitions), handoff.c_str(), difference.c_str());
+                 config.matrixTile ? " matrix" : "", unsigned(config.gateUpPartitions), handoff.c_str(),
+                 difference.c_str());
           ++differed;
           same = false;
         };

@@ -336,9 +336,12 @@ struct MoeCalibration final {
   // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
   // also the default, as MoeConfig's.
   uint32_t narrowRows = MOE_NARROW_ROWS;
-  // Whether the passes of 32-row expert tiles run the matrix tile
-  // (MoeConfig::matrixTile), the family's (KernelCalibration::of).
+  // Whether the bf16 passes run the matrix tile (MoeConfig::matrixTile), and
+  // the most rows of a step that chains its two passes there in one dispatch
+  // (MoeConfig::chainedPasses), the second of experts in the grid lookup
+  // formats (MoeShape::gridLookupExperts): the family's (KernelCalibration::of).
   bool matrixTile = false;
+  uint32_t matrixChainedRows = 0, gridChainedRows = 0;
   // The down threadgroups a core, of one column tile each over the full
   // expert tiles a step's routes fill, from which a threadgroup of the matrix
   // tile runs kMoeDownColumnTiles of them in turn (MoeConfig::downColumnTiles),
@@ -1034,6 +1037,21 @@ inline constexpr MoePartitionLaw kApple10ProMoePartitions{kApple10StagedLaw.tile
 // Ultra).
 inline constexpr uint32_t kApple10MoeNarrowRows = MOE_NARROW_ROWS;
 inline constexpr uint32_t kApple9MoeNarrowRows = 8;
+// The most rows of a step that chains its two passes on the matrix tile
+// (MoeCalibration::matrixChainedRows, gridChainedRows). A layer of the 35B's
+// shape, its rows blocks of 8 of different texts as lanes hold them, chained
+// against its passes apart, in five sets of 3- to 8-bit formats: on a 32-core
+// M5 Max 3-13% less time at 3 to 16 rows, 1-8% at 20 to 64, 1-4% at 96 and 128
+// and up to 2% at 192 and 256, but between 1% less and 2% more past them; on a
+// 12-core M6 2-7%, 1-3%, 2% and 1-3%, and between 4% less and 2% more; on a
+// 16-core M5 Pro, on average, 6% less at 3 to 16, 1% at 24 to 128, as long at
+// 192 and 256 and 1% more past them. A chained pass costs its waits and a
+// larger kernel, which the grid lookups, whose decode bounds them rather than
+// memory, win back only at fewer rows: in IQ2_XS with IQ3_XXS it took 5-12%
+// less at 3 to 16 rows, 1-2% at 20 and 24 and up to 2% more from 40 to 256 on
+// the M5 Max, 5-10% less at 3 to 8, as long at 12 and 16 and 4-8% more from 24
+// on the M5 Pro, and 3-8% less at 3 to 8 and 2-5% more from 12 on the M6.
+inline constexpr uint32_t kMatrixMoeChainedRows = 256, kApple10GridChainedRows = 16, kApple11GridChainedRows = 8;
 
 // ---- The DFlash2 draft --------------------------------------------------------
 
@@ -1142,6 +1160,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   moe.matrixTile = gpu != GpuClass::Apple9;
+  if (moe.matrixTile) {
+    moe.matrixChainedRows = kMatrixMoeChainedRows;
+    moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
+  }
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection

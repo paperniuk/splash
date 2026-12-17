@@ -1016,27 +1016,26 @@ The rules:
 3. *Float projection.* The accelerator tile runs where the device has one,
    from `minimumRows` rows and a grid of its tiles of at least half the class's
    half tiles per core for BF16 values, F32 values or a quantized format's rows.
-4. *MoE.* The experts run the staged tile, and on Apple10 and Apple11 the
-   matrix tile where their passes of 32-row tiles run apart: a decode step of
-   9 rows to `ops::MoeCalibration::narrowRows` (16 on Apple10 and Apple11, a
-   verify block; 8 on Apple9, so none) on 16-row tiles, where an expert takes at
-   most one route a row, so its routes are one tile and its weights are read
-   once (8-row tiles read them again past each 8 routes, and a block's rows
-   route alike); otherwise on 8-row tiles while a step's routes average at
-   most one row per expert (a decode step's of up to 32 rows of every family)
-   and 32-row tiles beyond. On the M5 Pro from 20 cores
-   (Apple10, up to 31) a prefill chunk of a target of oQh experts, which
-   the matrix tile below does not take, whose routes average
+4. *MoE.* On Apple10 and Apple11 the experts of every step, a prefill chunk's
+   as a decode step's, run the matrix tile (`MoeConfig::matrixTile`) on bf16
+   rows, which it reads in place, in steps of up to
+   `ops::MoeCalibration::matrixChainedRows` rows (256; of experts in the grid
+   lookup formats `gridChainedRows`, 16 on Apple10 and 8 on Apple11) with the
+   gate/up and the down pass in one dispatch (`MoeConfig::chainedPasses`). On
+   Apple9, and on every GPU in a target of oQh experts, they run the staged
+   tile: 8-row tiles while a step's routes average at most one row per expert
+   (a decode step's of up to 32 rows of every family) and 32-row tiles beyond.
+   There a step of at most 8 rows reads them in place (`ops::MoePlan::narrow`),
+   and Apple9's decode steps chain their passes too, on 8-row tiles up to 32
+   rows and on 32-row ones up to 64. On the M5 Pro from 20 cores (Apple10, up to
+   31) a prefill chunk of a target of oQh experts whose routes average
    `ops::MoeCalibration::wideTileRoutes` (64) or more an expert runs 64-row
    tiles, which dequantize an expert's weights once for up to 64 of its rows:
    at 2048 rows at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's shapes. The
    16-core keeps 32-row ones, where 64-row tiles took the 35B's prefill
    1.5-2.5% longer. A routing of one shared slice, which every target of oQh
    experts has, is the only one with 64-row passes (`ops::MoePlan` refuses
-   others). The
-   matrix tile (`MoeConfig::matrixTile`) takes the 32-row tiles
-   of a prefill chunk and of a decode step of more than 64 rows on bf16 rows,
-   which it reads in place, unless the target holds oQh experts. A row's
+   others). A row's
    result is the same bits on every tile but in the grid lookup formats
    (IQ3_XXS, IQ2 and IQ1): a lane of the matrix tile reads one of a group's
    eight-element entries whole, where a chunk is half of two, and so sums the
@@ -1165,9 +1164,12 @@ every projection
   and 33 on 32, where a decode tile's class starts too); a MoE target's
   expert passes
   (`ops::selectMoe`) where no class before them and no chunk of the most rows
-  runs their pipelines: the 32-row passes from the rows
+  runs their pipelines: on Apple9 the 32-row passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
-  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next) and, where the
+  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), on Apple10 and
+  Apple11 the matrix tile's, chained from 1 row and apart from 257 (grid
+  lookups' from 17 on Apple10 and 9 on Apple11, where a decode tile's class
+  starts too), and, where the
   chunk of the most rows runs the int8 passes, a bf16 down pass of several
   column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
   run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
@@ -1445,20 +1447,19 @@ unsuffixed instances. The grouping packs the tiles' rows, a grouped row per rout
 the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16-, 32- or 64-row matmul reads past
 its live rows into the next tile's, or past the last tile into the `tileRows - 1` rows the scratch
 holds past the routes', and stores its live rows alone. The gather copies each grouped row's input
-there for the gate/up pass, but a narrow step's, of at most `MoeCalibration::narrowRows` rows
-(`ops::MoePlan::narrow`; a verify block's 16, `MOE_NARROW_ROWS`, on Apple10 and Apple11, whose
-neural accelerators multiply beside the dequantization; 8 on Apple9, which multiplies on the FP32
+there for the gate/up pass, but not for a step on the matrix tile (below), whose lanes load their
+rows through the routes, nor for a narrow one on Apple9, of at most `MoeCalibration::narrowRows` rows
+(`ops::MoePlan::narrow`; 8, as Apple9 multiplies on the FP32
 pipe that dequantizes: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row step gathered onto 8-row tiles took 19.18
 ms against 20.10 in place on an 80-core M3 Ultra): its gate/up pass reads the step's rows in place,
 a column tile each route's row through the grouped routes, a staged tile all of the step's rows in
-one 8- or 16-row matmul (`MoePlan::inputRows`), whose routes' rows it stores; a row's sums are the
+one 8-row matmul (`MoePlan::inputRows`), whose routes' rows it stores; a row's sums are the
 same bits on every tile's matmul, so a narrow step runs no gather: one dependent dispatch and the
-copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-Mini's one-lane cycle
-of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
-dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
+copy of its routed rows fewer an application. Merging the selection into the grouping's
+dispatch instead did not pay: a dependent dispatch costs about 1.4 µs in a command, less than
 the merged kernel's added work.
-On the matrix tile (`MoeConfig::matrixTile`, `moe_expert_gguf_matrix_*`; Apple10 and Apple11, the
-32-row passes of prefill chunks and of decode steps past 64 rows) a gate and an up simdgroup, or two
+On the matrix tile (`MoeConfig::matrixTile`, `moe_expert_gguf_matrix_*`; Apple10 and Apple11, every
+step's bf16 passes) a gate and an up simdgroup, or two
 of the down pass, each walk all of K for 32 columns of an expert tile in 16-row fragments, one or
 two, in the dense matrix tile's matmuls, the weights decoded into registers
 (`kernels/common/moe_matrix_tile.h`). Four lanes share each column's group of 32 inputs, and the
@@ -1472,10 +1473,17 @@ products then sum in another order. The other formats' sums are the staged tile'
 into the left operand themselves, each row through its route, so the pass reads the chunk's rows in
 place (`MoePlan::readsInPlace`): no gather, and the grouped input holds the router's scores alone, 2
 MB of scratch rather than 75 at the 35B's 2,048 rows. MPP's own read of gathered rows took the
-gate/up pass 11-24% more at 512 and 2,048 rows on the 32-core M5 Max. A down threadgroup's walk of
-K, the intermediate size, is short against its start, so on a wide grid
-(`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of intermediate
-sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower grid).
+gate/up pass 11-24% more at 512 and 2,048 rows on the 32-core M5 Max. Up to
+`MoeCalibration::matrixChainedRows` rows (the grid lookup formats' `gridChainedRows`) both passes
+run in one dispatch (`moe_expert_gguf_matrix_chained`), the down pass's threadgroups beside the
+gate/up pass's last ones: each waits for its tile's gate/up threadgroups through counters in the
+tile count for a bounded number of loads and else leaves its column tile to the last of them. What
+one threadgroup hands another inside a dispatch, the intermediate, is written and read through
+`coherent(device)` pointers alone: on a GPU of two dies a plain one reads stale values. Past
+those rows they run apart, and, as a down threadgroup's walk of K, the intermediate size, is short
+against its start, on a wide grid (`MoeCalibration::wideDownFromThreadgroups`) each runs four column
+tiles in turn, of intermediate sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes
+the narrower grid).
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -1643,8 +1651,10 @@ plan, the staged 8-, 32- and 64-row tiles and, on Apple10 and Apple11, the matri
 format as each routed and shared expert tensor, against fp64, bitwise against the full grids and two
 gate/up passes, every row of the 64-row tiles and of the matrix tile bitwise its row of the staged
 32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of
-live rows; in the grid lookup formats, which the matrix tile sums in another order, its runs against
-each other, and the values it decodes bitwise against the chunks'), a decode step routing its lanes'
+live rows), the passes chained in one dispatch bitwise the passes apart, the staged ones up to 64
+rows, whether their down threadgroups wait or hand their tiles over (in the grid lookup formats,
+which the matrix tile sums in another order, its runs against each other, and the values it decodes
+bitwise against the chunks'), a decode step routing its lanes'
 rows alone, no row of no lane, and with the experts in permuted slots across a floor chunk and
 elastic chunks of other, few slots, the last of fewer, bitwise as in one chunk, and refuses floor
 and elastic chunks one unit short, a malformed chunk list
