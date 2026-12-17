@@ -371,7 +371,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
-              {trellis_tile_threads(staged), 1, 1});
+              {moe_trellis_threads(tileRows, staged), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
                    high = std::max(p.routed.trellisCode, p.shared.trellisCode);
     graph.specialize(std::array<uint32_t, 3>{low, high, high});
