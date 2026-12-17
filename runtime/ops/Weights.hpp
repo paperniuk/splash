@@ -245,6 +245,32 @@ public:
     rotation = {first.plane1, first.rotIn, true};
   }
 
+  // The GPU columns of an ANE mixer, with gaps the ANE fills. Check the
+  // entire layout before separating the float rows from the planes. Each
+  // pass keeps its offsets, without asking Linear's ordinary mixed path to
+  // accept gaps in the quantized part of a dense projection.
+  [[nodiscard]] static std::vector<Projection> sparsePasses(uint32_t output, uint32_t input, BlockWeights weights) {
+    if (weights.segments.empty()) throw std::invalid_argument("sparse block projection has no segments");
+    uint32_t covered = 0;
+    BlockWeights rows, planes;
+    for (QuantizedSegment &s : weights.segments) {
+      if (s.inputSize != input || !s.outputSize || s.columnOffset < covered || s.columnOffset > output ||
+          s.outputSize > output - s.columnOffset)
+        throw std::invalid_argument("sparse block segments do not lie in ascending order inside the projection");
+      covered = s.columnOffset + s.outputSize;
+      (s.isFloat() ? rows : planes).segments.push_back(std::move(s));
+    }
+    std::vector<Projection> passes;
+    for (BlockWeights *pass : {&rows, &planes}) {
+      if (pass->segments.empty()) continue;
+      Projection &p = passes.emplace_back();
+      p.outputSize = output;
+      p.inputSize = input;
+      p.weights_ = std::move(*pass);
+    }
+    return passes;
+  }
+
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
   [[nodiscard]] bool isTrellis() const noexcept {
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
