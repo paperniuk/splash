@@ -154,6 +154,16 @@ struct ProjectionCalibration final {
   // The int8 prefill tile walks 16 row tiles down a column before the next from
   // this many inputs (KernelSelection.cpp int8PrefillWalk); kNever 8 at most.
   uint32_t int8LongWalkInputs = kNever;
+  // Its threadgroups stack the row tiles of a chunk of 3, 5 or 7
+  // (int8PrefillStack) where a row of stacks holds at least int8StackWaves
+  // threadgroups a core or a core's share of the projection's weights is at
+  // least int8WholeStackWeights of them; and those of an even count in weights
+  // of a byte or more in pairs, 4 everywhere and more by the same waves or
+  // int8PairStackWeights, in Q8_0 of at most int8PairQ80Inputs inputs.
+  uint32_t int8StackWaves = kNever;
+  uint32_t int8WholeStackWeights = kNever;
+  uint32_t int8PairStackWeights = kNever;
+  uint32_t int8PairQ80Inputs = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -481,12 +491,15 @@ inline constexpr uint32_t kApple9ProGpuCores = 20;
 // between take it.
 inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 // Apple10 and Apple11 keep chunks of more than 64 rows on the prefill tiles:
-// their decode step's plan of 65-128 rows, the matrix tile's, measured in two
-// row groups of half the rows, before its groups of 32 (matrixRowGroups), ran
-// 1.3-4.5x faster than the prefill tiles on projections of 640 columns or
-// fewer but took up to 1.6x as long on wider ones (Q8_0 on the int8 prefill
-// tile from 2048 columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster
-// to 1.4x as long; 12-core M6), so no one row count holds there.
+// their decode step's plan of 65-128 rows, the matrix tile's, ran 1.3-4.5x
+// faster than the prefill tiles on projections of 640 columns or fewer but took
+// up to 1.6x as long on wider ones (Q8_0 on the int8 prefill tile from 2048
+// columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster to 1.4x as long;
+// 12-core M6), so no one row count holds there. Those ratios are of both sides
+// as they were: the matrix tile in two row groups of half the rows, before its
+// groups of 32 (matrixRowGroups), and the int8 prefill tile before af4g64's
+// early loads, its walk (int8PrefillWalk) and its stacks (int8PrefillStack).
+// Both sides' times have changed, and have not been compared again.
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 inline constexpr ProjectionCalibration kApple9Projection{
@@ -524,6 +537,30 @@ inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
   row.narrowPrefillWaves = kApple9LargeNarrowPrefillWaves;
   return row;
 }();
+// The int8 prefill tile's stacks (int8PrefillStack), each against one row tile a
+// threadgroup on the 32-core M5 Max, whose widths stand for other core counts.
+// Whole chunks of 3, 5 and 7 row tiles, over 19 widths of 5120 to 17408
+// columns: from 12 threadgroups a core af4g64, af5g64 and Q8_0 took up to 14%
+// less time and at most 2% more, af8g64 12-22% less. At 8 to 11.2 a core the
+// first three took up to 11% more at K 2048 and 5120 (whether or not the cores
+// divide them: 10 a core +8%, 8.25 +2%), which the rule leaves unstacked, as it
+// does af8g64 of K 5120, which took 4-24% less there.
+// Where K is deep they pay from fewer: 8 and 10 a core of K 17408 took up to
+// 34% less time in the four formats (one of 24 chunks 8% more), 5 and 6, 2.7
+// and 3.2 Mi weights a core, 7% less to 14% more. On the 12-core M6 K 17408
+// took 0-36% less in the four formats at 8 (4.3 Mi) to 13 a core, and af4g64 at
+// 6.7 (3.5 Mi) 6% more at 3 row tiles and 21-25% less at 5 and 7.
+inline constexpr uint32_t kApple10Int8StackWaves = 12;
+inline constexpr uint32_t kApple10Int8WholeStackWeights = 4 << 20;
+// Pairs in 8-bit weights over 50 shapes of K 2048 to 17408 at 1 to 14
+// threadgroups a core, 192 to 2048 rows: the 19 the rule pairs took 2.5% less
+// time on average, 10 of 91 readings over 2% more (at most 7%, 4096 x 8192 at
+// 256 rows), and the 31 it leaves 0.9% more. Pairs do not change how many
+// threadgroups a chunk has, so few columns alone do not lose; a small share of
+// the weights does, as Q8_0 of K 2048 at 2 to 10 a core, up to 15% more. Given
+// up below both bounds: from 512 rows 1-6% on af8g64 of K 4096 to 6144 at 5 and
+// 6 a core (the 27B's 5120 x 6144, 0.94 Mi weights a core, 2-3%).
+inline constexpr uint32_t kApple10Int8PairStackWeights = 1 << 20;
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -546,6 +583,9 @@ inline constexpr ProjectionCalibration kApple10Projection{
     // (16-core M5 Pro, measured).
     .prefillInt8 = true,
     .matrixSplits = kMatrixLaw,
+    .int8StackWaves = kApple10Int8StackWaves,
+    .int8WholeStackWeights = kApple10Int8WholeStackWeights,
+    .int8PairStackWeights = kApple10Int8PairStackWeights,
 };
 
 // From 32 cores (the 32-core M5 Max) the staged tile's first wave of a unit of
@@ -592,8 +632,14 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
 // 16 at K 5120 and 17408 alike and keeps 8, as the other Apple10 GPUs do,
 // unmeasured.
 inline constexpr uint32_t kApple11Int8LongWalkInputs = 12288;
+// Q8_0 row tiles in pairs on the M6, 5120 columns: at K 8192 0-15% less time at
+// 256 to 2048 rows; at 12288 6-7% more at 1024 rows and 9-10% at 2048, and at
+// 17408 4-6% more at 1024 and 1% less to 9% more at 2048 (two and three runs).
+// The bound gives up the 9-10% they took less at 256 rows of both.
+// af8g64 took 3-50% less there from 512 rows, and 9% more at 192 and 2% at 256.
+inline constexpr uint32_t kApple11Int8PairQ80Inputs = 8192;
 
-// Apple11 takes Apple10's row but for three values: that walk, the 16-row lane
+// Apple11 takes Apple10's row but for four values: those two, the 16-row lane
 // from 4.5 bits and the matrix tile's walk of a deep K. The M6's 16-row tile
 // takes as long a wave as its 8-row tile from there (5120-input Q4_K, 12-core
 // M6), so its lanes keep 8 rows; 16 took 10% more on the 27B UD-IQ3_XXS's Q4_K
@@ -609,6 +655,7 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.sixteenRowWaves = 0;
   row.int8LongWalkInputs = kApple11Int8LongWalkInputs;
+  row.int8PairQ80Inputs = kApple11Int8PairQ80Inputs;
   row.matrixSplits->pairedTailFromInputs = kApple11PairedTailInputs;
   return row;
 }();

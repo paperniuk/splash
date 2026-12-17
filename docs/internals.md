@@ -783,8 +783,10 @@ engine or the models branches on the GPU:
 - `DeviceCapabilities` (`runtime/metal/DeviceCapabilities.hpp`) describes the
   device: its class (`gpuClass()`: Apple9, family 9, whose matrix operations
   share the FP32 pipe; Apple10, family 10, a neural accelerator per core;
-  Apple11, family 11 and later, which takes Apple10's rows but for one lane's
-  16-row tile from four and a half bits, so what this page says of Apple10
+  Apple11, family 11 and later, which takes Apple10's rows but for its
+  projections' (`kApple11Projection`: one lane's 16-row tile from four and a
+  half bits, the matrix tile's walk of a deep K and the int8 prefill tile's
+  walk) and the expert pass's partitions, so what this page says of Apple10
   holds for it unless it names Apple11) and the cores kernel policy plans for
   (`plannedGpuCores()`, the reported count or 32 when IORegistry reports none,
   a fallback rather than a calibrated optimum).
@@ -837,7 +839,10 @@ The rules:
    0.45 s more of the 35B's 16 s of warmups on the M4). Apple10 and Apple11
    keep 64: their decode step's plan of those rows, the matrix tile's row
    groups, ran faster than the int8 prefill tile on Q8_0 projections of 640
-   columns or fewer and slower on those of 2048 or more (12-core M6). With
+   columns or fewer and slower on those of 2048 or more (12-core M6). That was
+   measured before either tile took its present form, the matrix tile its
+   groups of 32 rows and the int8 prefill tile its walk and stacks, and the
+   two have not been compared since. With
    int8 activations on, a prefill chunk's plan of more than 64 rows on a row
    with `prefillInt8` (Apple10 and Apple11) runs the
    [int8-activation tile](#int8-activation-prefill) where it takes every
@@ -874,8 +879,10 @@ The rules:
    at 65-128 rows and one plan past them (`ops::headPassRows`). On Apple10
    and Apple11 the matrix tile takes these plans in row groups of 32 rows, of
    16 up to 16 rows (`ops::matrixRowGroups`), which walk beside each column
-   tile and read its weights from memory once for all of them, so a plan
-   costs the 16-row fragments its rows fill.
+   tile and read its weights from memory once for all of them, or on Apple11
+   from 8192 inputs, at 65-80 and 97-112 rows, whose last group runs one
+   fragment, once for every two (`ops::matrixWalkGroups`). A plan costs the
+   16-row fragments its rows fill.
    The register tile holds up to its four table tiles
    (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows
@@ -1591,23 +1598,31 @@ takes NaN scales, so that its row's outputs are not finite, as the bf16 tile's a
 state went bad still fails alone. A row's prefill results therefore depend on whether its chunk,
 with the rows of the lanes prefilling beside it, has more than 64 rows, but not on its neighbours'
 values: a prefill's last layer runs its read rows alone on the chunk's tile and keeps their bits. A
-tile is two simdgroups of 32 rows by 32 columns for every format. `af4g64`'s walk of K loads each
+tile is one simdgroup's, 32 rows by 32 columns for every format. `af4g64`'s walk of K loads each
 64-input group's `s` and `z` and its rows' scales with the group's codes (`prefill_int8_early`):
 loaded at the group's fold they were a second round trip to memory every group, the largest part of
 what the tile lost to a plain int8 GEMM. `af5g64`, `af8g64` and the MoE experts' passes below keep
 loading them at the fold, where holding them over the matmuls took more time, and Q8_0 its `d`, which
-loaded early lost stores under shader validation on macOS 27.0. Threadgroups take a walk of
-row tiles down each column tile before the next (`GgufPrefillInt8Params::walk`,
-`ops::int8PrefillWalk`), so a column tile's weights stream once for all of them while their
-activations stay cached: walking every column tile of a row tile first left the M6's 2048-row down
-projections at 0.95-1.12x the bf16 tile's speed. The walk is 4 row tiles to 2048 inputs and 8 past
-them, and on Apple11 16 from 12288 inputs, but for a chunk whose last block of 16 would hold 9 to 15
-(at 384 rows of the down projection the M6 took longer on 16 than for 512 rows). The GEMM's grid is 16
-threadgroups wide
-and takes the walk's tiles in order whatever the
-segment's column count; a grid of column tiles by row tiles kept that only where the
-column tiles were a multiple of 16 (M6, 2048 rows: 260 column tiles took 29% longer than 256, on the
-16-wide grid 1.7%, as their columns). A fused projection's segments take their tiles in turn, each
+loaded early lost stores under shader validation on macOS 27.0. Threadgroups take a walk of row tiles
+down each column before the next (`GgufPrefillInt8Params::walk`, `ops::int8PrefillWalk`), so a
+column's weights stream once for all of them while their activations stay cached: walking every column
+tile of a row tile first left the M6's 2048-row down projections at 0.95-1.12x the bf16 tile's speed.
+The walk is 4 row tiles to 2048 inputs and 8 past them, and on Apple11 16 from 12288 inputs, but for a
+chunk whose last block of 16 would hold 9 to 15 (at 384 rows of the down projection the M6 took longer
+on 16 than for 512 rows).
+A threadgroup holds one row tile over a column tile's two simdgroups, or a stack of row tiles down one
+column of 32, whose simdgroups read the same weights from their core's cache
+(`GgufPrefillInt8Params::stack`, `ops::int8PrefillStack`): all of a chunk of 3, 5 or 7 row tiles
+(65-96, 129-160 and 193-224 rows), and pairs of a chunk of an even count in weights of a byte or
+more, of more than 4 as of 3, 5 and 7 where a row of stacks holds enough threadgroups a core
+(`ProjectionCalibration::int8StackWaves`) or a core's share of the projection's weights is large
+(`int8WholeStackWeights`, `int8PairStackWeights`; Q8_0's pairs up to `int8PairQ80Inputs`). None of
+these changes a bit: a group's int32 sums are exact and its fold, in the
+groups' order, is the same. The
+GEMM's grid is 16 threadgroups wide and takes the walk's threadgroups in order whatever the segment's
+column count; a grid of column tiles by row tiles kept that only where the column tiles were a
+multiple of 16 (M6, 2048 rows: 260 column tiles took 29% longer than 256, on the 16-wide grid 1.7%,
+as their columns). A fused projection's segments take their tiles in turn, each
 on its own walk, as their own dispatches walked them: one walk over all of their column tiles came
 back to a column tile's weights for the next block only after every segment's, and took the 27B's
 GDN in-projection 5.9% longer at 2048 rows than its dispatches per segment (32-core M5 Max).

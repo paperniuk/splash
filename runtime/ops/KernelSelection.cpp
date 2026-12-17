@@ -485,6 +485,32 @@ uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, ui
   return k >= calibration.projection.int8LongWalkInputs && tiles % 16 <= 8 ? 16 : 8;
 }
 
+// A threadgroup runs on one core, so row tiles stacked in one read their
+// columns' weights from that core's cache. A chunk of 3, 5 or 7 row tiles
+// stacks them all, and one of an even count in weights of a byte each or more,
+// which stream twice the bytes of 4-bit ones, stacks them in pairs: pairs of 4-
+// and 5-bit tiles took as long on the 32-core M5 Max and up to 41% more on the
+// 12-core M6. A stack divides the chunk's row tiles, as one that does not
+// leaves simdgroups idle (af4g64 on 2 of 3 took 13-54% more, M5 Max). 9 row
+// tiles and more that only 3 divides run unstacked: by threes 8-bit weights
+// took up to 10% less time on the M5 Max, but on the M6 up to 64% more (af8g64
+// 5120 x 17408 at 288 rows). Both pay where the columns fill the cores or a
+// core's share of the weights is large (ProjectionCalibration::int8StackWaves),
+// and 4 row tiles in pairs everywhere: at most 1% more time, and 7% less on
+// average, over 50 shapes of 1 to 14 threadgroups a core (M5 Max).
+uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k,
+                          uint32_t formatId) noexcept {
+  const ProjectionCalibration &law = calibration.projection;
+  const uint64_t cores = calibration.cores, weights = uint64_t{columns} * k,
+                 across = columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS;
+  const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+  const auto pays = [&](uint32_t share) { return across >= law.int8StackWaves * cores || weights >= share * cores; };
+  if (tiles == 3 || tiles == 5 || tiles == 7) return pays(law.int8WholeStackWeights) ? tiles : 1;
+  const bool bytes = kQuantFormats[formatId].block_bytes >= kQuantFormats[formatId].block_elements;
+  if (!bytes || tiles % 2 || (formatId == GGUF_FMT_Q80 && k > law.int8PairQ80Inputs)) return 1;
+  return tiles == 4 || pays(law.int8PairStackWeights) ? 2 : 1;
+}
+
 FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                           uint32_t formatId) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;

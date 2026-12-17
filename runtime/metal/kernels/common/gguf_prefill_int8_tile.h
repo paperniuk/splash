@@ -239,24 +239,26 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 // Whether the dense prefill GEMMs load an affine group's coefficients early (int8_group_sums): af4g64, whose
 // projections of the 27B take 10-19% less time so at 512 and 2048 rows and 3-20% less at 96-256 (32-core M5 Max). On
 // the 12-core M6 its gate/up takes 2-14% less, and its down projection (K 17408) up to 17% less from 192 rows, but
-// 7-11% more at 80, 96 and 160. Held over the matmuls they take registers: af5g64, which holds four words of codes
-// more, took up to 30% more time with them, af8g64 3-5%.
+// 7-12% more at 80, 96 and 160, of 3 and 5 row tiles. Stacked whole (ops::int8PrefillStack), as they run there, and at
+// the widths that stand for 14 to 20 cores, those take 22% less to 6% more than the late tile; at 24 cores' width the
+// loss is gone unstacked. Held over the matmuls the coefficients take registers: af5g64, which holds four words of
+// codes more, took up to 30% more time with them, af8g64 3-5%.
 inline constexpr bool prefill_int8_early(uint format) {
   return quant_affine_format(format) && quant_affine_bits(format) == 4;
 }
 
-// A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
-// tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
-// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
+// A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
+// tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue, of weights
+// in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
 template <uint F, bool Early, GgufEpilogue Ep, class Out>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
-  constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
-  static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
+                              float scale = 1.0f) {
+  constexpr int BM = kInt8RowFrags * kInt8FragM;
+  static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
-  const uint row_base = tile.y * BM, col_base = tile.x * BN + simd_group * kInt8FragN;
+  const uint row_base = tile.y * BM, col_base = tile.x * kInt8FragN;
   float cf[kInt8RowFrags][kInt8Elements];
   int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base,
                             Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,

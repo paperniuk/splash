@@ -12,6 +12,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <initializer_list>
@@ -1217,32 +1218,101 @@ QuantizedSegment segmentPlanes(metal::MetalBackend &backend, uint32_t format, ui
   return s;
 }
 
-// The walk an int8 prefill dispatch binds (GgufPrefillInt8Params) at every row count of a chunk past the decode tiles':
-// 4 row tiles to 2048 inputs and 8 past them, and on Apple11 from 12288 inputs 16, but at the row counts whose last
-// block would hold 9 to 15 of them.
-void int8PrefillWalks(metal::MetalBackend &backend) {
-  constexpr uint32_t kColumns = GGUF_TILE_COLUMNS;
+// The walk and the row tiles the threadgroups of an int8 prefill dispatch stack, as the dispatch binds them
+// (GgufPrefillInt8Params) and runs their threads: int8PrefillWalk's, the kernel selection golden's, or its stack where
+// that is longer, and int8PrefillStack's. A stack divides the chunk's row tiles, so that no simdgroup idles, on a grid
+// that holds each of them once; a walk takes whole stacks, and past 8 row tiles leaves no last block of 9 to 15. Cases
+// pin both rules on the shapes the 27B, the 35B and Inkling-2-Mini prefill and on either side of each bound; every
+// dispatch of theirs on seven devices, over the row counts of a chunk past the decode tiles', takes the rules'.
+void int8PrefillStacks(metal::MetalBackend &backend) {
   // Encoding reads no weight: one buffer, never written, holds every operand.
   const metal::MetalBuffer any = test::sharedBuffer(backend, uint64_t{128} << 20);
-  for (const uint32_t k : {2048u, 2112u, 5120u, 12224u, 12288u, 17408u}) {
-    const Projection p(kColumns, k,
-                       BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, kColumns, k, any, {}, any)}});
-    for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 32U}, {11U, 12U}})
-      for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
-        const LinearPlan plan = Linear::plan({{kColumns, k}, rows}, {.tile = LinearTile::GgufPrefillInt8},
-                                             FloatOutput::BFloat16);
-        metal::CommandGraph graph;
-        (void)gpu(family, cores).add(graph, {.input = any, .output = any, .scratch = {any, any, {}, {}}}, p, plan);
-        require(graph.dispatches().size() == 2, "an int8 prefill chunk is not a quantization and a GEMM");
-        const uint32_t walk =
-            static_cast<const GgufPrefillInt8Params *>(graph.dispatches()[1].bytes.front().data)->walk;
-        const uint32_t last = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS % 16;
-        if (walk != (k <= 2048 ? 4 : family == 11 && k >= 12288 && last <= 8 ? 16 : 8))
-          throw std::runtime_error("an int8 prefill chunk of " + std::to_string(rows) + " rows of " +
-                                   std::to_string(k) + " inputs walks " + std::to_string(walk) +
-                                   " row tiles on GPU family " + std::to_string(family));
-      }
+  struct Device final {
+    uint32_t family, cores;
+  };
+  const auto dispatched = [&](Device device, uint32_t rows, uint32_t columns, uint32_t k, uint32_t format) {
+    const Linear linear = gpu(device.family, device.cores);
+    const bool second = kQuantFormats[format].plane1_bytes;
+    const Projection p(columns, k,
+                       BlockWeights{{QuantizedSegment::planes(format, columns, k, any,
+                                                              second ? any : metal::MetalBuffer{}, any)}});
+    const LinearPlan plan = Linear::plan({{columns, k}, rows}, {.tile = LinearTile::GgufPrefillInt8},
+                                         FloatOutput::BFloat16);
+    metal::CommandGraph graph;
+    (void)linear.add(graph, {.input = any, .output = any, .scratch = {any, any, {}, {}}}, p, plan);
+    require(graph.dispatches().size() == 2, "an int8 prefill chunk is not a quantization and a GEMM");
+    const metal::ComputeDispatch &gemm = graph.dispatches()[1];
+    const auto &params = *static_cast<const GgufPrefillInt8Params *>(gemm.bytes.front().data);
+    const uint32_t walk = params.walk, stack = params.stack,
+                   rowTiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+    require(stack == int8PrefillStack(linear.calibration(), rows, columns, k, format) &&
+                walk == std::max(int8PrefillWalk(linear.calibration(), rows, k), stack),
+            "an int8 prefill dispatch does not take the walk and the stack its rules pick");
+    require(walk % stack == 0 || rowTiles == stack, "an int8 prefill walk splits a stack");
+    require(rowTiles <= 8 || rowTiles % walk <= 8, "an int8 prefill walk ends on a block of 9 to 15 row tiles");
+    const uint64_t simdgroups = gemm.threadsPerThreadgroup.x / 32, grid = gemm.threadgroups.x * gemm.threadgroups.y,
+                   tiles = uint64_t{rowTiles} * (columns / 32);
+    require(simdgroups == (stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack) && tiles % simdgroups == 0 &&
+                gemm.threadgroups.x == GGUF_PREFILL_INT8_GRID && grid * simdgroups >= tiles &&
+                (grid - GGUF_PREFILL_INT8_GRID) * simdgroups < tiles,
+            "an int8 prefill dispatch's threadgroups do not hold the chunk's tiles once, a simdgroup each");
+    return std::pair{stack, walk};
+  };
+  constexpr Device kM5Max{10, 32}, kM5Max40{10, 40}, kM5Pro{10, 16}, kM6{11, 12};
+  struct Case final {
+    Device device;
+    uint32_t rows, columns, k, format, stack, walk;
+  };
+  for (const Case &c : std::initializer_list<Case>{
+           // The 27B's af4g64 gate/up on the M5 Max, 17 threadgroups a core: 3, 5 and 7 row tiles whole, others not.
+           {kM5Max, 65, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8},
+           {kM5Max, 160, 17408, 5120, GGUF_FMT_AF4G64, 5, 8}, {kM5Max, 224, 17408, 5120, GGUF_FMT_AF4G64, 7, 8},
+           {kM5Max, 97, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 192, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max, 288, 17408, 5120, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max, 96, 17408, 5120, GGUF_FMT_AF5G64, 3, 8}, {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF5G64, 1, 8},
+           {kM5Max, 2048, 17408, 5120, GGUF_FMT_AF8G64, 2, 8},
+           // 12 threadgroups a core, and a column tile short of it.
+           {kM5Max, 96, 12288, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max, 96, 12224, 5120, GGUF_FMT_AF4G64, 1, 8},
+           {kM5Max40, 96, 17408, 5120, GGUF_FMT_AF4G64, 3, 8}, {kM5Max40, 96, 12288, 5120, GGUF_FMT_AF4G64, 1, 8},
+           // Its down projection: 2.7 Mi weights a core on the M5 Max, 5.3 on a 16-core M5 Pro; 13 threadgroups a core
+           // on the M6 and 8 of 4.25 Mi on 20 cores, where 24 hold 3.5. Apple11 alone walks it by 16, where the last
+           // block is whole or of at most 8.
+           {kM5Max, 96, 5120, 17408, GGUF_FMT_AF4G64, 1, 8}, {kM5Pro, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 8},
+           {kM6, 96, 5120, 17408, GGUF_FMT_AF4G64, 3, 16}, {{11, 20}, 160, 5120, 17408, GGUF_FMT_AF4G64, 5, 16},
+           {{11, 24}, 160, 5120, 17408, GGUF_FMT_AF4G64, 1, 16}, {kM6, 288, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
+           {kM6, 512, 5120, 17408, GGUF_FMT_AF4G64, 1, 16}, {kM6, 640, 5120, 17408, GGUF_FMT_AF4G64, 1, 16},
+           {kM6, 800, 5120, 17408, GGUF_FMT_AF4G64, 1, 8}, {kM5Max, 512, 5120, 17408, GGUF_FMT_AF4G64, 1, 8},
+           // 8-bit weights in pairs from 1 Mi a core, as that down projection but not 5120 x 6144 (0.94), and 4 row
+           // tiles anywhere.
+           {kM5Max, 2048, 5120, 17408, GGUF_FMT_AF8G64, 2, 8}, {kM5Max, 2048, 5120, 17408, GGUF_FMT_Q80, 2, 8},
+           {kM5Max, 2048, 5120, 6144, GGUF_FMT_AF8G64, 1, 8}, {kM5Max, 128, 5120, 6144, GGUF_FMT_AF8G64, 2, 8},
+           {kM5Max, 96, 5120, 6144, GGUF_FMT_AF8G64, 1, 8}, {kM5Max, 128, 5120, 6144, GGUF_FMT_AF4G64, 1, 8},
+           // The 35B's Q8_0 projections, whose 2048 inputs walk 4 row tiles, or a stack of more, and the same K at 5
+           // threadgroups a core, which loses in pairs.
+           {kM5Max, 96, 12288, 2048, GGUF_FMT_Q80, 3, 4}, {kM5Max, 160, 12288, 2048, GGUF_FMT_Q80, 5, 5},
+           {kM5Max, 224, 12288, 2048, GGUF_FMT_Q80, 7, 7}, {kM5Max, 128, 12288, 2048, GGUF_FMT_Q80, 2, 4},
+           {kM5Max, 288, 12288, 2048, GGUF_FMT_Q80, 1, 4}, {kM5Max, 2048, 12288, 2048, GGUF_FMT_Q80, 2, 4},
+           {kM5Max, 256, 5120, 2048, GGUF_FMT_Q80, 1, 4}, {kM5Max40, 256, 12288, 2048, GGUF_FMT_Q80, 1, 4},
+           {kM5Max, 512, 2048, 4096, GGUF_FMT_Q80, 1, 8}, {kM6, 512, 2048, 4096, GGUF_FMT_Q80, 1, 8},
+           {kM6, 2048, 12288, 2048, GGUF_FMT_Q80, 2, 4}, {kM6, 512, 3072, 2304, GGUF_FMT_Q80, 1, 8},
+           // Q8_0's pairs stop past 8192 inputs on Apple11 alone, 4 row tiles with them, and af8g64's nowhere.
+           {kM6, 512, 5120, 8192, GGUF_FMT_Q80, 2, 8}, {kM6, 512, 5120, 8256, GGUF_FMT_Q80, 1, 8},
+           {kM6, 128, 5120, 17408, GGUF_FMT_Q80, 1, 16}, {kM6, 96, 5120, 17408, GGUF_FMT_Q80, 3, 16},
+           {kM6, 512, 5120, 17408, GGUF_FMT_AF8G64, 2, 16}, {{10, 12}, 512, 5120, 17408, GGUF_FMT_Q80, 2, 8}}) {
+    const auto [stack, walk] = dispatched(c.device, c.rows, c.columns, c.k, c.format);
+    if (stack != c.stack || walk != c.walk)
+      throw std::runtime_error("an int8 prefill chunk of " + std::to_string(c.rows) + " rows by " +
+                               std::to_string(c.columns) + " columns of " + std::to_string(c.k) + " inputs stacks " +
+                               std::to_string(stack) + " row tiles and walks " + std::to_string(walk) + " on " +
+                               std::to_string(c.device.cores) + " cores of family " + std::to_string(c.device.family) +
+                               ", not " + std::to_string(c.stack) + " and " + std::to_string(c.walk));
   }
+  for (const Device device : {kM6, kM5Pro, Device{10, 20}, kM5Max, kM5Max40, Device{10, 80}, Device{11, 24}})
+    for (const auto [columns, k] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+             {17408, 5120}, {16640, 5120}, {5120, 17408}, {5120, 6144}, {12288, 2048}, {2048, 4096}, {3072, 2304}})
+      for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80})
+        for (uint32_t rows = 65; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 400 ? 31 : 211)
+          (void)dispatched(device, rows, columns, k, format);
 }
 
 // A block projection dispatches only as the plan's matrix, and each segment
@@ -1860,7 +1930,7 @@ int main(int argc, char **argv) {
     }
     metal::MetalBackend backend(argv[1]);
     ggufProjectionMatrix(backend);
-    int8PrefillWalks(backend);
+    int8PrefillStacks(backend);
     producerTableContract(backend);
     rotatedRegisterInput(backend);
     decodeInt8Setting(backend);

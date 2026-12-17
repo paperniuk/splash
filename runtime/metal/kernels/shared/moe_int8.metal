@@ -61,7 +61,7 @@ kernel void moe_expert_int8(device const char *codes [[buffer(0)]], device const
   prefill_int8_tile<F, false, Ep>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
                                   s.meta, output + out, output + out,
                                   {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
-                                  uint2(group.x, 0), lane, simd_group,
+                                  uint2(group.x * GGUF_PREFILL_INT8_SIMDGROUPS + simd_group, 0), lane,
                                   moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
 }
 

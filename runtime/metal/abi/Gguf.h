@@ -176,9 +176,10 @@ struct GgufPrefillInt8Params {
   GgufPrefillSegmentsParams segments;
   uint32_t storage_rows;      // row stride of the scales
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
-  uint32_t walk;              // row tiles down a column before the next (ops::int8PrefillWalk)
+  uint32_t walk;              // row tiles down a column before the next, at least a stack (ops::int8PrefillWalk)
+  uint32_t stack;             // row tiles a threadgroup holds (ops::int8PrefillStack)
 };
-static_assert(sizeof(GgufPrefillInt8Params) == 48, "int8 prefill parameters are 48 bytes on both sides");
+static_assert(sizeof(GgufPrefillInt8Params) == 52, "int8 prefill parameters are 52 bytes on both sides");
 // The int8 activations of `storage` rows of K inputs (ops::LinearInput::Int8),
 // which Int8Rows writes (kernels/common/int8_activations.h): the codes
 // [storage][K] in the table, a byte an input, and in the sums buffer float2

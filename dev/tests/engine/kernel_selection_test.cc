@@ -6,10 +6,11 @@
 // FNV-1a-64 of its plan lines; the golden file holds one line per group. A
 // plain prefill plan's line also names the formats whose dispatch runs the
 // narrow tile (prefillColumns), where any does, and an int8 prefill plan's its
-// walk (int8PrefillWalk). A change of selection shows as the groups it changes,
-// and --dump <dir> writes every plan line to diff them. With int8 activations
-// off every plan must be its golden plan in bf16 activations
-// (int8ActivationsOff). It also checks
+// walk (int8PrefillWalk) and the formats whose threadgroups stack row tiles
+// (int8PrefillStack). A change of selection shows as the groups it changes, and
+// --dump <dir> writes every plan line to diff them. With int8 activations off
+// every plan must be its golden plan in bf16 activations (int8ActivationsOff).
+// It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
@@ -400,12 +401,20 @@ std::string narrowPrefill(const KernelCalibration &calibration, const LinearPlan
   return line;
 }
 
-// An int8 prefill plan's walk (int8PrefillWalk), which its dispatches take
-// (linear_plan_test int8PrefillWalks), as " walk <row tiles>"; nothing for
-// another tile's plan.
+// An int8 prefill plan's walk (int8PrefillWalk), as " walk <row tiles>", and
+// its formats (Linear::addGgufPrefillInt8: a dispatch per format over its
+// segments' columns) whose threadgroups stack row tiles (int8PrefillStack),
+// each as " stack <format> <row tiles>"; nothing for another tile's plan. The
+// dispatches take both (linear_plan_test int8PrefillStacks).
 std::string int8Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
   if (plan.configuration().tile != LinearTile::GgufPrefillInt8) return {};
-  return " walk " + std::to_string(int8PrefillWalk(calibration, plan.workload().rows, p.inputSize));
+  std::map<uint32_t, uint32_t> columns;
+  for (const QuantizedSegment &s : p.blocks().segments) columns[s.formatId] += s.outputSize;
+  std::string line = " walk " + std::to_string(int8PrefillWalk(calibration, plan.workload().rows, p.inputSize));
+  for (const auto &[format, n] : columns)
+    if (const uint32_t stack = int8PrefillStack(calibration, plan.workload().rows, n, p.inputSize, format); stack > 1)
+      line += " stack " + formatName(format) + " " + std::to_string(stack);
+  return line;
 }
 
 std::string describe(const LinearScratchSize &s) {
