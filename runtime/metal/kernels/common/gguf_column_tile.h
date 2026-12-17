@@ -20,7 +20,8 @@ using namespace metal;
 // exact. The sums round differently from scaled weights', so only the Apple7/8 MoE column tiles (moe_gguf_mma.metal)
 // opt in; the other callers, Apple9+'s among them, keep scaled weights and their bits.
 template <class F, bool Fp4Raw>
-constant constexpr bool kFp4Raw = Fp4Raw && (F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464);
+constant constexpr bool kFp4Raw =
+    Fp4Raw && (F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464 || F::Id == GGUF_FMT_MXFP4);
 
 // Each row's sum over groups [g_begin, g_end) of K, of its first `rows` rows (at most Rows): per group one fp32 chain
 // of its 32 products in element order, then added to the row's sum. Every row sums alone, so a row's result does not
