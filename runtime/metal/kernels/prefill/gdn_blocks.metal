@@ -56,7 +56,7 @@ inline void gdn_solve_blocks(device bfloat *keys, device bfloat *last_keys, devi
   gdn_solve_block(products, decay + gate, beta + gate, ValueHeads, live, solutions[group.y * ValueHeads + head], lane);
 }
 #define GDN_SOLVE_ENTRY(Name, KeyHeads, ValueHeads)                                                                \
-  kernel void Name(device bfloat *keys [[buffer(0)]], device bfloat *last_keys [[buffer(1)]],                      \
+  kernel void Name(device bfloat *last_keys [[buffer(0)]], device bfloat *keys [[buffer(1)]],                      \
                    device const float *decay [[buffer(2)]], device const bfloat *beta [[buffer(3)]],               \
                    device GDNBlockSolution *solutions [[buffer(4)]], constant GDNPrefillParams &params [[buffer(5)]], \
                    uint2 group [[threadgroup_position_in_grid]], ushort simd_group [[simdgroup_index_in_threadgroup]], \
@@ -72,7 +72,7 @@ GDN_SOLVE_ENTRY(prefill_gdn_solve_vh64, 16, 64)
 
 // Grid: the value heads' 16-row groups, over any simdgroups a threadgroup.
 #define GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, State)                                                  \
-  kernel void Name(device bfloat *keys [[buffer(0)]], device bfloat *last_keys [[buffer(1)]],                      \
+  kernel void Name(device bfloat *last_keys [[buffer(0)]], device bfloat *keys [[buffer(1)]],                      \
                    device const bfloat *v [[buffer(2)]], device GDNBlockSolution *solutions [[buffer(3)]],         \
                    device const State *state_in [[buffer(4)]], device State *state_out [[buffer(5)]],              \
                    device bfloat *output [[buffer(6)]], constant GDNPrefillParams &params [[buffer(7)]],           \

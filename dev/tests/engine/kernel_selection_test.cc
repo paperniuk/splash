@@ -583,14 +583,14 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
 // ---- GDN ----------------------------------------------------------------------
 
 // The rows, as ranges, of the runs of a prefill chunk whose GDN scan runs in
-// blocks (GDN::prefillInBlocks), in each family's layer shapes.
+// blocks (GdnPrefillPlan::inBlocks), in each family's layer shapes.
 void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
+  const GdnPrefillPlan plan = plans.gdnPrefill();
   for (const GdnShape &shape : test::familyGdnShapes()) {
-    std::string line = "in blocks:";
+    std::string line = plan.accelerators ? "in blocks:" : "in blocks on the ALUs:";
     bool last = false;
     for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET + 1; ++rows) {
-      const bool blocks =
-          rows <= SPLASH_PREFILL_TOKEN_BUDGET && GDN::prefillInBlocks(shape, rows, plans.gdnPrefillBlockRows());
+      const bool blocks = rows <= SPLASH_PREFILL_TOKEN_BUDGET && plan.inBlocks(shape, rows);
       if (blocks != last) line += blocks ? ' ' + std::to_string(rows) + '-' : std::to_string(rows - 1);
       last = blocks;
     }
@@ -1440,7 +1440,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
             [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
   for (const GdnShape &shape : test::familyGdnShapes())
     check("gdn vh" + std::to_string(shape.valueHeads), noHistory,
-          [&](uint32_t rows, uint32_t) { return GDN::prefillInBlocks(shape, rows, plans.gdnPrefillBlockRows()); });
+          [&](uint32_t rows, uint32_t) { return plans.gdnPrefill().inBlocks(shape, rows); });
   check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
         warmed(plans.prefillRowClasses(std::nullopt, {}, {}, true)));
   model::forEachFamily([&](const auto &family) {

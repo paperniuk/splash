@@ -657,8 +657,13 @@ and the updates reach the state as another product with the keys. The
 accelerators take no fp32 operand at their rate, so each fp32 operand enters as
 two half parts, which lose at most a unit of its last place, and the sums are
 fp32. A state stays in the sums of its simdgroup through the chunk, each row
-scaled by a power of two that follows a bound on its growth. Against the
-recurrence in fp64, over 36 chunks of real inputs, the states of
+scaled by a power of two that follows a bound on its growth. Apple9, which has
+no accelerators, runs the same blocks on its ALUs
+(`kernels/prefill/gdn_blocks_alu.metal`), in `simdgroup_matrix` products that
+take fp32 whole: three passes over the state a row, none of which waits for a
+row's reduction.
+
+Against the recurrence in fp64, over 36 chunks of real inputs, the states of
 Qwen3.6-35B-A3B come out 6.3 of 2^-24 of their root mean square off where the
 scan by rows is 31.5 off (the worst head 27 against 311), and those of
 Qwen3.8-27B 5.0 against 12.2 (17 against 109); 0.017% and 0.016% of the outputs
@@ -1074,13 +1079,14 @@ The rules:
 
 6. *GDN.* A prompt's scan runs in blocks ([Kernels](#kernels)) over each run of
    a chunk's rows, up to a state captured inside them or their end, of two rows
-   a core or more, and at least 32 (`ExecutionPlans::gdnPrefillBlockRows`), on
-   Apple10 and Apple11; Apple9 has no accelerators for it. The pass that solves
-   the blocks takes as long on every GPU, so a shorter run's costs more than the
-   blocks save. The blocks' scratch lies in the run's own rows of the layer's
-   output, which hold it at 32 rows and from 52 on, and at some counts between
-   (`ops::GDN::prefillInBlocks`). A decode step's threadgroups, a value head of
-   a lane each, take sixteen simdgroups where they are no more than the cores
+   a core or more, and at least 32 (`ExecutionPlans::gdnPrefill`): on the
+   neural accelerators of Apple10 and Apple11, on the ALUs of Apple9. The pass
+   that solves the blocks takes about as long on every GPU, so a shorter run's
+   costs more than the blocks save. The blocks' scratch lies in the run's own
+   rows of the layer's output, which hold the accelerators' at 32 rows and from
+   52 on, and at some counts between, and the ALUs' at every count
+   (`ops::GdnPrefillPlan::inBlocks`). A decode step's threadgroups, a value head
+   of a lane each, take sixteen simdgroups where they are no more than the cores
    and eight where they share them (`ops::GDN::decodeSimdgroups`).
 
 The register-against-staged boundaries are measured table entries, not a

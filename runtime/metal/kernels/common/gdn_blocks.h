@@ -1,6 +1,6 @@
 #pragma once
 
-#include "metal/abi/KernelABI.h"
+#include "metal/kernels/common/gdn_solve.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -15,8 +15,6 @@ using namespace mpp::tensor_ops;
 // does (0.23 against 0.26 to 0.30 of 2^-24 of the summed magnitudes over 16
 // to 128 terms, an M5 Pro and an M6 alike).
 // Includers set `#pragma clang fp reassociate(off)`, which the parts need.
-
-constant constexpr uint kGdnBlockRows = SPLASH_GDN_BLOCK_ROWS;
 
 // The place of a lane in the layouts of matmul2d(16, 32, 16) on these
 // families: x = 8 bit 3 + 4 bit 0 and y = 4 bit 4 + bits 1-2 of the lane. Its
@@ -74,38 +72,15 @@ constant constexpr auto kGdnOuterFirst =
 constant constexpr auto kGdnUpdate =
     matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 
-// Solves one block of the delta rule for a value head (GDNBlockSolution): lane
-// j of sixteen follows the state's keys' coefficients for a unit residual at
-// token j, e[s] token s's update decayed to the token reached, so that a
-// block's solve is its recurrence over 16 coefficients in place of 128 state
-// columns. products[0][t][s] is k_t . k_s, products[1][t][s] q_t . k_s. Tokens
-// past `live` neither decay nor write: their rows of C are zeros.
+// A value head's block solved (gdn_solve_columns), in half parts.
 inline void gdn_solve_block(threadgroup const float4 (&products)[2][kGdnBlockRows][kGdnBlockRows / 4],
                             device const float *decay, device const bfloat *beta, uint stride, uint live,
                             device GDNBlockSolution &solution, ushort lane) {
-  constexpr uint Block = kGdnBlockRows;
-  float updates[Block], outputs[Block], reached = 1.0f, rest = 0.0f;
+  float updates[kGdnBlockRows], outputs[kGdnBlockRows];
+  gdn_solve_columns(products, decay, beta, stride, live, solution, lane, updates, outputs);
 #pragma clang loop unroll(full)
-  for (uint t = 0; t < Block; ++t) {
-    const float d = t < live ? decay[t * stride] : 1.0f, b = t < live ? float(beta[t * stride]) : 0.0f;
-    const float product = reached * d, error = fma(rest, d, fma(reached, d, -product));
-    reached = product + error;
-    rest = error - (reached - product);
-    if (lane == t) solution.decay[t] = reached;
-    float memory = 0.0f, read = 0.0f;
-#pragma clang loop unroll(full)
-    for (uint s = 0; s < t; ++s) {
-      updates[s] *= d;
-      memory = fma(products[0][t][s / 4][s % 4], updates[s], memory);
-      read = fma(products[1][t][s / 4][s % 4], updates[s], read);
-    }
-    updates[t] = b * ((lane == t ? 1.0f : 0.0f) - memory);
-    outputs[t] = fma(products[1][t][t / 4][t % 4], updates[t], read);
-  }
-  if (lane == 0) solution.decay_rest = rest;
-#pragma clang loop unroll(full)
-  for (uint row = 0; row < 2 * Block; ++row) {
-    const float value = row < Block ? updates[row] : outputs[row - Block];
+  for (uint row = 0; row < 2 * kGdnBlockRows; ++row) {
+    const float value = row < kGdnBlockRows ? updates[row] : outputs[row - kGdnBlockRows];
     float2 inverse;
     const float scaled = value * gdn_half_scale(float2(simd_max(abs(value))), inverse).x;
     if (lane == 0) solution.inverse[row] = inverse.x;

@@ -121,7 +121,7 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // start a class. Every other
 // kernel a chunk's rows pick today changes once along them (selectFloatTile,
 // a MoE router's among them, the GDN scan, which runs in blocks from
-// gdnPrefillBlockRows rows on, a narrow MoE step's in-place gate/up reads, to
+// gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
 // the device's MoeCalibration::narrowRows, the staged norm, the block
 // residual mix's, a threadgroup
 // a row from BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's
@@ -266,9 +266,10 @@ uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lan
   return GDN::decodeSimdgroups(shape, lanes, calibration().cores, calibration().gdn.ownCoreSimdgroups);
 }
 
-uint32_t ExecutionPlans::gdnPrefillBlockRows() const {
-  const uint32_t rowsPerCore = calibration().gdn.prefillBlockRowsPerCore;
-  return rowsPerCore == kNever ? kNever : std::max(2 * SPLASH_GDN_BLOCK_ROWS, rowsPerCore * calibration().cores);
+GdnPrefillPlan ExecutionPlans::gdnPrefill() const {
+  const GdnKernelCalibration &gdn = calibration().gdn;
+  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, gdn.prefillBlockRowsPerCore * calibration().cores),
+          gdn.prefillAccelerators};
 }
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {

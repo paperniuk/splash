@@ -41,6 +41,21 @@ struct GdnShape final {
 // value head h at (h % heads per key) * key heads + h / heads per key.
 enum class GdnHeadOrder : uint8_t { Grouped, Tiled };
 
+// How the runs of a prompt's rows scan (GDN::addPrefill): by tokens, or from
+// `blockRows` rows on in blocks of SPLASH_GDN_BLOCK_ROWS (metal/abi/GDN.h), on
+// the neural accelerators of a GPU that has them or on its ALUs.
+struct GdnPrefillPlan final {
+  uint32_t blockRows = std::numeric_limits<uint32_t>::max();
+  bool accelerators = false;
+
+  // Whether a run of `rows` rows scans in blocks: where its own hidden rows
+  // hold its blocks' solutions and, for the accelerators, a partial last
+  // block's keys and queries.
+  [[nodiscard]] bool inBlocks(const GdnShape &shape, uint32_t rows) const noexcept;
+
+  bool operator==(const GdnPrefillPlan &) const = default;
+};
+
 // The recurrent state's storage, selected once for a runtime and every state
 // it holds: fp32, or bf16 at half the bytes. The kernels compute in fp32 with
 // either; they widen a bf16 state where they load it and round it to nearest
@@ -81,8 +96,8 @@ struct GdnPrefillBuffers final {
   metal::MetalBuffer convolutionIn;
   metal::MetalBuffer convolutionOut;
   // The rows' keys and queries, a run of the rows at a time (addPrefill):
-  // its keys' rows, then its queries', or for a scan in blocks its blocks of
-  // both (metal/abi/GDN.h).
+  // its keys' rows, then its queries', or for a scan in blocks on the
+  // accelerators its blocks of both (metal/abi/GDN.h).
   metal::MetalBuffer keyRows;
   metal::MetalBuffer values;
   metal::MetalBuffer decayWeights;
@@ -174,19 +189,15 @@ public:
   // every capture inside them, follows the last run. Without `codes` a capture
   // holds the state as it is. A run scans by tokens, which is sequential: with
   // an fp32 state such runs compute what one run does, and a bf16 state is
-  // rounded at each capture as a prefill ending there rounds it. A run of at
-  // least `blockRows` rows (KernelCalibration::gdn) scans in blocks of
-  // SPLASH_GDN_BLOCK_ROWS, which start with the run: the runs then round
-  // otherwise than one run would, and as a prefill ending at each capture does.
+  // rounded at each capture as a prefill ending there rounds it. A run that
+  // `plan` scans in blocks starts its blocks with its first row: the runs then
+  // round otherwise than one run would, and as a prefill ending at each capture
+  // does.
   static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true,
-                         uint32_t blockRows = std::numeric_limits<uint32_t>::max());
-  // Whether a prefill's run of `rows` rows scans in blocks: from `blockRows`
-  // rows on, where the run's own hidden rows hold its blocks' solutions and a
-  // partial last block.
-  [[nodiscard]] static bool prefillInBlocks(const GdnShape &shape, uint32_t rows, uint32_t blockRows) noexcept;
+                         GdnPrefillPlan plan = {});
   // The step of buffers.pendingPaths' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's

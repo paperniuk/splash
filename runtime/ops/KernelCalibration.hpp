@@ -302,9 +302,11 @@ struct GdnKernelCalibration final {
   // eight where they share cores.
   uint32_t ownCoreSimdgroups;
   // The rows a core from which a run of a prompt's scan runs in blocks
-  // (ExecutionPlans::gdnPrefillBlockRows): the pass that solves them takes as
-  // long on every GPU, the scan by tokens a time its cores share; kNever never.
+  // (ExecutionPlans::gdnPrefill): the pass that solves them takes about as long
+  // on every GPU, the scan by tokens a time its cores share.
   uint32_t prefillBlockRowsPerCore;
+  // Whether the blocks' products run on the neural accelerators, or on the ALUs.
+  bool prefillAccelerators;
 };
 
 // A mix norm of decode's rows (ops::HyperConnection::addNorm), a threadgroup
@@ -944,10 +946,13 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 //   M6, 12 cores  -10 -13    -24 -26    -24 -27    -31 -34    -41 -42    -41 -50
 //   M5 Pro, 16     -4  -9    -21 -24    -25 -26    -31 -32    -44 -43    -51 -47
 //   M5 Max, 32    +24  +4     +6 -11     +3 -14     -5 -21    -26 -40    -37 -47
+//   M4, 10        -14 -17    -18 -22    -14 -15    -21 -23    -24 -26    -29 -29
 //
-// Below 32 rows no GPU gains. Apple9 has no accelerators for the products.
-inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16, .prefillBlockRowsPerCore = 2};
-inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = kNever};
+// Below 32 rows no GPU gains.
+inline constexpr GdnKernelCalibration kApple10Gdn{
+    .ownCoreSimdgroups = 16, .prefillBlockRowsPerCore = 2, .prefillAccelerators = true};
+inline constexpr GdnKernelCalibration kApple9Gdn{
+    .ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = 2, .prefillAccelerators = false};
 
 // ---- Hyper-connection mix norm ------------------------------------------------
 

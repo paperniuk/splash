@@ -114,38 +114,40 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
                       recurrentBytes(shape, strides.format));
 }
 
-// The simdgroups of a threadgroup of the scan in blocks, each 16 state rows of
-// its own: one takes 2-4% longer over 2048 rows on a 12-core M6, a 16-core M5
-// Pro and a 32-core M5 Max, four as long as two within 1.2%.
-constexpr uint32_t kBlockSimdgroups = 2;
+// The state rows of a threadgroup of the scan in blocks: two simdgroups of 16
+// on the accelerators, four of 8 on the ALUs. There one of 16 takes 2-4% longer
+// over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core M5 Max, and
+// four as long as two within 1.2%.
+constexpr uint32_t kBlockStateRows = 32;
 
 // The blocks of a run of `rows` rows scanned in blocks, and where they go: the
 // solutions at the start of the run's hidden rows, then the keys and queries
-// of a partial last block, which need a whole block's room.
+// of a partial last block for the accelerators, which read whole blocks.
 struct BlockLayout final {
   uint32_t count;
-  bool partial;
+  bool padded;
   uint64_t keyBytes, solutionBytes, scratchBytes;
 
-  BlockLayout(const GdnShape &shape, uint32_t rows)
+  BlockLayout(const GdnShape &shape, uint32_t rows, bool accelerators)
       : count((rows + SPLASH_GDN_BLOCK_ROWS - 1) / SPLASH_GDN_BLOCK_ROWS),
-        partial(rows % SPLASH_GDN_BLOCK_ROWS != 0),
+        padded(accelerators && rows % SPLASH_GDN_BLOCK_ROWS != 0),
         keyBytes(uint64_t{shape.keyHeads} * SPLASH_GDN_KEY_BLOCK_BYTES),
-        solutionBytes(uint64_t{count} * shape.valueHeads * sizeof(GDNBlockSolution)),
+        solutionBytes(uint64_t{count} * shape.valueHeads *
+                      (accelerators ? sizeof(GDNBlockSolution) : sizeof(GDNBlockSolutionAlu))),
         scratchBytes(rows * valueWidth(shape) * 2) {}
-  [[nodiscard]] bool fits() const noexcept { return solutionBytes + (partial ? keyBytes : 0) <= scratchBytes; }
+  [[nodiscard]] bool fits() const noexcept { return solutionBytes + (padded ? keyBytes : 0) <= scratchBytes; }
 };
 
 } // namespace
 
-bool GDN::prefillInBlocks(const GdnShape &shape, uint32_t rows, uint32_t blockRows) noexcept {
-  return rows >= blockRows && BlockLayout(shape, rows).fits();
+bool GdnPrefillPlan::inBlocks(const GdnShape &shape, uint32_t rows) const noexcept {
+  return rows >= blockRows && BlockLayout(shape, rows, accelerators).fits();
 }
 
 void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
-                     std::span<const GdnPrefillCapture> captures, bool codes, uint32_t blockRows) {
+                     std::span<const GdnPrefillCapture> captures, bool codes, GdnPrefillPlan plan) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -187,9 +189,9 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const std::string scan =
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
-  const std::string solve = std::string("prefill_gdn_solve") + std::string(kernel.scanSuffix);
-  const std::string scanBlocks =
-      stateKernel(std::string("prefill_gdn_scan_blocks") + std::string(kernel.scanSuffix), state);
+  const std::string blockSuffix = (plan.accelerators ? "" : "_alu") + std::string(kernel.scanSuffix);
+  const std::string solve = "prefill_gdn_solve" + blockSuffix;
+  const std::string scanBlocks = stateKernel("prefill_gdn_scan_blocks" + blockSuffix, state);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -204,26 +206,27 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       return backend.view(buffer, begin * stride * bytes, rowBytes(end - begin, stride, width, bytes));
     };
     const uint32_t count = end - begin;
-    const BlockLayout blocks(shape, count);
-    const bool inBlocks = prefillInBlocks(shape, count, blockRows);
+    const BlockLayout blocks(shape, count, plan.accelerators);
+    const bool inBlocks = plan.inBlocks(shape, count), keyBlocks = inBlocks && plan.accelerators;
     const metal::MetalBuffer keyRows = rows(buffers.keyRows, 2 * keyWidth, 2 * keyWidth, 2);
     const metal::MetalBuffer scratch = rows(buffers.hidden, valueWidth(shape), valueWidth(shape), 2);
-    // Whole blocks fill the run's key rows; a partial last one, whose padding
-    // they do not hold, lies after the solutions. A scan by tokens binds its
-    // queries here.
-    const metal::MetalBuffer lastKeys =
-        !inBlocks        ? backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2)
-        : blocks.partial ? backend.view(scratch, blocks.solutionBytes, blocks.keyBytes)
-                         : backend.view(keyRows, uint64_t{blocks.count - 1} * blocks.keyBytes, blocks.keyBytes);
+    // The run's queries and its keys; for the accelerators its last block of
+    // both and the blocks before it, which fill the run's key rows where they
+    // are whole. A partial last one, whose padding the rows do not hold, lies
+    // after the solutions.
+    const metal::MetalBuffer queries =
+        !keyBlocks      ? backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2)
+        : blocks.padded ? backend.view(scratch, blocks.solutionBytes, blocks.keyBytes)
+                        : backend.view(keyRows, uint64_t{blocks.count - 1} * blocks.keyBytes, blocks.keyBytes);
     const metal::MetalBuffer keys =
-        inBlocks ? keyRows : backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);
+        keyBlocks ? keyRows : backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);
     const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
     const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
     const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
-    const GDNPrefillParams params{count, inBlocks ? 1u : 0u};
+    const GDNPrefillParams params{count, keyBlocks ? 1u : 0u};
     graph.add(prepare,
               {rows(buffers.packed, shape.packedWidth, packedValues(shape), 2), buffers.convolutionWeights,
-               convolution, convolutionOut, lastKeys, keys, values, buffers.decayWeights, buffers.timeBias, decay,
+               convolution, convolutionOut, queries, keys, values, buffers.decayWeights, buffers.timeBias, decay,
                beta},
               params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
     const metal::MetalBuffer recurrentRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
@@ -232,13 +235,13 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     // in place.
     if (inBlocks) {
       const metal::MetalBuffer solutions = backend.view(scratch, 0, blocks.solutionBytes);
-      graph.add(solve, {keys, lastKeys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
+      graph.add(solve, {queries, keys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
                 {32 * (shape.valueHeads / shape.keyHeads), 1, 1});
-      graph.add(scanBlocks, {keys, lastKeys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
-                {uint64_t{shape.valueHeads} * shape.headDimension / (16 * kBlockSimdgroups), 1, 1},
-                {32 * kBlockSimdgroups, 1, 1});
+      graph.add(scanBlocks, {queries, keys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
+                {uint64_t{shape.valueHeads} * shape.headDimension / kBlockStateRows, 1, 1},
+                {32 * kBlockStateRows / (plan.accelerators ? 16 : 8), 1, 1});
     } else {
-      graph.add(scan, {lastKeys, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
+      graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
                 {SPLASH_GDN_SCAN_THREADS, 1, 1});
     }

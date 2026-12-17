@@ -29,9 +29,10 @@ struct GDNPrefillParams {
 static_assert(sizeof(GDNPrefillParams) == 8,
               "GDN prefill parameters are 8 bytes on both sides");
 
-// A prefill scan in blocks (prefill_gdn_solve, prefill_gdn_scan_blocks): the
-// rows of a block, over which the delta rule is three matrix products and a
-// triangular solve that every state row shares.
+// A prefill scan in blocks (prefill_gdn_solve, prefill_gdn_scan_blocks; on GPUs
+// without neural accelerators their _alu kernels): the rows of a block, over
+// which the delta rule is three matrix products and a triangular solve that
+// every state row shares.
 #define SPLASH_GDN_BLOCK_ROWS 16u
 // A key head's block of a chunk's keys, then its queries, each a block's rows
 // of 128 bf16 values: the right operand of the products with the state.
@@ -60,6 +61,19 @@ struct GDNBlockSolution {
 
 static_assert(sizeof(GDNBlockSolution) == 80 + 128 + 2048,
               "a GDN block's solution is the same size on both sides");
+
+// The same solution for the scan in blocks on the ALUs (prefill_gdn_solve_alu,
+// prefill_gdn_scan_blocks_alu), which take fp32 operands whole.
+struct GDNBlockSolutionAlu {
+  float decay[SPLASH_GDN_BLOCK_ROWS];
+  float decay_rest;
+  uint32_t padding[3];
+  // C's rows, then Y's.
+  float rows[2 * SPLASH_GDN_BLOCK_ROWS][SPLASH_GDN_BLOCK_ROWS];
+};
+
+static_assert(sizeof(GDNBlockSolutionAlu) == 80 + 2048,
+              "a GDN block's solution for the ALUs is the same size on both sides");
 
 // flags: GDN_TILED_HEADS selects the value-head order of the GDN output, the
 // out_proj input columns: without it a key head's value heads stay adjacent
