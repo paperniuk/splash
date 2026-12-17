@@ -955,10 +955,10 @@ void testAPrefillCostCountsAStallAtTwiceItsPrice() {
 // ms a command would take more than the fixed share of G, the time that
 // takes the share of, eight times it at the default eighth, four times at a
 // quarter (--prefill-fixed-share), which a long prompt's takes only while
-// another prompt waits, here one of a lower priority. Past the first three
-// units every unit but the prompt's last takes half of its time to a tenth
-// past it, and the longer ones of the time /status gives units are cut to, G
-// before any command ran.
+// another prompt waits, here one of a lower priority, and not for one suspended
+// for memory. Past the first three units every unit but the prompt's last takes
+// half of its time to a tenth past it, and the longer ones of the time /status
+// gives units are cut to, G before any command ran.
 void testContendedCutsApproachG() {
   const double eighth = SchedulerConfig{}.prefillFixedShare;
   for (const auto &[profile, share, waits] :
@@ -969,8 +969,9 @@ void testContendedCutsApproachG() {
                            (waits ? " beside a waiting prompt: " : " with no other prompt waiting: ");
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
-    if (waits)
-      sim.lane(3, 0, 60'000, RequestPriority::Background);
+    sim.lane(3, 0, 60'000, RequestPriority::Background);
+    if (!waits)
+      sim.scheduler.suspendForResources(3);
     require(sim.scheduler.snapshot().unitTargetMilliseconds == kGap,
             of + "before any command, units were cut to " +
                 std::to_string(sim.scheduler.snapshot().unitTargetMilliseconds) + " ms");
@@ -2145,18 +2146,20 @@ void testAgingBoundsALongLaneUnderArrivals() {
 // 17 and 41 s, where units of G alone led it after 1.5 and 3.5 s, two and four
 // of their commands, and one of three chunks after a minute at four; that one
 // at 64, and one of eight chunks at either, after two minutes, the most a
-// prompt waits out.
+// prompt waits out. 1,900 rows past a history of 56K take half as long again
+// as at a prompt's start, and wait as much longer.
 void testAPromptWaitsByItsOwnLength() {
   for (const uint32_t lanes : {model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth})
-    for (const uint32_t rows : {1900u, 3 * kChunk, 8 * kChunk}) {
+    for (const auto &[position, rows] :
+         {std::pair{0u, 1900u}, {28 * kChunk, 1900u}, {0u, 3 * kChunk}, {0u, 8 * kChunk}}) {
       DenseSim sim(0.0, lanes);
       measureTurns(sim);
       double own = 0.0;
       for (uint32_t at = 0; at < rows; at += kChunk) {
-        const std::array part{BatchItem{1, std::min(kChunk, rows - at), at}};
+        const std::array part{BatchItem{1, std::min(kChunk, rows - at), position + at}};
         own += sim.work.times(sim.lanes(part), 0, 1).wallMilliseconds;
       }
-      sim.lane(1, 0, rows);
+      sim.lane(1, position, rows);
       double took = 0.0;
       for (uint64_t id = 10; took < 300'000.0; ++id) {
         sim.lane(id, 0, 300);
@@ -2169,9 +2172,65 @@ void testAPromptWaitsByItsOwnLength() {
       }
       const double overdue = overdueAfter(lanes, 0.0, kGap, own);
       require(took >= 0.9 * overdue && took <= 1.1 * overdue,
-              "at " + std::to_string(lanes) + " lanes a prompt of " + std::to_string(rows) + " rows led after " +
-                  std::to_string(took) + " ms of later arrivals' commands, not some " + std::to_string(overdue));
+              "at " + std::to_string(lanes) + " lanes a prompt of " + std::to_string(rows) + " rows at " +
+                  std::to_string(position) + " led after " + std::to_string(took) +
+                  " ms of later arrivals' commands, not some " + std::to_string(overdue));
     }
+}
+
+// A prompt's wait is priced by commands of its own kind. On a target whose
+// experts are resident, a lane whose history has Index pages runs in groups
+// that read it, and the others run whole: at two lanes, behind 300-row
+// arrivals, a prompt of 10,000 rows waits out its own five commands' time,
+// whatever the groups that ran last took, and one of 20,000 past 44K of history
+// its three groups' time, each with one fixed part.
+void testAPromptWaitsByItsOwnCommandsCost() {
+  constexpr uint32_t kHistory = 22 * kChunk, kGroupRows = 8192;
+  const model::CommandLimits two = limits(kGroupRows, 48, 1, std::numeric_limits<uint64_t>::max(), 2);
+  const auto lane = [](Sim &sim, uint64_t id, uint32_t position, uint32_t rows) {
+    sim.lane(id, position, rows);
+    if (position)
+      sim.shape(id, position / kPageTokens);
+  };
+  // Whole commands first, then as many groups: a line that took both would
+  // weigh the groups more.
+  const auto measure = [&](Sim &sim) {
+    uint64_t id = 1000;
+    for (const uint32_t position : {0u, kHistory})
+      for (uint32_t round = 0; round < 4; ++round)
+        for (const uint32_t rows : {300u, position ? kGroupRows : kChunk, 1000u}) {
+          lane(sim, ++id, position, rows);
+          while (sim.scheduler.phase(id) == Phase::Prefill)
+            sim.step();
+          sim.scheduler.cancel(id);
+          sim.scheduler.remove(id);
+        }
+  };
+  for (const auto &[position, rows] : {std::pair{0u, 10'000u}, {kHistory, 20'000u}}) {
+    Sim alone(test::kStoreLessSpillFlashNext, two, 0.0);
+    measure(alone);
+    lane(alone, 1, position, rows);
+    const double start = alone.now;
+    while (alone.scheduler.phase(1) == Phase::Prefill)
+      alone.step();
+    const double own = alone.now - start;
+    Sim sim(test::kStoreLessSpillFlashNext, two, 0.0);
+    measure(sim);
+    lane(sim, 1, position, rows);
+    double took = 0.0;
+    for (uint64_t id = 10; took < 300'000.0; ++id) {
+      sim.lane(id, 0, 300);
+      const BatchPlan plan = sim.plan();
+      if (plan.items.front().requestId == 1)
+        break;
+      took += sim.run(plan);
+      sim.scheduler.cancel(id);
+      sim.scheduler.remove(id);
+    }
+    require(took >= 0.9 * own && took <= 1.1 * own,
+            "a prompt of " + std::to_string(rows) + " rows at " + std::to_string(position) + " led after " +
+                std::to_string(took) + " ms of later arrivals' commands, its own taking " + std::to_string(own));
+  }
 }
 
 // A prompt waiting for a lane is overtaken as a lane is: once commands that
@@ -3276,6 +3335,7 @@ constexpr test::TestCase kTests[] = {
     {"testARestoringStartHoldsBackWhatItWouldLead", testARestoringStartHoldsBackWhatItWouldLead},
     {"testAgingBoundsALongLaneUnderArrivals", testAgingBoundsALongLaneUnderArrivals},
     {"testAPromptWaitsByItsOwnLength", testAPromptWaitsByItsOwnLength},
+    {"testAPromptWaitsByItsOwnCommandsCost", testAPromptWaitsByItsOwnCommandsCost},
     {"testAWaitingPromptIsOverdueAfterAFullBatchsUnits", testAWaitingPromptIsOverdueAfterAFullBatchsUnits},
     {"testAJoinPaysBackItsRowsShareOfTheWait", testAJoinPaysBackItsRowsShareOfTheWait},
     {"testATurnCountsTheDecodeBeforeIt", testATurnCountsTheDecodeBeforeIt},
