@@ -46,6 +46,14 @@ inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, 
   });
 }
 
+// Where lane l finds its A elements in a simdgroup's stage: its offset, added once a step, and then that of column
+// fragment i at MMA step j, a constant of the unrolled MMAs. Adding the lane's offset last, in every address, ran the
+// 2048-row chunks of projections 0.5-1% slower on an M1 Pro.
+inline uint lane_offset(sgmatrix::Lane l) { return l.fm * kStride + l.fn; }
+inline half2 staged(threadgroup const half *mine, uint i, uint j) {
+  return *reinterpret_cast<threadgroup const half2 *>(mine + 8 * i * kStride + 8 * j);
+}
+
 // bf16 element j of four packed in v, as fp32.
 inline float bf16_at(uint2 v, uint j) {
   const uint w = j < 2 ? v.x : v.y;
@@ -118,6 +126,12 @@ template <uint FM, class Fn> inline void elements(thread float2 (&acc)[FN][FM], 
       for (uint e = 0; e < 2; ++e) fn(8 * r + l.fn + e, 8 * i + l.fm, acc[i][r][e]);
 }
 
+// Group (or meta unit) i of a weight plane's row, from the row's first, at `bytes` each: a 32-bit offset in words, which
+// a load adds to the pointer by itself.
+inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
+  return reinterpret_cast<device uchar *>(reinterpret_cast<device uint *>(row) + i * (QUANT_TILE_ROWS / 4 * bytes));
+}
+
 // One simdgroup's 32 columns from `origin` over rows [0, 8 FM) of x, steps [step_begin, step_end) of K: lane c stages
 // column c's group of each step into the simdgroup's own stage (kSimdgroupStage halves), loading the next step's
 // weights before the multiply. Decoding each column's coefficients once per group this way beat decoding every
@@ -134,25 +148,22 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
-  typename F::Payload packed = F::load(c0 + ulong(step_begin) * QUANT_TILE_ROWS * F::P0,
-                                       c1 + ulong(step_begin) * QUANT_TILE_ROWS * F::P1);
+  typename F::Payload packed = F::load(plane_group(c0, step_begin, F::P0), plane_group(c1, step_begin, F::P1));
   uint unit = step_begin / F::MetaGroups;
-  typename F::Meta hdr = F::loadMeta(cm + ulong(unit) * QUANT_TILE_ROWS * F::MetaBytes);
+  typename F::Meta hdr = F::loadMeta(plane_group(cm, unit, F::MetaBytes));
   for (uint step = step_begin; step < step_end; ++step) {
     const uint u = step / F::MetaGroups;
     if (u != unit) {
-      hdr = F::loadMeta(cm + ulong(u) * QUANT_TILE_ROWS * F::MetaBytes);
+      hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
       unit = u;
     }
     stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
     if (step + 1 < step_end)
-      packed = F::load(c0 + ulong(step + 1) * QUANT_TILE_ROWS * F::P0, c1 + ulong(step + 1) * QUANT_TILE_ROWS * F::P1);
+      packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
     uint2 v[FM][2];
     load_inputs<FM>(x, input_size, step * kStep, l, v);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    mma_group<FM>(v, [&](uint i, uint j) {
-      return *reinterpret_cast<threadgroup const half2 *>(stage + (8 * i + l.fm) * kStride + 8 * j + l.fn);
-    }, acc);
+    mma_group<FM>(v, [&](uint i, uint j) { return staged(stage + lane_offset(l), i, j); }, acc);
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -252,21 +263,20 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   typename F::Meta hdr;
   uint unit = step_begin / F::MetaGroups;
   if (stages) {
-    packed = F::load(c0 + ulong(step_begin) * QUANT_TILE_ROWS * F::P0,
-                     c1 + ulong(step_begin) * QUANT_TILE_ROWS * F::P1);
-    hdr = F::loadMeta(cm + ulong(unit) * QUANT_TILE_ROWS * F::MetaBytes);
+    packed = F::load(plane_group(c0, step_begin, F::P0), plane_group(c1, step_begin, F::P1));
+    hdr = F::loadMeta(plane_group(cm, unit, F::MetaBytes));
   }
   for (uint step = step_begin; step < step_end; ++step) {
     threadgroup half *buffer = stage + ((step - step_begin) & 1) * kPrefillStage;
     if (stages) {
       const uint u = step / F::MetaGroups;
       if (u != unit) {
-        hdr = F::loadMeta(cm + ulong(u) * QUANT_TILE_ROWS * F::MetaBytes);
+        hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
         unit = u;
       }
       stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, buffer + column * kStride);
       if (step + 1 < step_end)
-        packed = F::load(c0 + ulong(step + 1) * QUANT_TILE_ROWS * F::P0, c1 + ulong(step + 1) * QUANT_TILE_ROWS * F::P1);
+        packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
     }
     // The other buffer's last readers passed this barrier's predecessor, so one barrier per step suffices.
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -276,10 +286,8 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
         load_inputs<FM>(x, input_size, step * kStep, l, v);
       else
         load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
-      threadgroup const half *mine = buffer + half_n * kSimdgroupStage;
-      mma_group<FM>(v, [&](uint i, uint j) {
-        return *reinterpret_cast<threadgroup const half2 *>(mine + (8 * i + l.fm) * kStride + 8 * j + l.fn);
-      }, acc);
+      threadgroup const half *mine = buffer + (half_n * kSimdgroupStage + lane_offset(l));
+      mma_group<FM>(v, [&](uint i, uint j) { return staged(mine, i, j); }, acc);
     }
   }
   return owns;
