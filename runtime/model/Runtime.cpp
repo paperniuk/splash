@@ -2252,7 +2252,9 @@ struct Runtime::Impl {
   // Creates the pipelines of a draft rebuild of `rows` on `lane` without
   // running it (Runtime::warmupPrefill).
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+    // Never run: its ops add their plans' alternates too.
     CommandGraph graph;
+    graph.prepareAlternates();
     addDraftRebuild(graph, lane, {0, rows});
     backend.preparePipelines(graph.dispatches());
   }
@@ -2293,7 +2295,9 @@ struct Runtime::Impl {
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
     const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
+    // Never run: its ops add their plans' alternates too.
     CommandGraph graph;
+    graph.prepareAlternates();
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
                                               {0, geometry.target.layers}, nullptr));

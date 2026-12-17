@@ -491,8 +491,54 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   return configurations;
 }
 
+// The fewest groups that compute no padding fragment, or short ones alone where
+// those would leave cores idle, for their more threadgroups
+// (kPrefillWholeFromThreadgroups).
+uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows, uint32_t columns) noexcept {
+  const uint32_t whole = gguf_prefill_most_whole_groups(rows);
+  const uint64_t threadgroups = uint64_t{columns / GGUF_TILE_COLUMNS} * gguf_prefill_groups(rows, whole);
+  return threadgroups < uint64_t{kPrefillWholeFromThreadgroups} * calibration.cores ? 0 : whole;
+}
+
+namespace {
+
+// What the matmuls of the bf16 prefill tile ask of the memory for `format`
+// weights that every whole row group reads anew, in percent of what it
+// delivers; 0 on a device that reports no rate.
+uint64_t prefillMemoryDemand(const KernelCalibration &calibration, uint32_t format) noexcept {
+  if (!calibration.memoryBytesPerSecond) return 0;
+  const uint64_t weightGroups = calibration.cores * calibration.projection.operationsPerSecond /
+                                (uint64_t{2} * GGUF_PREFILL_GROUP_ROWS * 32);
+  return 100 * weightGroups * quant_plane_bytes(format) / calibration.memoryBytesPerSecond;
+}
+
+} // namespace
+
+uint32_t prefillWalk(const KernelCalibration &calibration, uint32_t format, uint32_t groups) noexcept {
+  const uint64_t demand = prefillMemoryDemand(calibration, format);
+  return groups <= (demand >= 200 ? 4U : demand >= 100 ? 3U : 2U) ? groups : 2;
+}
+
+// Weights that outrun the memory two groups side by side, and those that do by
+// one and that the caches do not hold for the next. Those of fewer than 8 bits
+// have no such kernels: the most any asks for, 6-bit ones 103% of what a 12-core
+// M6 delivers, lost nothing on stages of their own.
+bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, uint32_t rows, uint32_t columns,
+                        uint32_t k) noexcept {
+  const SharedStageLaw &law = calibration.projection.prefillSharedStage;
+  const uint64_t demand = prefillMemoryDemand(calibration, format);
+  const uint32_t groups = gguf_prefill_groups(rows, gguf_prefill_most_whole_groups(rows));
+  const uint32_t tiles = (rows + GGUF_PREFILL_SHARED_ROWS - 1) / GGUF_PREFILL_SHARED_ROWS;
+  const bool again = demand >= 200 ? groups > law.ownGroups
+                                   : demand >= 100 && k / 32 * quant_plane_bytes(format) > law.cachedRowBytes &&
+                                         groups > 2 * tiles;
+  return again && quant_wide_format(format) &&
+         uint64_t{tiles} * (columns / GGUF_TILE_COLUMNS) >= uint64_t{law.fromThreadgroups} * calibration.cores;
+}
+
 uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k) noexcept {
-  const uint64_t groups = uint64_t{(rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS} * (columns / GGUF_TILE_COLUMNS);
+  const uint64_t groups =
+      uint64_t{(rows + GGUF_PREFILL_SHARED_ROWS - 1) / GGUF_PREFILL_SHARED_ROWS} * (columns / GGUF_TILE_COLUMNS);
   return k % GGUF_PREFILL_NARROW_STEP == 0 &&
                  groups < uint64_t{calibration.projection.narrowPrefillWaves} * calibration.cores
              ? GGUF_PREFILL_NARROW_COLUMNS

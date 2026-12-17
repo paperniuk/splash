@@ -8,10 +8,10 @@
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile's row groups up to 192, and past 64 rows, where a gate/up pair runs as two plans, the bf16
-// prefill tile (prefill128) beside them. mix and low are a hyper-connection mix's up projection of four streams of
+// prefill tile (prefill) beside them. mix and low are a hyper-connection mix's up projection of four streams of
 // columns with the stream average as its epilogue, and its down projection with the low step (LinearEpilogue::HyperMix
 // and HyperLow), on the tiles that apply them, and on each tile followed by the step's own dispatch (+apart).
-// With prefill=, it times the 128-row prefill tile instead, one case per chunk of R rows (more than 32), for R up to
+// With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), for R up to
 // 128 the staged tile of R rows (past 64 its two row groups, ops::stagedRowGroups) at every K split on the policy's
 // walk too, and past 64 the decode tiles' two passes, a plan of 64 rows and one of the rest (passes64), and for
 // segments the int8 prefill tile takes (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
@@ -331,7 +331,7 @@ int main(int argc, char **argv) {
         const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, ring.front()).configuration();
         const LinearConfig config{.tile = LinearTile::GgufPrefill};
         if (!logits)
-          cases.push_back({"R" + std::to_string(rows), "prefill128", Linear::plan(w, config, FloatOutput::BFloat16),
+          cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
         if (!logits && std::all_of(images.begin(), images.end(),
                                    [](const Image &i) { return quant_prefill_int8_format(i.format); })) {
@@ -392,8 +392,8 @@ int main(int argc, char **argv) {
         // Past one decode tile's rows the prefill tile too.
         if (rows > kMaximumDecodeTileRows && !logits) {
           const LinearConfig whole{.tile = LinearTile::GgufPrefill};
-          if (hyper) addHyper("prefill128", whole);
-          else cases.push_back({line, "prefill128", Linear::plan(w, whole, FloatOutput::BFloat16), whole == policy, {}});
+          if (hyper) addHyper("prefill", whole);
+          else cases.push_back({line, "prefill", Linear::plan(w, whole, FloatOutput::BFloat16), whole == policy, {}});
         }
         // The column tile at every K split that keeps a group per simdgroup.
         for (uint32_t splits = 1; rows <= GGUF_COLUMN_ROWS && splits <= LinearConfig::kMaximumSplits &&

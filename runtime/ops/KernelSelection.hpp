@@ -95,13 +95,29 @@ struct SplitChoice final {
                                                              Int8Activations int8Activations, StepKind step,
                                                              LinearWorkload workload, const UnitFormats &unit);
 
+// The whole row groups (GGUF_PREFILL_GROUP_ROWS) of a dispatch of the bf16
+// prefill tile over `columns` columns of a plan of `rows` rows; the rows past
+// them run in short groups (metal/abi/Gguf.h). Every split of the rows writes
+// the same bits.
+[[nodiscard]] uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows,
+                                          uint32_t columns) noexcept;
+// The row groups of `groups` that lie side by side beside each column tile of a
+// dispatch of `format` weights, so that a column's weights stream from memory
+// once for them: two, or all of a plan of three or four where the weights ask
+// the memory for more than it delivers. Every walk writes the same bits.
+[[nodiscard]] uint32_t prefillWalk(const KernelCalibration &calibration, uint32_t format, uint32_t groups) noexcept;
+// Whether the bf16 prefill tile runs a dispatch of `rows` rows over `columns`
+// columns and `k` inputs of `format` weights on the stage its simdgroups share
+// (metal/abi/Gguf.h), for the same bits (SharedStageLaw).
+[[nodiscard]] bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, uint32_t rows,
+                                      uint32_t columns, uint32_t k) noexcept;
 // The column tile of a plain prefill dispatch (Linear::addGgufPrefill: one
 // format's segments of a projection without an epilogue) of `rows` rows over
-// `columns` columns and `k` inputs: the narrow tile's
+// `columns` columns and `k` inputs: the narrow shared tile's
 // GGUF_PREFILL_NARROW_COLUMNS where the device takes it
-// (ProjectionCalibration::narrowPrefillWaves), its grid of 64-column tiles
-// holds fewer threadgroups than that many per core and K whole narrow steps;
-// else GGUF_TILE_COLUMNS.
+// (ProjectionCalibration::narrowPrefillWaves), a grid of 64 columns by
+// GGUF_PREFILL_SHARED_ROWS rows holds fewer threadgroups than that many per
+// core and K whole narrow steps; else GGUF_TILE_COLUMNS.
 [[nodiscard]] uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
                                       uint32_t k) noexcept;
 // The row tiles (GGUF_PREFILL_INT8_ROWS rows) down a column that the

@@ -362,7 +362,7 @@ public:
   // The inputs each row of the weight planes holds when the projection reads
   // only their first inputSize, a view of leadingInputs(); zero for
   // inputSize. Only the prefill residual tiles of quantized weights take such
-  // a view, on kernel instances of their own (Linear::add).
+  // a view, whose kernels read the planes' stride (Linear::add).
   [[nodiscard]] uint32_t planeInputs() const noexcept { return planeInputs_; }
 
   uint32_t outputSize = 0;

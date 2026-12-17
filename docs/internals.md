@@ -582,7 +582,10 @@ and, each width's, where relative attention's decode tile changes
 (`ops::RelativeAttention::decodeTileRows`), as its layout states them
 (`ops::DecodeRowKernels`, `ops::ExecutionPlans::decodeRowClasses`): the
 start creates each class's kernels from its last rows alone, so no class may
-hold a kernel change. A decode step projects the keys and values of one row (a
+hold a kernel change but between the bf16 prefill tile's own stages and the
+shared one (`ops::prefillSharesStage`), both of which a start's graphs name
+(`CommandGraph::prepareAlternates`), a prompt chunk's too.
+A decode step projects the keys and values of one row (a
 sliding layer's, but where messages gate its inputs apart) as one projection
 of the two tensors side by side (`keyValueProjection`,
 `ops::Projection::sideBySide`), on one tensor's own plan, so each tensor's
@@ -866,11 +869,11 @@ The rules:
    decode step 128, on Apple9 192 in row groups of the staged tile and on the
    matrix tile 128 to 448 by its format, rule 2; for a prefill
    chunk the device row's `prefillDecodeTileRows`, 128 on Apple9 and 64 on
-   Apple10 and Apple11) runs the 128-row prefill tile, unsplit, but for a
+   Apple10 and Apple11) runs the prefill tile, unsplit, but for a
    decode step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs a
-   chunk of 65-128 rows as a decode step of its rows does: the prefill tile's
-   grid of one 128-row tile leaves cores idle, and the staged tile's two row
-   groups took 7-72% less time at 65-96 rows on every projection shape
+   chunk of 65-128 rows as a decode step of its rows does: the staged tile's
+   two row groups took 7-72% less time than the prefill tile then, of 128
+   rows, at 65-96 rows on every projection shape
    measured on a 10-core M4, and at 97-128 rows 7-62% less on those of at
    most 32 column tiles and 4% more to 5% less on the wider (on an 80-core M3
    Ultra 1.4-4.1x faster at 128 rows on every projection of Flash-Next and
@@ -899,7 +902,7 @@ The rules:
    a gate plan and an up plan that applies silu(gate) (`Linear::addGateUp`),
    the draft's past eight lanes too.
    A projection of several segments and no epilogue runs those of each format
-   in one dispatch on the 128-row prefill tile; the int8 tile runs a GEMM
+   in one dispatch on the prefill tile; the int8 tile runs a GEMM
    dispatch per format over its segments alike, at every epilogue, beside the
    quantization of its input, which a SwiGLU's gate and up share. (The
    segments of a format in one int8 dispatch took the 27B's and 35B's fused
@@ -924,17 +927,17 @@ The rules:
    (`ops::headPassRows`). On Apple9 a decode step of 129 to 192 rows runs
    three to five row groups of the staged tile, unsplit
    (`kMaximumStagedDecodeRows`; past 160 rows where they are two
-   threadgroups a core or more), not the prefill tile, which computes whole
-   tiles of 128 rows and whose bits they are. On Apple10 and Apple11 the
+   threadgroups a core or more), whose bits are the prefill tile's.
+   On Apple10 and Apple11 the
    matrix tile takes these plans in row groups of 32 rows, of 16 up to 16
    rows (`ops::matrixRowGroups`), which walk beside each column tile and
    read its weights from memory once for all of them, or on Apple11 from
    8192 inputs, at 65-80, 97-112, 129-144 and 161-176 rows, whose last
    group runs one fragment, once for every two (`ops::matrixWalkGroups`). A
    plan costs the 16-row fragments its rows fill, and a head runs one plan. A
-   decode step stays on it past 128 rows as long as it takes less time than
-   the prefill tile, which computes its last 128-row tile whole but decodes a
-   weight once for 128 rows where a row group decodes it once for 32: up to
+   decode step stays on it past 128 rows as long as it took less time than
+   the prefill tile did in tiles of 128 rows, which decoded a weight once for
+   128 rows where a row group decodes it once for 32: up to
    192 rows, or 448 on Apple10 GPUs of 32 cores or more, in the formats whose
    weights decode cheapest (`ops::DecodeWork`, `MatrixLaw::decodeRows`); up
    to 192 there and 128 elsewhere in the split ones (Q5_K, Q6_K, Q2_K, MLX
@@ -1305,9 +1308,14 @@ the 27B's 5120-column projections in four on the M5 Max. A prompt chunk runs the
 rows like any other command: those of up to 64 rows (on Apple9 128, rule 1) these decode tiles
 (the staged tile of its rows ran a 17408 x 5120 Q4_K chunk 1.8-2.9x faster than the prefill
 tile, 16-core M5 Pro, and at 33 to 64 rows, where the prefill tile costs about as much for 33
-rows as for 64, 12-22% less time on the 10-core M4); past them the 128-row prefill tile
-(`LinearTile::GgufPrefill`; on Apple10 and Apple11 the
-[int8-activation tile](#int8-activation-prefill) where it takes the weights). A fused
+rows as for 64, 12-22% less time on the 10-core M4); past them the prefill tile
+(`LinearTile::GgufPrefill`: the staged decode tile's threadgroups, unsplit, over row groups of 48
+and 32 rows, `ops::prefillWholeGroups`, two groups side by side beside each column tile before the
+next two, or three or four of weights that ask the memory for more than it delivers, `ops::prefillWalk`.
+Those that still outrun it so, 16-bit ones and on Apple11 8-bit ones of more than 8192 inputs, run over
+tiles of 128 rows whose four simdgroups share one stage, `ops::prefillSharesStage`, and few columns on 32
+Apple10 cores or more over such tiles of 32 columns, `ops::prefillColumns`); on Apple10 and Apple11 the
+[int8-activation tile](#int8-activation-prefill) where it takes the weights. A fused
 projection's staged plan runs its segments in one dispatch: a dispatch costs
 about 0.045 ms however narrow, and at 8 to 32 rows one dispatch takes 16-56% less time than one
 per segment on the 32-core M5 Max and 3-11% less on the 10-core M4 for the 27B attention and 35B
@@ -1550,8 +1558,7 @@ attention row's softmax statistics are NaN, which the reduce writes as zeros.
 A GGUF kernel of one quantized tensor names its epilogue last: `a` none, `r` residual, `g` the
 up pass with the silu gate. The staged ones are `gguf_decode_<format>_m<rows>_<e>`, with gate and
 up in one pass `gguf_decode_<format>_m<rows>_gate_up`, and
-`gguf_prefill_<format>_<e>` (and `gguf_prefill_<format>_r_leading_inputs` over a view of the
-leading inputs of wider rows), the register ones `gguf_decode_sg_<format>_l<lanes>_<e>`, and the
+`gguf_prefill_<format>_<e>`, the register ones `gguf_decode_sg_<format>_l<lanes>_<e>`, and the
 experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their down pass
 `moe_expert_gguf_m<rows>_down`; the fused projections run
 `gguf_column_fused` on the column tile, `gguf_decode_fused_m<rows>` and
@@ -1633,7 +1640,7 @@ then `K` and an optional epilogue) on both decode tiles at one to four lanes (on
 staged 16-row tile, `staged16`; a gate/up pair on the staged tile in two passes, `staged`, and where
 the walks spread also in one, `pair` and `pair16`) and every K split, and marks the device policy's
 pick; widths emulate core counts, since the policy counts threadgroups per core. Or, with a trailing
-`prefill=R[,R...]` after the epilogue and the round count, one format's 128-row prefill tile at each
+`prefill=R[,R...]` after the epilogue and the round count, one format's bf16 prefill tile at each
 chunk of `R` rows (more than 32), for `R` up to 64 the staged 64-row tile at every K split, and for
 `af4g64`, `af5g64` and `q80` the int8-activation tile (`prefill int8`) and its GEMM alone on codes the
 scratch holds (`int8 codes`, as a SwiGLU's up runs on its gate's); the formats `float-bf16` and
@@ -2011,11 +2018,8 @@ changes any FFN projection, the GPU runs the entire FFN instead.
 
 When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
-leading inputs of down's rows (`Projection::leadingInputs`) through instances
-of the residual kernels of their own (`<kernel>_leading_inputs`), which run
-the residual kernel's tile on the weight planes advanced past the inputs the
-view leaves unread, or, on the int8-activation tile, through that tile's
-stride over the planes' rows. The Neural Engine runs the rest as one W8A8
+leading inputs of down's rows (`Projection::leadingInputs`) through the
+prefill tiles' stride over the planes' rows. The Neural Engine runs the rest as one W8A8
 program, Hadamard-rotated int8 activations and per-row int8 weights
 (`runtime/ane/Program.mm`): a step takes the smallest of
 its functions that holds it, one every 128 rows from 512, all reading and

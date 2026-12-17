@@ -36,9 +36,8 @@ void validate(LinearWorkload w) {
 constexpr uint64_t rotatedBytes(uint32_t width, uint64_t rows) noexcept { return uint64_t{width} * rows * 2; }
 
 // Throws if `p` is a view of the leading inputs of wider weight rows
-// (Projection::leadingInputs) that `plan` has no kernel instance for: only the
-// prefill residual tiles of quantized segments (GgufPrefill's
-// leadingInputsInstance, GgufPrefillInt8's plane stride), unrotated, read one.
+// (Projection::leadingInputs) that `plan` has no kernel for: only the prefill
+// residual tiles of quantized segments, unrotated, take the planes' stride.
 void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
@@ -372,9 +371,10 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   if (rows > kMaximumStagedRows) decodePlans(rows);
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
-  // prefill tiles' whole 128-row tiles, which hold the int8 decode tiles'
-  // row groups of 32 and the matrix tile's fragments past them.
-  static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
+  // prefill tiles' whole 32 rows, which hold the int8 decode tiles' row
+  // groups of 32 and the matrix tile's fragments past them.
+  static_assert(prefillStorageRows(SPLASH_PREFILL_TOKEN_BUDGET) == SPLASH_PREFILL_TOKEN_BUDGET,
+                "the prefill tiles cover the budget exactly");
   const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : prefillStorageRows(rows);

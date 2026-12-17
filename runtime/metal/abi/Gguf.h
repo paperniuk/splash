@@ -30,19 +30,43 @@
 // (LinearConfig::oneGateUpPass): one simdgroup staging the same
 // GGUF_STAGED_COLUMNS columns of both tensors.
 #define GGUF_GATE_UP_THREADS 32u
-// Prefill tile of the staged kernels: GGUF_PREFILL_SIMDGROUPS simdgroups of
-// GGUF_PREFILL_SIMDGROUP_ROWS rows share one stage of GGUF_PREFILL_STEP
-// inputs of the tile's columns, which all threads dequantize.
-#define GGUF_PREFILL_SIMDGROUP_ROWS 32u
-#define GGUF_PREFILL_SIMDGROUPS 4u
-#define GGUF_PREFILL_STEP 64u
-#define GGUF_PREFILL_ROWS (GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUPS)
-#define GGUF_PREFILL_THREADS (GGUF_PREFILL_SIMDGROUPS * 32u)
-// The narrow prefill tile (ops::prefillColumns): the prefill tile's rows and
-// simdgroups over GGUF_PREFILL_NARROW_COLUMNS-column tiles, walking K in
-// GGUF_PREFILL_NARROW_STEP-input steps through a stage of the same bytes.
-// Each row's sums run over K in the same order as on the prefill tile, so its
-// outputs are the same bits.
+// Prefill tile of the staged kernels: the decode tile's threadgroup, two
+// simdgroups each staging its own GGUF_STAGED_COLUMNS columns, over one of the
+// plan's row groups: the first `whole_groups` of GGUF_PREFILL_GROUP_ROWS rows,
+// the rest of GGUF_PREFILL_SHORT_ROWS (ops::prefillWholeGroups).
+#define GGUF_PREFILL_GROUP_ROWS 48u
+#define GGUF_PREFILL_SHORT_ROWS 32u
+// The groups that hold `rows` rows, and the first row of one.
+inline constexpr uint32_t gguf_prefill_groups(uint32_t rows, uint32_t whole_groups) {
+  const uint32_t whole_rows = whole_groups * GGUF_PREFILL_GROUP_ROWS;
+  return whole_groups +
+         (rows > whole_rows ? (rows - whole_rows + GGUF_PREFILL_SHORT_ROWS - 1u) / GGUF_PREFILL_SHORT_ROWS : 0u);
+}
+inline constexpr uint32_t gguf_prefill_group_row(uint32_t group, uint32_t whole_groups) {
+  return group < whole_groups ? group * GGUF_PREFILL_GROUP_ROWS
+                              : whole_groups * GGUF_PREFILL_GROUP_ROWS +
+                                    (group - whole_groups) * GGUF_PREFILL_SHORT_ROWS;
+}
+// The whole groups of the fewest groups that compute no 16-row fragment `rows`
+// do not reach into: all but the last one or two where the rows' fragments are
+// no multiple of three. A plan of at most 16 rows computes one short group.
+inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
+  const uint32_t fragments = rows > 16u ? (rows + 15u) / 16u : 2u, short_groups = (3u - fragments % 3u) % 3u;
+  return (fragments - 2u * short_groups) / 3u;
+}
+// The same tile for weights of 8 bits and more that its row groups would read
+// faster than the memory delivers them (ops::prefillSharesStage):
+// GGUF_PREFILL_SHARED_SIMDGROUPS simdgroups of 32 rows around one stage of
+// GGUF_PREFILL_SHARED_STEP inputs of GGUF_TILE_COLUMNS columns, which all their
+// threads fill, over whole tiles of GGUF_PREFILL_SHARED_ROWS rows.
+#define GGUF_PREFILL_SHARED_SIMDGROUP_ROWS 32u
+#define GGUF_PREFILL_SHARED_SIMDGROUPS 4u
+#define GGUF_PREFILL_SHARED_STEP 64u
+#define GGUF_PREFILL_SHARED_ROWS (GGUF_PREFILL_SHARED_SIMDGROUP_ROWS * GGUF_PREFILL_SHARED_SIMDGROUPS)
+#define GGUF_PREFILL_SHARED_THREADS (GGUF_PREFILL_SHARED_SIMDGROUPS * 32u)
+// The shared tile over GGUF_PREFILL_NARROW_COLUMNS columns in steps of
+// GGUF_PREFILL_NARROW_STEP inputs, a stage of the same bytes, for plain
+// dispatches of few columns (ops::prefillColumns).
 #define GGUF_PREFILL_NARROW_COLUMNS 32u
 #define GGUF_PREFILL_NARROW_STEP 128u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
@@ -109,26 +133,7 @@ inline constexpr uint64_t table16_sums_per_tile(uint32_t width) {
   return table16_sums32_offset(width) + uint64_t(width) / 32 * 8;
 }
 
-// Prefill tiles: the grid covers whole GGUF_PREFILL_ROWS-row tiles of the
-// chunk; the simdgroups of the last tile whose rows start past `rows` skip
-// their matmuls.
-struct GgufPrefillParams {
-  uint32_t input_size;  // K
-  uint32_t rows;        // rows of the chunk
-  uint32_t out_stride;  // columns of a destination row
-  uint32_t out_offset;  // first destination column of this segment
-};
-static_assert(sizeof(GgufPrefillParams) == 16, "GGUF prefill parameters are 16 bytes on both sides");
-// The residual prefill kernels over a view of the leading inputs of wider weight rows
-// (gguf_prefill_<format>_r_leading_inputs): each row of the planes holds plane_input_size inputs, of which the
-// projection reads the first prefill.input_size.
-struct GgufPrefillLeadingParams {
-  GgufPrefillParams prefill;
-  uint32_t plane_input_size;
-};
-static_assert(sizeof(GgufPrefillLeadingParams) == 20,
-              "GGUF leading-input prefill parameters are 20 bytes on both sides");
-// The plain prefill kernels (gguf_prefill_<format>_a) and the int8 ones (GgufPrefillInt8Params): up to three column
+// The prefill kernels (gguf_prefill_<format>_<e>) and the int8 ones (GgufPrefillInt8Params) take up to three column
 // segments of the kernel's format in one dispatch, tiles in segment order, as a fused decode dispatch takes them; a
 // single tensor is one segment.
 struct GgufPrefillSegmentsParams {
@@ -139,6 +144,20 @@ struct GgufPrefillSegmentsParams {
   uint32_t offset[3];   // first destination column per segment
 };
 static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill parameters are 36 bytes on both sides");
+struct GgufPrefillParams {
+  GgufPrefillSegmentsParams segments;
+  uint32_t whole_groups;
+  uint32_t walk;              // row groups side by side beside a column tile (ops::prefillWalk)
+  uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
+};
+static_assert(sizeof(GgufPrefillParams) == 48, "GGUF prefill parameters are 48 bytes on both sides");
+// A hyper-connection mix's up projection on the prefill tile (gguf_prefill_u).
+struct GgufPrefillMixParams {
+  GgufColumnParams column;
+  uint32_t whole_groups;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters are 32 bytes on both sides");
 
 // Int8 prefill tile (kernels/prefill/gguf_prefill_int8.metal), MLX affine
 // weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes a

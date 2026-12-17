@@ -92,7 +92,7 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // store such a step in (ops::stagedStorageRows, ops::matrixStorageRows), its
 // rows on the staged tile and its row groups, past 32 rows the int8 tiles'
 // groups of 32 (96 rows at five lanes, 128 at seven), and the matrix tile's
-// 16-row fragments; past the staged tile's rows the prefill tiles' whole tiles
+// 16-row fragments; past the staged tile's rows the prefill tiles' whole 32
 // (ops::prefillStorageRows), which hold the int8 tiles' groups of 32 and the
 // matrix tile's fragments there too: the decode arena's row and target step
 // tensors, and a target's own step scratch (Qwen4Steps).

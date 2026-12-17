@@ -129,7 +129,9 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // and the Neural Engine split, which takes no class's first chunk:
 // AneFfn::kMinimumRows), so a chunk of one row and one of the most take both
 // sides. A class no warmup ran created its kernels while its request waited:
-// 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan.
+// 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan. The prefill
+// tile's kernels at other rows than its chunks' a start's graphs name too
+// (CommandGraph::prepareAlternates).
 std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                         std::span<const RelativeAttentionVariant> relativeAttention,
                                                         kv::Layout kvLayout, bool hyperNorms) const {
@@ -166,9 +168,9 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 }
 
 // A step's rows pick its projections' tile and height as a chunk's do
-// (prefillRowClasses), and past the decode tiles' 128 rows each tile of the
-// prefill tile's GGUF_PREFILL_ROWS starts a class, which reads the weights
-// once more (from 129, 257 and 385 rows), on Apple9 after the staged tile's row
+// (prefillRowClasses), and past the decode tiles' 128 rows each 128 rows of the
+// prefill tile start a class, for its time, which grows with every 16 (from 129,
+// 257 and 385 rows), on Apple9 after the staged tile's row
 // groups (stagedRowGroups: from 129, 145, 161 and 193), or where its
 // projections take the int8 decode tiles each of their row groups of 32 (from
 // 129, 161 and so on), which up to 128 rows start no class the staged tile's
@@ -216,8 +218,11 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     const uint32_t columns = rows > kMaximumStagedRows ? 2 * calibration().cores * GGUF_TILE_COLUMNS : GGUF_TILE_COLUMNS;
     const LinearPlan plan = decodeLinear_.plan({{columns, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    const bool named = tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister ||
-                       tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill;
+    const bool named =
+        tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+    const uint32_t tileRows = named                             ? plan.storageRows()
+                              : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
+                                                                : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
     const LinearConfig int8 = kernels.decodeInt8 ? selectProjection(calibration(), decodeLinear_.int8Activations(),
                                                                     StepKind::Decode, rotated, int8Unit)
@@ -225,7 +230,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0,
+    const std::tuple key{tile, tileRows,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
                          floatTileRows(calibration().floatTile, rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),

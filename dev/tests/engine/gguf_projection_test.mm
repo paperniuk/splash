@@ -17,8 +17,8 @@
 //   tensor's columns bit for bit its own projection's;
 // - gate/up: each format's gate with the next format the tile takes as up, and in one pass
 //   (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
-// - prefill: 128-row tiles with each epilogue, whose simdgroups past the chunk write nothing, and chunks of up to 64
-//   rows on the decode tiles equal to them bitwise; fused segments at their column offsets;
+// - prefill: the prefill tile with each epilogue, the same bits from run to run and nothing past its storage rows, and
+//   chunks of 8 to 168 rows on the staged tile, unsplit, equal to it bitwise; fused segments at their column offsets;
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
 //   rounding of the exact products of their int8 codes, at every lane count, split, walk and pass mode, the
 //   production plans in int8 activations up to a decode step's most rows, and a non-finite input's row alone not
@@ -1073,19 +1073,21 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 }
 
 // ---------------------------------------------------------------- prefill
-// 168- and 136-row chunks on the 128-row tiles: the second tile holds 40 or 8 rows, so its last two or three 32-row
-// simdgroups skip their matmuls, though not the barriers of the stage they share, and leave the rows from 192 or 160
-// unwritten. Chunks of up to 32 rows run the decode tiles, whose rows equal the 128-row tiles' bitwise without K
-// splits and lie within fp64 with them; chunks of 33-64 rows run the 48- and 64-row tiles, alike, and also at eight
-// partitions, which the split law takes for some shapes, where K takes them, and chunks of 65-128 rows the tiles' two
-// row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike, and of 129-168 rows its three to five
-// unsplit, the 128-row tiles' bits (stagedRowGroups). Every chunk's last 1 and 4 rows, on its
-// tile and splits at their own height, equal its rows bitwise. A plain chunk, where K takes the narrow prefill tile's
-// steps, runs that tile as a 40-core Apple10 picks it for so few threadgroups and the 64-column tile as Apple9 does,
-// bitwise alike. Each of `formats` ([1024, K]) at each epilogue, and a fused projection at its segments' column
-// offsets.
+// 200-, 168- and 136-row chunks on the prefill tile, whose row groups (metal/abi/Gguf.h) are three whole ones and two,
+// one and no short one, or short ones alone where those leave cores idle, and write no row past the plan's storage;
+// chunks of one short group, one whole one and two short ones, and the first chunk as an 80-core GPU splits the rows of
+// so few columns, in short groups alone, and where K takes its steps the narrow tile a 40-core Apple10 runs them on:
+// each row's bits are the same on all of them, and on the shared stage in a format of 8 bits or more. Chunks of up to
+// 32 rows run the decode tiles, whose rows equal the prefill tile's bitwise without K splits and lie within fp64 with
+// them; chunks of 33-64 rows run the 48- and 64-row tiles, alike, and also at eight partitions, which the split law
+// takes for some shapes, where K takes them, and chunks of 65-128 rows the tiles' two row groups of 48 or 64 rows (65
+// and 97 rows with a padded second group), alike, and of 129-168 rows its three to five unsplit (stagedRowGroups).
+// Every chunk's last 1 and 4 rows, on its tile and splits at their own height, equal its rows bitwise. Each of
+// `formats` ([1024, K]) at each epilogue, and a fused projection at its segments' column offsets.
 void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
-  constexpr uint32_t kChunks[] = {168, 136}, kSimdgroupRows = 32;
+  constexpr uint32_t kChunks[] = {200, 168, 136};
+  // Each chunk runs this often again: a kernel whose sums shader validation loses loses them in a few runs of a hundred.
+  constexpr uint32_t kRuns = 8;
   // The split chunks' partitions: the most up to four that take whole 32-input groups.
   const uint32_t splitChunk = std::gcd(K / 32, 4u);
   constexpr LinearConfig kTiles{.tile = LinearTile::GgufPrefill};
@@ -1095,7 +1097,6 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     const auto workload = [&](uint32_t rows) {
       return LinearWorkload{{columns, K}, rows, epilogue};
     };
-    // Both chunks take two tiles.
     const uint32_t storage = Linear::plan(workload(kChunks[0]), kTiles, FloatOutput::BFloat16).storageRows();
     const std::vector<float> x = activations(Inputs::Dense, storage, K);
     // The residual, or the gate of the up-with-gate epilogue.
@@ -1121,7 +1122,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         if (!sameRows(alone.output, 0, out.output, chunk - rows, rows, columns)) fail(own + ": differ from the chunk's");
       }
     };
-    std::vector<uint16_t> tileOutput;  // the first chunk's output on the 128-row tiles
+    std::vector<uint16_t> tileOutput;  // the first chunk's output on the prefill tile
     for (const uint32_t chunk : kChunks) {
       const LinearWorkload w = workload(chunk);
       const std::string name = label + " " + std::to_string(chunk) + " rows";
@@ -1129,46 +1130,71 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       const Outcome whole =
           run(backend, linear, tiles, p, nullptr, storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered, name);
       checkValues(whole, within(dots, true), {}, aux, w, chunk, covered, name);
+      for (uint32_t again = 0; again < kRuns; ++again)
+        if (run(backend, linear, tiles, p, nullptr, storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered, name)
+                .output != whole.output)
+          fail(name + ": the same chunk writes other bits from run to run");
       lastRows(tiles, whole, name);
-      const uint32_t written = (chunk + kSimdgroupRows - 1) / kSimdgroupRows * kSimdgroupRows;
-      if (!std::all_of(whole.output.begin() + uint64_t{written} * columns, whole.output.end(),
+      if (!std::all_of(whole.output.begin() + uint64_t{tiles.storageRows()} * columns, whole.output.end(),
                        [](uint16_t v) { return v == kUnwritten; }))
-        fail(name + ": simdgroups past the chunk write their rows");
+        fail(name + ": row groups write rows past the plan's storage");
       if (tileOutput.empty()) tileOutput = whole.output;
-      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 or Apple9 runs a grid of so few
-      // threadgroups (prefillColumns), and on the 64-column tile, as the 10-core Apple9 runs every one: bitwise
-      // each other's, on any GPU.
+      if (!sameRows(whole.output, 0, tileOutput, 0, chunk, columns)) fail(name + ": a row changes with its chunk's row groups");
       // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (the sums a LoRA update's tile adds
-      // to, LinearPlan::sums), on the 64-column tile and the narrow one (a 40-core Apple10's).
-      if (epilogue == LinearEpilogue::None) {
-        const LinearPlan sums = Linear::plan(w, kTiles, FloatOutput::Float32);
-        floatOutput(backend, linear, sums, p, storageRows(x, K, chunk, storage), whole, within(dots, true), covered,
-                    name);
-        if (K % GGUF_PREFILL_NARROW_STEP == 0) {
-          DeviceCapabilities device;
-          device.appleGpuFamily = 10;
-          device.gpuCoreCount = 40;
-          floatOutput(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), sums, p,
-                      storageRows(x, K, chunk, storage), whole, within(dots, true), covered, name + " narrow");
-        }
-      }
+      // to, LinearPlan::sums).
+      if (epilogue == LinearEpilogue::None)
+        floatOutput(backend, linear, Linear::plan(w, kTiles, FloatOutput::Float32), p, storageRows(x, K, chunk, storage),
+                    whole, within(dots, true), covered, name);
+      // A plain chunk, where K takes the narrow tile's steps, as a 40-core Apple10 runs a grid of so few threadgroups
+      // (prefillColumns), and its fp32 instance.
       if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
-        const auto on = [&](uint32_t family, uint32_t cores) {
-          DeviceCapabilities device;
-          device.appleGpuFamily = family;
-          device.gpuCoreCount = cores;
-          return run(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), tiles, p, nullptr,
-                     storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered,
-                     name + " on family " + std::to_string(family) + " at " + std::to_string(cores) + " cores");
-        };
-        const Outcome narrowTile = on(10, 40), narrowApple9 = on(9, 40), wideTile = on(9, 10);
-        const auto narrowed = [](const Outcome &out) {
-          return std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.ends_with("_n32"); });
-        };
-        if (!narrowed(narrowTile) || !narrowed(narrowApple9) || narrowed(wideTile))
-          fail(name + ": a 40-core Apple10 or Apple9 does not run the narrow tile, or a 10-core Apple9 does");
-        if (narrowTile.output != wideTile.output || narrowApple9.output != wideTile.output)
-          fail(name + ": the narrow tile's rows differ from the 64-column tile's");
+        DeviceCapabilities device;
+        device.appleGpuFamily = 10;
+        device.gpuCoreCount = 40;
+        const Linear few(device, Int8Activations::Off, StepKind::Prefill);
+        const Outcome out = run(backend, few, tiles, p, nullptr, storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered,
+                                name + " narrow");
+        if (!std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.ends_with("_n32"); }))
+          fail(name + ": a 40-core Apple10 does not run the narrow tile");
+        if (!sameRows(out.output, 0, whole.output, 0, chunk, columns)) fail(name + ": the narrow tile changes a row");
+        floatOutput(backend, few, Linear::plan(w, kTiles, FloatOutput::Float32), p, storageRows(x, K, chunk, storage), whole,
+                    within(dots, true), covered, name + " narrow");
+      }
+    }
+    // One short row group, one whole one and two short ones, and the first chunk in short ones alone.
+    DeviceCapabilities manyCores;
+    manyCores.appleGpuFamily = 9;
+    manyCores.gpuCoreCount = 80;
+    const Linear shortGroups(manyCores, Int8Activations::Off, StepKind::Prefill);
+    if (prefillWholeGroups(shortGroups.calibration(), kChunks[0], covered) != 0)
+      fail(label + ": an 80-core Apple9 runs whole row groups over few columns");
+    for (const auto &[groups, rows] : {std::pair{&linear, 8u}, {&linear, 40u}, {&linear, 57u}, {&shortGroups, kChunks[0]}}) {
+      const LinearPlan plan = Linear::plan(workload(rows), kTiles, FloatOutput::BFloat16);
+      const std::string name = label + " " + std::to_string(rows) + " rows" + (groups == &linear ? "" : " in short groups");
+      const Outcome out = run(backend, *groups, plan, p, nullptr, storageRows(x, K, rows, plan.storageRows()),
+                              std::vector<uint16_t>(aux.begin(), aux.begin() + uint64_t{plan.storageRows()} * columns),
+                              kPoisonNaN, covered, name);
+      if (!sameRows(out.output, 0, tileOutput, 0, rows, columns)) fail(name + ": a row changes with its chunk's row groups");
+    }
+    // Where a format stores 8 bits a weight or more, the chunks on the stage their simdgroups share, as a GPU runs them
+    // whose memory the weights outrun.
+    if (std::ranges::any_of(parts, [](const Tensor *t) { return quant_wide_format(t->segment.formatId); })) {
+      DeviceCapabilities slowMemory;
+      slowMemory.appleGpuFamily = 11;
+      slowMemory.gpuCoreCount = 1;
+      slowMemory.memoryBytesPerSecond = 1'000'000'000;
+      const Linear shared(slowMemory, Int8Activations::Off, StepKind::Prefill);
+      for (const uint32_t chunk : kChunks) {
+        const LinearWorkload w = workload(chunk);
+        const std::string name = label + " " + std::to_string(chunk) + " rows on the shared stage";
+        const Outcome out = run(backend, shared, Linear::plan(w, kTiles, FloatOutput::BFloat16), p, nullptr,
+                                storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered, name);
+        if (!std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.starts_with("gguf_prefill_shared_"); }))
+          fail(name + ": no dispatch runs there");
+        if (!sameRows(out.output, 0, tileOutput, 0, chunk, columns)) fail(name + ": a row changes with its stage");
+        if (epilogue == LinearEpilogue::None)
+          floatOutput(backend, shared, Linear::plan(w, kTiles, FloatOutput::Float32), p, storageRows(x, K, chunk, storage), out,
+                      within(dots, true), covered, name);
       }
     }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u, 129u, 144u, 160u, 168u})
@@ -1187,7 +1213,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         checkValues(out, within(dots, true), {}, chunkAux, chunk, rows, covered, name);
         lastRows(plan, out, name);
         if (splits == 1 && !sameRows(out.output, 0, tileOutput, 0, rows, columns))
-          fail(name + ": differs from the 128-row tiles");
+          fail(name + ": differs from the prefill tile");
         // A fused chunk runs its segments in one dispatch up to one tile's rows and in one each on the row groups
         // past them, each segment's columns bitwise its own chunk's at the same split.
         if (parts.size() > 1) {
@@ -1226,11 +1252,11 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
            std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
-          ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
-          "8-168 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") + ", 1 past 128" +
-          ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
-          "chunk's last rows alone bitwise the chunk's" +
-          (K % GGUF_PREFILL_NARROW_STEP ? "" : "; a plain chunk on the narrow tile bitwise the 64-column tile's"));
+          ", plain/residual/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
+          "chunks of 8-168 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
+          ", 1 past 128"
+          ") within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
+          "dispatch up to 64 rows, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
 }
 
 // ---------------------------------------------------------------- int8 decode
@@ -2166,7 +2192,7 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
 
 // ---------------------------------------------------------------- leading inputs
 // A view of the leading inputs of a projection's rows (Projection::leadingInputs), as the ANE FFN split runs down's GPU
-// share: its residual prefill (gguf_prefill_<format>_r_leading_inputs) equals bit for bit the residual prefill of
+// share: its residual prefill (gguf_prefill_<format>_r with the planes' own inputs) equals bit for bit the residual prefill of
 // those inputs repacked on their own, in every format, over two plane tiles of rows.
 void leadingInputs(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t N = 512, K = 1024, kLeading = 512, kChunk = 168;

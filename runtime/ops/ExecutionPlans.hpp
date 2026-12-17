@@ -90,8 +90,8 @@ public:
                     bool hyperNorms = false) const;
   // The fewest rows of each class of decode step of up to `mostRows` rows,
   // at most SPLASH_MAXIMUM_STEP_ROWS, whose kernels it picks by its rows: its
-  // projections' tile and staged height, as prefillRowClasses walks them, the
-  // prefill tile's tiles past the decode tiles' rows and, where `kernels` says
+  // projections' tile and staged height, as prefillRowClasses walks them, each
+  // 128 rows of the prefill tile past the decode tiles' and, where `kernels` says
   // its projections take them, the int8 decode tiles' row groups, the rows'
   // part of a float projection's tile (floatTileRows), and a MoE target's
   // plan (selectMoe), its router's float tile among it, and whether the

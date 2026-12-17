@@ -25,12 +25,6 @@ namespace splash::ops {
 [[nodiscard]] inline std::string kernelInstance(std::string_view name, FloatOutput destination) {
   return std::string(name) + (destination == FloatOutput::Float32 ? "_f32" : "");
 }
-// The instance of prefill residual kernel `name` that reads a view of the
-// leading inputs of wider weight rows (Projection::leadingInputs):
-// "<name>_leading_inputs".
-[[nodiscard]] inline std::string leadingInputsInstance(std::string_view name) {
-  return std::string(name) + "_leading_inputs";
-}
 // The tile of a float projection (kernels/shared/gguf_float.metal): fp32
 // simdgroup MMA on the weights as stored, or the neural accelerator's bf16
 // matmul on each weight's three bf16 parts, which sum to it exactly. Both
@@ -96,8 +90,9 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // simdgroup staging its own columns, with optional K splits; a plan of 65 to
 // 128 rows, a decode step's or, on Apple9, a prefill chunk's, in two row
 // groups of it, and Apple9's decode step's of up to 192 in three to five,
-// unsplit (stagedRowGroups). GgufPrefill: the 128-row shared-stage prefill
-// tile.
+// unsplit (stagedRowGroups). GgufPrefill: the same threadgroups, unsplit, over
+// a plan of any rows in row groups of 48 and 32 walked beside its column tiles
+// (prefillWholeGroups).
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
 // (Apple9), over an activation table, all the plan's rows in one threadgroup,
 // up to kMaximumRegisterRows, optional K splits.
@@ -278,10 +273,13 @@ struct Int8RowGroups final {
   const uint32_t rows = storageRows <= kMaximumInt8Rows ? storageRows : storageRows % kMaximumInt8Rows ? 16 : kMaximumInt8Rows;
   return {rows, storageRows / rows};
 }
-// The rows a plan of `rows` rows on the prefill tiles stores: whole tiles of
-// GGUF_PREFILL_ROWS.
+// The rows a plan of `rows` rows on the prefill tiles stores: whole 32, which
+// hold the bf16 tile's row groups (gguf_prefill_groups) and the int8 tile's
+// row tiles.
+static_assert(GGUF_PREFILL_SHORT_ROWS == GGUF_PREFILL_INT8_ROWS && 2 * GGUF_PREFILL_GROUP_ROWS == 3 * GGUF_PREFILL_SHORT_ROWS,
+              "row groups of 48 and 32 rows end within whole 32");
 [[nodiscard]] constexpr uint32_t prefillStorageRows(uint32_t rows) noexcept {
-  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+  return (rows + GGUF_PREFILL_SHORT_ROWS - 1) / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
 }
 // The rows of each pass of a vocabulary head of `rows` rows whose one plan
 // runs `whole` (Linear::addHead): all of them on the matrix tile, whose row
@@ -289,8 +287,7 @@ struct Int8RowGroups final {
 // it one plan up to a decode tile's rows; past them, up to the staged tile's,
 // passes of a decode tile's rows, each reading the weights again, which run a
 // head of those rows no slower than the staged tile's row groups; past those
-// one plan, as a projection's (the prefill tile reads them once a tile of
-// GGUF_PREFILL_ROWS rows).
+// one plan, as a projection's.
 [[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows, LinearTile whole) noexcept {
   return whole != LinearTile::GgufMatrix && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
              ? kMaximumDecodeTileRows : rows;

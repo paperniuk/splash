@@ -16,6 +16,7 @@
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
+#include "metal/kernels/common/row_walk.h"
 #include "metal/kernels/common/split_reduce.h"
 #include "metal/kernels/common/trellis_tile.h"
 
@@ -39,16 +40,12 @@ struct Shared {
 constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
 
 // The (column tile, row group) of threadgroup x. A Walked kernel's plans hold more than one row group of Fragments
-// fragments, which walk grid.x beside the column tiles (ops::matrixRowGroups): x runs column tile x / groups and row
-// group x % groups, so a column tile's groups run next to each other and its weights stream from DRAM once for all of
-// them; or in blocks of `block` groups (ops::matrixWalkGroups), every column tile of one block before the next's.
+// fragments, which walk grid.x beside the column tiles (ops::matrixRowGroups) in blocks of `block` groups, 0 all of
+// them (ops::matrixWalkGroups).
 template <ushort Fragments, bool Walked> inline uint2 walk(uint x, uint width, uint rows, uint block) {
   if (!Walked) return uint2(x, 0);
   constexpr uint kGroupRows = Fragments * kMatrixFragmentRows;
-  const uint groups = (rows + kGroupRows - 1) / kGroupRows;
-  if (block == 0 || block >= groups) return uint2(x / groups, x % groups);
-  const uint each = width / groups * block, b = x / each, rest = x % each, across = min(block, groups - b * block);
-  return uint2(rest / across, b * block + rest % across);
+  return row_group_walk(x, width, (rows + kGroupRows - 1) / kGroupRows, block);
 }
 
 template <GgufEpilogue Ep, ushort Fragments, bool Walked, class Out>

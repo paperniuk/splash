@@ -3,13 +3,14 @@
 // and prefill GDN scans of the families Splash serves, on each device class and
 // core count, over their formats and loads, with int8 activations on. Each
 // (device, section, group) holds the FNV-1a-64 of its plan lines; the golden
-// file holds one line per group. A plain prefill plan's line also names the
-// formats whose dispatch runs the narrow tile (prefillColumns), where any does,
-// and an int8 prefill plan's its walk (int8PrefillWalk) and the formats whose
-// threadgroups stack row tiles (int8PrefillStack). A change of selection shows
-// as the groups it changes, and --dump <dir> writes every plan line to diff
-// them. With int8 activations off every plan must be its golden plan in bf16
-// activations (int8ActivationsOff). It also checks
+// file holds one line per group. A bf16 prefill plan's line also names the
+// formats whose dispatch runs the narrow tile (prefillColumns), the shared stage
+// (prefillSharesStage) or short row groups alone (prefillWholeGroups), where any
+// does, and an int8 prefill plan's its walk (int8PrefillWalk) and the formats
+// whose threadgroups stack row tiles (int8PrefillStack). A change of selection
+// shows as the groups it changes, and --dump <dir> writes every plan line to
+// diff them. With int8 activations off every plan must be its golden plan in
+// bf16 activations (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
@@ -160,24 +161,39 @@ public:
   explicit Pipelines(const std::string &metallib)
       : backend_(metallib), buffer_(backend_.allocateBuffer(kBufferBytes, metal::BufferStorage::Shared, {})) {}
 
-  // A projection's plan, encoded on a twin of one column tile a segment: a
-  // pipeline's name follows its tile, formats, rows, epilogue and
-  // destination, not its columns, and the twin keeps the inputs, which the
-  // plan's splits divide. The plans span format mixes no checkpoint holds
-  // (formatSets), some of which the encoder refuses before it names a
-  // pipeline, as a target that held them would be refused at load: those are
-  // counted, not failed.
+  // A projection's plan, encoded on a twin over the one buffer: a pipeline's
+  // name follows its tile, formats, rows, epilogue and destination, and on
+  // the bf16 prefill tile its grid (prefillSharesStage), so there the twin
+  // keeps its columns, as many as the buffer holds, and takes one column tile
+  // a segment elsewhere; and it keeps the inputs, which the plan's splits
+  // divide. The plans span format mixes no checkpoint holds (formatSets),
+  // some of which the encoder refuses before it names a pipeline, as a target
+  // that held them would be refused at load: those are counted, not failed.
   void projection(const std::string &where, const Linear &linear, const LinearPlan &plan, const Projection &p,
                   const Projection *gate) {
-    encode(where, false, [&](metal::CommandGraph &graph) {
-      const Projection twin = narrow(p);
-      const std::optional<Projection> gateTwin = gate ? std::optional(narrow(*gate)) : std::nullopt;
-      LinearWorkload workload = plan.workload();
-      workload.matrix = {twin.outputSize, twin.inputSize};
-      const metal::MetalBuffer &b = buffer_;
-      linear.add(graph, {b, b, b, b, {b, b, b, b, b}}, twin,
-                 Linear::plan(workload, plan.configuration(), plan.destination()), gateTwin ? &*gateTwin : nullptr);
-    });
+    encode(where, false, [&](metal::CommandGraph &graph) { add(graph, linear, plan, p, gate); });
+  }
+  // The pipelines a projection's plan names, with their function constants;
+  // in a graph that never runs, with `alternates`, those that its other rows
+  // pick too (CommandGraph::prepareAlternates). No set for a mix the encoder
+  // refuses.
+  [[nodiscard]] std::optional<std::set<std::string>> projectionNames(const Linear &linear, const LinearPlan &plan,
+                                                                     const Projection &p, const Projection *gate,
+                                                                     bool alternates) const {
+    metal::CommandGraph graph;
+    if (alternates) graph.prepareAlternates();
+    try {
+      add(graph, linear, plan, p, gate);
+    } catch (const std::exception &) {
+      return std::nullopt;
+    }
+    std::set<std::string> names;
+    for (const metal::ComputeDispatch &dispatch : graph.dispatches()) {
+      std::string name = dispatch.pipelineName;
+      for (const uint32_t constant : dispatch.constants) name += " " + std::to_string(constant);
+      names.insert(std::move(name));
+    }
+    return names;
   }
   // A kernel a plan names alone, as a dense projection's (ops::DenseLinear).
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
@@ -257,17 +273,38 @@ private:
     ++encoded_;
     for (const metal::ComputeDispatch &dispatch : graph.dispatches()) names_.try_emplace(dispatch.pipelineName, where);
   }
-  [[nodiscard]] Projection narrow(const Projection &p) const {
+  void add(metal::CommandGraph &graph, const Linear &linear, const LinearPlan &plan, const Projection &p,
+           const Projection *gate) const {
+    const Projection twin = twinOf(p, plan);
+    const std::optional<Projection> gateTwin = gate ? std::optional(twinOf(*gate, plan)) : std::nullopt;
+    LinearWorkload workload = plan.workload();
+    workload.matrix = {twin.outputSize, twin.inputSize};
+    const metal::MetalBuffer &b = buffer_;
+    linear.add(graph, {b, b, b, b, {b, b, b, b, b}}, twin,
+               Linear::plan(workload, plan.configuration(), plan.destination()), gateTwin ? &*gateTwin : nullptr);
+  }
+  // `p` over the one buffer: a segment of one column tile, or on the bf16
+  // prefill tile of its own whole column tiles, as many as its planes and the
+  // plan's rows of fp32 output find room for.
+  [[nodiscard]] Projection twinOf(const Projection &p, const LinearPlan &plan) const {
+    const std::vector<QuantizedSegment> &segments = p.blocks().segments;
     BlockWeights weights;
-    for (const QuantizedSegment &s : p.blocks().segments) {
-      QuantizedSegment q = s.isFloat() ? QuantizedSegment::rows(s.formatId, GGUF_TILE_COLUMNS, s.inputSize, buffer_)
-                                       : QuantizedSegment::planes(s.formatId, GGUF_TILE_COLUMNS, s.inputSize,
-                                                                  buffer_, buffer_, buffer_);
-      q.columnOffset = GGUF_TILE_COLUMNS * static_cast<uint32_t>(weights.segments.size());
+    uint32_t offset = 0;
+    for (const QuantizedSegment &s : segments) {
+      uint32_t columns = GGUF_TILE_COLUMNS;
+      if (plan.configuration().tile == LinearTile::GgufPrefill && !s.isFloat()) {
+        const QuantFormat &f = kQuantFormats[s.formatId];
+        const uint64_t planes = uint64_t{s.inputSize} / 32 * std::max({f.plane0_bytes, f.plane1_bytes, f.meta_bytes}),
+                       outputs = uint64_t{plan.storageRows()} * 4 * segments.size(),
+                       most = std::min<uint64_t>(s.outputSize, kBufferBytes / std::max(planes, outputs));
+        columns = std::max(columns, static_cast<uint32_t>(most / QUANT_TILE_ROWS * QUANT_TILE_ROWS));
+      }
+      QuantizedSegment q = s.isFloat() ? QuantizedSegment::rows(s.formatId, columns, s.inputSize, buffer_)
+                                       : QuantizedSegment::planes(s.formatId, columns, s.inputSize, buffer_, buffer_, buffer_);
+      q.columnOffset = std::exchange(offset, offset + columns);
       weights.segments.push_back(std::move(q));
     }
-    const auto columns = static_cast<uint32_t>(GGUF_TILE_COLUMNS * weights.segments.size());
-    return Projection(columns, p.inputSize, std::move(weights));
+    return Projection(offset, p.inputSize, std::move(weights));
   }
 
   metal::MetalBackend backend_;
@@ -389,20 +426,27 @@ std::string describe(const LinearPlan &plan) {
   return line.str();
 }
 
-// The formats of a plain prefill plan (Linear::addGgufPrefill: a dispatch per
-// format over its quantized segments' columns) whose dispatch runs the narrow
-// tile (prefillColumns), each as " narrow <format>"; none, nothing.
-std::string narrowPrefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
-  const LinearWorkload w = plan.workload();
-  if (plan.configuration().tile != LinearTile::GgufPrefill || w.epilogue != LinearEpilogue::None || p.planeInputs())
-    return {};
+// The formats of a bf16 prefill plan (Linear::addGgufPrefill: a dispatch per
+// format over its quantized segments' columns) whose dispatch runs on the
+// narrow tile (prefillColumns), each as " narrow <format>", the shared stage
+// (prefillSharesStage), each as " shared <format>", or short row
+// groups alone where its rows would take whole ones (prefillWholeGroups), each
+// as " short <format>"; none, nothing.
+std::string bf16Prefill(const KernelCalibration &calibration, const LinearPlan &plan, const Projection &p) {
+  const uint32_t rows = plan.workload().rows;
+  if (plan.configuration().tile != LinearTile::GgufPrefill) return {};
   std::map<uint32_t, uint32_t> columns;
   for (const QuantizedSegment &s : p.blocks().segments)
     if (!s.isFloat()) columns[s.formatId] += s.outputSize;
   std::string line;
   for (const auto &[format, n] : columns)
-    if (prefillColumns(calibration, w.rows, n, w.matrix.inputSize) != GGUF_TILE_COLUMNS)
+    if (plan.workload().epilogue == LinearEpilogue::None &&
+        prefillColumns(calibration, rows, n, plan.workload().matrix.inputSize) != GGUF_TILE_COLUMNS)
       line += " narrow " + formatName(format);
+    else if (prefillSharesStage(calibration, format, rows, n, plan.workload().matrix.inputSize))
+      line += " shared " + formatName(format);
+    else if (gguf_prefill_most_whole_groups(rows) && !prefillWholeGroups(calibration, rows, n))
+      line += " short " + formatName(format);
   return line;
 }
 
@@ -461,7 +505,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
         return line + ": " + attempt([&] {
                  const LinearPlan plan = planner.plan(w, *p, pair);
                  if (library) library->projection(name + " " + c.name + " " + line, planner, plan, *p, pair);
-                 return describe(plan) + narrowPrefill(plans.calibration(), plan, *p) +
+                 return describe(plan) + bf16Prefill(plans.calibration(), plan, *p) +
                         int8Prefill(plans.calibration(), plan, *p);
                });
       };
@@ -1532,6 +1576,77 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
   });
 }
 
+// Every pipeline a prompt chunk's or a decode step's projection names is one
+// the start creates: the chunks its warmup runs (warmupCovers) and the steps
+// its classes end on (decodeClassesHold) name their own, and, as graphs that
+// never run (CommandGraph::prepareAlternates), those that other rows of the
+// same plan's tile pick: the bf16 prefill tile's own stages or the shared one,
+// which follow a projection's rows, columns and inputs at once
+// (prefillSharesStage): in BF16 the 35B's shared-expert gate on a 32-core M5
+// Max keeps its own up to 1920 rows and shares one at the 2048 of the warmup.
+// Over shapes on either side of those bounds, in every set of formats the
+// plans tell apart and one of 8 and 16 bits: one tensor at every epilogue, a
+// gate/up pair of a set's first two formats up to a decode tile's rows, past
+// which each of them runs a plan of its own (Linear::addGateUp), and several
+// segments, which only a layer's inputs have, at none. Adds each that is not to
+// `misses`, and each mix that the encoder refuses at some rows alone: one it
+// refuses at all, as a gate in F32, never loads.
+void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans, const Pipelines &library,
+                           std::vector<std::string> &misses) {
+  std::vector<uint32_t> chunks = plans.prefillRowClasses(std::nullopt), steps;
+  chunks.push_back(SPLASH_PREFILL_TOKEN_BUDGET);
+  for (const uint32_t first : plans.decodeRowClasses(SPLASH_MAXIMUM_STEP_ROWS, std::nullopt))
+    if (first > 1) steps.push_back(first - 1);
+  steps.push_back(SPLASH_MAXIMUM_STEP_ROWS);
+  std::vector<FormatSet> sets = formatSets();
+  sets.push_back({"q8_0+bf16", {GGUF_FMT_Q80, GGUF_FMT_BF16}});
+  for (const ProjectionCase &c : {ProjectionCase{"27b-down", 5120, 17408, 1}, {"27b-gate-up", 17408, 5120, 1},
+                                  {"27b-gdn-input", 16640, 5120, 3}, {"35b-gdn-input", 12288, 2048, 2},
+                                  {"35b-output", 2048, 4096, 1}, {"35b-shared-gate-up", 512, 2048, 1},
+                                  {"flash-next-hyper-down", 320, 10240, 1}, {"narrow-1024x5120", 1024, 5120, 1}}) {
+    std::vector<std::pair<UnitFormats, size_t>> units;
+    for (const FormatSet &set : sets) {
+      const Projection p = projection(c, set), gate = projection(c, set, 1);
+      const std::array<const Projection *, 2> unit{&p, &gate};
+      const std::pair key{unitFormats(unit), std::min<size_t>(set.formats.size(), c.segments)};
+      if (std::ranges::find(units, key) != units.end()) continue;
+      units.push_back(key);
+      for (const auto &[linear, created, most, what] :
+           {std::tuple{&plans.linear(), &chunks, SPLASH_PREFILL_TOKEN_BUDGET, "a prompt chunk"},
+            {&plans.decodeLinear(), &steps, SPLASH_MAXIMUM_STEP_ROWS, "a decode step"}})
+        for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
+                                    LinearEpilogue::GateUp}) {
+          if (c.segments > 1 && epilogue != LinearEpilogue::None) continue;
+          const Projection *pair = epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
+          const uint32_t last = pair ? std::min<uint32_t>(most, kMaximumDecodeTileRows) : most;
+          const auto named = [&](uint32_t rows, bool alternates) {
+            return library.projectionNames(*linear, linear->plan(p, rows, epilogue, pair), p, pair, alternates);
+          };
+          const auto missed = [&](uint32_t rows, const std::string &how) {
+            misses.push_back(name + " " + c.name + " " + set.name + " e" + std::to_string(unsigned(epilogue)) + ": " +
+                             what + " of " + std::to_string(rows) + " rows " + how);
+          };
+          std::set<std::string> names;
+          uint32_t encoded = 0, refused = 0;
+          for (const uint32_t rows : *created) {
+            if (rows > last) continue;
+            std::optional<std::set<std::string>> each = named(rows, true);
+            ++(each ? encoded : refused);
+            if (each) names.merge(*each);
+          }
+          for (uint32_t rows = kMatrixFragmentRows; rows <= last; rows += rows < 512 ? kMatrixFragmentRows : 64) {
+            const std::optional<std::set<std::string>> each = named(rows, false);
+            if (each ? refused : encoded) missed(rows, each ? "is encoded, where the start was refused one"
+                                                            : "is refused, where the start encoded one");
+            if (!each) continue;
+            for (const std::string &pipeline : *each)
+              if (names.insert(pipeline).second) missed(rows, "creates " + pipeline + " while it waits");
+          }
+        }
+    }
+  }
+}
+
 // ---- Decode classes ---------------------------------------------------------
 
 // The choice of a cycle's rows prices a class of decode steps by a step of its
@@ -1569,27 +1684,27 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   };
   const std::vector<uint32_t> dense = plans.decodeRowClasses(most, std::nullopt),
                               staged = plans.decodeRowClasses(kMaximumStagedRows, std::nullopt);
-  // Past the decode tiles' rows, up to a step's most, each of the prefill
-  // tile's tiles starts a class, and on a device of the accelerator tile each
+  // Past the decode tiles' rows, up to a step's most, each 128 rows of the
+  // prefill tile start a class, and on a device of the accelerator tile each
   // 64-row tile a float projection's grid fills; on Apple9, whose step of up
   // to kMaximumStagedDecodeRows runs the staged tile's row groups, each rows
-  // those store (stagedRowGroups), and the prefill tile's second tile after
-  // them. The classes up to them stay as they are.
+  // those store (stagedRowGroups), and the prefill tile after them. The
+  // classes up to them stay as they are.
   std::vector<uint32_t> wide = staged;
   const bool accelerator = plans.calibration().floatTile.neuralAccelerator;
   for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
-    if (rows % GGUF_PREFILL_ROWS == 1 ||
+    if (rows % 128 == 1 ||
         (accelerator ? rows % 64 == 1 : rows == 145 || rows == 161 || rows == kMaximumStagedDecodeRows + 1))
       wide.push_back(rows);
   if (dense != wide)
-    misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each "
-                            "prefill tile, float tile and staged row groups");
+    misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each 128 "
+                            "rows, float tile and staged row groups");
   const Linear &linear = plans.decodeLinear();
   // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
   // (matrixRowGroups), whose count alone grows with the plan's past them.
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
-    const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister || t == LinearTile::GgufPrefill;
+    const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister;
     const MatrixRowGroups groups = matrixRowGroups(plan.workload().rows);
     return uint32_t(t) << 8 | (t == LinearTile::GgufMatrix ? groups.rows + (groups.groups > 1)
                                : named                      ? plan.storageRows()
@@ -1637,9 +1752,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         const LinearWorkload w{{c.n, c.k}, rows, epilogue};
         const LinearConfig config = selectProjection(plans.calibration(), linear.int8Activations(),
                                                      StepKind::Decode, w, int8Formats(std::span(&unit, 1)));
-        const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
-        return std::tuple{config.tile, config.tile == LinearTile::GgufColumn ? 0 : plan.storageRows(),
-                          config.decodeInt8};
+        return std::pair{tile(Linear::plan(w, config, FloatOutput::BFloat16)), config.decodeInt8};
       }, SPLASH_MAXIMUM_STEP_ROWS);
   }
   const auto gateGroup = [](uint32_t rows) { return MessageGate::groupRows(rows); };
@@ -1969,6 +2082,19 @@ int main(int argc, char **argv) {
     }
     std::cout << "PASS kernel selection: warmup's prefill chunks select every plan of " << std::size(kDevices)
               << " devices, int8 activations on and off\n";
+    if (library) {
+      for (const auto [family, cores] : kDevices)
+        for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
+          startCreatesPipelines(std::to_string(family) + "," + std::to_string(cores) +
+                                    (int8 == Int8Activations::On ? " int8" : " bf16"),
+                                ExecutionPlans(device(family, cores), int8), *library, misses);
+      if (!misses.empty()) {
+        for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
+        throw std::runtime_error(std::to_string(misses.size()) + " pipelines are created while a chunk or a step waits");
+      }
+      std::cout << "PASS kernel selection: the start creates every pipeline a chunk's or a step's projections name on "
+                << std::size(kDevices) << " devices, int8 activations on and off\n";
+    }
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
         decodeClassesHold(std::to_string(family) + "," + std::to_string(cores) +

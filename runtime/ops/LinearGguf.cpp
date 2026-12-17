@@ -33,7 +33,7 @@ std::string decodeKernel(bool int8, const char *format, uint32_t rows, std::stri
   return std::string(int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_m" + std::to_string(rows) + "_" +
          std::string(suffix);
 }
-std::string prefillKernel(const char *format, char epilogue) {
+std::string prefillKernel(const std::string &format, char epilogue) {
   return std::string("gguf_prefill_") + format + "_" + epilogue;
 }
 
@@ -548,54 +548,57 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
 }
 
 // The prefill tile, which runs plans of more rows than the decode tiles hold
-// (KernelSelection.cpp) over 128-row tiles: a plain projection in one dispatch per format
-// (prefillSegments), 32-column tiles where 64-column ones leave cores idle
-// (prefillColumns), a projection with an epilogue in one dispatch per
-// segment, a hyper-connection mix's up projection with the mix (HyperMix)
-// over tiles of every stream's columns. Rows past the chunk's stay inside the
-// budget-sized prefill buffers, and the simdgroups of a tile that only hold
-// them skip their matmuls.
+// (KernelSelection.cpp) in row groups beside its column tiles
+// (prefillWholeGroups): a dispatch per format over its segments' columns
+// (prefillSegments) at every epilogue, weights that outrun the device's memory on
+// the shared stage (prefillSharesStage), a plain one of few columns on the
+// narrow tile (prefillColumns), a hyper-connection mix's up projection with the
+// mix (HyperMix) over tiles of every stream's columns.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
                             const Projection &p, const LinearPlan &plan) const {
   const LinearWorkload w = plan.workload();
   const auto [n, k] = w.matrix;
-  const char epilogue = epilogueSuffix(w.epilogue);
-  const uint32_t rowTiles = plan.storageRows() / GGUF_PREFILL_ROWS;
-  if (w.epilogue == LinearEpilogue::None && !p.planeInputs()) {
-    for (const PrefillSegments &d : prefillSegments(p, w)) {
-      metal::BufferList bindings{b.input};
-      bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
-      bindings.push_back(b.output);
-      // A grid that leaves cores idle runs the narrow tile (prefillColumns).
-      const uint32_t tile = prefillColumns(calibration_, w.rows, d.columns, k);
-      const std::string kernel = prefillKernel(d.format, epilogue) + (tile == GGUF_TILE_COLUMNS ? "" : "_n32");
-      graph.add(kernelInstance(kernel, plan.destination()), std::move(bindings), d.params,
-                {rowTiles, d.columns / tile, 1}, {GGUF_PREFILL_THREADS, 1, 1});
-    }
-    return;
-  }
+  const auto grid = [&](uint32_t columns, uint32_t wholeGroups) {
+    return metal::DispatchSize{columns / GGUF_TILE_COLUMNS * gguf_prefill_groups(w.rows, wholeGroups), 1, 1};
+  };
+  const auto walk = [&](uint32_t format, uint32_t wholeGroups) {
+    return prefillWalk(calibration_, format, gguf_prefill_groups(w.rows, wholeGroups));
+  };
   if (w.epilogue == LinearEpilogue::HyperMix) {
     const std::vector<QuantizedSegment> &segments = p.blocks().segments;
     if (segments.size() != 1 || p.planeInputs())
       throw std::invalid_argument("hyper-connection mix takes a single quantized segment of whole rows");
     const QuantizedSegment &s = segments.front();
-    // A threadgroup's 64 columns are 16 hidden columns of each stream.
+    const uint32_t wholeGroups = prefillWholeGroups(calibration_, w.rows, n);
     graph.add("gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
-              GgufColumnParams{w.rows, k, n, s.columnOffset, s.formatId, 1}, {rowTiles, n / GGUF_TILE_COLUMNS, 1},
-              {GGUF_PREFILL_THREADS, 1, 1});
+              GgufPrefillMixParams{{w.rows, k, n, s.columnOffset, s.formatId, 1}, wholeGroups,
+                                   walk(s.formatId, wholeGroups)},
+              grid(n, wholeGroups),
+              {GGUF_STAGED_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
     return;
   }
-  for (const QuantizedSegment &s : p.blocks().segments) {
-    metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, b.output};
-    if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
-    const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
-    const metal::DispatchSize groups{rowTiles, s.outputSize / GGUF_TILE_COLUMNS, 1};
-    if (p.planeInputs())
-      graph.add(leadingInputsInstance(prefillKernel(s.name(), epilogue)), std::move(bindings),
-                GgufPrefillLeadingParams{params, p.planeInputs()}, groups, {GGUF_PREFILL_THREADS, 1, 1});
-    else
-      graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+  for (const PrefillSegments &d : prefillSegments(p, w)) {
+    metal::BufferList bindings{b.input};
+    bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
+    bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue)});
+    const uint32_t wholeGroups = prefillWholeGroups(calibration_, w.rows, d.columns);
+    const GgufPrefillParams params{d.params, wholeGroups, walk(d.formatId, wholeGroups),
+                                   p.planeInputs() ? p.planeInputs() : k};
+    const char epilogue = epilogueSuffix(w.epilogue);
+    // A plain dispatch whose grid leaves cores idle runs the narrow tile.
+    const uint32_t tile =
+        w.epilogue == LinearEpilogue::None ? prefillColumns(calibration_, w.rows, d.columns, k) : GGUF_TILE_COLUMNS;
+    const bool shared = tile != GGUF_TILE_COLUMNS || prefillSharesStage(calibration_, d.formatId, w.rows, d.columns, k);
+    const std::string kernel = tile != GGUF_TILE_COLUMNS ? prefillKernel(d.format, epilogue) + "_n32"
+                                                         : prefillKernel((shared ? "shared_" : "") + std::string(d.format), epilogue);
+    graph.add(kernelInstance(kernel, plan.destination()), std::move(bindings), params,
+              shared ? metal::DispatchSize{(w.rows + GGUF_PREFILL_SHARED_ROWS - 1) / GGUF_PREFILL_SHARED_ROWS, d.columns / tile, 1}
+                     : grid(d.columns, wholeGroups),
+              {shared ? GGUF_PREFILL_SHARED_THREADS : GGUF_STAGED_THREADS, 1, 1});
+    // Fewer rows run on stages of their own where these share one, a kernel that a graph that never runs names too.
+    if (shared && tile == GGUF_TILE_COLUMNS && graph.preparesAlternates())
+      graph.alternate(kernelInstance(prefillKernel(d.format, epilogue), plan.destination()));
   }
 }
 

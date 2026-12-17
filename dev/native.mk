@@ -976,7 +976,7 @@ benchmark-graph-encode: $(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
 
 # One GGUF projection on both decode tiles at every lane count and K split
 # (the split tiers of runtime/ops/LinearGguf.cpp), or with prefill=R[,R...]
-# on the 128-row prefill tile at each chunk of R rows; the float formats
+# on the bf16 prefill tile at each chunk of R rows; the float formats
 # float-bf16 and float-f32 time the float projection on both float tiles.
 # GGUF_PROJECTION_ARGS passes <fmt[+fmt+fmt]> <N[+N+N]> <K>
 # [none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]].
