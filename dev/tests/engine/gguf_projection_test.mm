@@ -1577,11 +1577,11 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
 // The int8 activations (LinearInput::Int8) as the quantizer writes them (Int8Rows): each input's code by the
 // int8-activation rule (test::int8Block) at its byte (gguf_int8_rows_position), each 64-input group's scale and scale
 // times its codes' sum, bit for bit, the NaN bits 0x7fc00000 for a group of a NaN or an infinity, and nothing past the
-// chunk's rows: 5 rows of 10 groups (a row's threadgroups of the quantizer take 8 and 2) in storage of 8, group g of
-// row r drawn at 2^((r + 3g) mod 7 - 3), so that a code or scale of another group shows, beside a group of zeros, one
-// below 2^-100 (zeros, scale 0), one whose halves round to even and one of an outlier.
+// chunk's rows: 5 rows of 19 groups (the quantizer's threadgroups take 16 and 3 of them over 4 rows and 1) in storage of
+// 8, group g of row r drawn at 2^((r + 3g) mod 7 - 3), so that a code or scale of another group shows, beside a group of
+// zeros, one below 2^-100 (zeros, scale 0), one whose halves round to even and one of an outlier.
 void int8Activations(MetalBackend &backend) {
-  constexpr uint32_t K = 640, kRows = 5, kStorage = 8, kGroups = K / GGUF_PREFILL_INT8_GROUP;
+  constexpr uint32_t K = 1216, kRows = 5, kStorage = 8, kGroups = K / GGUF_PREFILL_INT8_GROUP;
   constexpr uint32_t kNaNBits = 0x7fc00000u;
   std::vector<float> x = activations(Inputs::Dense, kRows, K);
   for (uint32_t i = 0; i < x.size(); ++i)
@@ -1630,7 +1630,7 @@ void int8Activations(MetalBackend &backend) {
   for (uint32_t g = 0; g < kGroups; ++g) kept &= untouched(scale + 2 * (g * kStorage + kRows), (kStorage - kRows) * 8);
   if (wrong) fail("int8 activations: " + std::to_string(wrong) + " codes or scales differ from the rule's");
   if (!kept) fail("int8 activations: written past the chunk's rows");
-  section("int8 activations: 5 rows of K 640 in storage of 8, each code at its byte and each group's scales bit for "
+  section("int8 activations: 5 rows of K 1216 in storage of 8, each code at its byte and each group's scales bit for "
           "bit by the int8-activation rule, NaN scales for a NaN or an infinity, nothing past the rows");
 }
 

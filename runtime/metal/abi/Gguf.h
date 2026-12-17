@@ -182,9 +182,10 @@ static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters a
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
 // The dispatch grid's width: its threadgroups in order of their index.
 #define GGUF_PREFILL_INT8_GRID 16u
-// gguf_prefill_int8_quantize: one simdgroup per (row, group), this many per
-// threadgroup; grid (group blocks, rows).
+// gguf_prefill_int8_quantize: a simdgroup per pair of groups, this many per
+// threadgroup, over this many rows; grid (blocks of pairs, blocks of rows).
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
+#define GGUF_PREFILL_INT8_QUANTIZE_ROWS 4u
 struct GgufPrefillInt8QuantizeParams {
   uint32_t input_size;    // K
   uint32_t rows;          // rows of the chunk

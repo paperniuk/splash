@@ -35,22 +35,36 @@ inline bool int8_activation_not_finite(bfloat4 value) {
   return any((as_type<ushort4>(value) & ushort(0x7f80)) == ushort(0x7f80));
 }
 
-// The int8 activations (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states) by this rule, written as
-// gguf_sg::Table16 is: one simdgroup writes 64-input group `span` of row `row` of `width` inputs, the lane its inputs
-// 2 lane and 2 lane + 1, `a` and `b`, the group's scales at row stride `storage_rows`.
+// The int8 activations (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states) by this rule: one simdgroup writes
+// the 64-input groups 2 span and 2 span + 1 of a row of `groups`, the second where the row holds it. Lane l takes the
+// four inputs whose codes fill word l % 16 of group l / 16 (gguf_int8_rows_position: i, 16 + i, i + 1 and 17 + i of a
+// 32-group), and stores them at once; its group's first lane the scales, at row stride `storage_rows`.
 struct Int8Rows {
-  static void write(device char *codes, device float2 *scales, uint width, uint storage_rows, uint span, uint row,
-                    uint lane, bfloat a, bfloat b) {
-    const float x0 = float(a), x1 = float(b);
-    const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
-    const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
-    device char *group = codes + ulong(row) * width + span * GGUF_PREFILL_INT8_GROUP;
-    group[gguf_int8_rows_position(2 * lane)] = char(q0);
-    group[gguf_int8_rows_position(2 * lane + 1)] = char(q1);
-    const int sum = simd_sum(q0 + q1);
-    const bool finite = simd_all(!int8_activation_not_finite(a) && !int8_activation_not_finite(b));
-    if (lane == 0)
-      ((device uint2 *)scales)[ulong(span) * storage_rows + row] =
-          uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  static void write(device const bfloat *row_input, device uint *row_codes, device uint2 *row_scales, uint storage_rows,
+                    uint groups, uint span, ushort lane) {
+    const uint second = lane / 16, word = lane % 16, g = 2 * span + second;
+    const bool live = g < groups;
+    bfloat4 x = bfloat4(0.0bf);
+    if (live) {
+      device const bfloat *in = row_input + g * GGUF_PREFILL_INT8_GROUP + word / 8 * 32 + word % 8 * 2;
+      x = bfloat4(in[0], in[16], in[1], in[17]);
+    }
+    // A reduction takes both groups' at once, a lane's value beside a zero for the group that is not its own.
+    const auto own = [&](auto value) {
+      typedef vec<decltype(value), 2> Pair;
+      return second ? Pair(0, value) : Pair(value, 0);
+    };
+    const float4 v = float4(x), magnitude = fabs(v);
+    const float2 largest = simd_max(own(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+    const uint2 faults = simd_or(own(uint(int8_activation_not_finite(x))));
+    const Int8Block block = int8_activation_block(largest[second]);
+    const int4 q = int8_activation_code(v, block.inverse);
+    const int2 sum = simd_sum(own(q.x + q.y + q.z + q.w));
+    if (!live) return;
+    row_codes[g * (GGUF_PREFILL_INT8_GROUP / 4) + word] = as_type<uint>(char4(q));
+    if (word == 0)
+      row_scales[ulong(g) * storage_rows] =
+          uint2(int8_activation_bits(block.scale, !faults[second]),
+                int8_activation_bits(block.scale * float(sum[second]), !faults[second]));
   }
 };

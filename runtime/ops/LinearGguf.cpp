@@ -962,15 +962,16 @@ FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t for
   return selectFloatTile(calibration_, rows, outputSize, formatId);
 }
 
-// A row's GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS groups of 64 inputs a
-// threadgroup, a simdgroup a group.
+// GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS pairs of groups of 64 inputs of
+// GGUF_PREFILL_INT8_QUANTIZE_ROWS rows a threadgroup, a simdgroup a pair.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t scaleStride) {
+  constexpr uint32_t kGroups = 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, kRows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
   const uint32_t groups = inputSize / GGUF_PREFILL_INT8_GROUP;
   graph.add("gguf_prefill_int8_quantize", {input, codes, scales},
             GgufPrefillInt8QuantizeParams{inputSize, rows, scaleStride},
-            {(groups + GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS - 1) / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows, 1},
+            {(groups + kGroups - 1) / kGroups, (rows + kRows - 1) / kRows, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }
 
