@@ -7,14 +7,15 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
-// at each, the staged tile's row groups up to 192, and past 32 rows the bf16 prefill tile (prefill) beside them; past
-// 64 a gate/up pair runs as two plans. mix and low are a hyper-connection mix's up projection of four streams of
-// columns with the stream average as its epilogue, and its down projection with the low step (LinearEpilogue::HyperMix
-// and HyperLow), on the tiles that apply them, and on each tile followed by the step's own dispatch (+apart).
-// With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), for R up to
-// 128 the staged tile of R rows (past 64 its two row groups, ops::stagedRowGroups) at every K split on the policy's
-// walk too, and past 64 the decode tiles' two passes, a plan of 64 rows and one of the rest (passes64), and for
-// segments the int8 prefill tile takes (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
+// at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
+// prefill tile (prefill) beside them; past 64 a gate/up pair runs as two plans. mix and low are a hyper-connection
+// mix's up projection of four streams of columns with the stream average as its epilogue, and its down projection with
+// the low step (LinearEpilogue::HyperMix and HyperLow), on the tiles that apply them, and on each tile followed by the
+// step's own dispatch (+apart).
+// With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), the staged tile
+// and its row groups up to the device's most at every K split on the policy's walk too, and past 64 the decode tiles'
+// two passes, a plan of 64 rows and one of the rest (passes64), and for segments the int8 prefill tile takes
+// (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
 // the scratch holds (int8 codes, as a SwiGLU's up runs on its gate's); gateup is then the up projection's gated
 // epilogue, and logits the vocabulary head's plain projection into fp32 rows, on the decode tiles alone. Each median
 // is followed by the first and third quartiles of its rounds. The weights stay DRAM-cold: a command streams every copy of a ring of at least 384 MiB once, each
@@ -329,6 +330,8 @@ int main(int argc, char **argv) {
       }
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+      const bool fine = linear.calibration().projection.fineStagedRows;
+      const uint32_t mostStagedRows = fine ? kMaximumFineStagedRows : kMaximumStagedRows;
       std::vector<Case> cases;
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, epilogue};
@@ -353,21 +356,22 @@ int main(int argc, char **argv) {
           cases.push_back({"R" + std::to_string(rows), "passes64", first, false, {}, false,
                            linear.plan({{N, K}, rows - kMaximumDecodeTileRows, epilogue}, ring.front())});
         }
-        // Chunks of up to kMaximumStagedRows rows also on the staged tile of their rows (past 64 its two row
-        // groups, stagedRowGroups) on a decode step's walk, at every split; a decode step's plan marked ^.
-        const LinearConfig decode = rows <= kMaximumStagedRows ? decodeLinear.plan(w, ring.front()).configuration()
-                                                               : LinearConfig{};
-        for (uint32_t splits = 1; rows <= kMaximumStagedRows && splits <= LinearConfig::kMaximumSplits;
-             splits *= 2) {
+        // Chunks the staged tile or its row groups hold (stagedRowGroups) on them too, on a decode step's walk, at
+        // every split; a decode step's plan marked ^.
+        const LinearConfig decode = rows <= mostStagedRows ? decodeLinear.plan(w, ring.front()).configuration()
+                                                           : LinearConfig{};
+        for (uint32_t splits = 1; rows <= mostStagedRows && splits <= LinearConfig::kMaximumSplits; splits *= 2) {
           if (!stagedTakesSplits(K, splits)) continue;
-          const LinearConfig staged{.tile = LinearTile::GgufStaged, .splits = splits, .spread = decode.spread};
+          const LinearConfig staged{.tile = LinearTile::GgufStaged, .splits = splits, .spread = decode.spread,
+                                    .fineRows = fine};
           cases.push_back({"R" + std::to_string(rows),
-                           "staged" + std::to_string(stagedTileRows(rows)) + " S" + std::to_string(splits) +
+                           "staged" + std::to_string(stagedTileRows(rows, fine)) + " S" + std::to_string(splits) +
                                (staged == decode ? "^" : ""),
                            Linear::plan(w, staged, destination), staged == policy, {}});
           // A rotated PQ2_0 projection's int8 tiles at the same plan, in their row groups (int8RowGroups).
           LinearConfig int8 = staged;
           int8.decodeInt8 = true;
+          int8.fineRows = false;
           if (rotated && decodeInt8TakesSplits(K, splits))
             cases.push_back({"R" + std::to_string(rows),
                              "int8-" + std::to_string(stagedStorageRows(rows, false, true)) + " S" +
@@ -445,13 +449,11 @@ int main(int argc, char **argv) {
                                                                                           splits;
                                                                              })))
               continue;
-            // Past the staged tile's two row groups its plans run unsplit, up to a decode step's most on it.
-            if (!registerTile && (!stagedTakesSplits(K, splits) || rows > kMaximumStagedDecodeRows ||
-                                  (rows > kMaximumStagedRows && splits > 1)))
-              continue;
+            if (!registerTile && (!stagedTakesSplits(K, splits) || rows > mostStagedRows)) continue;
             if (hyper) {
               if (registerTile) continue;
-              addHyper("staged S" + std::to_string(splits), {.tile = tile, .splits = splits, .spread = wide.spread});
+              addHyper("staged S" + std::to_string(splits),
+                       {.tile = tile, .splits = splits, .spread = wide.spread, .fineRows = fine});
               continue;
             }
             // A plan of 8 rows stages on the 8-row tile and on the 16-row tile (staged16); a gate/up pair on the
@@ -462,7 +464,8 @@ int main(int argc, char **argv) {
               for (const bool sixteenRows : {false, true}) {
                 if (sixteenRows && (registerTile || rows > GGUF_TABLE16_ROWS)) continue;
                 const LinearConfig config{.tile = tile, .splits = splits, .spread = !registerTile && wide.spread,
-                                          .oneGateUpPass = onePass, .sixteenRows = sixteenRows};
+                                          .oneGateUpPass = onePass, .sixteenRows = sixteenRows,
+                                          .fineRows = !registerTile && fine};
                 const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
                 cases.push_back({line,
                                  std::string(registerTile ? "register" : onePass ? "pair" : "staged") +
@@ -472,6 +475,7 @@ int main(int argc, char **argv) {
                 if (rotated && !registerTile && decodeInt8TakesSplits(K, splits) && plan.storageRows() >= 16) {
                   LinearConfig int8 = config;
                   int8.decodeInt8 = true;
+                  int8.fineRows = false;
                   cases.push_back({line,
                                    std::string(onePass ? "int8pair" : "int8") + (sixteenRows ? "16" : "") + " S" +
                                        std::to_string(splits),

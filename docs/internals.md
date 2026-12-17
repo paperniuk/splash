@@ -715,7 +715,11 @@ for its cycle before encoding it (`model::StepCosts::choose`): the T, from
 a row a lane to sixteen, with the most expected accepted tokens over the cost
 of a step of T rows, from each lane's chances (its draft's rows' estimates in
 its last cycle and its host chain's) and the cost the start measured for the
-class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`) plus, for
+class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`), or took
+from the line between the classes about it, where those run its tile at other
+heights (Apple9's staged rows, `betweenRowClasses`; a target of oQh projections
+measures each class of 32 rows past 64, whose halves of the prefill tile those
+compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
 prefill of the cycle's priority or a higher one waits, among the T whose cost
@@ -899,23 +903,21 @@ The rules:
    those fill the cores (`ops::prefillSharesStage`, `SharedStageLaw`).
 
    On Apple9, and for the units the matrix tile does not take (rotated PQ2_0,
-   fewer than 256 inputs), the command matters: a plan of more rows than the
-   decode tiles hold (a decode step's 128, on Apple9 192 in row groups of the
-   staged tile; a prefill chunk's `prefillDecodeTileRows`, 128 on Apple9 and 64
-   on Apple10 and Apple11) runs the prefill tile, unsplit, but for a decode
-   step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs a
-   chunk of 65-128 rows as a decode step of its rows does: the staged tile's two
-   row groups took 7-72% less time than the prefill tile then, of 128 rows, at
-   65-96 rows on every projection shape measured on a 10-core M4, and at 97-128
-   rows 7-62% less on those of at most 32 column tiles and 4% more to 5% less on
-   the wider (on an 80-core M3 Ultra 1.4-4.1x faster at 128 rows on every
-   projection of Flash-Next and Qwen3.6-35B-A3B). End to end on the M4 a prefill
-   of 65-96 tokens took 4.6-5.7% less time on Qwen3.6-35B-A3B UD-IQ1_M and
-   9.3-9.4% less on Qwen3.8-27B UD-IQ1_S, and one of 97-128 tokens 0.5-0.7%
-   less. Its outputs change against the prefill tile's as a decode step's do (the
-   order of accumulation), its prefill arena holds those plans' split partials
-   (up to 8.5 MB more), and a start warms two more chunk classes (65 and 97 rows:
-   0.45 s more of the 35B's 16 s of warmups on the M4).
+   fewer than 256 inputs), a plan of more rows than the decode tiles hold (on
+   Apple9 192, a decode step's or a prefill chunk's; elsewhere a step's 128 and a
+   chunk's `prefillDecodeTileRows`, 64) runs the prefill tile, unsplit, but for a
+   decode step's plan of a unit the int8 decode tiles take (rule 2). Apple9 runs
+   a chunk of up to 192 rows as a decode step of its rows does, on the staged
+   tile's row groups, split along K where their grid leaves cores short: on a
+   10-core M4 they took 0.78 to 1.02 of the prefill tile's time at 57 to 192 rows
+   on projections of 8 column tiles a core or more, 0.72 to 0.99 at 3.2 and 0.33
+   to 0.96 at fewer than one (`kApple9PrefillDecodeTileRows`). A projection of
+   several tensors takes the prefill tile from 57 rows, a dispatch a format, where
+   the row groups would take one a tensor (the 35B's GDN input at four widths took
+   1 to 51% more time on them at 64 and 80 to 192 rows, 2 to 9% less at 72). A row's
+   outputs change there against the prefill tile's as a decode step's do (the
+   order of accumulation), and Apple9's prefill arena holds those plans' split
+   partials.
 
    A decode step's plans take no int8 prefill path, the tile nor rule
    4's int8 passes, whatever its rows (`ops::StepKind`,
@@ -937,18 +939,23 @@ The rules:
    512-2048.)
 2. *Projection, decode tiles.* A plan of up to 64 rows, a decode step's or a
    prompt chunk's, and of more on the tiles of rule 1, has its rows in table
-   tiles of 8 (the last padded, `tableTiles`). On Apple9 the decode tiles hold a
-   step of eight lanes of 16: up to 64 rows on the staged tile's heights, past
-   them on two row groups of the tile of half the rows in one dispatch
-   (`ops::stagedRowGroups`: two of 48 rows at 65-96, two of 64 at 97-128), each
-   group with its own split partials, so a row is the bits of its row on any
-   staged height at the plan's split and, unsplit, of the prefill tile; a
-   projection of several segments runs them in one dispatch up to 64 rows and in
-   one each past them, and a decode step's vocabulary head, and the draft's over
-   its blocks, passes of 64 rows at 65-128 rows (`ops::headPassRows`). A decode
-   step of 129 to 192 rows runs three to five row groups of the staged tile
-   there, unsplit (`kMaximumStagedDecodeRows`; past 160 rows where they are two
-   threadgroups a core or more), whose bits are the prefill tile's. On Apple10
+   tiles of 8 (the last padded, `tableTiles`). The staged tile holds up to 64 of
+   them in one of its heights and up to 128 in two row groups of half the rows in
+   one dispatch (`ops::stagedRowGroups`: two of 48 rows at 65-96, two of 64 at
+   97-128), each group with its own split partials, so a row is the bits of its
+   row on any staged height at the plan's split and, unsplit, of the prefill tile.
+   Apple9's matmul computes 8 rows as fast a row as 16, so there the tile holds
+   whole 8 rows up to 56, and a plan of more the row groups of 24 to 56 rows that
+   compute the fewest: two of 32 at 57-64 rows, three of 24 at 65-72, two of 40 to
+   56 up to 112, three of 40 and four of 32 up to 128, and three or four of 40 to
+   56 up to 192 (`ProjectionCalibration::fineStagedRows`). On a 10-core M4 five
+   projections of the 27B and the 35B take 14 to 24% less time so than padded to
+   whole 16 at 40, 56, 72, 80, 112 and 168 rows, 8 to 15% at 120, up to 15% at 64
+   and 128 and up to 13% at 144, 160 and 192, and at most 0.4% more at 48 and 96.
+   A projection of several segments runs them in one dispatch on one tile and in
+   one each in row groups, and on Apple9 a decode step's vocabulary head, and the
+   draft's over its blocks, runs passes of 64 rows at 65-128 rows
+   (`ops::headPassRows`). On Apple10
    and Apple11 the matrix tile takes its plans in row groups of 32 rows, of 16 up
    to 16 rows (`ops::matrixRowGroups`), which walk beside each column tile and
    read its weights from memory once for all of them, or past half as many groups
@@ -987,8 +994,8 @@ The rules:
    is below its `RegisterBoundary`: 4 x column tiles x table tiles <
    belowQuarters x cores, a one-pass-eligible gate/up pair's column tiles
    counting both tensors'. It splits by `registerSplits`. Otherwise the staged
-   tile runs at the fewest of 8, 16, 32, 48 or 64 rows that hold the plan's, split by
-   `stagedSplits` (the Apple10 wave law also picks one or two passes for a
+   tile runs at the fewest of 8, 16, 32, 48 or 64 rows (on Apple9 whole 8 up to
+   56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
    pair of one format from `onePassFromCores`), its walks spread from
    `spreadFromCores`, and a plan of one table tile unsplit on the 16-row tile
    below `sixteenRowBelowBits16` sixteenths of a bit per weight, and from
@@ -1160,8 +1167,9 @@ every projection
   projections or attention run kernels of their own, of its fewest rows
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
   takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
-  also 65 and 97, the staged tile's row groups), and the prefill tile, from
-  65 rows (on Apple9 129; on Apple10 and Apple11 a projection leaves the matrix
+  also 41, 57 and 65, the staged tile's other heights, which its row groups of
+  more rows run again), and the prefill tile, from
+  65 rows (on Apple9 193; on Apple10 and Apple11 a projection leaves the matrix
   tile for it at rows of its own, rule 1, so a chunk of 33 rows and the one of
   the most run both its kernels); a hyper-connected target's mix norms in
   threadgroups of two rows a stream (`ops::HyperConnection::normGroupRows`),
@@ -1602,7 +1610,7 @@ strips of 32 columns, whose lanes load the rotated rows too (`moe_trellis_pass_w
 decode, the `s` instances stage the decoded weights in threadgroup memory. There the last fragment holds 8 rows
 where they are all that is left, a matmul that takes half the time, and one or two rows, a plan's or those of an
 expert's only tile, run no matmul, each lane summing a column over them (`trellis_strip_columns`), as the GGUF
-passes do. A plan's kernel holds 2, 8, 16, 24, 32, 48 or 64 rows there (`ops::trellisKernelRows`), an expert's
+passes do. A plan's kernel holds 2 rows or any whole 8 up to 64 there (`ops::trellisKernelRows`), an expert's
 tile the fragments that its rows fill.
 
 The ABIs are in `runtime/metal/abi/Gguf.h`, which also defines the tile geometry the kernels

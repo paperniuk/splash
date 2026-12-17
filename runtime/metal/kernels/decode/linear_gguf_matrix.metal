@@ -339,7 +339,7 @@ GGUF_MATRIX_ROWS(2, true, w32)
 #undef GGUF_MATRIX_ROWS
 // An oQh projection (gguf_matrix::project_trellis): grid (its segments' output blocks, K partitions),
 // trellis_tile_threads(Staged) threads; of up to R rows (_m<R>, ops::trellisKernelRows), the instances `s` staging their
-// weights (Staged), in 8 rows, in 24 and, of one or two, on column sums too (trellis_strip). Bindings: the rotated rows
+// weights (Staged), of each whole 8 and, of one or two, on column sums (trellis_strip). Bindings: the rotated rows
 // (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the residual (any buffer but for
 // _r), the partials and counters, then GgufTrellisParams.
 #define GGUF_MATRIX_TRELLIS(Name, Out, Residual, R, Staged)                                                    \
@@ -364,8 +364,8 @@ GGUF_MATRIX_ROWS(2, true, w32)
 GGUF_MATRIX_TRELLIS_REGISTERS(16) GGUF_MATRIX_TRELLIS_REGISTERS(32)
 GGUF_MATRIX_TRELLIS_REGISTERS(48) GGUF_MATRIX_TRELLIS_REGISTERS(64)
 GGUF_MATRIX_TRELLIS_STAGED(2) GGUF_MATRIX_TRELLIS_STAGED(8) GGUF_MATRIX_TRELLIS_STAGED(16)
-GGUF_MATRIX_TRELLIS_STAGED(24) GGUF_MATRIX_TRELLIS_STAGED(32) GGUF_MATRIX_TRELLIS_STAGED(48)
-GGUF_MATRIX_TRELLIS_STAGED(64)
+GGUF_MATRIX_TRELLIS_STAGED(24) GGUF_MATRIX_TRELLIS_STAGED(32) GGUF_MATRIX_TRELLIS_STAGED(40)
+GGUF_MATRIX_TRELLIS_STAGED(48) GGUF_MATRIX_TRELLIS_STAGED(56) GGUF_MATRIX_TRELLIS_STAGED(64)
 #undef GGUF_MATRIX_TRELLIS_STAGED
 #undef GGUF_MATRIX_TRELLIS_REGISTERS
 #undef GGUF_MATRIX_TRELLIS

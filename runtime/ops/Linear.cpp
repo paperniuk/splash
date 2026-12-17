@@ -242,8 +242,11 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
     validate(w);
     unit.oneFormat = epilogue == LinearEpilogue::GateUp;
     const LinearWorkload selected = selectedWorkload(w, shape.planOutputs);
-    storage = std::max(storage,
-                       LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    for (const bool fused : {false, true}) {
+      unit.fused = fused;
+      storage = std::max(
+          storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    }
   }
   return storage;
 }
@@ -368,19 +371,21 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
           (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   };
-  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count) decodePlans(count);
+  const uint32_t decodeRows = std::max(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_));
+  for (uint32_t count = 1; count <= std::min(rows, decodeRows); ++count) decodePlans(count);
   if (calibration_.projection.matrixSplits)
     for (uint32_t count = kMaximumStagedRows + kMatrixGroupRows; count < rows; count += kMatrixGroupRows)
       decodePlans(count);
-  if (rows > kMaximumStagedRows) decodePlans(rows);
-  // A plan stores at most its tile's rows: the decode tiles' (decodeTileRows),
-  // the matrix tile's fragments and past its first row group the prefill
-  // tiles' whole 32 rows, which hold the int8 decode tiles' row groups of 32.
+  if (rows > decodeRows) decodePlans(rows);
+  // A plan stores at most its tile's rows: the decode tiles' up to two staged
+  // row groups' (decodeTileRows), the matrix tile's fragments and past its first
+  // row group the prefill tiles' whole 32 rows, which hold the int8 decode
+  // tiles' row groups of 32 and past 128 rows Apple9's staged ones.
   static_assert(prefillStorageRows(SPLASH_PREFILL_TOKEN_BUDGET) == SPLASH_PREFILL_TOKEN_BUDGET,
                 "the prefill tiles cover the budget exactly");
-  const uint32_t storage =
-      std::max(rows <= decodeTileRows(calibration_.projection, step_) ? stagedStorageRows(rows, true) : 0,
-               rows <= kMatrixGroupRows ? matrixStorageRows(rows) : prefillStorageRows(rows));
+  const uint32_t stagedRows = std::min(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_)),
+                 storage = std::max(rows <= stagedRows ? stagedStorageRows(rows, true) : 0,
+                                    rows <= kMatrixGroupRows ? matrixStorageRows(rows) : prefillStorageRows(rows));
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.

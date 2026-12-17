@@ -281,7 +281,7 @@ int main(int argc, char **argv) {
           const std::string name =
               "T" + std::to_string(code) + " " + std::to_string(shape.n) + "x" + std::to_string(shape.k);
           // The rows of every kernel on either tile (ops::trellisKernelRows), most of them not filling it.
-          for (const uint32_t rows : {1u, 2u, 3u, 9u, 17u, 25u, 33u, 64u}) {
+          for (const uint32_t rows : {1u, 2u, 3u, 9u, 17u, 25u, 33u, 41u, 49u, 64u}) {
             run({&m}, rows, nullptr, ops::FloatOutput::Float32, false, name + " R" + std::to_string(rows));
             run({&m}, rows, nullptr, ops::FloatOutput::BFloat16, rows % 2 == 1,
                 name + " bf16 R" + std::to_string(rows));

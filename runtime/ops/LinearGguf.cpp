@@ -237,6 +237,9 @@ void LinearPlan::requireConfiguration() const {
   const LinearConfig &c = config_;
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
+  if (c.fineRows && (c.tile != LinearTile::GgufStaged || c.decodeInt8 || c.oneGateUpPass))
+    throw std::invalid_argument(
+        "only a staged block plan in bf16 activations, a gate/up pair's in two passes, holds whole 8 rows");
   if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
       c.tile != LinearTile::GgufMatrix)
     throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
@@ -299,10 +302,9 @@ void LinearPlan::requireConfiguration() const {
   }
   if (!c.validSplits() || !stagedTakesSplits(k, c.splits))
     throw std::invalid_argument("staged block splits take whole pairs of 32-input steps");
-  if (workload_.rows > kMaximumStagedRows && !c.decodeInt8 &&
-      (workload_.rows > kMaximumStagedDecodeRows || c.splits != 1))
+  if (!c.decodeInt8 && workload_.rows > (c.fineRows ? kMaximumFineStagedRows : kMaximumStagedRows))
     throw std::invalid_argument(
-        "the staged block tile runs plans of up to 128 rows, unsplit of up to 192, the int8 tiles of any");
+        "the staged block tile runs plans of up to 128 rows, in whole 8 of up to 192, the int8 tiles of any");
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
@@ -312,7 +314,13 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
     return prefillStorageRows(workload_.rows);
-  return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8);
+  return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8, config_.fineRows);
+}
+
+uint32_t LinearPlan::rowGroups() const noexcept {
+  if (config_.tile != LinearTile::GgufStaged) return 1;
+  return config_.decodeInt8 ? int8RowGroups(storageRows()).groups
+                            : stagedRowGroups(workload_.rows, config_.fineRows).groups;
 }
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
@@ -360,11 +368,9 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // prefill tile never splits.
   const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
   const uint32_t tile = config_.oneGateUpPass ? GGUF_STAGED_COLUMNS : GGUF_TILE_COLUMNS;
-  const uint32_t rowGroups =
-      config_.decodeInt8 ? int8RowGroups(storageRows()).groups : stagedRowGroups(workload_.rows).groups;
   return config_.splits > 1
       ? LinearScratchSize{0, 0, uint64_t{config_.splits} * storageRows() * columns * sizeof(float),
-                          uint64_t{rowGroups} * (n / tile) * sizeof(uint32_t)}
+                          uint64_t{rowGroups()} * (n / tile) * sizeof(uint32_t)}
       : LinearScratchSize{};
 }
 
@@ -474,10 +480,11 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   }
 }
 
-// The staged tiles, for plans of up to kMaximumStagedRows rows, a decode
-// step's of up to kMaximumStagedDecodeRows: every row of the plan's storage in
-// each threadgroup's tile, grid (64-column tiles, K splits), or past one
-// tile's rows its row groups, grid (64-column tiles, K splits, row groups). A gate/up runs as two passes, or, where
+// The staged tiles, for plans of up to kMaximumStagedRows rows, in whole 8 of
+// up to kMaximumFineStagedRows: every row of the plan's storage in each
+// threadgroup's tile, grid (64-column tiles, K splits), or past one tile's
+// rows its row groups, grid (64-column tiles, K splits, row groups). A gate/up
+// runs as two passes, or, where
 // selectProjection sets LinearConfig::oneGateUpPass, as one pass over
 // 32-column threadgroups of one simdgroup each. In int8 activations
 // (LinearConfig::decodeInt8) the same dispatches run the int8 tiles of the
@@ -493,11 +500,8 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t rows = plan.storageRows(), splits = config.splits;
   const auto [partials, counters] = splitScratch(b, splits);
   // The grid over `columns` columns, its row groups in z, and the height its
-  // kernels are named by: past one tile's rows those of stagedRowGroups, on
-  // the int8 tiles groups of 16 or 32 rows
-  // (int8RowGroups).
-  const uint32_t groups = config.decodeInt8 ? int8RowGroups(rows).groups : stagedRowGroups(w.rows).groups;
-  const uint32_t height = rows / groups;
+  // kernels are named by, a row group's.
+  const uint32_t groups = plan.rowGroups(), height = rows / groups;
   const auto tileGrid = [&](uint32_t columns) {
     return metal::DispatchSize{columns / GGUF_TILE_COLUMNS, splits, groups};
   };
@@ -957,7 +961,7 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept
 std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows) const {
   const LinearMatrix matrix{up.outputSize, up.inputSize};
   LinearPlan plain = plan(up, rows);
-  if (rows > kNarrowStagedDecodeRows && plain.configuration().tile == LinearTile::GgufStaged)
+  if (rows > kMostStagedMixRows && plain.configuration().tile == LinearTile::GgufStaged)
     plain = plan({matrix, rows, LinearEpilogue::None}, {.tile = LinearTile::GgufPrefill}, up.destination);
   if (!takesHyperMix(plain, up)) return std::nullopt;
   return plan({matrix, rows, LinearEpilogue::HyperMix}, plain.configuration(), up.destination);

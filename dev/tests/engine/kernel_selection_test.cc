@@ -1460,10 +1460,10 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                        " rows after " + std::to_string(chunk->second) + " tokens");
   };
   const Linear &linear = plans.linear();
-  // A projection plan's tile, and a staged tile's height, which names its kernels.
+  // A projection plan's tile, and a staged tile's height, a row group's, which names its kernels.
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
-    return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() : 0);
+    return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() / plan.rowGroups() : 0);
   };
   // Of one matrix, whose shape the tile a chunk's rows pick does not follow,
   // in each set of formats the plans tell apart.
@@ -1599,7 +1599,8 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // which each of them runs a plan of its own (Linear::addGateUp), and several
 // segments, which only a layer's inputs have, at none. Adds each that is not to
 // `misses`, and each mix that the encoder refuses at some rows alone: one it
-// refuses at all, as a gate in F32, never loads.
+// refuses at all, as a gate in F32, never loads. Adds the rows of an oQh
+// projection's kernel that none of them runs (trellisKernelRows) too.
 void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans, const Pipelines &library,
                            std::vector<std::string> &misses) {
   std::vector<uint32_t> chunks = plans.prefillRowClasses(std::nullopt), steps;
@@ -1654,6 +1655,15 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
         }
     }
   }
+  // An oQh projection's kernel, which its rows alone name.
+  const bool stages = trellisStaged(plans.calibration());
+  for (const auto &[created, what] : {std::pair{&chunks, "a prompt chunk"}, {&steps, "a decode step"}})
+    for (uint32_t rows = 1; rows <= kMaximumDecodeTileRows; ++rows)
+      if (std::ranges::none_of(*created, [&](uint32_t warmed) {
+            return trellisKernelRows(warmed, stages) == trellisKernelRows(rows, stages);
+          }))
+        misses.push_back(name + ": " + what + " of " + std::to_string(rows) +
+                         " rows creates an oQh projection's kernel while it waits");
 }
 
 // ---- Decode classes ---------------------------------------------------------
@@ -1691,21 +1701,54 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   };
   const std::vector<uint32_t> dense = plans.decodeRowClasses(most, std::nullopt),
                               staged = plans.decodeRowClasses(kMaximumStagedRows, std::nullopt);
-  // Past the decode tiles' rows, up to a step's most, each 128 rows of the
-  // prefill tile start a class, and on a device of the accelerator tile each
-  // 64-row tile a float projection's grid fills; on Apple9, whose step of up
-  // to kMaximumStagedDecodeRows runs the staged tile's row groups, each rows
-  // those store (stagedRowGroups), and the prefill tile after them. The
-  // classes up to them stay as they are.
+  // Past 128 rows, up to a step's most, each 128 rows of the prefill tile
+  // start a class, and on a device of the accelerator tile each 64-row tile a
+  // float projection's grid fills; on Apple9, whose step of up to
+  // kMaximumFineStagedRows runs the staged tile's row groups, each count of rows
+  // those store (stagedRowGroups), and the prefill tile after them. The classes
+  // up to them stay as they are.
   std::vector<uint32_t> wide = staged;
-  const bool accelerator = plans.calibration().floatTile.neuralAccelerator;
+  const bool accelerator = plans.calibration().floatTile.neuralAccelerator,
+             fine = plans.calibration().projection.fineStagedRows;
   for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
-    if (rows % 128 == 1 ||
-        (accelerator ? rows % 64 == 1 : rows == 145 || rows == 161 || rows == kMaximumStagedDecodeRows + 1))
+    if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fine && rows == kMaximumFineStagedRows + 1) ||
+        (fine && rows <= kMaximumFineStagedRows && stagedTileRows(rows, true) != stagedTileRows(rows - 1, true)))
       wide.push_back(rows);
   if (dense != wide)
     misses.push_back(name + ": a decode step's classes past the decode tiles' rows start elsewhere than at each 128 "
                             "rows, float tile and staged row groups");
+  // A class whose cost is the line between those about it (betweenRowClasses)
+  // is one of them, and it and both its neighbours run one tile of a dense
+  // projection, one or several row groups of it alike.
+  const std::vector<uint32_t> between = plans.betweenRowClasses();
+  for (const uint32_t first : between) {
+    const auto at = std::ranges::find(dense, first);
+    const auto side = [&](uint32_t rows) {
+      const LinearPlan plan = plans.decodeLinear().plan({{5120, 5120}, rows, LinearEpilogue::Residual});
+      return std::pair{plan.configuration().tile, plan.rowGroups() > 1};
+    };
+    if (at == dense.end() || at == dense.begin() || at + 1 == dense.end() || side(*(at - 1)) != side(first) ||
+        side(*(at + 1)) != side(first))
+      misses.push_back(name + ": the class of " + std::to_string(first) + " rows lies between none of its own tile's");
+  }
+  if (between.empty() == fine) misses.push_back(name + ": a start measures another family's classes");
+  // The classes that price a target of oQh projections (DecodeRowKernels::trellis): up to the staged tile's most rows
+  // one holds one kernel of theirs and one count of the rows they store, each is one of those whose kernels the start
+  // creates, and the line between the classes about it prices none past the decode tiles' rows, where those grow by the
+  // half of a prefill tile.
+  const bool stages = trellisStaged(plans.calibration());
+  const std::vector<uint32_t> priced = plans.decodeRowClasses(most, std::nullopt, {.trellis = true});
+  if (!std::ranges::includes(dense, priced))
+    misses.push_back(name + ": an oQh target prices a step whose kernels the start does not create");
+  check("trellis rows", priced, [&](uint32_t rows) {
+    return rows <= kMaximumDecodeTileRows           ? trellisKernelRows(rows, stages)
+           : fine && rows <= kMaximumFineStagedRows ? trellisStorageRows(rows, true)
+                                                    : 0u;
+  });
+  const std::vector<uint32_t> trellisBetween = plans.betweenRowClasses(true);
+  if (trellisBetween.empty() == fine ||
+      std::ranges::any_of(trellisBetween, [](uint32_t first) { return first > kMaximumDecodeTileRows; }))
+    misses.push_back(name + ": an oQh target's steps past the decode tiles' rows are priced on a line");
   const Linear &linear = plans.decodeLinear();
   // The matrix tile's kernels are named by its row groups' rows and whether a plan walks more than one
   // (matrixRowGroups), whose count alone grows with the plan's past them.
@@ -1732,7 +1775,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
       check("projection " + set.name + " e" + std::to_string(unsigned(epilogue)), dense,
             [&](uint32_t rows) { return tile(linear.plan(*p, rows, epilogue)); });
-    // Ones of few columns and of few inputs, whose tiles change at other rows (kNarrowStagedDecodeRows, prefillTakes).
+    // Ones of few columns and of few inputs, whose tiles change at other rows (prefillTakes).
     for (const ProjectionCase &c : {ProjectionCase{"few columns", 320, 10240, 1}, {"few inputs", 10240, 320, 1},
                                     {"1024 inputs", 1024, 1024, 1}}) {
       const Projection few = projection(c, set);
@@ -1784,11 +1827,15 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
       // Each width's classes up to its step's most rows, checked at the
       // checked widths.
-      std::vector<std::vector<uint32_t>> widths;
-      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
-        widths.push_back(plans.decodeRowClasses(
-            model::ExecutionLimits::stepRows(lanes), std::pair{shape, routerFormat},
-            {.messageGates = family.messageGates(), .hyperNorms = family.hyperConnected()}));
+      const auto classesOf = [&](bool trellis) {
+        std::vector<std::vector<uint32_t>> widths;
+        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
+          widths.push_back(plans.decodeRowClasses(
+              model::ExecutionLimits::stepRows(lanes), std::pair{shape, routerFormat},
+              {.messageGates = family.messageGates(), .hyperNorms = family.hyperConnected(), .trellis = trellis}));
+        return widths;
+      };
+      const std::vector<std::vector<uint32_t>> widths = classesOf(false);
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
         const uint32_t stepRows = model::ExecutionLimits::stepRows(lanes);
         const std::vector<uint32_t> &classes = widths[lanes - 1];
@@ -1809,16 +1856,22 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       // classes on the least startup runway its extents give it, from page 5
       // (model::Runtime's measureDecodeSteps), which refuses a table that
       // runs past it (StepCosts::requireRunway): a start of each lane count,
-      // whose classes are all taken above.
-      for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-        try {
-          model::StepCosts(std::span(widths).first(lanes), most, true)
-              .requireRunway(5, model::ExecutionLimits::runwayPages(1, lanes, 1));
-        } catch (const std::logic_error &) {
-          misses.push_back(name + " " + f + " " + set.name + ": a start of " + std::to_string(lanes) +
-                           " lanes measures more steps than its startup runway holds");
+      // whose classes are all taken above, and of an oQh checkpoint of the
+      // family that may be one.
+      const auto runwaysHold = [&](const std::string &what, const std::vector<std::vector<uint32_t>> &all,
+                                   std::span<const uint32_t> derived) {
+        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+          try {
+            model::StepCosts(std::span(all).first(lanes), most, true, derived)
+                .requireRunway(5, model::ExecutionLimits::runwayPages(1, lanes, 1));
+          } catch (const std::logic_error &) {
+            misses.push_back(name + " " + f + " " + set.name + what + ": a start of " + std::to_string(lanes) +
+                             " lanes measures more steps than its startup runway holds");
+          }
         }
-      }
+      };
+      runwaysHold("", widths, between);
+      if (f == "Qwen4-35B-A3B" && fine) runwaysHold(" oQh", classesOf(true), trellisBetween);
     }
   });
 }

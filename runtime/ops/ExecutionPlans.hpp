@@ -26,10 +26,15 @@ namespace splash::ops {
 // its layout states them; and the int8 decode tiles where its projections'
 // plans run them (UnitFormats::decodeInt8Takes: rotated PQ2_0), whose row
 // groups grow with a step's rows past the decode tiles' (stagedStorageRows).
+// `trellis` asks for the classes that price the steps of a target with oQh
+// projections (ProjectionShape::trellis): those past the decode tiles' rows
+// compute whole halves of the prefill tile (trellisStorageRows), where its
+// other projections still run every class's kernels.
 struct DecodeRowKernels final {
   bool messageGates = false;
   bool hyperNorms = false;
   bool decodeInt8 = false;
+  bool trellis = false;
 };
 
 // The device's plans of every operator a model runs, at the runtime's
@@ -99,6 +104,14 @@ public:
   [[nodiscard]] std::vector<uint32_t> decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels = {}) const;
+  // The fewest rows of the classes among them whose projections run the tile
+  // of the classes about them at another height alone: on Apple9 those of the
+  // staged tile past the register tile's rows, and of its row groups, but the
+  // first and last of each. Their steps cost about the rows they store, so
+  // that a start measures none (model::StepCosts). A target of oQh projections
+  // (DecodeRowKernels::trellis) has none of those row groups', whose rows its
+  // prefill tile does not follow (decodeRowClasses).
+  [[nodiscard]] std::vector<uint32_t> betweenRowClasses(bool trellis = false) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it.

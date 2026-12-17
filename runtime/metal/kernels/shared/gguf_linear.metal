@@ -126,9 +126,10 @@ inline void gguf_prefill_group(bool whole, device bfloat *input, device uchar *w
 
 // ---------------- decode dispatches over (64-column tiles, K partitions): two simdgroups of 32 columns per
 // threadgroup, every row of the plan in its tile, `splits` partitions of K (grid.y; kernels/common/split_reduce.h).
-// MPP computes 16-row fragments, so a tile holds 8, 16, 32, 48 or 64 rows, the fewest that hold the plan's (these
-// kernels and the fused ones): 24 rows run the 32-row tile, 33 to 48 the 48-row tile, 49 to 64 the 64-row tile, and a
-// plan of at most 8 may run the 16-row tile (LinearPlan::storageRows); the padding rows are computed and discarded.
+// A tile holds whole 8 rows up to 64, the fewest of its device's heights that hold the plan's (these kernels and the
+// fused ones, ops::stagedGroupRows): Apple10 and Apple11 compute 16-row fragments, so there 24 rows run the 32-row tile,
+// 33 to 48 the 48-row tile and 49 to 64 the 64-row tile, where Apple9 computes 8-row ones as fast a row; a plan of at
+// most 8 may run the 16-row tile (LinearPlan::storageRows). The padding rows are computed and discarded.
 // Rows are independent, so every active row is the bits of any other tile height (gguf-projection checks it); the
 // 32-row tile at 24 rows costs what it costs at 32, 3-15% less than a 16-row plus an 8-row matmul per stage.
 // Gate/up runs as a gate pass into the gate scratch and an up pass whose epilogue applies silu(gate) to the bf16 up
@@ -153,7 +154,7 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
   });
 }
 // The staged decode kernels: grid (column tiles, K partitions, row groups), two simdgroups. A plan of more rows than
-// a tile holds runs row groups of one height in one dispatch (ops::stagedRowGroups: two to five): row group z
+// a tile holds runs row groups of one height in one dispatch (ops::stagedRowGroups): row group z
 // computes rows [z Rows, (z + 1) Rows) with its own split partials (after the groups before it, splits x Rows rows
 // each) and counters (one per 64 destination columns each), so a row is the bits of its row on any other tile
 // height. On a 12-core M6, the 27B's [16640 x 5120] af4g64 projection took 0.80 ms at 65-96 rows on two groups of
@@ -192,7 +193,8 @@ using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, d
 #define GGUF_DECODE(F, f, R) \
   template [[host_name("gguf_decode_" #f "_m" #R)]] kernel GgufDecodeKernel gguf_decode<F, R>;
 #define GGUF_DECODE_FORMAT(F, f)                                                                                  \
-  GGUF_DECODE(F, f, 8) GGUF_DECODE(F, f, 16) GGUF_DECODE(F, f, 32) GGUF_DECODE(F, f, 48) GGUF_DECODE(F, f, 64)
+  GGUF_DECODE(F, f, 8) GGUF_DECODE(F, f, 16) GGUF_DECODE(F, f, 24) GGUF_DECODE(F, f, 32) GGUF_DECODE(F, f, 40)    \
+  GGUF_DECODE(F, f, 48) GGUF_DECODE(F, f, 56) GGUF_DECODE(F, f, 64)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
 #undef GGUF_DECODE_FORMAT
 #undef GGUF_DECODE
@@ -269,7 +271,8 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
                        p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
                        [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
   }
-GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(64)
+GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(24) GGUF_DECODE_FUSED(32)
+GGUF_DECODE_FUSED(40) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(56) GGUF_DECODE_FUSED(64)
 #undef GGUF_DECODE_FUSED
 
 // The prefill kernels, one a format and epilogue: grid (the column tiles of up to three segments of the format, each by

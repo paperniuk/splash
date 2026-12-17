@@ -176,11 +176,13 @@ struct ProjectionCalibration final {
   // (UnitFormats::decodeInt8Takes) runs them where it stores at least this
   // many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
+  // The staged tile holds whole 8 rows, and plans of more than one tile's its
+  // row groups that compute the fewest rows (stagedRowGroups).
+  bool fineStagedRows = false;
   // A prefill chunk's plans of up to this many rows, of units the matrix tile
   // does not take, run the decode tiles at a decode step's configuration of
-  // their rows (past 64 the staged tile's two row groups, stagedRowGroups), and
-  // plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
-  // GGUF_ROW_GROUP_ROWS or GGUF_STAGED_ROWS.
+  // their rows (past one tile's the staged tile's row groups, stagedRowGroups),
+  // and plans of more the prefill tiles (KernelSelection.cpp decodeTileRows).
   uint32_t prefillDecodeTileRows;
   // Longer prefill chunks of a unit the int8 prefill tile takes
   // (UnitFormats::prefillInt8Takes) run that tile, where the family's int8
@@ -497,13 +499,13 @@ static_assert(kApple10StagedLaw.tile.resident >= kApple10StagedLaw.tile.saturati
                   kApple10StagedLaw.gateUpPair.resident >= kApple10StagedLaw.gateUpPair.saturating,
               "a full wave streams at DRAM's rate, a wider unit's from fewer threadgroups");
 
-// Apple9 decodes on the register tile but for a unit the staged tile holds
-// unpadded whose quantized segments are all GridLookup, or Q2_K from two
-// lanes: staged, those take 6-21% less time on a 40-core M3 Max (Q2_K 24-33%
-// at two and four lanes). Three lanes pad its 24 rows to 32, 16-47% slower.
+// Apple9 decodes on the register tile but for a unit whose quantized segments
+// are all GridLookup, or Q2_K from two table tiles: staged, those take 6-21%
+// less time on a 40-core M3 Max (Q2_K 24-33% at two and four tiles), and at
+// three, 24 rows, 4-5% less (IQ3_XXS) and 12% less (Q2_K) on a 10-core M4.
 inline constexpr RegisterBoundary kApple9DecodeRegister{{{
-    {0, 0, kAlways, 0},             // GridLookup
-    {kAlways, 0, kAlways, 0},       // GridLookupOrQ2K
+    {0, 0, 0, 0},                   // GridLookup
+    {kAlways, 0, 0, 0},             // GridLookupOrQ2K
     {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
     {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
 }}};
@@ -559,17 +561,18 @@ inline constexpr uint32_t kApple10DecodeInt8FromRows = 16;
 // M4's rows, larger ones the 40-core M3 Max's; the boundary is unmeasured.
 inline constexpr uint32_t kApple9SmallGpuCores = 10;
 
-// Apple9 runs a prefill chunk of 65-128 rows as a decode step of its rows does,
-// on the staged tile's two row groups (stagedRowGroups): at 65-96 rows they
-// took 7-72% less time than the prefill tile then, of 128 rows, on all 20
-// projection shapes measured on a 10-core M4 (the 27B's, the 35B's,
-// Flash-Next's and Qwen4's, in Q8_0, Q4_K-Q6_K, IQ1_S and IQ2_XXS), and at
-// 97-128 rows 7-62% less on those of at most 32 column tiles and 4% more to 5%
-// less on the wider; on an 80-core M3 Ultra the staged tile ran 1.4-4.1x faster
-// on every projection of Flash-Next and Qwen3.6-35B-A3B at 128 rows. A larger
-// GPU leaves more of its cores idle under the prefill tile's grid, so the GPUs
-// between take it.
-inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
+// Apple9 runs plans of up to 192 rows, a prefill chunk's as a decode step's, on
+// the staged tile, past one tile's 56 rows on its row groups (stagedRowGroups),
+// split as a grid of as many times the columns. On a 10-core M4 those took, at
+// 57 to 192 rows, 0.78 to 1.02 of the prefill tile's time on projections of 8
+// column tiles a core or more (the 27B's gate and up, down and output), 0.72 to
+// 0.99 at 3.2 (the 35B's output) and 0.33 to 0.96 at fewer than one ([512 x 2048],
+// [320 x 10240]). A projection of several tensors takes the prefill tile from 57
+// rows (bf16Projection), a dispatch a format where they would take one a tensor:
+// over the 35B's GDN input at its width, a half, a quarter and an eighth of it
+// (its grid on 10 to 80 cores) their best split took 1 to 51% more time at 64 and
+// 80 to 192 rows and 2 to 9% less at 72. Larger GPUs are unmeasured.
+inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_FINE_STAGED_ROWS;
 // On Apple10 and Apple11 a chunk of more than 64 rows runs the int8 prefill tile
 // where that takes its unit, and the few units the matrix tile does not take
 // the bf16 one. At 65 to 128 rows the matrix tile ran Q8_0 projections of 640
@@ -610,6 +613,7 @@ inline constexpr ProjectionCalibration kApple9Projection{
     // 0.9x their bf16 rate (40-core M3 Max, measured): it keeps bf16
     // activations in decode and prefill, end to end unmeasured.
     .decodeInt8FromRows = kNever,
+    .fineStagedRows = true,
     .prefillDecodeTileRows = kApple9PrefillDecodeTileRows,
     .prefillInt8 = false,
     .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},

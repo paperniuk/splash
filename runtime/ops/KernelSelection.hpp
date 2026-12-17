@@ -28,6 +28,11 @@ struct UnitFormats final {
   // A gate/up pair of single tensors of one format, which the one-pass
   // kernels take.
   bool oneFormat = false;
+  // One projection of several quantized tensors into bf16 rows, which the fused
+  // kernels run in a dispatch, but for tensors side by side, which keep the
+  // plan of one alone (Projection::sideBySide); a shape does not tell
+  // (Linear::storageRows).
+  bool fused = false;
   // The int8 decode tiles take every quantized segment: a rotated
   // projection's in a format they take (quant_decode_int8_format), over whose
   // rotated input one int8 scale per rotation block holds each row's values

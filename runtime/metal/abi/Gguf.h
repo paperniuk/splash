@@ -15,14 +15,15 @@
 // inputs, two Q8_0 groups (GGUF_PREFILL_INT8_GROUP).
 #define GGUF_TILE_COLUMNS 64u
 // Decode tile of the staged kernels, which runs plans of up to
-// GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike: two
-// simdgroups, each staging its own GGUF_STAGED_COLUMNS columns
-// GGUF_STAGED_STEP inputs at a time over 8, 16, 32, 48 or 64 rows
-// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs row groups of one height in
-// one dispatch, grid.z: two of half its rows, and Apple9's decode step's of
-// more than GGUF_STAGED_ROWS three to five (ops::stagedRowGroups).
+// GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike, and
+// Apple9's of up to GGUF_FINE_STAGED_ROWS: two simdgroups, each staging its own
+// GGUF_STAGED_COLUMNS columns GGUF_STAGED_STEP inputs at a time over 8, 16, 32,
+// 48 or 64 rows (GGUF_ROW_GROUP_ROWS), on Apple9 whole 8 up to 56; a plan of
+// more rows runs row groups of one height in one dispatch, grid.z
+// (ops::stagedRowGroups).
 #define GGUF_ROW_GROUP_ROWS 64u
 #define GGUF_STAGED_ROWS (2u * GGUF_ROW_GROUP_ROWS)
+#define GGUF_FINE_STAGED_ROWS 192u
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)

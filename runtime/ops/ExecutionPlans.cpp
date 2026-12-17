@@ -88,7 +88,10 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
 std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                         bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, uint32_t> last{};
+  // The projections' tiles and heights, a row group's, of the classes so far:
+  // Apple9's row groups come back to a height fewer rows ran (stagedRowGroups).
+  std::set<std::pair<LinearTile, uint32_t>> heights;
+  uint32_t lastNorm = 0;
   // The expert passes by what names their pipelines: those of warmup's chunk
   // of the most rows and of the classes so far.
   const auto expertPasses = [&](uint32_t rows) {
@@ -106,13 +109,14 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     // Only the staged, register and matrix tiles' kernels are named by their height.
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    const std::tuple key{tile, named ? plan.storageRows() : 0, hyperNorms ? hyperNormGroupRows(rows) : 0u};
+    const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;
+    const uint32_t norm = hyperNorms ? hyperNormGroupRows(rows) : 0u;
     const auto passes = expertPasses(rows);
-    if (first.empty() || key != last || !warmedPasses.contains(passes)) {
+    if (height || norm != lastNorm || !warmedPasses.contains(passes)) {
       first.push_back(rows);
       warmedPasses.insert(passes);
     }
-    last = key;
+    lastNorm = norm;
   }
   return first;
 }
@@ -120,8 +124,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // A step's rows pick its projections' tile and height as a chunk's do
 // (prefillRowClasses), and past the decode tiles' 128 rows each 128 rows of the
 // prefill tile start a class, for its time, which grows with every 16 (from 129,
-// 257 and 385 rows), on Apple9 after the staged tile's row
-// groups (stagedRowGroups: from 129, 145, 161 and 193), or where its
+// 257 and 385 rows), on Apple9 after the staged tile's row groups
+// (stagedRowGroups: each count of rows those store, up to 192), or where its
 // projections take the int8 decode tiles each of their row groups of 32 (from
 // 129, 161 and so on), which up to 128 rows start no class the staged tile's
 // heights do not; a
@@ -173,14 +177,15 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   std::vector<uint32_t> first;
   std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, GateKernels, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
-    // Past the staged tile's rows a projection of two threadgroups a core, whose tile changes wherever a narrower one's
-    // does (bf16Projection).
-    const uint32_t columns = rows > kMaximumStagedRows ? 2 * calibration().cores * GGUF_TILE_COLUMNS : GGUF_TILE_COLUMNS;
-    const LinearPlan plan = decodeLinear_.plan({{columns, GGUF_TILE_COLUMNS}, rows});
+    const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    const uint32_t tileRows = named                             ? plan.storageRows()
+    // Past the decode tiles' rows an oQh projection computes whole halves of the prefill tile (trellisStorageRows) where
+    // the staged tile's row groups hold whole 8 rows or 16: a target of such ones prices a class at a half alone.
+    const bool halves = kernels.trellis && tile == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows;
+    const uint32_t tileRows = halves                            ? trellisStorageRows(rows, true)
+                              : named                           ? plan.storageRows()
                               : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
                                                                 : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
@@ -200,6 +205,17 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     last = key;
   }
   return first;
+}
+
+std::vector<uint32_t> ExecutionPlans::betweenRowClasses(bool trellis) const {
+  std::vector<uint32_t> between;
+  if (!calibration().projection.fineStagedRows) return between;
+  for (const auto &[first, last] : {std::pair{kMaximumRegisterRows + 1, kMostFineGroupRows},
+                                    {kMostFineGroupRows + 1, trellis ? kMaximumDecodeTileRows : kMaximumFineStagedRows}})
+    for (uint32_t rows = stagedTileRows(first, true) + 1; stagedTileRows(rows, true) < stagedTileRows(last, true);
+         rows = stagedTileRows(rows, true) + 1)
+      between.push_back(rows);
+  return between;
 }
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,

@@ -15,7 +15,7 @@
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
 //   decode step's rows on Apple9's, Apple10's and Apple11's rows, each its tensors' own configuration and each
 //   tensor's columns bit for bit its own projection's;
-// - gate/up: each format's gate with the next format the tile takes as up, and in one pass
+// - gate/up: each format's gate with the next format the tile takes as up, and, where the family plans it, in one pass
 //   (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
 // - prefill: the prefill tile with each epilogue, the same bits from run to run and nothing past its storage rows, and
 //   chunks of 8 to 168 rows on the staged tile, unsplit, equal to it bitwise; fused segments at their column offsets;
@@ -145,6 +145,9 @@ bool matrixRuns(const Linear &linear) { return linear.calibration().projection.m
 // lockstep walk and every run without validation exact, so it must gain a spread law there only with these cases
 // passing.
 bool spreadRuns(const Linear &linear) { return linear.calibration().projection.spreadFromCores != kNever; }
+// Whether this device's family runs a gate/up pair in one pass on the staged tile
+// (ProjectionCalibration::onePassFromCores: Apple10's and Apple11's rows).
+bool onePassRuns(const Linear &linear) { return linear.calibration().projection.onePassFromCores != kNever; }
 
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
@@ -539,9 +542,11 @@ bool sameRows(const std::vector<uint16_t> &a, uint64_t aRow, const std::vector<u
   return std::equal(a.begin() + aRow * columns, a.begin() + (aRow + rows) * columns, b.begin() + bRow * columns);
 }
 
-// The configuration of `tile`, whose staged tile walks K spread or in lockstep.
-LinearConfig config(LinearTile tile, uint32_t splits, bool spread = false) {
-  return {.tile = tile, .splits = splits, .spread = spread};
+// The configuration of `tile` on `linear`'s device, whose staged tile holds the device's rows (whole 8 on Apple9,
+// ProjectionCalibration::fineStagedRows) and walks K spread or in lockstep.
+LinearConfig config(const Linear &linear, LinearTile tile, uint32_t splits, bool spread = false) {
+  return {.tile = tile, .splits = splits, .spread = spread,
+          .fineRows = tile == LinearTile::GgufStaged && linear.calibration().projection.fineStagedRows};
 }
 // The formats whose weights `tile` takes, in id order: the register tile takes those of quant_register_format, the
 // int8 prefill tile those it decodes (quant_prefill_int8_format). A run covers those testedFormat names, each with the
@@ -620,7 +625,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
             const std::vector<float> aux(residual.begin() + uint64_t{lane} * kLaneRows * columns,
                                          residual.begin() + uint64_t{lane + 1} * kLaneRows * columns);
             const LinearWorkload one = decode({columns, K}, 1, epilogue);
-            const LinearPlan plan = Linear::plan(one, config(tile, splits, spread), FloatOutput::BFloat16);
+            const LinearPlan plan = Linear::plan(one, config(linear, tile, splits, spread), FloatOutput::BFloat16);
             // A lane's storage rows: its 8, or the matrix tile's 16-row fragment over NaN padding rows.
             const uint32_t storage = plan.storageRows();
             lanesAlone.push_back(run(backend, linear, plan, up, gated, storageRows(rows, K, kLaneRows, storage),
@@ -631,7 +636,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
           // plain outputs rounding to them.
           if (staged) {
             const LinearWorkload one = decode({columns, K}, 1, epilogue);
-            LinearConfig sixteen = config(tile, splits, spread);
+            LinearConfig sixteen = config(linear, tile, splits, spread);
             sixteen.sixteenRows = true;
             const std::string label = what + " lane 0 on the 16-row tile";
             const std::vector<uint16_t> rows = storageRows(x, K, kLaneRows, 2 * kLaneRows);
@@ -648,7 +653,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
             // pass, Linear::addSwiGlu).
             if (epilogue == LinearEpilogue::GateUp && lanes * kLaneRows > kMaximumDecodeTileRows) break;
             const LinearWorkload wl = decode({columns, K}, lanes, epilogue);
-            const LinearPlan plan = Linear::plan(wl, config(tile, splits, spread), FloatOutput::BFloat16);
+            const LinearPlan plan = Linear::plan(wl, config(linear, tile, splits, spread), FloatOutput::BFloat16);
             const uint32_t storage = plan.storageRows(), rows = wl.rows;
             const std::string label = what + " L=" + std::to_string(lanes);
             const std::vector<uint16_t> aux = storageRows(residual, columns, rows, storage);
@@ -656,7 +661,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
                                     kPoisonFinite, N, label);
             checkValues(out, within(dots, halfWeights), within(gateDots, halfWeights), aux, wl, rows, N, label);
             if (epilogue == LinearEpilogue::None)
-              floatOutput(backend, linear, Linear::plan(wl, config(tile, splits, spread), FloatOutput::Float32), up,
+              floatOutput(backend, linear, Linear::plan(wl, config(linear, tile, splits, spread), FloatOutput::Float32), up,
                           storageRows(x, K, rows, storage), out, within(dots, halfWeights), N, label);
             for (uint32_t lane = 0; lane < lanes; ++lane)
               if (!sameRows(out.output, lane * kLaneRows, lanesAlone[lane].output, 0, kLaneRows, columns))
@@ -692,7 +697,7 @@ void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_
         ? activations(Inputs::Dense, most, columns) : residuals(most, columns);
     const std::vector<Dot> dots = products(parts, columns, x, most);
     for (const uint32_t splits : {1u, 4u}) {
-      const LinearConfig tile = config(LinearTile::GgufMatrix, splits);
+      const LinearConfig tile = config(linear, LinearTile::GgufMatrix, splits);
       std::vector<uint16_t> plans;  // the rows of the 64-row plans
       for (uint32_t first = 0; first < most; first += kPlanRows) {
         const auto rows = [&](const std::vector<float> &values, uint32_t width) {
@@ -897,7 +902,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
       mostSplits = std::max(mostSplits, splits);
       for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes) {
         const LinearWorkload wl = decode({columns, K}, lanes, LinearEpilogue::None);
-        const LinearPlan plan = Linear::plan(wl, config(tile, splits, spread), FloatOutput::BFloat16);
+        const LinearPlan plan = Linear::plan(wl, config(linear, tile, splits, spread), FloatOutput::BFloat16);
         const uint32_t storage = plan.storageRows(), rows = wl.rows;
         const std::string label = formats + " S=" + std::to_string(splits) + " L=" + std::to_string(lanes);
         const Outcome out = run(backend, linear, plan, fused, nullptr, storageRows(x, K, rows, storage), {},
@@ -905,7 +910,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
         checkValues(out, within(dots, tile != LinearTile::GgufRegister), {}, {}, wl, rows, covered, label);
         // One lane on the 16-row tile, over a padding lane of NaN rows: the 8-row tile's bits.
         if (lanes == 1 && tile == LinearTile::GgufStaged) {
-          LinearConfig sixteen = config(tile, splits, spread);
+          LinearConfig sixteen = config(linear, tile, splits, spread);
           sixteen.sixteenRows = true;
           const Outcome wide = run(backend, linear, Linear::plan(wl, sixteen, FloatOutput::BFloat16), fused, nullptr,
                                    storageRows(x, K, rows, 2 * kLaneRows), {}, kPoisonFinite, covered,
@@ -918,7 +923,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
           const Projection alone = projection({part}, part->N);
           const LinearWorkload one = decode({part->N, K}, lanes, LinearEpilogue::None);
           const Outcome single =
-              run(backend, linear, Linear::plan(one, config(tile, splits, spread), FloatOutput::BFloat16), alone,
+              run(backend, linear, Linear::plan(one, config(linear, tile, splits, spread), FloatOutput::BFloat16), alone,
                   nullptr, storageRows(x, K, rows, storage), {}, kPoisonNaN, part->N, label + " alone");
           for (uint32_t r = 0; r < rows; ++r)
             if (!std::equal(single.output.begin() + uint64_t{r} * part->N, single.output.begin() + (r + 1) * part->N,
@@ -938,12 +943,12 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
 }
 
 // Two tensors of one format, [1024, 2304] each (Inkling-2-Mini's keys and values), side by side as one projection
-// (Projection::sideBySide) on the production plans of a decode step of 1, 2 and 8 to 128 rows on Apple9's row (10
+// (Projection::sideBySide) on the production plans of a decode step of 1, 2 and 8 to 192 rows on Apple9's row (10
 // cores), Apple10's (the 16- and 20-core M5 Pro) and Apple11's (the 12-core M6): each plan the configuration of its
 // tensors' own plans, and each tensor's columns bit for bit its own plan's output.
 void sideBySidePlans(MetalBackend &backend) {
   constexpr uint32_t N = 1024, K = 2304;
-  const std::vector<float> x = activations(Inputs::Dense, kMaximumStagedRows, K);
+  const std::vector<float> x = activations(Inputs::Dense, kMaximumFineStagedRows, K);
   std::set<std::string> tiles;
   for (const Fmt f : {Q80, Q4K}) {
     const Tensor a = tensor(backend, f, N, K), b = tensor(backend, f, N, K);
@@ -960,7 +965,7 @@ void sideBySidePlans(MetalBackend &backend) {
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
       const Linear linear(device, Int8Activations::On, StepKind::Decode);
-      for (const uint32_t rows : {1u, 2u, 8u, 16u, 24u, 32u, 48u, 64u, 96u, 128u}) {
+      for (const uint32_t rows : {1u, 2u, 8u, 16u, 24u, 32u, 40u, 48u, 64u, 72u, 96u, 120u, 128u, 192u}) {
         const LinearPlan plan = linear.plan(*both, rows);
         const std::string label = std::string(fmtName(f)) + " side by side, family " + std::to_string(family) + ", " +
                                   std::to_string(cores) + " cores, " + std::to_string(rows) + " rows";
@@ -987,7 +992,7 @@ void sideBySidePlans(MetalBackend &backend) {
       }
     }
   }
-  section("side by side: Q8_0 and Q4_K [1024 | 1024, 2304] on the production decode plans of 1-128 rows, Apple9 (10 "
+  section("side by side: Q8_0 and Q4_K [1024 | 1024, 2304] on the production decode plans of 1-192 rows, Apple9 (10 "
           "cores), Apple10 (16, 20) and Apple11 (12), " + std::to_string(tiles.size()) +
           " tile and split configurations, each its tensors' own and each tensor's columns bitwise its own plan's");
 }
@@ -1003,7 +1008,7 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
     const Tensor g = tensor(backend, gf, N, K), u = tensor(backend, uf, N, K);
     const Projection gate = projection({&g}, columns), up = projection({&u}, columns);
     const LinearWorkload wl = decode({columns, K}, lanes, LinearEpilogue::GateUp);
-    const LinearPlan plan = Linear::plan(wl, config(tile, kSplitsByLanes[lanes - 1]), FloatOutput::BFloat16);
+    const LinearPlan plan = Linear::plan(wl, config(linear, tile, kSplitsByLanes[lanes - 1]), FloatOutput::BFloat16);
     const std::vector<float> x = activations(Inputs::Dense, wl.rows, K);
     const std::string label = std::string(fmtName(gf)) + " gate " + fmtName(uf) + " up N=" + std::to_string(N) +
                               " L=" + std::to_string(lanes);
@@ -1028,9 +1033,8 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
 // Q4_K and MLX 4-bit at the 27B's [17408, 5120]: at every lane count, K split the tile takes and walk, and for one
 // lane on the 16-row tile too, bitwise the output of the gate and up passes, whatever the partials held before.
 void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
-  if (spread && !spreadRuns(linear)) {
-    section(walkName(LinearTile::GgufStaged, spread) +
-            " one-pass gate/up: skipped, the family never walks the staged tile spread");
+  if (!onePassRuns(linear) || (spread && !spreadRuns(linear))) {
+    section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: skipped, the family never plans it");
     return;
   }
   uint32_t mostSplits = 1;
@@ -1043,7 +1047,7 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
       mostSplits = std::max(mostSplits, splits);
       for (const uint32_t l : lanes) {
         const LinearWorkload wl = decode({columns, K}, l, LinearEpilogue::GateUp);
-        LinearConfig c = config(LinearTile::GgufStaged, splits, spread);
+        LinearConfig c = config(linear, LinearTile::GgufStaged, splits, spread);
         const LinearPlan twoPasses = Linear::plan(wl, c, FloatOutput::BFloat16);
         c.oneGateUpPass = true;
         const LinearPlan onePass = Linear::plan(wl, c, FloatOutput::BFloat16);
@@ -1080,11 +1084,11 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // chunks of one short group, one whole one and two short ones, and the first chunk as an 80-core GPU splits the rows of
 // so few columns, in short groups alone: each row's bits are the same on all of them, and on the shared stage in a
 // format of 8 bits or more. Chunks of up to 32 rows run the decode tiles, whose rows equal the prefill tile's bitwise
-// without K splits and lie within fp64 with them; chunks of 33-64 rows run the 48- and 64-row tiles, alike, and also at
-// eight partitions, which the split law takes for some shapes, where K takes them, and chunks of 65-128 rows the tiles'
-// two row groups of 48 or 64 rows (65 and 97 rows with a padded second group), alike, and of 129-168 rows its three to
-// five unsplit (stagedRowGroups). Every chunk's last 1 and 4 rows, on its tile and splits at their own height, equal
-// its rows bitwise. Each of `formats` ([1024, K]) at each epilogue, a gate/up pair of 40 and 57 rows among them, and a
+// without K splits and lie within fp64 with them; chunks of more rows run the staged tile's heights and row groups up to
+// the device's most rows of them, alike, and also at eight partitions, which the split law takes for some shapes, where
+// K takes them (stagedRowGroups: two groups of 48 or 64 rows up to 128, and on Apple9 two to four of 24 to 56 up to 192,
+// most counts padding the last). Every chunk's last 1 and 4 rows, on its tile and splits at their own height, equal its
+// rows bitwise. Each of `formats` ([1024, K]) at each epilogue, a gate/up pair of 40 and 57 rows among them, and a
 // projection fused of it and the third and the fifth format after it, at its segments' column offsets, in one dispatch
 // on the prefill tile where the family runs one: Q2_K's, with IQ2_XS and IQ1_S, is the set whose short row groups that
 // dispatch summed wrong on an M4 under shader validation (ProjectionCalibration::prefillFused).
@@ -1186,15 +1190,16 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                       within(dots, true), covered, name);
       }
     }
-    for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u, 129u, 144u, 160u, 168u})
+    const bool fine = linear.calibration().projection.fineStagedRows;
+    for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 56u, 57u, 64u, 65u, 72u, 80u, 96u, 97u, 112u, 120u,
+                                128u, 129u, 144u, 160u, 168u, 192u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
         if (splits == 8 && (rows <= 32 || !stagedTakesSplits(K, 8)))
           continue;
-        // Past 128 rows a decode step of Apple9's runs three to five row groups, unsplit.
-        if (splits != 1 && rows > kMaximumStagedRows) continue;
+        if (rows > (fine ? kMaximumFineStagedRows : kMaximumStagedRows)) continue;
         const LinearWorkload chunk{{columns, K}, rows, epilogue};
         const LinearPlan plan =
-            Linear::plan(chunk, config(LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
+            Linear::plan(chunk, config(linear, LinearTile::GgufStaged, splits), FloatOutput::BFloat16);
         const std::string name = label + " chunk of " + std::to_string(rows) + " rows S=" + std::to_string(splits);
         const std::vector<uint16_t> chunkAux(aux.begin(), aux.begin() + uint64_t{plan.storageRows()} * columns);
         const Outcome out = run(backend, linear, plan, p, nullptr, storageRows(x, K, rows, plan.storageRows()),
@@ -1206,14 +1211,14 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
         // A fused chunk runs its segments in one dispatch up to one tile's rows and in one each on the row groups
         // past them, each segment's columns bitwise its own chunk's at the same split.
         if (parts.size() > 1) {
-          const size_t dispatches = rows <= kMaximumDecodeTileRows ? 1 : parts.size();
+          const size_t dispatches = plan.rowGroups() == 1 ? 1 : parts.size();
           if (out.pipelines.size() != dispatches)
             fail(name + ": ran " + std::to_string(out.pipelines.size()) + " dispatches, not " +
                  std::to_string(dispatches));
           uint32_t offset = 0;
           for (const Tensor *t : parts) {
             const LinearWorkload alone{{t->N, K}, rows, epilogue};
-            const LinearPlan own = Linear::plan(alone, config(LinearTile::GgufStaged, splits),
+            const LinearPlan own = Linear::plan(alone, config(linear, LinearTile::GgufStaged, splits),
                                                 FloatOutput::BFloat16);
             const Outcome segment = run(backend, linear, own, projection({t}, t->N), nullptr,
                                         storageRows(x, K, rows, own.storageRows()), chunkAux, kPoisonNaN, t->N,
@@ -1257,10 +1262,11 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
-          "chunks of 8-168 rows (S 1 and " + std::to_string(splitChunk) + (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") +
-          ", 1 past 128"
+          "chunks of 8-" +
+          std::to_string(linear.calibration().projection.fineStagedRows ? kMaximumFineStagedRows : kMaximumStagedRows) +
+          " rows (S 1 and " + std::to_string(splitChunk) + (stagedTakesSplits(K, 8) ? ", and 8 past 32 rows" : "") +
           ") within fp64, equal to the prefill tile unsplit, whose rows no row group changes; a fused chunk in one "
-          "dispatch up to 64 rows, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
+          "dispatch up to one row group, bitwise its segments' own; a chunk's last rows alone bitwise the chunk's");
 }
 
 // ---------------------------------------------------------------- int8 decode
@@ -2385,7 +2391,7 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
   for (const auto &splits : splitPairs) pairs += " " + std::to_string(splits[0]) + "/" + std::to_string(splits[1]);
   std::cout << "  " << shape << ": splits" << pairs << '\n';
   const auto plan = [&](uint32_t i, uint32_t splits) {
-    return Linear::plan(workloads[i], config(tile, splits), FloatOutput::BFloat16);
+    return Linear::plan(workloads[i], config(linear, tile, splits), FloatOutput::BFloat16);
   };
   LinearScratchSize size = plan(0, 1).scratchSize();
   size.include(plan(1, 1).scratchSize());

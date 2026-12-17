@@ -905,6 +905,13 @@ struct Runtime::Impl {
                                    .decodeInt8 = decodeInt8};
     }, geometry.layout);
     stepClasses.assign(geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, rowKernels));
+    // A target of oQh projections prices its steps by theirs, whose rows grow
+    // by more than its others', while the start creates every class's kernels.
+    const bool trellis = std::ranges::any_of(geometry.target.decodeProjections, &ops::ProjectionShape::trellis);
+    ops::DecodeRowKernels pricedKernels = rowKernels;
+    pricedKernels.trellis = trellis;
+    const std::vector<std::vector<uint32_t>> pricedClasses(
+        geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, pricedKernels));
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
     relativeAttention = std::visit(
         [](const auto &layout) {
@@ -916,9 +923,10 @@ struct Runtime::Impl {
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
-        costLine.emplace(stepClasses);
+        costLine.emplace(pricedClasses);
       } else {
-        stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
+        stepCosts.emplace(pricedClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe,
+                          operators.betweenRowClasses(trellis));
         // Each measured width's measurement fits the startup runway from its
         // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
         stepCosts->requireRunway(5, ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
