@@ -3909,29 +3909,38 @@ whose Neural Engine split is on keeps that floor at the split's least rows
 would leave below them runs with it, so that, as with its chunks, no command
 a prompt leads holds fewer of its rows than the split takes but its last and
 one that ends at the state a waiting request starts from or at a state
-boundary whose capture was refused. Its units pass G as 1.8.2's did: on that
-48 GB Mac, whose split took chunks from 514-543 rows over its starts, they
-hold 520-544 rows, and on an M6's Qwen3.8-27B UD-IQ3_XXS, whose split takes
-chunks from 512 rows by default, 512 rows. The split's share of the FFN still
-follows a command's rows: from 1,024 rows a command runs in two steps at a
-share of its own, on that 48 GB Mac 0.50-0.53 of the channels against 0.35 in
-one step, so a prompt beside a decoder, whose units run one step where its
-chunks alone run two, computes less of its FFN in the split's W8A8 and
-its logits differ slightly. A split that stops while serving ([Neural
+boundary whose capture was refused. Its units so pass G, and by more where its
+commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
+chunks from 514-543 rows over its starts, which the default share makes units
+of some 2.5 s. Under the load scenario's 16 clients the cut units there took
+1.76 s at the median and 2.7 s at most and held about 1,350 rows. At
+`--prefill-fixed-share 1` they keep to the floor, 510 rows and 0.83 s, for 10%
+fewer tokens a second, a median first token 24% later and a p99 of the gaps
+between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
+Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
+units hold 512 rows. The split's share of the FFN still follows a command's
+rows: from 1,024 rows a command runs in two steps at a share of its own, on
+that 48 GB Mac 0.50-0.53 of the channels against 0.35 in one step, so a prompt
+beside a decoder, where its units hold fewer rows than that and its chunks
+alone do not, computes less of its FFN in the split's W8A8 and its logits
+differ slightly. A split that stops while serving ([Neural
 Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
 engine reads the model's limits once, as the start sets the split up, so
 its units keep the split's least rows on the GPU alone. `--disable-ane`
 leaves the FFN to the GPU alone and the cuts within the unit's time.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
-a unit and the decode command after it, unless a unit passes G as above or
-the gap has another of the causes `metrics.decode_gap_causes` counts. A
-smaller G keeps those gaps shorter and prefills the prompt slower: its units
+a unit and the decode command after it, whose predicted time
+`--decode-cycle-bound` holds ([kernels](#kernels)), unless a unit passes G as
+above or the gap has another of the causes `metrics.decode_gap_causes` counts.
+A smaller G keeps those gaps shorter and prefills the prompt slower: its units
 pay their commands' fixed part, or its passes their turnaround, more often.
 `scheduler.bound_cuts` counts the plans whose leader such a cut, or a
 promotion's bound to one chunk, gave fewer rows than it would run alone,
-and `scheduler.prefill_unit_causes` each unit by what sized it. A command
-whose time was not measured, or whose completion added work, sizes nothing.
+and `scheduler.prefill_unit_causes` each unit by what sized it. A command's
+time counts its stages of a streamed PLE table's rows, which decoding lanes
+wait through as through its work on the GPU. One whose time was not measured,
+or whose completion added work, sizes nothing.
 The query-key pairs one attention layer computes bound a command's rows,
 never its passes (`CommandLimits::attentionPairs`). A lane whose commands
 run in passes joins only a command that does. Another ready prompt of
@@ -4007,8 +4016,11 @@ While requests of the same or a higher priority
 decode (a lane waiting for its token mask is owed nothing), each prefill unit owes them
 decode time, `--decode-share` times its own, before the next one runs. Under a backlog
 of both, decode so takes about share / (1 + share) of the GPU's time, a third at the
-default 0.5, and a long prompt takes 1 + share times as long. That divides the time
-while both have work and caps no throughput: under closed-loop load, where each client
+default 0.5, and a long prompt takes 1 + share times as long. A cycle longer than the
+time a unit owes it clears the debt and keeps nothing over, so with many lanes, or on a
+slower Mac, decode takes more, up to about half where cycles reach the bound's default,
+G. The share divides the time while both have work and caps no throughput: under
+closed-loop load, where each client
 sends its next request once the last is answered, the tokens a second follow from the
 requests answered and the prompt rows each brings. The share moves latency, the
 streams' rate during a prompt against the prompt's first token, and throughput only
