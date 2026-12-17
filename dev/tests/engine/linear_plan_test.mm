@@ -1016,6 +1016,44 @@ void columnPlans() {
   std::cout << "column plans: ok\n";
 }
 
+// The configurations a shape names for a decode step's workload (decodeConfigurations), which size the decode arenas'
+// scratch (Linear::scratchSize), hold every plan of that shape: one of its tile and passes at no fewer splits, and all of
+// them together its scratch. A projection's and a gate/up pair's plans, in one format and in two, in every format at each
+// rows of a decode tile, over the 27B's shapes and the narrow ones of the 35B's shared expert, whose pair of one format
+// splits on the column tile from 17 cores in Q4_K.
+void shapesNameTheirPlans() {
+  for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 20U}, {9U, 40U}, {9U, 80U}, {10U, 16U}, {10U, 32U},
+                                     {10U, 80U}, {11U, 12U}}) {
+    const Linear linear = gpu(family, cores, StepKind::Decode);
+    for (const auto &[n, k] : {std::pair{17408U, 5120U}, {5120U, 17408U}, {5120U, 6144U}, {512U, 2048U}, {2048U, 512U}})
+      for (uint32_t format = 0; format < GGUF_FMT_COUNT; ++format) {
+        const Projection up = blockProjection(n, k, 1, format),
+                         other = blockProjection(n, k, 1, format == GGUF_FMT_Q4K ? GGUF_FMT_Q80 : GGUF_FMT_Q4K);
+        for (const auto &[epilogue, gate] :
+             {std::pair{LinearEpilogue::None, static_cast<const Projection *>(nullptr)},
+              {LinearEpilogue::Residual, nullptr}, {LinearEpilogue::GateUp, &up}, {LinearEpilogue::GateUp, &other}})
+          for (uint32_t rows = 1; rows <= kMaximumDecodeTileRows; ++rows) {
+            const LinearPlan plan = linear.plan(up, rows, epilogue, gate);
+            const LinearConfig c = plan.configuration();
+            const LinearScratchSize need = plan.scratchSize();
+            LinearScratchSize bound;
+            bool named = false;
+            for (const LinearConfig &each :
+                 decodeConfigurations(linear.calibration(), linear.int8Activations(), StepKind::Decode, plan.workload(),
+                                      unitFormats(up.shape()))) {
+              bound.include(Linear::plan(plan.workload(), each, FloatOutput::BFloat16).scratchSize());
+              named = named || (each.tile == c.tile && each.oneGateUpPass == c.oneGateUpPass && each.splits >= c.splits);
+            }
+            if (!named || need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
+                need.counters > bound.counters)
+              broke(named ? "a plan takes more scratch than its shape's configurations"
+                          : "a shape names no configuration of a plan of it",
+                    family, cores, plan.workload());
+          }
+      }
+  }
+}
+
 // A plan of 3 to 64 rows runs the decode tiles, whoever runs it: the configuration and storage of the plan of its table
 // tiles' rows (8 a tile), whose rows past its own are padding, on every device row and epilogue, a gate/up pair's
 // among them. One or two rows run the column tile (columnPlans).
@@ -1979,6 +2017,7 @@ int main(int argc, char **argv) {
     matrixTileFamilies();
     scratchBoundsRotated();
     columnPlans();
+    shapesNameTheirPlans();
     decodeTileRows();
     ggufCoreLaws();
     floatOutputPlans();

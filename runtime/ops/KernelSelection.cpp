@@ -443,13 +443,15 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
 // falls with the bits per weight, never falls as the floor rises and never
 // rises with the rows (a split's partials grow with its rows alone, the same
 // in either pass mode);
-// and a gate/up pair of one format in one pass where it may and the one-pass
-// tile holds its rows. With int8 activations on, a unit the int8 decode tiles
-// take also has each staged configuration's int8 form where decodeInt8 takes
-// it at its splits, or at the most fewer that keep whole PQ2_0 blocks, as a
-// plan of the unit's own bits per weight may split; past the decode tiles'
-// rows, where its plans stage in int8 alone (selectProjection), the int8 form
-// of its rows' staged configuration, whose row groups grow with the rows.
+// and a gate/up pair of one format, which its shape does not tell from one of
+// two, in one pass: on the column tile at the rows that holds, else on the
+// staged one-pass tile where it may and that holds its rows. With int8
+// activations on, a unit the int8 decode tiles take also has each staged
+// configuration's int8 form where decodeInt8 takes it at its splits, or at the
+// most fewer that keep whole PQ2_0 blocks, as a plan of the unit's own bits per
+// weight may split; past the decode tiles' rows, where its plans stage in int8
+// alone (selectProjection), the int8 form of its rows' staged configuration,
+// whose row groups grow with the rows.
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
@@ -460,9 +462,14 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                                                            .decodeInt8Takes = unit.decodeInt8Takes},
                                                           {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
-  // per weight; the matrix tile runs every plan it takes.
+  // per weight; the matrix tile runs every plan it takes, but for the one-pass
+  // pair's on the column tile.
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
+  if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
+    configurations.push_back({.tile = LinearTile::GgufColumn,
+                              .splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores),
+                              .oneGateUpPass = true});
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
