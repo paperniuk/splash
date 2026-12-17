@@ -74,7 +74,8 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const Mod
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
   std::optional<Qwen4LoopFiles> adapter;
-  if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
+  if (descriptor.loopAdapter)
+    adapter.emplace(backend, images, *descriptor.loopAdapter, layout, descriptor.loopRecurrence);
   return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 
