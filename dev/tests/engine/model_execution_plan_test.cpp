@@ -701,7 +701,7 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
       if (!int8.moe(shape, geometry.target.moeRouterFormat, rows, ops::StepKind::Prefill).configuration().int8Passes) continue;
       ++taken;
       const ops::MoePlan plan = plans.moe(shape, geometry.target.moeRouterFormat, rows, ops::StepKind::Prefill);
-      require(!plan.configuration().int8Passes && plan.workspace().groupedCodesBytes == 0,
+      require(!plan.configuration().int8Passes && plan.workspace().intermediateCodesBytes == 0,
               "a MoE plan of Apple" + std::to_string(family) + " with bf16 activations of " +
                   std::to_string(rows) + " rows runs int8 passes");
     }

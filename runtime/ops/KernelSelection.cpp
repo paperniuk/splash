@@ -735,28 +735,20 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // to 5% less in Q4_K with Q5_K, within 2% either way in Q2_K and Q3_K.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
-// int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
-// on, Apple10 and Apple11; more rows than the decode tiles' 64) and the
-// blocks' experts take the passes (MoeShape::int8Experts: af4g64 or af5g64,
-// not Q8_0, which the dense tile alone takes), once its routes average
-// kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
-// the passes' cost, not the chunk's rows. Below it the int8 passes are not
-// shorter in every run, as the int8 tile runs both 16-row fragments of an
-// expert's tile whatever its live rows, where the staged passes run 8-, 16-
-// or 32-row matmuls by live rows. gguf-moe-benchmark int8, af4g64 experts,
-// random routes, int8 against staged ms a layer, two runs each on a 32-core
-// M5 Max and a 20-core M5 Pro, the 35B's shape (top 8 of 256) and
-// Flash-Next's (top 10 of 512): up to 5 routes an expert from 3% shorter to
-// 0.7% longer on the M5 Max (the 35B's 4, 1.005 and 1.007; Flash-Next's 3.1,
-// 1.004 twice), 0.3-5.7% shorter on the M5 Pro; from 6 on shorter in every
-// run, by 0.7-3.0% on the M5 Max and 1.5-8.2% on the M5 Pro at 6 to 12, 4-6%
-// at 16 and 15-21% at the 35B's 2,048 rows (64). So the 35B and the 122B (8
-// of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
-// (10 of 512) from 308. Those staged passes were not yet the matrix tile,
-// against which the same benchmark has the int8 passes take 8-18% more time
-// from 192 to 1,024 rows of the 35B's shape and as long at 2,048 on a 32-core
-// M5 Max; on a 12-core M6 a real prompt's routes take them 1% less to 5% more.
-// The rule stands as it was: moving it changes outputs.
+// int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations on,
+// Apple10 and Apple11; more rows than the decode tiles' 64) and the blocks'
+// experts take the passes (MoeShape::int8Experts: af4g64 or af5g64, not Q8_0,
+// which the dense tile alone takes), once its routes average
+// kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives the
+// passes' cost, not the chunk's rows. The 35B and the 122B (8 of 256) take them
+// from 192 rows, Flint (6 of 256) from 256 and Flash-Next (10 of 512) from 308.
+// At 192 and 256 rows they take as long as the bf16 plan (2% more on a 32-core
+// M5 Max, as long to 3% less on a 12-core M6 and 2-3% less than the passes
+// apart on a 16-core M5 Pro, in af4g64), and with more routes an expert less: a
+// layer of the 35B's shape on a prompt's routes 4-10% less in af4g64 and up to
+// 8% less in af5g64 at 512 rows, 9-18 and 4-13% at 1,024, and 19-22 and 8-16%
+// at 2,048 on the three. A later start would serve one of them at another's
+// cost.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
@@ -765,12 +757,14 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.routerRowsFirst = floatRowsFirst(calibration.floatTile, rows, shape.hiddenSize);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
-  if (calibration.moe.matrixTile && !shape.trellisExperts && !config.int8Passes) {
+  // The int8 passes and the matrix tile's: 32-row tiles that read the step's
+  // rows in place.
+  if (config.int8Passes || (calibration.moe.matrixTile && !shape.trellisExperts)) {
     config.expertTile = MoeExpertTile::M32;
-    config.matrixTile = true;
+    config.matrixTile = !config.int8Passes;
     config.narrowRows = 0;
     const uint32_t downColumns = shape.hiddenSize / GGUF_TILE_COLUMNS;
-    config.chainedPasses = chaining == MoeChaining::On &&
+    config.chainedPasses = config.matrixTile && chaining == MoeChaining::On &&
                            rows <= (shape.gridLookupExperts ? calibration.moe.gridChainedRows
                                                             : calibration.moe.matrixChainedRows) &&
                            downColumns <= MOE_CHAINED_MAX_DOWN_COLUMNS;
@@ -789,7 +783,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
   // Ultra).
   config.expertTile = routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
+                      : step == StepKind::Prefill &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
@@ -811,7 +805,6 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
     config.narrowRows = 0;
-    config.int8Passes = false;
     config.chainedPasses = false;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
   }

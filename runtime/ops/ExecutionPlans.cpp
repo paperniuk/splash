@@ -141,7 +141,9 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
+    // The int8 down pass runs one column tile or several in one pipeline.
+    const uint8_t downTiles = c.int8Passes ? 1 : c.downColumnTiles;
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {

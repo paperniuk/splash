@@ -738,7 +738,7 @@ std::string_view withoutSlices(std::string_view name) {
 // the tiles' grouped rows, which a gather (moe_gather_rows, of `gathers`)
 // writes into `grouped` before them. Passes on the matrix tile
 // (MoeConfig::matrixTile) have the staged 32-row ones for reference, whose
-// down threadgroups run a column tile each.
+// down threadgroups run a column tile each. The int8 passes stay as they are.
 std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const MetalBuffer &gate,
                                                 std::deque<MoeGgufExpertParams> &passes, CommandGraph &gathers,
                                                 const MetalBuffer &grouped) {
@@ -751,7 +751,7 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       if (withoutSlices(dispatch.pipelineName).ends_with("_down")) dispatch.threadgroups.x = kHidden / GGUF_TILE_COLUMNS;
     }
     const size_t merged = dispatch.pipelineName.rfind("_gate_up");
-    if (merged == std::string::npos) {
+    if (merged == std::string::npos || dispatch.pipelineName.starts_with("moe_expert_int8_")) {
       dispatches.push_back(std::move(dispatch));
       continue;
     }
@@ -1007,7 +1007,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
     const bool chainedGrid = chainedPass(dispatch.pipelineName);
-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
+    require(dispatch.pipelineName.starts_with("moe_expert_") == (grid != nullptr) &&
                 (!grid || ((chainedGrid ? grid[0] == dispatch.threadgroups.x / plan.maximumTiles() * tiles &&
                                               grid[1] == 1 && dispatch.threadgroups.y == 1
                                         : grid[0] == dispatch.threadgroups.x && grid[1] == tiles &&
@@ -1020,9 +1020,28 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     int8Passes += pass.starts_with("moe_expert_int8_");
   }
   const bool int8 = int8Passes != 0;
-  require(int8 ? int8Passes == 3 && downPasses == 1 && gateUpPasses == 0 : gateUpPasses == 1 && downPasses == 1,
-          label + (int8 ? ": the int8 passes are not gate, up and down" :
-                          ": gate and up do not run in one pass before down"));
+  require(gateUpPasses == 1 && downPasses == 1 && (!int8 || int8Passes == 2),
+          label + ": gate and up do not run in one pass before down");
+  // The int8 passes' intermediate: a grouped row's value n as the down pass takes it, its code times its group's
+  // scale, which lies beside the scale times the sum of the group's codes.
+  const uint32_t routes = rows * kRoutes;
+  const auto *codes = static_cast<const int8_t *>(b.moe.scratch.intermediateCodes.contents());
+  const auto *scales = static_cast<const float *>(b.moe.scratch.intermediateScales.contents());
+  const auto coded = [&](uint32_t grouped, uint32_t n) {
+    const uint32_t k = n % GGUF_PREFILL_INT8_GROUP, g = n - k;
+    return codes[uint64_t{grouped} * kIntermediate + g + gguf_int8_rows_position(k)];
+  };
+  const auto groupScale = [&](uint32_t grouped, uint32_t n) {
+    return scales + 2 * (uint64_t{n / GGUF_PREFILL_INT8_GROUP} * routes + grouped);
+  };
+  if (int8)
+    for (uint32_t grouped = 0; grouped < routes; ++grouped)
+      for (uint32_t n = 0; n < kIntermediate; n += GGUF_PREFILL_INT8_GROUP) {
+        int sum = 0;
+        for (uint32_t k = 0; k < GGUF_PREFILL_INT8_GROUP; ++k) sum += coded(grouped, n + k);
+        const float *scale = groupScale(grouped, n);
+        require(scale[1] == scale[0] * float(sum), label + ": a group's scale does not carry its codes' sum");
+      }
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
     // Routes: the fp64 top-k by descending key, ascending id, the key the
@@ -1125,8 +1144,11 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
             lo = std::min(lo, uc * sc);
             hi = std::max(hi, uc * sc);
           }
-        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
-        const float got = float(intermediate[uint64_t{grouped} * kIntermediate + n]);
+        // An int8 plan stores the value to within half a step of its group.
+        const double step8 = int8 ? groupScale(grouped, n)[0] : 0;
+        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7 + 0.5001 * step8;
+        const float got = int8 ? float(coded(grouped, n)) * groupScale(grouped, n)[0]
+                               : float(intermediate[uint64_t{grouped} * kIntermediate + n]);
         h[n] = got;
         const double exact = upFactor(bf16(u.value)) * gateFactor(bf16(g.value));
         if (!(got >= bf16(lo - slack) && got <= bf16(hi + slack)))
@@ -1147,9 +1169,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
         const uint64_t row = place * kHidden + n;
         const float *w = (isShared ? m.shared[2] : m.routed[2]).row(row);
         const Dot y = scaled(dot(h.data(), w, kIntermediate), m.scale(2, expert));
-        const double e = int8 ? projectionBound(y, false) +
-                                    m.scale(2, expert) * int8ActivationError(h.data(), w, kIntermediate)
-                              : projectionBound(y, true);
+        // (An int8 plan's h are the values its codes stand for.)
+        const double e = projectionBound(y, !int8);
         const float got = float(down[uint64_t{grouped} * kHidden + n]);
         if (!inside(got, y.value, e))
           fail(label + ": down of row " + std::to_string(r) + " expert " + std::to_string(expert) + " column " +
@@ -1182,10 +1203,10 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   }
   if (!twoPasses || (plan.configuration().matrixTile && readByEntry(m))) return result;
   std::deque<MoeGgufExpertParams> passes;
-  const MetalBuffer gate = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes(), "moe-two-pass-gate");
-  // The grouped rows of the steps' tiles, as many as a gather writes into a grouped input.
-  const MetalBuffer grouped = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes() / kIntermediate * kHidden,
-                                    "moe-two-pass-grouped");
+  // The gate of the steps' tiles' grouped rows, and their input, as many as a gather writes into a grouped input.
+  const uint64_t tileRows = uint64_t{routes} + plan.tileRows() - 1;
+  const MetalBuffer gate = zeros(backend, tileRows * kIntermediate * 2, "moe-two-pass-gate");
+  const MetalBuffer grouped = zeros(backend, tileRows * kHidden * 2, "moe-two-pass-grouped");
   CommandGraph gathers;
   const std::vector<ComputeDispatch> reference = fullGridsTwoPasses(graph, gate, passes, gathers, grouped);
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
@@ -1329,8 +1350,9 @@ void bufferExtents(MetalBackend &backend) {
 }
 
 // The int8 passes (MoeConfig::int8Passes) of a block whose six projections are one format: af4g64 and af5g64, which
-// the passes take (quant_moe_int8_format, and so moeInt8Experts for the block), run them, each pass inside the int8
-// rule's interval, a row's result the same in every chunk (its codes and sums depend on its own inputs alone); af3g64,
+// the passes take (quant_moe_int8_format, and so moeInt8Experts for the block), run them, the gate/up pass inside the
+// int8 rule's interval and the down pass inside fp64's over the codes it reads, a row's result the same in every chunk
+// (its codes and sums depend on its own inputs alone); af3g64,
 // which the int8 tile does not take, and Q8_0, which it takes for dense projections alone, keep the staged passes,
 // and so does a plan without int8Passes (--activations bf16). As the plans select them, the passes run only
 // where the device's family runs the int8 prefill tile (ProjectionCalibration::prefillInt8: not Apple9, where the
@@ -1372,6 +1394,8 @@ int int8Experts(MetalBackend &backend) {
       for (const uint32_t rows : {kRaggedChunkRows, 33u, 16u, 1u}) {
         MoeConfig config{MoeExpertTile::M32};
         config.int8Passes = on && runs && takes;
+        // One chunk's down threadgroups run several column tiles each: its rows too are the widest chunk's.
+        if (config.int8Passes && rows == 33) config.downColumnTiles = splash::ops::kMoeDownColumnTiles;
         const MoePlan plan = MoE::plan(kShape, rows, config);
         const std::string label = std::string(fmtName(f)) + (on ? " int8" : " staged") + " prefill rows=" +
                                   std::to_string(rows);

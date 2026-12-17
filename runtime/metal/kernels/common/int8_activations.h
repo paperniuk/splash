@@ -36,18 +36,18 @@ inline bool int8_activation_not_finite(bfloat4 value) {
 }
 
 // The int8 activations (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states) by this rule: one simdgroup writes
-// the 64-input groups 2 span and 2 span + 1 of a row of `groups`, the second where the row holds it. Lane l takes the
-// four inputs whose codes fill word l % 16 of group l / 16 (gguf_int8_rows_position: i, 16 + i, i + 1 and 17 + i of a
-// 32-group), and stores them at once; its group's first lane the scales, at row stride `storage_rows`.
+// two groups of 64 inputs, lanes 0 to 15 the one and lanes 16 to 31 the other, each where its lanes are `live`. A lane
+// takes the four inputs of its group, input(i) for i from 0 to 63, whose codes fill word lane % 16 of the group's
+// `codes` (gguf_int8_rows_position: i, 16 + i, i + 1 and 17 + i of a 32-group), and stores them at once; the group's
+// first lane its `scales`.
 struct Int8Rows {
-  static void write(device const bfloat *row_input, device uint *row_codes, device uint2 *row_scales, uint storage_rows,
-                    uint groups, uint span, ushort lane) {
-    const uint second = lane / 16, word = lane % 16, g = 2 * span + second;
-    const bool live = g < groups;
+  template <class Input>
+  static void write(Input input, bool live, device uint *codes, device uint2 *scales, ushort lane) {
+    const uint second = lane / 16, word = lane % 16;
     bfloat4 x = bfloat4(0.0bf);
     if (live) {
-      device const bfloat *in = row_input + g * GGUF_PREFILL_INT8_GROUP + word / 8 * 32 + word % 8 * 2;
-      x = bfloat4(in[0], in[16], in[1], in[17]);
+      const uint i = word / 8 * 32 + word % 8 * 2;
+      x = bfloat4(input(i), input(i + 16), input(i + 1), input(i + 17));
     }
     // A reduction takes both groups' at once, a lane's value beside a zero for the group that is not its own.
     const auto own = [&](auto value) {
@@ -61,10 +61,9 @@ struct Int8Rows {
     const int4 q = int8_activation_code(v, block.inverse);
     const int2 sum = simd_sum(own(q.x + q.y + q.z + q.w));
     if (!live) return;
-    row_codes[g * (GGUF_PREFILL_INT8_GROUP / 4) + word] = as_type<uint>(char4(q));
+    codes[word] = as_type<uint>(char4(q));
     if (word == 0)
-      row_scales[ulong(g) * storage_rows] =
-          uint2(int8_activation_bits(block.scale, !faults[second]),
-                int8_activation_bits(block.scale * float(sum[second]), !faults[second]));
+      *scales = uint2(int8_activation_bits(block.scale, !faults[second]),
+                      int8_activation_bits(block.scale * float(sum[second]), !faults[second]));
   }
 };

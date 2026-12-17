@@ -1874,28 +1874,28 @@ shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`, `quant_moe_int8_fo
 Qwen3.6-35B-A3B MLX 4-bit, not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
 experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep bf16 activations,
 though the tile takes Q8_0 dense projections: no real model has run them on these passes, whose
-rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds
-the chunk's MoE input rows once,
-`moe_gather_int8` copies each route's codes and scales into the grouping's tiles, and
-`moe_expert_int8_<format>_<gate|up|down>` (`kernels/shared/moe_int8.metal`) run the tile over them,
-each tile's expert reached as the staged passes reach it, with the SwiGLU intermediate rounded by the
-same rule before down. A chunk takes these passes once its routes average six or more an expert
+rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds the
+chunk's MoE input rows once for all the experts that read them, and
+`moe_expert_int8_<format>_gate_up` (`kernels/shared/moe_int8.metal`) runs the tile's walk of K over
+each where it lies, through its route, as the matrix tile takes bf16 rows: no gather copies them. A
+threadgroup computes an expert's gate and up on the 64 columns of one group of the down pass's
+inputs, so it rounds their product by the same rule itself, into the grouped rows that
+`moe_expert_int8_<format>_down` reads, whose threadgroups run one column tile or on a wide grid four
+(`MoeConfig::downColumnTiles`). An expert's tile of up to 16 live rows runs one 16-row fragment, a
+fuller one two. A chunk takes these passes once its routes average six or more an expert
 (`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B and
 Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
-Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes were not shorter than the staged ones in
-every run, since the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
-they were (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone, before the bf16 passes ran on the matrix tile; against that they take 8-18% more time from 192 to
-1,024 rows of the 35B's shape on the M5 Max and as long at 2,048). Decode steps, smaller chunks, streamed experts,
-GGUF experts and other formats keep bf16 activations, and Apple9 runs none of the int8 tiles. On the
-35B MLX the passes took a 2,048-row chunk 9% less time than the staged ones on a 32-core M5 Max and 11%
-on a 20-core M5 Pro, 32K tokens of context 5% and 8%. With `--activations bf16` every chunk's experts
-run the bf16 passes, bit for bit. Against 1.7.0, whose dense projections already round, the next-token
-KL over 96 prefixes of six greedy transcripts is 1.3e-3
-(the same prefixes scored four at a time: 6.9e-4), the most likely token unchanged at every prefix;
-at 2K and 32K tokens of real text it is about that of a cache hit against a cold prefill (1.7e-2
-against 1.3e-2 at 2K, 6.7e-2 against 6.2e-2 at 32K), and a second turn does not add to it. The
-prefill arena holds the codes, 47 MB at 2,048 rows on the 35B.
+Qwen3.8-Flash-Next's (10 of 512), where they take as long as the bf16 passes; with more routes an
+expert they take less (a layer of the 35B's shape on an M5 Max, an M5 Pro and an M6 4-10% at 512
+rows and 19-22% at 2,048 in 4 bits, up to 8% and 8-16% in 5). Decode steps, smaller chunks, streamed
+experts, GGUF experts and other formats keep bf16 activations, and Apple9 runs none of the int8
+tiles. With `--activations bf16` every chunk's experts run the bf16 passes, bit for bit. Against
+1.7.0, whose dense projections already round, the next-token KL over 96 prefixes of six greedy
+transcripts is 1.3e-3 (the same prefixes scored four at a time: 6.9e-4), the most likely token
+unchanged at every prefix; at 2K and 32K tokens of real text it is about that of a cache hit against
+a cold prefill (1.7e-2 against 1.3e-2 at 2K, 6.7e-2 against 6.2e-2 at 32K), and a second turn does
+not add to it. The prefill arena holds the codes, 15 MB at 2,048 rows on the 35B, in place of the
+bf16 intermediate.
 
 ### LoRA updates
 

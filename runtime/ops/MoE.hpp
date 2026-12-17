@@ -347,8 +347,8 @@ struct MoeWorkspace final {
   uint64_t expertOutputBytes = 0;
   uint64_t inputCodesBytes = 0;
   uint64_t inputScalesBytes = 0;
-  uint64_t groupedCodesBytes = 0;
-  uint64_t groupedScalesBytes = 0;
+  uint64_t intermediateCodesBytes = 0;
+  uint64_t intermediateScalesBytes = 0;
   bool operator==(const MoeWorkspace &) const = default;
 };
 
@@ -364,8 +364,8 @@ struct MoeScratch final {
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
   // may read past its live rows (moe_expert_slab.h); a step whose passes read
-  // its rows in place (MoePlan::readsInPlace) has no grouped inputs, nor has
-  // one on int8 activations, whose rows are codes (groupedCodes). An oQh
+  // its rows in place (MoePlan::readsInPlace) has no grouped inputs, and one on
+  // int8 activations no bf16 intermediates (intermediateCodes). An oQh
   // block's passes rotate each pass's grouped rows into the grouped input,
   // which holds them with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather
@@ -381,12 +381,12 @@ struct MoeScratch final {
   metal::MetalBuffer expertIntermediate;
   metal::MetalBuffer expertOutput;
   // The int8 passes' (MoeConfig::int8Passes): the chunk's input rows as int8
-  // codes and their scales per 64 inputs, and the grouped rows' (the input's,
-  // then the intermediate's), a row per route. Empty for plans without them.
+  // codes and their scales per 64 inputs, and the grouped rows' intermediates,
+  // a row per route. Empty for plans without them.
   metal::MetalBuffer inputCodes;
   metal::MetalBuffer inputScales;
-  metal::MetalBuffer groupedCodes;
-  metal::MetalBuffer groupedScales;
+  metal::MetalBuffer intermediateCodes;
+  metal::MetalBuffer intermediateScales;
 };
 
 // Each scratch buffer with the workspace field that sizes it, in field order.
@@ -408,8 +408,8 @@ inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
     {&MoeScratch::expertOutput, &MoeWorkspace::expertOutputBytes, "MoE expert output"},
     {&MoeScratch::inputCodes, &MoeWorkspace::inputCodesBytes, "MoE input codes"},
     {&MoeScratch::inputScales, &MoeWorkspace::inputScalesBytes, "MoE input scales"},
-    {&MoeScratch::groupedCodes, &MoeWorkspace::groupedCodesBytes, "MoE grouped codes"},
-    {&MoeScratch::groupedScales, &MoeWorkspace::groupedScalesBytes, "MoE grouped scales"},
+    {&MoeScratch::intermediateCodes, &MoeWorkspace::intermediateCodesBytes, "MoE intermediate codes"},
+    {&MoeScratch::intermediateScales, &MoeWorkspace::intermediateScalesBytes, "MoE intermediate scales"},
 }};
 static_assert(sizeof(MoeWorkspace) == kMoeScratchFields.size() * sizeof(uint64_t) &&
               sizeof(MoeScratch) == kMoeScratchFields.size() * sizeof(metal::MetalBuffer),
@@ -471,8 +471,8 @@ struct MoeConfig final {
   // (MoePlan::readsInPlace; selectMoe).
   bool matrixTile = false;
   // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
-  // matrix tile runs in turn, a divisor of the hidden size's; one where the
-  // passes chain (selectMoe).
+  // matrix tile or the int8 passes runs in turn, a divisor of the hidden
+  // size's; one where the passes chain (selectMoe).
   uint8_t downColumnTiles = 1;
   bool operator==(const MoeConfig &) const = default;
 };
@@ -498,9 +498,9 @@ public:
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
   // Whether the gate/up pass reads the step's rows in place, through the
   // grouped routes, and the step runs no gather: a narrow step's, and one on
-  // the matrix tile (MoeConfig::matrixTile), whose lanes load each live row
-  // where it lies.
-  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }
+  // the matrix tile (MoeConfig::matrixTile) or the int8 passes, whose lanes
+  // load each live row where it lies.
+  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile || config_.int8Passes; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.

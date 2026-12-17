@@ -1532,7 +1532,9 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) {
                 const MoeConfig c = config(rows);
-                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, c.downColumnTiles};
+                // The int8 down pass runs one column tile or several in one pipeline.
+                const uint8_t downTiles = c.int8Passes ? 1 : c.downColumnTiles;
+                return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles};
               },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,

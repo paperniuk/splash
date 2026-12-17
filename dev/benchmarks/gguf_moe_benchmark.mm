@@ -309,10 +309,7 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
-      if (on) {
-        config.matrixTile = config.chainedPasses = false;
-        config.downColumnTiles = 1;
-      }
+      if (on) config.matrixTile = config.chainedPasses = false;
       return MoE::plan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).

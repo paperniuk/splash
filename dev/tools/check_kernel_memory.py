@@ -51,10 +51,9 @@ from pathlib import Path
 # which starts to hand over, or stops, leaves its entry.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_q80_dense_*residual*"
-        " moe_expert_int8_*_up* ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* ane_ffn_join",
         "output",
-        "each thread adds to its own elements, or gates them",
+        "each thread adds to its own elements",
     ),
     (
         "hyper_connection_combine loop_adapter_* ngram_embedding_conv",

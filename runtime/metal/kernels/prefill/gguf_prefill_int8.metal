@@ -44,9 +44,13 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
   constexpr uint Rows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
   const uint span = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group, groups = p.input_size / GGUF_PREFILL_INT8_GROUP;
   if (2 * span >= groups) return;
-  for (uint row = tid.y * Rows, end = min(row + Rows, p.rows); row < end; ++row)
-    Int8Rows::write(input + ulong(row) * p.input_size, reinterpret_cast<device uint *>(codes + ulong(row) * p.input_size),
-                    reinterpret_cast<device uint2 *>(scales) + row, p.storage_rows, groups, span, lane);
+  const uint g = 2 * span + lane / 16;
+  for (uint row = tid.y * Rows, end = min(row + Rows, p.rows); row < end; ++row) {
+    const ulong group = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
+    device const bfloat *x = input + group;
+    Int8Rows::write([x](uint i) { return x[i]; }, g < groups, reinterpret_cast<device uint *>(codes + group),
+                    reinterpret_cast<device uint2 *>(scales) + ulong(g) * p.storage_rows + row, lane);
+  }
 }
 
 // The (column, row) of index `at` of a grid of threadgroups, grid.x by grid.y: runs of `down` of them take each column

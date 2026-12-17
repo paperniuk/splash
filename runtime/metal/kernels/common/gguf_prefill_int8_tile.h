@@ -253,13 +253,12 @@ inline constexpr bool prefill_int8_early(uint format) {
 }
 
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
-// tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue, of weights
-// in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
+// tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
+// type.
 template <uint F, bool Early, GgufEpilogue Ep, class Out>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              float scale = 1.0f) {
+                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane) {
   constexpr int BM = kInt8RowFrags * kInt8FragM;
   static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
@@ -277,6 +276,6 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       const uint m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
       if (m >= p.rows) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
-      output[o] = gguf_epilogue<Ep, Out>(cf[i][e] * scale, aux, o);
+      output[o] = gguf_epilogue<Ep, Out>(cf[i][e], aux, o);
     }
 }
