@@ -6,13 +6,14 @@
 // (message_gate_test.metal):
 // - the convolution, static and dynamic taps, each output, over a prompt
 //   chunk's packed sequences from their states, the state after them, a chunk
-//   split in two carrying the state (the same bits as one chunk), states
-//   captured inside the sequences by the convolution's dispatches;
+//   split in two carrying the state (the same bits as one chunk), inside a
+//   tile and between two, states captured inside the sequences by the
+//   convolution's dispatches, inside a tile and at its last row;
 // - a verify block's tree, whose rows tap their paths, the tape, and the
 //   commit of accepted paths of two lanes, rejected rows and all, and a
 //   decode capture's fold of a path's first rows, bit for bit the commit of
 //   a lane that retained exactly those;
-// - a verify step's two convolutions in one dispatch
+// - a prompt chunk's and a verify step's two convolutions in one dispatch
 //   (ShortConvolution::addConvolutionPair), the keys and values of rows of
 //   their own or of one projection's rows of both, bit for bit each one's own
 //   dispatch (`bitwise`, uninstrumented), the tape too, and each of those
@@ -245,9 +246,10 @@ ConvRun runPrompt(MetalBackend &backend, const ConvCase &c, std::span<const ops:
 void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
   std::mt19937 rng(7 + shape.dynamicHeads);
   const ops::ShortConvState state{256, shape.channels + 512};
-  // Two sequences of 9 and 2 rows (shorter than the state) packed.
-  const std::array<ops::LaneRows, 2> lanes{{{0, 9}, {9, 2}}};
-  const ConvCase c = convCase(rng, shape, state, 11, 2);
+  // Three sequences packed, of 41 rows (whole tiles and a part of one), of 2 (shorter than the state) and of 32
+  // (whole tiles, as most of a prompt's chunks are).
+  const std::array<ops::LaneRows, 3> lanes{{{0, 41}, {41, 2}, {43, 32}}};
+  const ConvCase c = convCase(rng, shape, state, 75, 3);
   const std::string scope = std::string("short convolution (") + (shape.dynamic() ? "dynamic" : "static") + ")";
   const auto input = [&](uint32_t s, int t, uint32_t ch) -> double {
     return t >= 0 ? c.input[size_t{lanes[s].first + uint32_t(t)} * shape.channels + ch]
@@ -269,14 +271,17 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
             // bf16(y) on the residual (bf16 for Sum): one bf16 step of y,
             // then (RoundedSum) the sum's.
             const double r = c.residual[size_t{row} * shape.channels + ch];
-            const double sum = (output == ops::ShortConvOutput::Sum ? roundBf16(r) : r) + y;
+            const double before = output == ops::ShortConvOutput::Sum ? roundBf16(r) : r, sum = before + y;
             ok &= std::fabs(g - sum) <= std::fabs(y) / 128 + std::fabs(sum) / 128 + 1e-3;
+            // What a Sum adds is a bf16 value, but for the fp32 sum's rounding.
+            if (output == ops::ShortConvOutput::Sum)
+              ok &= std::fabs(g - before - roundBf16(g - before)) <= std::ldexp(std::max(std::fabs(g), std::fabs(before)), -22);
           }
         }
     const char *name = output == ops::ShortConvOutput::Plain ? "bf16 rows"
                        : output == ops::ShortConvOutput::Sum ? "fp32 of a bf16 residual plus the rows"
                                                              : "bf16 of an fp32 residual plus the rows";
-    check(ok, scope + ": " + name + " of two packed sequences from their states");
+    check(ok, scope + ": " + name + " of three packed sequences from their states");
     bool okState = true;
     for (uint32_t s = 0; s < lanes.size(); ++s)
       for (uint32_t j = 0; j < kStateRows; ++j)
@@ -288,31 +293,37 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
         }
     check(okState, scope + ": each sequence's state after its rows, its columns alone");
   }
-  // The rows split into chunks of 4 and 5 rows of one sequence, carrying the
-  // state, give the bits of one chunk of its 9 rows.
-  const std::array<ops::LaneRows, 1> whole{{{0, 9}}};
-  ConvCase nine = c;
-  nine.rows = 9;
-  const ConvRun one = runPrompt(backend, nine, whole, ops::ShortConvOutput::Plain);
-  ConvCase first = c, second = c;
-  first.rows = 4;
-  first.input.resize(size_t{4} * shape.channels);
-  second.rows = 5;
-  second.input.assign(c.input.begin() + size_t{4} * shape.channels, c.input.begin() + size_t{9} * shape.channels);
-  second.dynamic.assign(c.dynamic.begin() + size_t{4} * kDynamicStride, c.dynamic.end());
-  const std::array<ops::LaneRows, 1> four{{{0, 4}}}, five{{{0, 5}}};
-  const ConvRun a = runPrompt(backend, first, four, ops::ShortConvOutput::Plain);
-  second.states = {std::vector<float>(a.states[0].size())};
-  for (size_t i = 0; i < a.states[0].size(); ++i) second.states[0][i] = f32(a.states[0][i]);
-  const ConvRun b = runPrompt(backend, second, five, ops::ShortConvOutput::Plain);
-  std::vector<double> split = a.outputs;
-  split.insert(split.end(), b.outputs.begin(), b.outputs.end());
-  check(split == one.outputs && b.states[0] == one.states[0],
-        scope + ": a chunk split in two carrying the state gives one chunk's bits and state");
-  // States captured inside the sequences by the convolution's dispatch: six
-  // (more than one dispatch writes), in both sequences, one at a sequence's
-  // last row and one before the state's rows.
-  const std::array<CaptureAt, 6> captures{{{0, 1}, {0, 5}, {1, 1}, {0, 9}, {1, 2}, {0, 2}}};
+  // The rows of one sequence split into two chunks, carrying the state, give
+  // the bits of one chunk of its 41 rows: split inside a tile (4 and 37 rows)
+  // and between two (32 and 9).
+  const std::array<ops::LaneRows, 1> whole{{{0, 41}}};
+  ConvCase all = c;
+  all.rows = 41;
+  const ConvRun one = runPrompt(backend, all, whole, ops::ShortConvOutput::Plain);
+  for (const uint32_t at : {4u, 32u}) {
+    ConvCase first = c, second = c;
+    first.rows = at;
+    first.input.resize(size_t{at} * shape.channels);
+    second.rows = 41 - at;
+    second.input.assign(c.input.begin() + size_t{at} * shape.channels, c.input.begin() + size_t{41} * shape.channels);
+    second.dynamic.assign(c.dynamic.begin() + size_t{at} * kDynamicStride, c.dynamic.end());
+    const std::array<ops::LaneRows, 1> before{{{0, at}}}, after{{{0, 41 - at}}};
+    const ConvRun a = runPrompt(backend, first, before, ops::ShortConvOutput::Plain);
+    second.states = {std::vector<float>(a.states[0].size())};
+    for (size_t i = 0; i < a.states[0].size(); ++i) second.states[0][i] = f32(a.states[0][i]);
+    const ConvRun b = runPrompt(backend, second, after, ops::ShortConvOutput::Plain);
+    std::vector<double> split = a.outputs;
+    split.insert(split.end(), b.outputs.begin(), b.outputs.end());
+    check(split == one.outputs && b.states[0] == one.states[0],
+          scope + ": a chunk split in two after row " + std::to_string(at) +
+              " carrying the state gives one chunk's bits and state");
+  }
+  // States captured inside the sequences by the convolution's dispatches: nine
+  // (more than two dispatches write), in every sequence, one at a sequence's
+  // last row and three at a tile's, one of rows of two tiles and one before
+  // the state's rows.
+  const std::array<CaptureAt, 9> captures{
+      {{0, 1}, {0, 17}, {1, 1}, {0, 41}, {1, 2}, {0, 2}, {0, 32}, {2, 16}, {2, 32}}};
   const ConvRun got = runPrompt(backend, c, lanes, ops::ShortConvOutput::Plain, captures);
   bool okCaptures = true;
   for (size_t q = 0; q < captures.size(); ++q)
@@ -320,7 +331,66 @@ void convPromptTest(MetalBackend &backend, ops::ShortConvShape shape) {
       for (uint32_t ch = 0; ch < shape.channels; ++ch)
         okCaptures &= f32(got.captured[q][size_t{j} * state.stride + state.column + ch]) ==
                       input(captures[q].sequence, int(captures[q].row) - int(kStateRows) + int(j), ch);
-  check(okCaptures, scope + ": six states captured inside two sequences by the convolution's dispatches");
+  check(okCaptures, scope + ": nine states captured inside three sequences by the convolution's dispatches");
+}
+
+// A prompt chunk's keys and values in one dispatch
+// (ShortConvolution::addConvolutionPair) against each one's own: three packed
+// sequences, of 41 rows, of 2 and of 32, their states' columns side by side in
+// one matrix, and three states captured inside them. Uninstrumented (`exact`)
+// each output bit for bit, under shader validation within a bf16 step; the
+// states after the rows and the captured ones exactly, their other columns
+// untouched.
+void convPromptPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool exact) {
+  std::mt19937 rng(53 + shape.dynamicHeads);
+  const std::array<ops::LaneRows, 3> lanes{{{0, 41}, {41, 2}, {43, 32}}};
+  const uint32_t rows = 75, channels = shape.channels, stride = 2 * channels + 384;
+  const std::array<ops::ShortConvState, 2> states{ops::ShortConvState{128, stride},
+                                                  ops::ShortConvState{128 + channels, stride}};
+  const std::array<ConvCase, 2> cases{convCase(rng, shape, states[0], rows, 3),
+                                      convCase(rng, shape, states[1], rows, 3)};
+  std::vector<MetalBuffer> in;
+  for (const std::vector<float> &matrix : cases[0].states) in.push_back(upload(backend, bf16s(matrix)));
+  const MetalBuffer layout = laneRowsOf(backend, lanes);
+  struct Run {
+    std::array<std::vector<uint16_t>, 2> outputs;
+    std::vector<std::vector<uint16_t>> states;
+  };
+  const auto runBoth = [&](bool pair) {
+    std::array<ops::ShortConvBuffers, 2> buffers;
+    for (size_t i = 0; i < 2; ++i)
+      buffers[i] = {upload(backend, bf16s(cases[i].input)), upload(backend, cases[i].taps),
+                    shape.dynamic() ? upload(backend, bf16s(cases[i].dynamic)) : MetalBuffer{}, kDynamicStride,
+                    {}, scratch(backend, size_t{rows} * channels * 2)};
+    const std::vector<uint16_t> untouched(size_t{kStateRows} * stride, 0x7FC1);
+    const auto matrix = [&] { return upload(backend, untouched); };
+    const std::vector<MetalBuffer> out{matrix(), matrix(), matrix()};
+    const std::array<ops::ShortConvCapture, 3> captures{{{0, 18, matrix()}, {0, 32, matrix()}, {2, 32, matrix()}}};
+    const ops::LaneTable matrices = ops::laneTable({in, out});
+    const ops::LayoutRows layoutRows{3, rows, 41};
+    CommandGraph graph;
+    if (pair)
+      ops::ShortConvolution::addConvolutionPair(graph, buffers, shape, states, matrices, layout, layoutRows, captures);
+    else
+      for (size_t i = 0; i < 2; ++i)
+        ops::ShortConvolution::addConvolution(graph, buffers[i], shape, ops::ShortConvOutput::Plain, matrices, states[i],
+                                              layout, layoutRows, captures);
+    run(backend, graph);
+    Run r;
+    for (size_t i = 0; i < 2; ++i) r.outputs[i] = download<uint16_t>(buffers[i].output, size_t{rows} * channels);
+    for (const MetalBuffer &state : {out[0], out[1], out[2], captures[0].state, captures[1].state, captures[2].state})
+      r.states.push_back(download<uint16_t>(state, untouched.size()));
+    return r;
+  };
+  const Run alone = runBoth(false), pair = runBoth(true);
+  bool same = true;
+  for (size_t i = 0; i < 2; ++i)
+    for (size_t v = 0; v < alone.outputs[i].size(); ++v)
+      same &= pair.outputs[i][v] == alone.outputs[i][v] ||
+              (!exact && closeBf16(f32(pair.outputs[i][v]), f32(alone.outputs[i][v])));
+  check(same && pair.states == alone.states,
+        std::string("short convolution pair of a prompt's rows (") + (shape.dynamic() ? "dynamic" : "static") +
+            "): each output, its states after the rows and those captured inside them as its own dispatch's");
 }
 
 // Two lanes' verify blocks: lane 0 a tree (a chain of four, a branch off row
@@ -529,7 +599,7 @@ void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProj
     ops::ShortConvolution::addConvolution(graph, alone[i], shape, ops::ShortConvOutput::Plain, ops::laneTable({in}),
                                           states[i], layout, {2, rows, 8}, {}, treeRows, aloneTape);
   ops::ShortConvolution::addConvolutionPair(graph, pair, shape, states, ops::laneTable({in}), layout, {2, rows, 8},
-                                            treeRows, pairTape);
+                                            {}, treeRows, pairTape);
   run(backend, graph);
   const size_t values16 = size_t{rows} * channels;
   bool same = true, close = true;
@@ -593,7 +663,7 @@ void convPairRefusals(MetalBackend &backend) {
     CommandGraph graph;
     try {
       ops::ShortConvolution::addConvolutionPair(graph, buffers, shape, states, ops::laneTable({in}), layout,
-                                                {1, rows, rows}, tree, tape);
+                                                {1, rows, rows}, {}, tree, tape);
     } catch (const std::invalid_argument &) {
       return false;
     }
@@ -967,19 +1037,15 @@ void normEpilogueTest(MetalBackend &backend) {
         }
 }
 
-// The mix and the convolution's sums against fp64, as 1.7.4 took them
-// (mix_conv_precision_test.metal) and as this tree does, whose mix runs
-// itself: a mix of one query over five states, random and at magnitudes 1e-3
-// to 1e3, its states of scales 1 to 30 as a stack's blocks are, its query of
-// sd 0.2, each output value's error in its row's root mean square (a value
-// near zero counts by its row's size), max and mean; and a static convolution
-// of 4 taps at the same magnitudes, Sum onto a bf16 residual, its outputs'
-// error in units of their bf16 step. Printed, the tree's against 1.7.4's; it
-// fails where the tree's error passes 1.7.4's by more than a tenth.
-// The convolution's parameters (mix_conv_precision_test.metal).
-struct ConvPrecisionParams {
-  uint32_t channels, ordered;
-};
+// The mix and the convolution against fp64, as 1.7.4 took their sums
+// (mix_conv_precision_test.metal) and as this tree's own kernels do: a mix of
+// one query over five states, random and at magnitudes 1e-3 to 1e3, its states
+// of scales 1 to 30 as a stack's blocks are, its query of sd 0.2, each output
+// value's error in its row's root mean square (a value near zero counts by its
+// row's size), max and mean; and a static convolution of 4 taps at the same
+// magnitudes, Sum onto a bf16 residual, its outputs' error in units of their
+// bf16 step. Printed, the tree's against 1.7.4's; it fails where the tree's
+// error passes 1.7.4's by more than a tenth.
 void mixConvPrecisionTest(MetalBackend &backend) {
   constexpr uint32_t hidden = 2304, rows = 32, stack = 4, channels = 2304;
   std::printf("op precision against fp64: magnitude, 1.7.4's and this tree's max / mean error\n");
@@ -1030,18 +1096,28 @@ void mixConvPrecisionTest(MetalBackend &backend) {
     std::printf("  mix, magnitude %g: outputs %.3g / %.3g against %.3g / %.3g\n", magnitude, maxError[0], meanError[0],
                 maxError[1], meanError[1]);
     noWorse &= maxError[1] <= 1.1 * maxError[0] + 1e-9 && meanError[1] <= 1.1 * meanError[0] + 1e-12;
-    // The convolution of a chain of rows at the magnitude.
+    // The convolution of a chain of rows at the magnitude, from a state of zeros.
     const std::vector<float> input = bf16Values(randoms(rng, size_t{rows} * channels, float(magnitude)));
     const std::vector<float> taps = randoms(rng, size_t{channels} * kTaps, 0.4f);
     const std::vector<float> residual = bf16Values(randoms(rng, size_t{rows} * channels, float(magnitude)));
     const MetalBuffer inputBuffer = upload(backend, bf16s(input)), tapsBuffer = upload(backend, taps),
                       residualBuffer = upload(backend, bf16s(residual));
     double convMax[2]{}, convMean[2]{};
-    for (const uint32_t ordered : {0u, 1u}) {
+    for (const bool tree : {false, true}) {
       const MetalBuffer output = scratch(backend, size_t{rows} * channels * 4);
       CommandGraph graph;
-      graph.add("conv_precision_test", {inputBuffer, tapsBuffer, residualBuffer, output}, ConvPrecisionParams{channels, ordered},
-                {rows, (channels + 255) / 256, 1}, {256, 1, 1});
+      if (tree) {
+        const std::vector<uint16_t> zeros(size_t{kStateRows} * channels);
+        const std::vector<MetalBuffer> before{upload(backend, zeros)}, after{upload(backend, zeros)};
+        const std::array<ops::LaneRows, 1> lane{{{0, rows}}};
+        const ops::ShortConvBuffers buffers{inputBuffer, tapsBuffer, {}, 0, residualBuffer, output};
+        ops::ShortConvolution::addConvolution(graph, buffers, {channels, 0}, ops::ShortConvOutput::Sum,
+                                              ops::laneTable({before, after}), {0, channels}, laneRowsOf(backend, lane),
+                                              {1, rows, rows});
+      } else {
+        graph.add("conv_precision_test", {inputBuffer, tapsBuffer, residualBuffer, output}, channels,
+                  {rows, (channels + 255) / 256, 1}, {256, 1, 1});
+      }
       run(backend, graph);
       const auto got = download<float>(output, size_t{rows} * channels);
       for (uint32_t r = 0; r < rows; ++r)
@@ -1054,16 +1130,15 @@ void mixConvPrecisionTest(MetalBackend &backend) {
           // In bf16 steps of y, the rounding the kernel takes.
           const double step = std::max(std::fabs(y), 1e-30) / 128;
           const double error = std::fabs((got[size_t{r} * channels + ch] - residual[size_t{r} * channels + ch]) - y) / step;
-          convMax[ordered] = std::max(convMax[ordered], error);
-          convMean[ordered] += error / (double(rows) * channels);
+          convMax[tree] = std::max(convMax[tree], error);
+          convMean[tree] += error / (double(rows) * channels);
         }
     }
     std::printf("  convolution, magnitude %g: %.3g / %.3g bf16 steps against %.3g / %.3g\n", magnitude, convMax[0],
                 convMean[0], convMax[1], convMean[1]);
     noWorse &= convMax[1] <= 1.1 * convMax[0] + 1e-9 && convMean[1] <= 1.1 * convMean[0] + 1e-12;
   }
-  check(noWorse, "the mix and the convolution's ordered sums no less accurate against fp64 than 1.7.4's, at "
-                 "magnitudes 1e-3 to 1e3");
+  check(noWorse, "the mix and the convolution no less accurate against fp64 than 1.7.4's, at magnitudes 1e-3 to 1e3");
 }
 
 // A decode step's FFN mix running its mixer's output convolution
@@ -1657,11 +1732,13 @@ int main(int argc, const char *argv[]) {
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: convolution-mix-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
       if (bitwise) {
-        // Uninstrumented: the combine's convolution, the pair's and the mix's alone, exact.
+        // Uninstrumented: the combine's convolution, the pairs' and the mix's alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
         combineConvolutionTest(backend, true);
-        for (const ops::ShortConvShape shape : {ops::ShortConvShape{1024, 0}, ops::ShortConvShape{1024, 8}})
+        for (const ops::ShortConvShape shape : {ops::ShortConvShape{1024, 0}, ops::ShortConvShape{1024, 8}}) {
           for (const bool oneProjection : {false, true}) convPairTest(backend, shape, oneProjection, true);
+          convPromptPairTest(backend, shape, true);
+        }
         convolvedMixTest(backend, true);
         std::cout << (failures ? "convolution and mix kernel bitwise tests FAILED\n"
                                : "convolution and mix kernel bitwise tests PASS\n");
@@ -1679,6 +1756,8 @@ int main(int argc, const char *argv[]) {
       for (const ops::ShortConvShape shape : {ops::ShortConvShape{1024, 0}, ops::ShortConvShape{1024, 8}})
         for (const bool oneProjection : {false, true})
           convPairTest(backend, shape, oneProjection, !std::getenv("MTL_SHADER_VALIDATION"));
+      for (const ops::ShortConvShape shape : {ops::ShortConvShape{1024, 0}, ops::ShortConvShape{1024, 8}})
+        convPromptPairTest(backend, shape, !std::getenv("MTL_SHADER_VALIDATION"));
       convPairRefusals(backend);
       for (const bool currentFloat : {false, true}) {
         for (const uint32_t queries : {1u, 3u, 4u})

@@ -588,10 +588,12 @@ of the two tensors side by side (`keyValueProjection`,
 `ops::Projection::sideBySide`), on one tensor's own plan, so each tensor's
 columns are the bits of its own projection, in one dispatch from one prepared
 input where its tile fuses them (the column and register tiles, and the staged
-tile of one row group); and it convolves every layer's keys and values in one dispatch
+tile of one row group). A layer's keys and values convolve in one dispatch
 (`ops::ShortConvolution::addConvolutionPair`), each the bits of its own
 dispatch, a pair from one projection's rows reading them as views
-(`ShortConvBuffers::inputStride`, `inputColumn`). Its draft reads it as its
+(`ShortConvBuffers::inputStride`, `inputColumn`). A thread of a convolution
+takes four channels, and of a prompt chunk 16 rows, each of which it reads
+once and passes down to the three rows after it that its taps weigh. Its draft reads it as its
 producer captured it
 (`QwenTargetDimensions`'s `draftReadsLayerInputs`): the target captures, at
 an id the draft reads, the rows passed into that application, its block

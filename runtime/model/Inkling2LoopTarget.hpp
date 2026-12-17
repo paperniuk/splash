@@ -132,6 +132,11 @@ private:
   // call (ops::MessageGate::add), which reads the mixes' rows normalized
   // where the mixes wrote them (ops::MessageGate::readsNormalized).
   void addGates(const PrefillStep &step, uint32_t application, uint32_t queries, std::span<const Gate> gates) const;
+  // The states captured inside a prompt chunk's sequences, as its
+  // convolutions take them, and the columns of a convolution of the
+  // application in each lane's state matrix.
+  [[nodiscard]] static std::vector<ops::ShortConvCapture> convolutionCaptures(const PrefillStep &step);
+  [[nodiscard]] ops::ShortConvState convolutionState(uint32_t application, Inkling2LoopConvolution convolution) const;
   // One of the application's convolutions over the step's rows: its state
   // columns in each lane's matrix, the sequences' states in and out, the
   // states captured inside them, and a decode step's tree and tape.

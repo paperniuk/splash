@@ -337,10 +337,9 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
 // and values of one row (a sliding layer's but where messages gate its inputs
 // apart) side by side as one projection (keyValueProjection), each the bits
 // of its own, in one dispatch from one prepared input where its tile fuses
-// them (the column and register tiles, and the staged tile of one row group),
-// and convolves them in one dispatch
-// (ops::ShortConvolution::addConvolutionPair), each the bits of its own
-// dispatch.
+// them (the column and register tiles, and the staged tile of one row group).
+// The keys' and the values' convolutions share a dispatch
+// (ops::ShortConvolution::addConvolutionPair), each the bits of its own.
 void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
                                       const std::array<metal::MetalBuffer, 3> &inputs) const {
   const uint32_t weightLayer = schedule_.weightLayer(application);
@@ -376,19 +375,12 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
     // The taps projections' rows, whole tiles wide (Inkling2LoopFullInputs).
     keys.dynamicStride = values.dynamicStride = taps.keyTaps.outputSize;
   }
-  if (const QwenTargetDecodeBuffers *d = step.decode) {
-    const std::array<ops::ShortConvBuffers, 2> both{keys, values};
-    const std::array<ops::ShortConvState, 2> states{
-        ops::ShortConvState{.column = schedule_.convolutionColumn(application, Inkling2LoopConvolution::Key),
-                            .stride = schedule_.stateColumns()},
-        ops::ShortConvState{.column = schedule_.convolutionColumn(application, Inkling2LoopConvolution::Value),
-                            .stride = schedule_.stateColumns()}};
-    ops::ShortConvolution::addConvolutionPair(step.graph, both, kv, states, step.auxiliary, b.laneRows,
-                                              step.layoutRows, d->tree, s.tape);
-  } else {
-    addConvolution(step, application, Inkling2LoopConvolution::Key, keys, kv, ops::ShortConvOutput::Plain);
-    addConvolution(step, application, Inkling2LoopConvolution::Value, values, kv, ops::ShortConvOutput::Plain);
-  }
+  ops::ShortConvolution::addConvolutionPair(
+      step.graph, std::array<ops::ShortConvBuffers, 2>{keys, values}, kv,
+      std::array<ops::ShortConvState, 2>{convolutionState(application, Inkling2LoopConvolution::Key),
+                                         convolutionState(application, Inkling2LoopConvolution::Value)},
+      step.auxiliary, b.laneRows, step.layoutRows, convolutionCaptures(step),
+      step.decode ? step.decode->tree : metal::MetalBuffer{}, step.decode ? s.tape : metal::MetalBuffer{});
 
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(kvLayer)];
@@ -422,20 +414,28 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
              mixer.outputProjection, outputPlan);
 }
 
+std::vector<ops::ShortConvCapture> Inkling2LoopTarget::convolutionCaptures(const PrefillStep &step) {
+  std::vector<ops::ShortConvCapture> captures;
+  for (uint32_t index = 0; index < step.sequences.size(); ++index)
+    for (const QwenTargetStateCapture &capture : step.sequences[index].stateCaptures)
+      captures.push_back({index, capture.row, capture.auxiliary});
+  return captures;
+}
+
+ops::ShortConvState Inkling2LoopTarget::convolutionState(uint32_t application,
+                                                         Inkling2LoopConvolution convolution) const {
+  return {.column = schedule_.convolutionColumn(application, convolution), .stride = schedule_.stateColumns()};
+}
+
 // A prompt sequence's state after its rows goes to its auxiliaryOut and a
 // state captured inside them to the capture's cell; a decode lane's rows'
 // inputs go to the step's tape, which the commit reads.
 void Inkling2LoopTarget::addConvolution(const PrefillStep &step, uint32_t application,
                                         Inkling2LoopConvolution convolution, const ops::ShortConvBuffers &buffers,
                                         ops::ShortConvShape shape, ops::ShortConvOutput output) const {
-  std::vector<ops::ShortConvCapture> captures;
-  for (uint32_t index = 0; index < step.sequences.size(); ++index)
-    for (const QwenTargetStateCapture &capture : step.sequences[index].stateCaptures)
-      captures.push_back({index, capture.row, capture.auxiliary});
-  const ops::ShortConvState state{.column = schedule_.convolutionColumn(application, convolution),
-                                  .stride = schedule_.stateColumns()};
-  ops::ShortConvolution::addConvolution(step.graph, buffers, shape, output, step.auxiliary, state,
-                                        step.buffers.laneRows, step.layoutRows, captures,
+  ops::ShortConvolution::addConvolution(step.graph, buffers, shape, output, step.auxiliary,
+                                        convolutionState(application, convolution), step.buffers.laneRows,
+                                        step.layoutRows, convolutionCaptures(step),
                                         step.decode ? step.decode->tree : metal::MetalBuffer{},
                                         step.decode ? step.scratch.tape : metal::MetalBuffer{});
 }

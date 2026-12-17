@@ -1,9 +1,8 @@
-// The block residual mix as 1.7.4 computed it, and the short convolution's
-// output as it did and as this tree does, for their error against fp64
-// (convolution-mix-kernels, mixConvPrecisionTest, which runs this tree's mix
-// itself). Compiled with the production flags and the file-scope pragma of the
-// kernels they copy; 1.7.4's convolution, whose file had none, turns
-// reassociation back on in its own body.
+// The block residual mix and the short convolution as 1.7.4 computed them, for
+// their error against fp64 beside that of this tree's own kernels
+// (convolution-mix-kernels, mixConvPrecisionTest). Compiled with the
+// production flags and the mix's file-scope pragma; 1.7.4's convolution, whose
+// file had none, turns reassociation back on in its own body.
 #pragma clang fp reassociate(off)
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/KernelABI.h"
@@ -43,11 +42,6 @@ struct Row {
 };
 
 }  // namespace precision_test
-
-struct ConvPrecisionParams {
-  uint32_t channels;
-  uint32_t ordered;
-};
 
 // One query's mix of a row's states (fp32 current rows) to `output`
 // [rows][hidden] as 1.7.4 ran it: each state's inverse RMS, a pass and a
@@ -107,13 +101,13 @@ kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device 
 }
 
 // One row's short convolution of static taps along a chain (rows t - 3 ..
-// t of `input`, the state before the first row zero), Sum onto a bf16
-// residual, at each channel: `ordered` 0 its sums as the compiler may order
-// them (1.7.4's short_convolution.metal, of no pragma), 1 in source order
-// (reassociate(off), this tree's short_convolution_output). Grid: (rows,
-// channel groups of 256).
+// t of `input`, the state before the first row zero) as 1.7.4 ran it, Sum onto
+// a bf16 residual, at each channel: its sums as the compiler may order them
+// (its short_convolution.metal had no pragma), its rounding to bf16 outside
+// them, where no compiler takes it for nothing. Grid: (rows, channel groups of
+// 256).
 inline float convolve_reassociated(device const bfloat *input, device const float *taps, uint channels, uint row,
-                                   uint c, float divisor) {
+                                   uint c) {
 #pragma clang fp reassociate(on)
   float sum = 0.0f;
   for (uint k = 0; k < SHORT_CONVOLUTION_TAPS; ++k) {
@@ -121,29 +115,15 @@ inline float convolve_reassociated(device const bfloat *input, device const floa
     const float x = back >= 0 ? float(input[ulong(back) * channels + c]) : 0.0f;
     sum += taps[ulong(c) * SHORT_CONVOLUTION_TAPS + (SHORT_CONVOLUTION_TAPS - 1 - k)] * x;
   }
-  return (sum + float(input[ulong(row) * channels + c])) / divisor;
-}
-inline float convolve_ordered(device const bfloat *input, device const float *taps, uint channels, uint row, uint c,
-                              float divisor) {
-  float sum = 0.0f;
-  for (uint k = 0; k < SHORT_CONVOLUTION_TAPS; ++k) {
-    const int back = int(row) - int(k);
-    const float x = back >= 0 ? float(input[ulong(back) * channels + c]) : 0.0f;
-    sum += taps[ulong(c) * SHORT_CONVOLUTION_TAPS + (SHORT_CONVOLUTION_TAPS - 1 - k)] * x;
-  }
-  return (sum + float(input[ulong(row) * channels + c])) / divisor;
+  return (sum + float(input[ulong(row) * channels + c])) / sqrt(float(SHORT_CONVOLUTION_TAPS + 1));
 }
 kernel void conv_precision_test(device const bfloat *input [[buffer(0)]], device const float *taps [[buffer(1)]],
                                 device const bfloat *residual [[buffer(2)]], device float *output [[buffer(3)]],
-                                constant ConvPrecisionParams &params [[buffer(4)]],
+                                constant uint &channels [[buffer(4)]],
                                 uint2 group [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-  const uint channels = params.channels, ordered = params.ordered;
   const uint row = group.x, c = group.y * 256 + tid;
   if (c >= channels) return;
-  const float divisor = sqrt(float(SHORT_CONVOLUTION_TAPS + 1));
-  const float y = ordered ? convolve_ordered(input, taps, channels, row, c, divisor)
-                          : convolve_reassociated(input, taps, channels, row, c, divisor);
   const ulong i = ulong(row) * channels + c;
-  output[i] = float(residual[i]) + float(bfloat(y));
+  output[i] = float(residual[i]) + float(bfloat(convolve_reassociated(input, taps, channels, row, c)));
 }
