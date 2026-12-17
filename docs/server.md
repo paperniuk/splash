@@ -1839,13 +1839,13 @@ at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
 7,676. The family's option report (`install/families.py`), which the app reads,
 offers `--thinking-token-budget` and `--thinking-end-text` to a family whose
 prompt or model opens the reasoning. Where the output may call a tool, a call's
-opening ends thinking too, so the end never lands inside a call. The engine
-takes any `<tool_call>` token for that opening, while the reply's reasoning ends
-only where `<tool_call>` is followed by `\n<function=`: a stray `<tool_call>` in
-the thinking ends the budget's count while the reasoning goes on, and the
-request's `reasoning_tokens` can then exceed the budget. Only the end is forced,
-and a close the model selects itself before the budget ends the count. Text
-completions have no reasoning split and refuse a budget with 400.
+opening ends thinking too, so the end never lands inside a call: the engine
+takes any `<tool_call>` token for that opening. The reply's reasoning can go on
+past it, after a stray `<tool_call>` that no `\n<function=` follows and after a
+call the model opens before its `</think>` ([tool calls](api.md#tool-calls)),
+and the request's `reasoning_tokens` can then exceed the budget. Only the end is
+forced, and a close the model selects itself before the budget ends the count.
+Text completions have no reasoning split and refuse a budget with 400.
 
 ## Strict thinking
 

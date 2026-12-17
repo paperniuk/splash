@@ -691,16 +691,22 @@ Besides:
   is named by its object's `name` as a header would name it, by the same rule,
   and is held until it closes; one whose object names no function is its text;
 - a repeated parameter keeps its first value, which has streamed;
-- text after a call stays content, with or without its `</tool_call>`;
+- text after a call stays content, with or without its `</tool_call>`, but
+  after one the model opens in its reasoning (below);
 - a call the token limit or a stop sequence cuts ends as the table above says;
 - JSON that would decode to a lone surrogate or nest past 122 levels keeps its
   text, which writes back as valid JSON, so that the call's arguments read back
   within the 128 levels the server reads where a request carries them deepest,
   as a `tool_use` block's `input` in a Messages history, five levels into the
   body;
-- a call's opening also ends the reasoning where a call may follow, but for a
-  model that opens its reasoning itself, as Flint does, which closes it before
-  a call.
+- a call the model opens in its reasoning, before the `</think>`, is a call
+  where one may follow, and the text after it is reasoning again up to that
+  `</think>`, to the output's end where the model writes none: Chat sends it in
+  `reasoning_content`, Responses in a `reasoning` item and Messages in a
+  `thinking` block after the call's. An opening there that names no function
+  ends the reasoning, and its text and what follows are content. A model that
+  opens its reasoning itself, as Flint does, closes it before a call, so there
+  a call's opening is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
 and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
