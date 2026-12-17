@@ -33,9 +33,10 @@ namespace splash::ops {
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
 // out[r][outOffset + n] = sum_k input[r][k] W[n][k] for rows r < `rows` of a
 // float segment, into a destination of `outStride` columns (LinearGguf.cpp).
+// `rowsFirst` lays the grid with its row tiles on x (floatRowsFirst).
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile);
+                  FloatOutput type, FloatTile tile, bool rowsFirst = false);
 // One of several float projections of an input, each into its own
 // destination on its own tile, as the QSA indexer projects its query and key.
 struct FloatProjection final {
@@ -49,7 +50,7 @@ struct FloatProjection final {
 // GGUF_FLOAT_PROJECTIONS (metal/abi/Gguf.h) consecutive ones of one value
 // type and tile, so that each one's outputs are those of its own dispatch.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type);
+                  uint32_t rows, FloatOutput type, bool rowsFirst = false);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
 // at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
@@ -533,6 +534,9 @@ public:
   // of rows in `formatId` (QuantizedSegment::rows) on this device
   // (selectFloatTile).
   [[nodiscard]] FloatTile ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept;
+  // Whether the grid of one of `rows` rows of `inputSize` inputs lies with its
+  // row tiles on x on this device (floatRowsFirst).
+  [[nodiscard]] bool ggufFloatRowsFirst(uint32_t rows, uint32_t inputSize) const noexcept;
   // The plan of `config` for `workload`, whether or not the device's policy
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,

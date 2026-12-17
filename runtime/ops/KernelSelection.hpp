@@ -135,6 +135,10 @@ struct SplitChoice final {
 // accelerator tile's 64-row tiles they fill, none where the device has no
 // accelerator or they are fewer than its fewest rows.
 [[nodiscard]] uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept;
+// Whether the grid of a float projection of `rows` rows of `inputSize` inputs,
+// on either tile, lies with its row tiles on x
+// (FloatTileCalibration::rowsFirstFromBytes): the same bits either way.
+[[nodiscard]] bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept;
 
 // The router format a MoE target's plans follow: one plan per step serves
 // every block (QwenTarget.cpp), at the format of most routers' rows, F32 for

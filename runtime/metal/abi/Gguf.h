@@ -289,8 +289,9 @@ struct GgufFloatParams {
   uint32_t output_size[GGUF_FLOAT_PROJECTIONS]; // N, a multiple of 8; 0 past the last projection
   uint32_t out_stride[GGUF_FLOAT_PROJECTIONS];  // columns of a destination row
   uint32_t out_offset[GGUF_FLOAT_PROJECTIONS];  // first destination column
+  uint32_t rows_first;                          // the grid is (row tiles, column tiles) if 1, (column tiles, row tiles) if 0
 };
-static_assert(sizeof(GgufFloatParams) == 32, "GGUF float parameters are 32 bytes on both sides");
+static_assert(sizeof(GgufFloatParams) == 36, "GGUF float parameters are 36 bytes on both sides");
 
 // Int8-activation decode of rotated PQ2_0 projections (ops::LinearConfig::decodeInt8): gguf_rotate_int8
 // (kernels/shared/gguf_rotation.metal) writes the rotated input as int8 rows [rows][width], each group of 32 inputs

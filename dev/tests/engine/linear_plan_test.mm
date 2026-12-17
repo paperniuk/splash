@@ -2210,6 +2210,36 @@ void registerSplitUnits(metal::MetalBackend &backend) {
 
 } // namespace
 
+// A projection's float segment lies its grid as the device's rule says
+// (Linear::ggufFloatRowsFirst): the 27B's alpha/beta, 96 columns of 5120
+// inputs in a projection of whole tiles, with the row tiles on x from 256 rows
+// (2.5 MiB) on a 10-core Apple9 GPU, with the column tiles there below them and
+// on every other GPU.
+void floatSegmentGrids(metal::MetalBackend &backend) {
+  constexpr uint32_t n = 128, gates = 96, k = 5120, most = 2048;
+  const Projection floats(
+      n, k, BlockWeights{{QuantizedSegment::floats(gates, k, allocate(backend, uint64_t{gates} * k * 4))}});
+  const LinearBuffers buffers{.input = allocate(backend, uint64_t{most} * k * 2),
+                              .output = allocate(backend, uint64_t{most} * n * 2)};
+  for (const auto &[family, cores] : {std::pair{9U, 10U}, {9U, 40U}, {10U, 16U}, {11U, 12U}}) {
+    const Linear linear = gpu(family, cores);
+    for (const uint32_t rows : {255U, 256U, most}) {
+      metal::CommandGraph graph;
+      (void)linear.add(graph, buffers, floats, linear.plan(floats, rows));
+      const bool accelerator =
+          linear.ggufFloatTile(rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
+      const uint32_t columnTiles = gates / (accelerator ? 32 : 8),
+                     rowTiles = accelerator ? (rows + 63) / 64 : (rows + 31) / 32;
+      const bool rowsFirst = family == 9 && cores == 10 && rows >= 256;
+      const metal::DispatchSize grid = graph.dispatches().front().threadgroups;
+      require(grid.x == (rowsFirst ? rowTiles : columnTiles) && grid.y == (rowsFirst ? columnTiles : rowTiles) &&
+                  grid.z == 1,
+              "the grid of a float segment lies the wrong way: family " + std::to_string(family) + ", " +
+                  std::to_string(cores) + " cores, " + std::to_string(rows) + " rows");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: linear-plan <production.metallib|--cpu>");
@@ -2244,6 +2274,7 @@ int main(int argc, char **argv) {
     rotatedPrecisionClause(backend);
     decodeInt8TakesRotation(backend);
     blockExtents(backend);
+    floatSegmentGrids(backend);
     leadingInputViews(backend);
     registerTileExtents(backend);
     registerSplitUnits(backend);

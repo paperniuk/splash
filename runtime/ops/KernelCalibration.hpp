@@ -215,6 +215,9 @@ struct FloatTileCalibration final {
   // per core for BF16 values, F32 values and a quantized format's rows.
   uint32_t minimumRows;
   uint32_t bf16Halves, f32Halves, quantizedRowsHalves;
+  // The bytes of input rows from which either tile's grid lies with its row
+  // tiles on x (floatRowsFirst); kNever never.
+  uint32_t rowsFirstFromBytes = kNever;
 };
 
 // The dense bf16 projections' tile rule (DenseLinear.cpp), its grids in half
@@ -742,7 +745,21 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
 // at most 13% slower than the faster kernel at the measured crossings (32-core
 // M5 Max, 12-core M6). BF16 crosses at 0.67-1.33 but keeps 1.5, which holds a
 // decode step's 16-32 rows on the 1.6-1.8x faster simdgroup tile on 12 cores.
+//
+// A 10-core M4 walks a grid four threadgroups across x and then down all of y,
+// so with the column tiles on x it reads every row again for each four of
+// them, from DRAM once the rows outgrow its cache. With the row tiles on x,
+// four rest in the cache for all their columns. The 35B's BF16 router (256 of
+// 2048 inputs) takes 2% more time so at 512 rows, 22% less at 640, 57% at 1024
+// and 64% at 2048 (1.91 ms to 0.70), in F32 5% more, 26%, 53% and 60% less;
+// its F32 alpha/beta (64 of 2048) 4% less at 512 and 61% at 2048, the 27B's (96
+// of 5120) 16% less at 256 and 70% at 2048 (2.43 ms to 0.73). The edge is the
+// same in bytes over 2560 and 3072 inputs: 7% more at 384 rows of 2560 and 14%
+// less at 512, 1% less at 384 of 3072 and 18% at 448. Below it the rows on x
+// take up to 8% more in BF16 and 20% in F32. Larger Apple9 GPUs, whose caches
+// are larger too, are unmeasured and keep the column tiles on x.
 inline constexpr FloatTileCalibration kApple9FloatTile{false, 16, 3, 4, 6};
+inline constexpr FloatTileCalibration kApple9SmallFloatTile{false, 16, 3, 4, 6, 5u << 19};
 inline constexpr FloatTileCalibration kApple10FloatTile{true, 16, 3, 4, 6};
 
 // ---- Dense projections ----------------------------------------------------
@@ -1036,8 +1053,8 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             device.memoryBytesPerSecond};
-  return {cores, kApple9Projection, kApple9FloatTile, kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn,
-          kHyperNorm, device.memoryBytesPerSecond};
+  return {cores, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
 }
 
 } // namespace splash::ops

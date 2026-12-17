@@ -31,7 +31,8 @@
 // checkpoint's quantized router), time the float projection (ops::addGgufFloat: the router's, the QSA indexer's, F32
 // alpha/beta) instead, one tensor per width of any multiple of 8 columns, two in one dispatch as the
 // indexer's query and key run, on both float tiles at one to four lanes or each prefill chunk of R rows (the
-// accelerator tile from 16 rows), the tile the device takes for every width marked with *.
+// accelerator tile from 16 rows), their grids with the column tiles on x or the row tiles (rows first:
+// ops::floatRowsFirst), what the device takes for every width marked with *.
 #include "../tests/engine/GgufFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
@@ -104,6 +105,7 @@ struct Case {
 struct FloatCase {
   std::string line, label;
   FloatTile tile;
+  bool rowsFirst;
   uint32_t rows;
   bool chosen;
   std::vector<double> ms;
@@ -201,8 +203,11 @@ void floatProjections(MetalBackend &backend, const char *formatList, const char 
       if (accelerator && (rows < 16 || K % 32)) continue;
       const bool chosen = std::all_of(sizes.begin(), sizes.end(),
                                       [&](uint32_t n) { return linear.ggufFloatTile(rows, n, type) == tile; });
-      cases.push_back({(prefillRows.empty() ? "L" + std::to_string(rows / kLaneRows) : "R" + std::to_string(rows)),
-                       accelerator ? "accelerator" : "simdgroup", tile, rows, chosen, {}});
+      for (const bool rowsFirst : {false, true})
+        cases.push_back({(prefillRows.empty() ? "L" + std::to_string(rows / kLaneRows) : "R" + std::to_string(rows)),
+                         std::string(accelerator ? "accelerator" : "simdgroup") + (rowsFirst ? " rows first" : ""), tile,
+                         rowsFirst, rows,
+                         chosen && rowsFirst == floatRowsFirst(linear.calibration().floatTile, rows, K), {}});
     }
   const uint32_t rows = *std::max_element(lines.begin(), lines.end());
   const MetalBuffer input = backend.allocateBuffer(uint64_t{rows} * K * 2, metal::BufferStorage::Shared, "input");
@@ -219,7 +224,7 @@ void floatProjections(MetalBackend &backend, const char *formatList, const char 
       std::vector<FloatProjection> projections;
       for (const QuantizedSegment &s : ring[next % copies])
         projections.push_back({&s, output, N, s.columnOffset, c.tile});
-      addGgufFloat(graph, input, projections, c.rows, FloatOutput::Float32);
+      addGgufFloat(graph, input, projections, c.rows, FloatOutput::Float32, c.rowsFirst);
     }
     return backend.submitCommandAsync(graph.dispatches()).wait().gpuSeconds * 1e3 / copies;
   };

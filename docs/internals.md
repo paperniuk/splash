@@ -1044,7 +1044,13 @@ The rules:
    group's products in another order than the staged tile
    (`kernels/common/quant_entries.h`). One plan per step
    serves every block, so its router follows rule 3 in the format of most
-   blocks' routers (`ops::moeRouterFormat`). Every tile's grouped rows are
+   blocks' routers (`ops::moeRouterFormat`). From 2.5 MiB of rows a float
+   projection's grid (the router's, GDN alpha/beta's, the QSA indexer's) lies
+   with its row tiles on x on an Apple9 GPU of up to ten cores
+   (`ops::floatRowsFirst`): a 10-core M4 takes a grid four threadgroups across
+   x and then down all of y, so with the column tiles there it read the whole
+   step again for each four of them (the 35B's BF16 router at 2,048 rows
+   1.91 ms, 0.70 so). Every tile's grouped rows are
    the step's routes', packed (`ops::MoeScratch`). With int8 activations
    on, a prefill chunk whose dense projections run the
    [int8-activation tile](#int8-activation-prefill) runs its experts on int8
@@ -1656,7 +1662,8 @@ chunk of `R` rows (more than 32), for `R` up to 64 the staged 64-row tile at eve
 scratch holds (`int8 codes`, as a SwiGLU's up runs on its gate's); the formats `float-bf16` and
 `float-f32`, and `float-<format>` for a quantized format's native rows (such as `float-af8g64`),
 time the float projection (`ops::addGgufFloat`, widths of any multiple of 8) on both float tiles
-instead, marking `selectFloatTile`'s pick; `make benchmark-gguf-moe` times one MoE layer at the 35B
+instead, their grids with the column tiles on x and with the row tiles, marking the device's pick
+(`selectFloatTile`, `floatRowsFirst`); `make benchmark-gguf-moe` times one MoE layer at the 35B
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
 expert passes alone stream its distinct experts at (`'partitions …'`: each decode pass in one and

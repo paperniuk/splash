@@ -620,6 +620,10 @@ uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) n
   return calibration.neuralAccelerator && rows >= calibration.minimumRows ? (rows + 63) / 64 : 0;
 }
 
+bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept {
+  return uint64_t{rows} * inputSize * sizeof(uint16_t) >= calibration.rowsFirstFromBytes;
+}
+
 uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept {
   // Routers per format, F32 counted one past the GGUF formats.
   std::array<uint32_t, GGUF_FMT_COUNT + 1> routers{};
@@ -733,6 +737,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
+  config.routerRowsFirst = floatRowsFirst(calibration.floatTile, rows, shape.hiddenSize);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A step of at most the device's narrow rows reads its rows in place

@@ -879,10 +879,34 @@ void matrixMoeSteps() {
   }
 }
 
+// A MoE step's router lies its grid with the row tiles on x (floatRowsFirst) from
+// 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores, whatever the
+// router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
+// 427 of 3072. On no other GPU.
+void routerGrids() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const bool measured = family == 9 && plans.calibration().cores <= kApple9SmallGpuCores;
+    for (const auto &[inputs, first] : {std::pair{2048U, 640U}, {2560U, 512U}, {3072U, 427U}}) {
+      const MoeShape shape{inputs, 256, 8, 512};
+      for (const uint32_t format : {uint32_t{GGUF_FMT_BF16}, QuantizedSegment::kFloat32})
+        for (const uint32_t rows : {1U, 64U, first - 1, first, 2048U})
+          for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
+            if (step == StepKind::Decode && rows > SPLASH_MAXIMUM_STEP_ROWS) continue;
+            test::require(plans.moe(shape, format, rows, step).configuration().routerRowsFirst ==
+                              (measured && rows >= first),
+                          std::to_string(family) + "," + std::to_string(cores) + ": the router's grid over " +
+                              std::to_string(rows) + " rows of " + std::to_string(inputs) + " inputs lies the wrong way");
+          }
+    }
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
-  line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile) << " int8 " << c.int8Passes
+  line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile)
+       << (c.routerRowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes
        << " partitions " << unsigned(c.gateUpPartitions) << "/" << unsigned(c.downPartitions) << " narrow "
        << plan.narrow() << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
        << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
@@ -2054,6 +2078,9 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
               << std::size(kDevices) << " devices\n";
+    routerGrids();
+    std::cout << "PASS kernel selection: a MoE step's router lies with its row tiles on x from 2.5 MiB of rows on Apple9 "
+                 "GPUs of up to ten cores alone\n";
     chainedMoeSteps();
     matrixMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "

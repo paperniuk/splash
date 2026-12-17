@@ -268,6 +268,17 @@ int floatProjection(MetalBackend &backend) {
             splash::ops::addGgufFloat(graph, input, w.segment, output, rows, stride, offset, type, tile);
             static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
             size_t outside = 0, touched = 0;
+            // The grid with its row tiles on x (floatRowsFirst) writes the same bytes.
+            MetalBuffer transposed = backend.allocateBuffer(output.sizeBytes(), BufferStorage::Shared, "float-rows-first");
+            std::memset(transposed.contents(), 0x7F, transposed.sizeBytes());
+            CommandGraph rowsFirst;
+            splash::ops::addGgufFloat(rowsFirst, input, w.segment, transposed, rows, stride, offset, type, tile, true);
+            static_cast<void>(backend.submitCommandAsync(rowsFirst.dispatches()).wait());
+            if (std::memcmp(output.contents(), transposed.contents(), output.sizeBytes())) {
+              printf("  float %s K=%u N=%u rows=%u: the grid with the rows on x writes other bytes FAIL\n",
+                     accelerator ? "accelerator" : "simdgroup", K, N, rows);
+              ++tileFailures;
+            }
             for (uint32_t r = 0; r <= rows; ++r)
               for (uint32_t c = 0; c < stride; ++c) {
                 const uint64_t at = uint64_t{r} * stride + c;
