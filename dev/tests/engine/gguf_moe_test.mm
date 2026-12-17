@@ -39,7 +39,10 @@
 //   bitwise its row on 32-row tiles, and on the matrix tile
 //   (MoeConfig::matrixTile, on Apple10 and Apple11), whose steps run no
 //   gather, bitwise its row on the staged one, with tiles of every count of
-//   live rows. Concentrated and skewed router loads on
+//   live rows, but for the grid lookup formats: the matrix tile reads those by
+//   entry (kernels/common/quant_entries.h) and so sums a group's products in
+//   another order, whose outputs are held to fp64 and to each other, and their
+//   decoded values bitwise to the chunks'. Concentrated and skewed router loads on
 //   the staged 32- and 64-row tiles of one format, at ragged row counts. A
 //   decode step that routes its lanes' rows alone, no row of no lane, whether
 //   its rows of no lane follow the lanes' or lie around them, every lane's row
@@ -184,10 +187,10 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
                           .upSoftcap = GGUF_MOE_UP_SOFTCAP};
 static_assert(kShape.valid(), "the test's routing is compiled");
-// The 64-row passes are compiled for a routing of one shared slice or none
-// (ops::MoePlan refuses two slices 64-row tiles): gguf-moe-sigmoid runs 8- and
-// 32-row tiles alone.
-constexpr bool kWideTiles = kSharedSlices != 2;
+// The 64-row passes are compiled for a routing of one shared slice
+// (ops::MoePlan refuses another 64-row tiles): gguf-moe-sigmoid and
+// gguf-moe-biased run none.
+constexpr bool kWideTiles = kSharedSlices == 1;
 // The floor chunk's slots and each elastic chunk's but the last in the tests
 // of chunked experts: neither a power of two, the floor of other slots than
 // an elastic chunk, two elastic chunks or more, and the last holds fewer.
@@ -1166,7 +1169,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     require(!std::memcmp(result.output.data(), output, result.output.size() * 2),
             label + ": the output differs from a repeat of the run");
   }
-  if (!twoPasses) return result;
+  if (!twoPasses || (plan.configuration().matrixTile && readByEntry(m))) return result;
   std::deque<MoeGgufExpertParams> passes;
   const MetalBuffer gate = zeros(backend, b.moe.scratch.expertIntermediate.sizeBytes(), "moe-two-pass-gate");
   // The grouped rows of the steps' tiles, as many as a gather writes into a grouped input.
@@ -1476,7 +1479,7 @@ std::vector<MoeConfig> wideTilePasses(const MetalBackend &backend) {
 
 int moe(MetalBackend &backend) {
   int failures = 0;
-  if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
+  if (!kWideTiles) printf("64-row tiles: not compiled for the routing's %u shared slices\n", kSharedSlices);
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
@@ -1499,7 +1502,8 @@ int moe(MetalBackend &backend) {
   // Where the family selects the matrix tile (matrixTile), every chunk runs on
   // it too, its down threadgroups of one column tile and of several
   // (MoeConfig::downColumnTiles), bitwise the staged passes (compareRepeat) and
-  // their two-pass reference (runPlan).
+  // their two-pass reference (runPlan), or with experts it reads by entry
+  // bitwise each other.
   const auto prefill32 = [&](const Model &m, std::map<std::pair<uint32_t, uint32_t>, GateUp> &products,
                              const std::string &formats) {
     for (const FloatTile router : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
@@ -1527,11 +1531,13 @@ int moe(MetalBackend &backend) {
         if (router == FloatTile::Simdgroup && matrixTile(backend)) {
           MoeConfig matrix = config;
           matrix.matrixTile = true;
+          MoeRun reference = readByEntry(m) ? MoeRun{} : result;
           for (const uint8_t tiles : {uint8_t{1}, splash::ops::kMoeDownColumnTiles}) {
             matrix.downColumnTiles = tiles;
             const std::string name = label + " on the matrix tile, " + std::to_string(tiles) + " down column tiles";
-            failures += compareRepeat(
-                result, runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name), name);
+            const MoeRun run = runPlan(backend, m, b, MoE::plan(shape, rows, matrix), products, stats, name);
+            if (reference.output.empty()) reference = run;
+            else failures += compareRepeat(reference, run, name);
           }
         }
         if (router == FloatTile::Simdgroup && kWideTiles) {
@@ -2229,6 +2235,34 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
+// The formats the matrix tile reads by entry give every group the values they give by chunk, bit for bit.
+int entryValues(MetalBackend &backend) {
+  constexpr uint32_t rows = 2 * QUANT_TILE_ROWS, K = 1024, groups = K / 32;
+  int failures = 0;
+  std::string formats;
+  for (int f = 0; f < FMT_COUNT; ++f) {
+    if (!testedFormat(f) || !splash::ops::gridLookup(f)) continue;
+    const QuantizedSegment tensor = quantized(backend, Fmt(f), rows, K).segment;
+    const MetalBuffer chunks = zeros(backend, uint64_t{rows} * K * 2, "chunk-values"),
+                      entries = zeros(backend, uint64_t{rows} * K * 2, "entry-values");
+    std::memset(entries.contents(), 0xff, entries.sizeBytes());
+    CommandGraph graph;
+    graph.add("gguf_moe_test_entries", {tensor.plane0, tensor.plane1Slot(), tensor.meta, chunks, entries},
+              std::array<uint32_t, 2>{uint32_t(f), groups}, {groups, rows, 1}, {1, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *want = static_cast<const uint16_t *>(chunks.contents()),
+               *got = static_cast<const uint16_t *>(entries.contents());
+    size_t differ = 0;
+    for (uint64_t i = 0; i < uint64_t{rows} * K; ++i) differ += want[i] != got[i];
+    if (differ) printf("  %s by entry: %zu values differ from its chunks' FAIL\n", fmtName(Fmt(f)), differ);
+    failures += differ != 0;
+    formats += std::string(formats.empty() ? "" : ", ") + fmtName(Fmt(f));
+  }
+  if (!formats.empty())
+    printf("entries: %s decode as by chunk, bit for bit %s\n", formats.c_str(), failures ? "FAIL" : "ok");
+  return failures;
+}
+
 // Unit weights give a sum of 64 on the live rows. Padding must contribute
 // zero even when the next expert's rows are already filled.
 void partialExpertInput(MetalBackend &backend) {
@@ -2441,7 +2475,8 @@ int main(int argc, const char *argv[]) {
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 61 of no lane", 96,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}},
                                          wideTilePasses(backend).back()) +
-                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
+                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]) +
+                           (floats ? entryValues(backend) : 0);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;

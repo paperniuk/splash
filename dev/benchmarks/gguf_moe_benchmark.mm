@@ -135,9 +135,6 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
   const std::array<const BlockMoeWeights *, 1> blocks{&gguf};
   const uint32_t routerFormat = splash::ops::moeRouterFormat(blocks);
-  // The plans follow the experts' formats as a target's do (QwenTargetGeometry::finish), but for the int8 passes,
-  // which the int8 mode alone runs.
-  shape.gridLookupExperts = splash::ops::moeGridLookupExperts(blocks);
   // Rows whose expert e scores 4 x[e]: the first E inputs rank the experts, the row's routes at 1 - 0.05 rank and the
   // others below 0.05.
   const auto input = [&](uint32_t rows, Routing routing, uint32_t laneRows) {
@@ -325,8 +322,8 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
                routing == Routing::Random ? "random" : "pooled", rowsPerExpert(m8, rows), eight, thirtyTwo,
                thirtyTwo / eight, uint32_t(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration().expertTile));
       }
-    // Two shared slices (Flint's routing) have no 64-row passes (MoePlan), and Apple9 no matrix tile.
-    const bool sixtyFourRows = shape.sharedSlices != 2,
+    // A routing of one shared slice alone has 64-row passes (MoePlan; not Flint's), and Apple9 no matrix tile.
+    const bool sixtyFourRows = shape.sharedSlices == 1,
                matrixTile = splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
     printf("  rows | routes per expert | M32 ms%s%s | plan's tile\n", sixtyFourRows ? " | M64 ms | M64/M32" : "",
            matrixTile ? " | matrix ms | matrix/M32 | matrix, wide down ms | /M32" : "");

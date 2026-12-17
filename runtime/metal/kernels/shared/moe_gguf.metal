@@ -87,10 +87,9 @@ template [[host_name("moe_expert_gguf_m32_down_s0")]] kernel MoeExpertGgufKernel
 template [[host_name("moe_expert_gguf_m8k2_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 1, 2>;
 template [[host_name("moe_expert_gguf_m8k2_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 2, 2>;
 template [[host_name("moe_expert_gguf_m8k2_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0, 2>;
-// The 64-row passes, here and below, of a routing of one shared slice or none: two slices' (Flint's), whose prefill
-// chunks average at most 48 routes an expert (ops::selectMoe), run none (ops::MoePlan refuses them).
+// The 64-row passes, here and below, of a routing of one shared slice, the only one a target of oQh experts has, whose
+// other blocks alone run them (ops::selectMoe; ops::MoePlan refuses another's).
 template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1, 1>;
-template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
 
 // An expert's only tile of at most GGUF_COLUMN_ROWS live rows on the matrix passes: a lane's sums of one column
 // (column_dot_rows), out of line as moe_gate_up_column is, after the pass filled the pair table. row_at holds copies of
@@ -405,10 +404,6 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 1, 0, SoftcappedSwiglu<4, 25>, 1>;
-template [[host_name("moe_expert_gguf_m64_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 2, 0, SoftcappedSwiglu<4, 25>, 1>;
 
 // The 32-row gate/up pass on the matrix tile (ops::MoeConfig::matrixTile), which reads the step's rows in place
 // (MoeGgufGateUpParams::input_rows): moe_expert_gguf_gate_up's grid, simdgroups and activation, the gate's bf16 sums

@@ -964,22 +964,24 @@ The rules:
    once (8-row tiles read them again past each 8 routes, and a block's rows
    route alike); otherwise on 8-row tiles while a step's routes average at
    most one row per expert (a decode step's of up to 32 rows of every family)
-   and 32-row tiles beyond. On the M5 Pro
-   (Apple10, 16 to 31 cores) a prefill chunk of experts that keep the staged
-   passes (grid lookups', below, and oQh's) whose routes average
-   `ops::MoeCalibration::wideTileRoutes` or more an expert runs 64-row tiles,
-   which dequantize an expert's weights once for up to 64 of its rows. From 20
-   cores that is 64 routes: from 1024 rows at Inkling-2-Mini's shape, at 2048
-   at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's; never at Flint's (48 at 2048
-   rows), whose routing of two shared slices has no 64-row passes
-   (`ops::MoePlan` refuses them). The 16-core takes 128, where 64-row tiles
-   took the 35B's prefill 1.5-2.5% longer and Inkling's 1024- and 1536-row
-   chunks no shorter: at 2048 rows at Inkling-2-Mini's shape alone. The
+   and 32-row tiles beyond. On the M5 Pro from 20 cores
+   (Apple10, up to 31) a prefill chunk of a target of oQh experts, which
+   the matrix tile below does not take, whose routes average
+   `ops::MoeCalibration::wideTileRoutes` (64) or more an expert runs 64-row
+   tiles, which dequantize an expert's weights once for up to 64 of its rows:
+   at 2048 rows at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's shapes. The
+   16-core keeps 32-row ones, where 64-row tiles took the 35B's prefill
+   1.5-2.5% longer. A routing of one shared slice, which every target of oQh
+   experts has, is the only one with 64-row passes (`ops::MoePlan` refuses
+   others). The
    matrix tile (`MoeConfig::matrixTile`) takes the 32-row tiles
    of a prefill chunk and of a decode step of more than 64 rows on bf16 rows,
-   which it reads in place, unless most expert tensors decode by grid lookups
-   (IQ3_XXS, IQ2 and IQ1; `ops::moeGridLookupExperts`) or the target holds oQh
-   experts. A row's result is the same bits on every tile. One plan per step
+   which it reads in place, unless the target holds oQh experts. A row's
+   result is the same bits on every tile but in the grid lookup formats
+   (IQ3_XXS, IQ2 and IQ1): a lane of the matrix tile reads one of a group's
+   eight-element entries whole, where a chunk is half of two, and so sums the
+   group's products in another order than the staged tile
+   (`kernels/common/quant_entries.h`). One plan per step
    serves every block, so its router follows rule 3 in the format of most
    blocks' routers (`ops::moeRouterFormat`). Every tile's grouped rows are
    the step's routes', packed (`ops::MoeScratch`). With int8 activations
@@ -1076,12 +1078,10 @@ every projection
   (`ops::selectMoe`), each a class: the 32-row passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
-  64-row passes of experts that keep the staged tile from the rows whose
-  routes average its `wideTileRoutes` an expert (from 20 cores 1024 at
-  Inkling-2-Mini's shape and 2048 at the 35B's and the 122B's, on the
-  16-core 2048 at Inkling-2-Mini's; a class of 2048 rows is the
-  prefill of the most rows', which warms it, no chunk of its own repeating
-  it), and the int8 passes where they run (from 192, 256 and 308 rows); and
+  64-row passes of oQh experts from the rows whose
+  routes average its `wideTileRoutes` an expert (2048 at the 35B's and the
+  122B's shapes, whose class is the prefill of the most rows', which warms it,
+  no chunk of its own repeating it), and the int8 passes where they run (from 192, 256 and 308 rows); and
   the rows from which Inkling-2-Mini's relative attention after no history,
   in each variant its layout states (a layout's `relativeAttention`), runs a
   kernel no class before them and no chunk of the most rows runs:
@@ -1342,7 +1342,7 @@ threadgroups per core into sixteen while partitions keep 512 inputs (Qwen3.8-Fla
 hyper-connection down projection, 320 columns over 10240 inputs; measured on Apple10, and on Apple9
 by width on the 10-core M4, where eight instead took up to 21% more). The MoE experts
 (`runtime/ops/MoE.cpp`) run the staged tile's numerics over the grouped rows on every GPU
-(`kernels/shared/moe_gguf.metal`), on the staged tile or the matrix tile (below), the same bits. A
+(`kernels/shared/moe_gguf.metal`), on the staged tile or the matrix tile (below). A
 block routes as one of the routings the kernels compile
 (`ops::kCompiledMoeRoutings`): its router weights a row's top k experts by the softmax of their
 scores (`MoeRouter::Softmax`, the Qwen families) or by each one's sigmoid over the sum of theirs
@@ -1374,18 +1374,21 @@ On the matrix tile (`MoeConfig::matrixTile`, `moe_expert_gguf_matrix_*`; Apple10
 32-row passes of prefill chunks and of decode steps past 64 rows) a gate and an up simdgroup, or two
 of the down pass, each walk all of K for 32 columns of an expert tile in 16-row fragments, one or
 two, in the dense matrix tile's matmuls, the weights decoded into registers
-(`kernels/common/moe_matrix_tile.h`): the sums are the staged tile's, bit for bit (gguf-moe, in
-every format and, in Q4_K, at every count of live rows). Four lanes share each column's group of 32
-inputs. Where a super-block's header packs the scales of its eight groups (Q4_K, Q5_K, Q3_K, Q2_K,
-NVFP4, IQ1_M), a lane parses one column's and leaves them for the four in threadgroup memory, 2 KB a
-simdgroup. The lanes load their rows into the left operand themselves, each row through its route,
-so the pass reads the chunk's rows in place (`MoePlan::readsInPlace`): no gather, and the grouped
-input holds the router's scores alone, 2 MB of scratch rather than 75 at the 35B's 2,048 rows. MPP's
-own read of gathered rows took the gate/up pass 11-24% more at 512 and 2,048 rows on the 32-core M5
-Max. A down threadgroup's walk of K, the intermediate size, is short against its start, so on a wide
-grid (`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of
-intermediate sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower
-grid).
+(`kernels/common/moe_matrix_tile.h`). Four lanes share each column's group of 32 inputs, and the
+decode keeps them from each doing all of its work. Where a super-block's header packs the scales of
+its eight groups (Q4_K, Q5_K, Q3_K, Q2_K, NVFP4), each lane parses one column's and leaves
+them for the four in threadgroup memory, 2 KB a simdgroup. In the grid lookup formats each lane
+takes one whole entry of eight elements (`kernels/common/quant_entries.h`) and the eight inputs
+beside it, where a chunk is half of two entries, which two lanes would look up alike; a group's
+products then sum in another order. The other formats' sums are the staged tile's, bit for bit
+(gguf-moe, in every format and, in Q4_K, at every count of live rows). The lanes load their rows
+into the left operand themselves, each row through its route, so the pass reads the chunk's rows in
+place (`MoePlan::readsInPlace`): no gather, and the grouped input holds the router's scores alone, 2
+MB of scratch rather than 75 at the 35B's 2,048 rows. MPP's own read of gathered rows took the
+gate/up pass 11-24% more at 512 and 2,048 rows on the 32-core M5 Max. A down threadgroup's walk of
+K, the intermediate size, is short against its start, so on a wide grid
+(`MoeCalibration::wideDownFromThreadgroups`) each runs four column tiles in turn, of intermediate
+sizes up to 1,024 (`MoeConfig::downColumnTiles`; the grouping writes the narrower grid).
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -1544,10 +1547,12 @@ rows past its own unread and unwritten; and
 plan, the staged 8-, 32- and 64-row tiles and, on Apple10 and Apple11, the matrix tile, in every
 format as each routed and shared expert tensor, against fp64, bitwise against the full grids and two
 gate/up passes, every row of the 64-row tiles and of the matrix tile bitwise its row of the staged
-32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of live
-rows), a decode step routing its lanes' rows alone, no row of no lane, and with the experts in
-permuted slots across a floor chunk and elastic chunks of other, few slots, the last of fewer,
-bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a malformed chunk list
+32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of
+live rows; in the grid lookup formats, which the matrix tile sums in another order, its runs against
+each other, and the values it decodes bitwise against the chunks'), a decode step routing its lanes'
+rows alone, no row of no lane, and with the experts in permuted slots across a floor chunk and
+elastic chunks of other, few slots, the last of fewer, bitwise as in one chunk, and refuses floor
+and elastic chunks one unit short, a malformed chunk list
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
 and `gguf-moe-sigmoid` at Flint's routing, a sigmoid router's top 6 and two ungated shared slices, on
 8- and 32-row tiles alone (with `SPLASH_TEST_FORMATS=<kQuantFormats names,...>`, `gguf-dequant`,

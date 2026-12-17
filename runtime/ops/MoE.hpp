@@ -89,10 +89,6 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
-  // Whether most of the blocks' routed expert tensors decode by grid lookups
-  // (moeGridLookupExperts), which bound their passes: the matrix tile's
-  // lanes decode them slower than the staged tile's (selectMoe).
-  bool gridLookupExperts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.
@@ -427,12 +423,12 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
 // MoeCalibration::wideTileRoutes and the matrix tile does not take them
-// (selectMoe), whose passes a routing of one shared slice or none compiles: a
-// plan of two slices (Flint's, whose chunks average at most 48 routes an
-// expert) on M64 tiles throws. A row's bits are
+// (selectMoe), in targets of oQh experts, whose routing of one shared slice
+// alone compiles them: a plan of another on M64 tiles throws. A row's bits are
 // the same on every tile: the staged tiles' 8-, 16-, 32- and 64-row matmuls
 // (moe_live_rows) and the matrix tile's 16-row fragments sum its products in
-// one order.
+// one order, but for the grid lookup formats, which the matrix tile reads by
+// entry (kernels/common/quant_entries.h) and sums in an order of its own.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // The column tiles a down threadgroup on the matrix tile runs in turn on a
@@ -469,8 +465,8 @@ struct MoeConfig final {
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
   // The gate/up and down passes of 32-row tiles on the matrix tile
-  // (moe_expert_gguf_matrix_*), the staged passes' bits, which read the
-  // step's rows in place (MoePlan::readsInPlace; selectMoe).
+  // (moe_expert_gguf_matrix_*), which read the step's rows in place
+  // (MoePlan::readsInPlace; selectMoe).
   bool matrixTile = false;
   // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
   // matrix tile runs in turn, a divisor of the hidden size's (selectMoe).

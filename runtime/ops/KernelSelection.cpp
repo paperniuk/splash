@@ -572,14 +572,6 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   });
 }
 
-bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept {
-  size_t lookups = 0;
-  for (const BlockMoeWeights *block : blocks)
-    for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down})
-      lookups += gridLookup(projection->routed.formatId);
-  return 2 * lookups > 3 * blocks.size();
-}
-
 // The experts run the staged tile, or the matrix tile below: against the
 // register tile, a 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
 // decode lanes of random routes; Apple9 GPUs of 11 to 40 cores are
@@ -595,37 +587,38 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // selectFloatTile by its rows' format.
 //
 // A prefill chunk on the staged passes whose routes average
-// MoeCalibration::wideTileRoutes or more an expert (on the M5 Pro 64 from 20
-// cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
+// MoeCalibration::wideTileRoutes or more an expert (64 on the M5 Pro from 20
+// cores, never elsewhere: KernelCalibration.hpp) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
 // rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
-// rows; a row's bits are the same on every tile. Of the experts that keep
-// the staged passes on an M5 Pro, grid lookups' and oQh's, from 20 cores
-// Inkling-2-Mini's (8 of 128) take them from 1024 rows, the 35B's and the
-// 122B's (8 of 256) at 2048; on the 16-core Inkling-2-Mini's at 2048 alone.
-// Flint's and Flash-Next's never do (a 2048-row chunk averages 48 and 40
-// routes an expert), and Flint's routing, of two shared slices, has no 64-row
-// passes (MoePlan refuses them). The int8 passes, whose tile holds 32 rows
-// (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row tiles.
+// rows; a row's bits are the same on every staged tile. On an M5 Pro a target
+// of oQh experts alone keeps the staged passes, whose router and one gated
+// shared expert are the 35B's: of its shape or the 122B's (8 of 256 experts)
+// it takes them at 2048 rows, where Flash-Next's (10 of 512) averages 40
+// routes an expert. The int8 passes, whose
+// tile holds 32 rows (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row
+// tiles.
 //
 // The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's and
 // a decode step's past the decode tiles' 64 rows, run the matrix tile on
 // Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh experts
-// excepted, the same bits: its lanes load each route's row where the step holds
-// it, so no gather writes a row a route first (75 MB at the 35B's 2,048 rows)
-// for every column tile to read back. Routes of real prompts, one layer of the
-// 35B's shape against the staged passes, at 64, 256, 512, 1,024 and 2,048 rows:
+// excepted: its lanes load each route's row where the step holds it, so no
+// gather writes a row a route first (75 MB at the 35B's 2,048 rows) for every
+// column tile to read back. Routes of real prompts, one layer of the 35B's
+// shape against the staged passes, at 64, 256, 512, 1,024 and 2,048 rows:
 // UD-Q4_K_M's formats (IQ4_XS gate and up, Q5_K down) took 4, 15, 21, 22 and
 // 23% less time on a 32-core M5 Max and 4, 17, 24, 30 and 34% on a 12-core M6;
 // 18 other formats or pairs 1-14, 7-20, 11-22, 15-24 and 13-26% less on the M5
 // Max and level to 5, 4-18, 8-26, 11-32 and 14-35% less on the M6. On a 16-core
 // M5 Pro the first took 13, 29, 24, 25 and 25% less and 10 of the others 5-19,
-// 10-27, 16-24, 14-23 and 10-21%. The grid lookups' (IQ3_XXS, IQ2, IQ1), whose
-// decode bounds the pass and whose groups each of a column's four lanes decodes
-// whole on the matrix tile, took up to 12% more, so blocks of them
-// (MoeShape::gridLookupExperts) keep the staged tile. So does Apple9, whose
-// matmul runs on the shader cores: the matrix tile over gathered rows took 3%
-// more at 2,048 rows and 45% at 64 on a 10-core M4.
+// 10-27, 16-24, 14-23 and 10-21%. The grid lookups' (IQ3_XXS, IQ2, IQ1), an
+// entry a lane (kernels/common/quant_entries.h), took 7-19, 8-22, 8-19, 5-15
+// and 6-14% less on the M5 Max, 8-19, 9-22, 7-19, 5-16 and 6-14% on the M5 Pro
+// and 4-20, 14-24, 13-20, 12-19 and 13-19% on the M6; while each of a column's
+// four lanes decoded a whole group they took up to 12% more than the staged
+// tile's. Apple9 keeps the staged tile, as its matmul runs on the shader cores:
+// the matrix tile over gathered rows took 3% more at 2,048 rows and 45% at 64
+// on a 10-core M4.
 //
 // Where the full tiles of the step's routes launch 256 down threadgroups a core
 // or more (from 911 rows of the 35B on 32 cores, 342 on 12), each runs four
@@ -679,8 +672,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
   config.narrowRows = calibration.moe.narrowRows;
-  const bool matrix = calibration.moe.matrixTile && !shape.gridLookupExperts && !shape.trellisExperts &&
-                      !config.int8Passes;
+  const bool matrix = calibration.moe.matrixTile && !shape.trellisExperts && !config.int8Passes;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8

@@ -161,16 +161,20 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
   return result;
 }
 
-// Qwen3.6-35B-A3B with its routed experts in IQ3_XXS, a format that decodes
-// by grid lookups, as its smallest GGUFs hold them.
-model::LoadedModel lookupExperts() {
+// `rows` rows of `inputs` inputs in an oQh code.
+ops::QuantizedSegment trellisSegment(uint32_t rows, uint32_t inputs) {
+  return {.outputSize = rows, .inputSize = inputs, .formatId = GGUF_FMT_COUNT,
+          .layout = ops::QuantizedSegment::Layout::Trellis, .trellisCode = TrellisT6, .rotIn = inputs, .rotOut = 128};
+}
+
+// Qwen3.6-35B-A3B with its routed experts in an oQh code.
+model::LoadedModel trellisExperts() {
   model::LoadedModel result = loadedModel<model::Qwen3_6MoeWeights>();
   auto &target = std::get<model::Qwen3_6MoeWeights>(result.target);
   const uint32_t h = target.layout.hiddenSize, n = target.layout.expertIntermediateSize, e = target.layout.experts;
   for (auto &layer : target.layers) {
-    layer.ffn.gate.routed = layer.ffn.up.routed =
-        ops::QuantizedSegment::planes(GGUF_FMT_IQ3XXS, e * n, h, {}, {}, {});
-    layer.ffn.down.routed = ops::QuantizedSegment::planes(GGUF_FMT_IQ3XXS, e * h, n, {}, {}, {});
+    layer.ffn.gate.routed = layer.ffn.up.routed = trellisSegment(e * n, h);
+    layer.ffn.down.routed = trellisSegment(e * h, n);
   }
   return result;
 }
@@ -601,8 +605,7 @@ void checkMixedTrellisExperts() {
       const uint32_t rows = shared ? n : n * layout.experts;
       if (block == &plain)
         return ops::QuantizedSegment::planes(shared ? GGUF_FMT_AF8G128 : GGUF_FMT_AF8G64, rows, k, {}, {}, {});
-      return ops::QuantizedSegment{.outputSize = rows, .inputSize = k, .formatId = GGUF_FMT_COUNT,
-          .layout = ops::QuantizedSegment::Layout::Trellis, .trellisCode = TrellisT6, .rotIn = k, .rotOut = 128};
+      return trellisSegment(rows, k);
     };
     block->gate = block->up = {projection(512, 2048, false), projection(512, 2048, true)};
     block->down = {projection(2048, 512, false), projection(2048, 512, true)};
@@ -727,8 +730,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // leaves as they are. A dense target's prefill arena holds its two half
 // chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). A MoE
 // target's chunks gather their routes' rows on Apple9 (75 MB at the 35B's 2048
-// rows), and on every GPU where its experts decode by grid lookups; Apple10's
-// and Apple11's others read them in place (MoePlan::readsInPlace). Apple9's
+// rows), and on every GPU where its experts are oQh ones; Apple10's and
+// Apple11's others read them in place (MoePlan::readsInPlace). Apple9's
 // also holds the split partials of its chunks' staged plans of up to 128 rows
 // (kApple9PrefillDecodeTileRows), against 64 on Apple10 and Apple11: 6.4 MB
 // more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on Inkling-2-Mini and none on
@@ -1308,8 +1311,8 @@ int main() {
                               {467'058'688, 448'331'776, 448'331'776});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 102'481'920},
                               {295'256'064, 231'063'552, 231'063'552});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of IQ3_XXS experts", lookupExperts(), {109'101'056, 102'481'920},
-                              {295'256'064, 282'378'240, 282'214'400});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 102'449'152},
+                              {316'522'496, 303'693'824, 303'480'832});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
                               {233'897'984, 225'968'128}, {786'153'472, 670'531'584, 670'531'584});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),

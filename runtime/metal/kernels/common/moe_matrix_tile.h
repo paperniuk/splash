@@ -2,6 +2,7 @@
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
+#include "metal/kernels/common/quant_entries.h"
 
 // The matrix tile of an expert pass (MoeConfig::matrixTile, kernels/shared/moe_gguf.metal): a simdgroup's sums of 32
 // columns over all of K for a tile of at most kMoeMatrixRows live rows, in the dense matrix tile's matmuls and operand
@@ -15,17 +16,20 @@ typedef float MoeMatrixSums[kMoeMatrixFragments][16];
 // Four lanes read a column's group, a chunk each, and need its scales. Where the group's lie packed in the header of a
 // super-block of eight, a lane parses its own column's alone and stages them for the four, the next eight pairs of a
 // scale and an offset at a time: eight groups', or four groups' of two scales. Q6_K's, whole bytes, and IQ4_XS's, three
-// shifts of two words, are as fast parsed four times over.
+// shifts of two words, are as fast parsed four times over. Those of a format read by entry (IQ1_M's) are parsed so too:
+// staged, its down pass of one column tile a threadgroup lost sums under shader validation, zeros for up to three of a
+// simdgroup's in rows 8 to 15 of tiles of 30 to 32, in some 4% of steps on a 12-core M6 and 0.5% on a 32-core M5 Max
+// (macOS 27), though never without validation.
 constant constexpr uint kMoeStagedPairs = 8, kMoeScaleStage = kMoeStagedPairs * GGUF_COLUMN_COLUMNS;
 template <class F>
 constant constexpr bool kMoeStagesScales =
-    F::MetaGroups == 8 && !F::ScaleInChunk && F::Id != GGUF_FMT_Q6K &&
+    F::MetaGroups == 8 && !F::ScaleInChunk && F::Id != GGUF_FMT_Q6K && !QuantEntries<F>::value &&
     (F::Kind == QuantLinear || (F::Kind == QuantCodebook && F::Group == 16));
 
 // The coefficients moe_dequant_chunk takes, of the format's: a linear format's codes are the low bits of halves there,
 // which hold 2^-24 times a code exactly, so its scale is 2^24 times as large and its code offset part of m, exactly.
 template <class F> inline QuantCoef moe_chunk_coef(QuantCoef k) {
-  if constexpr (F::Kind == QuantLinear) {
+  if constexpr (F::Kind == QuantLinear && !QuantEntries<F>::value) {
     if constexpr (F::Zero) k.m = -k.s * float(F::Zero);
     k.s *= 0x1p24f;
   }
@@ -49,6 +53,10 @@ template <class F, ushort Fragments>
 inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], uint input_size, MoeGgufSegment s,
                             uint column0, threadgroup half2 *table, threadgroup float2 *scales, ushort lane,
                             thread MoeMatrixSums &sums) {
+  // A lane's eight elements of a column's group, four a matmul, are a chunk's halves, 16 elements apart, or in the
+  // formats read by entry an entry's, with its inputs those of the same elements: there a group's products sum in
+  // another order than the staged tile's.
+  constexpr bool Entries = QuantEntries<F>::value;
   constexpr uint Pairs = F::Group == 16 ? 2 : 1, StagedGroups = kMoeStagedPairs / Pairs;
   constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -96,24 +104,30 @@ inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], ui
     device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1;
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
-      const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      QuantCoef k;
-      if constexpr (kMoeStagesScales<F>) {
-        threadgroup const float2 *at = scales + ((g % StagedGroups) * GGUF_COLUMN_COLUMNS + coord.y + 8 * j) * Pairs;
-        if constexpr (Pairs == 2) {
-          const float4 v = *reinterpret_cast<threadgroup const float4 *>(at);
-          k = {v.xz, v.yw};
-        } else {
-          const float2 v = *at;
-          k = {float2(v.x), float2(v.y)};
-        }
-      } else {
-        const typename F::Meta m = F::loadMeta(cm + unit + 8 * j * F::MetaBytes);
-        if constexpr (F::ScaleInChunk) k = moe_chunk_coef<F>(F::coef(m, q));
-        else k = moe_chunk_coef<F>(F::coef(m, ushort(g % F::MetaGroups)));
-      }
       half4 lo, hi;
-      moe_dequant_chunk<F>(q, k, table, lo, hi);
+      if constexpr (Entries) {
+        const float d =
+            quant_entry_scale<F>(F::loadMeta(cm + unit + 8 * j * F::MetaBytes), ushort(g % F::MetaGroups), chunk);
+        QuantEntries<F>::decode(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, d, chunk, lo, hi);
+      } else {
+        const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
+        QuantCoef k;
+        if constexpr (kMoeStagesScales<F>) {
+          threadgroup const float2 *at = scales + ((g % StagedGroups) * GGUF_COLUMN_COLUMNS + coord.y + 8 * j) * Pairs;
+          if constexpr (Pairs == 2) {
+            const float4 v = *reinterpret_cast<threadgroup const float4 *>(at);
+            k = {v.xz, v.yw};
+          } else {
+            const float2 v = *at;
+            k = {float2(v.x), float2(v.y)};
+          }
+        } else {
+          const typename F::Meta m = F::loadMeta(cm + unit + 8 * j * F::MetaBytes);
+          if constexpr (F::ScaleInChunk) k = moe_chunk_coef<F>(F::coef(m, q));
+          else k = moe_chunk_coef<F>(F::coef(m, ushort(g % F::MetaGroups)));
+        }
+        moe_dequant_chunk<F>(q, k, table, lo, hi);
+      }
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
@@ -132,8 +146,14 @@ inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], ui
         op.run(left, weights, total);
       };
       device const uint2 *x0 = rows[fi][0] + g * 8, *x1 = rows[fi][1] + g * 8;
-      multiply(x0[0], x1[0], first);
-      multiply(x0[kMatrixStep / 4], x1[kMatrixStep / 4], second);
+      if constexpr (Entries) {
+        const uint4 v0 = *reinterpret_cast<device const uint4 *>(x0), v1 = *reinterpret_cast<device const uint4 *>(x1);
+        multiply(v0.xy, v1.xy, first);
+        multiply(v0.zw, v1.zw, second);
+      } else {
+        multiply(x0[0], x1[0], first);
+        multiply(x0[kMatrixStep / 4], x1[kMatrixStep / 4], second);
+      }
     });
   }
   each([&](ushort fi, thread auto &total) __attribute__((always_inline)) {
@@ -146,7 +166,8 @@ inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], ui
 // row `row` at row_at(row), its weights in `s`: the pair table of a codebook format in `table`, and `scales` the
 // simdgroup's kMoeScaleStage. Up to 16 rows run one fragment and more run two; a fragment's rows past the live ones are
 // the last live row again. The sums stay in the lane's registers, where the pass meets its simdgroups after the
-// format's switch, and are the bits of the staged tile's, which sums the same products in the same order.
+// format's switch. They are the bits of the staged tile's, which sums the same products in the same order, but in the
+// formats read by entry (quant_entries.h).
 template <class F, class RowAt>
 inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSegment s, uint column0,
                             threadgroup half2 *table, threadgroup float2 *scales, ushort lane,
@@ -160,7 +181,8 @@ inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSeg
 #pragma unroll
       for (ushort r = 0; r < 2; ++r)
         x[fi][r] = reinterpret_cast<device const uint2 *>(
-            row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) + coord.x);
+            row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) +
+            coord.x * (QuantEntries<F>::value ? 2 : 1));
     moe_matrix_walk<F, Fragments>(x, input_size, s, column0, table, scales, lane, sums);
   };
   if (rows <= kMatrixFragmentRows) run(integral_constant<ushort, 1>());

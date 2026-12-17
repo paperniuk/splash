@@ -193,18 +193,21 @@ StepPlan prefillStep(const MoeShape &shape, uint32_t rows) {
 }
 
 // `step` as the device's plans run it on the streamed experts of `m`: a
-// prefill chunk on the matrix tile where they take it for the experts' formats
-// (MoeConfig::matrixTile, moeGridLookupExperts), whose passes read the chunk's
-// rows in place, beside the load and after it, with down threadgroups of
-// `downColumnTiles` column tiles; any other step as it is.
+// prefill chunk on the matrix tile where they take it (MoeConfig::matrixTile),
+// whose passes read the chunk's rows in place, beside the load and after it,
+// with down threadgroups of `downColumnTiles` column tiles; any other step as
+// it is.
 StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPlan &step, uint8_t downColumnTiles) {
-  const BlockMoeWeights *blocks[] = {&m.weights};
-  if (step.lanes || !splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile ||
-      splash::ops::moeGridLookupExperts(blocks))
-    return step;
+  if (step.lanes || !splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile) return step;
   return {MoE::plan(m.shape, step.plan.rows(),
                     {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = true,
                      .downColumnTiles = downColumnTiles})};
+}
+// The step of resident experts whose bits `step` gives streamed ones: `step`
+// itself on the staged tile, or on the matrix tile too where that sums the
+// experts' products in another order (readByEntry).
+StepPlan residentStep(const MetalBackend &backend, const Model &m, const StepPlan &step) {
+  return moe_fixture::readByEntry(m) ? streamedStep(backend, m, step, 1) : step;
 }
 // Block `block`'s down column tiles: one in the first's threadgroups, several
 // in the second's.
@@ -491,7 +494,8 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // blocks read the same rows, so the first block (the first layer)
     // predicts the second's routes exactly (both have the same router) and
     // reads them ahead. The streamed experts run the steps as the device's
-    // plans do (streamedStep), the resident ones on the staged tile.
+    // plans do (streamedStep), the resident ones on the staged tile where its
+    // bits are theirs (residentStep).
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kRaggedChunkRows), decodeStep(shape, 3), prefillStep(shape, 9),
                               shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
@@ -504,7 +508,7 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
         if (block == 0 || prefill) freshRows(backend, b, shape);
         const std::string label = formats + (prefill ? " prefill rows=" : " decode rows=") +
                                   std::to_string(step.plan.rows()) + " block " + std::to_string(block);
-        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, residentStep(backend, m, step));
         const std::vector<uint16_t> got =
             runWeights(backend, streamed[block], b, streamedStep(backend, m, step, downColumnTiles(block)));
         if (got != want) {
@@ -646,8 +650,8 @@ int streamedChunkOrder(MetalBackend &backend, const MoeShape &shape, const std::
 // routing scratch of its own, one load of their rows' rounds stages the union
 // of their experts beside the first step's work on the experts resident
 // before it, and each step's work then runs through its combine before the
-// next step's begins, which gives the resident experts' bits, on the passes
-// the device's plans run (streamedStep) as on the staged ones. The two blocks
+// next step's begins, which gives the resident experts' bits (residentStep) on
+// the passes the device's plans run (streamedStep). The two blocks
 // take turns, so each union evicts the other block's experts; each load
 // counts once.
 int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
@@ -671,10 +675,10 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
       for (size_t step = 0; step < steps.size(); ++step) {
         Buffers &b = steps[step];
         freshRows(backend, b, shape);
-        const StepPlan resident = prefillStep(shape, kRows[step]);
-        want.push_back(runWeights(backend, m.weights, b, resident));
+        const StepPlan chunk = prefillStep(shape, kRows[step]);
+        want.push_back(runWeights(backend, m.weights, b, residentStep(backend, m, chunk)));
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
-        plans.push_back(streamedStep(backend, m, resident, downColumnTiles(block)));
+        plans.push_back(streamedStep(backend, m, chunk, downColumnTiles(block)));
         allocate(backend, b, plans.back().plan);
       }
       std::vector<MoeLoadPart> parts;
