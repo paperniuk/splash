@@ -8292,23 +8292,10 @@ int main(int argc, char **argv) {
 
     // A Page32 composite state followed by one replayed token must equal a cold
     // run with the same 128+1 command partition, whose state passes through
-    // the codes the composite state holds.
-    EngineRequest extended = makeRequest(20, prompt129, 2);
-    beginCold(executor, extended, 0);
-    restoreActivePrefix(executor, 20, prompt129.size(), 128, promptSnapshot);
-    ModelStepResult extendedResult = firstStep(
-        executor,
-        prefillChunk(executor, 20, 128,
-                     std::span<const uint32_t>(prompt129).subspan(128, 1),
-                     pageTable),
-        20, 129, pageTable);
-    require(!extendedResult.outputTokens.empty() &&
-                states.metadata(0).lengths.targetTokens ==
-                    129 + extendedResult.outputTokens.size() -
-                        extendedResult.outputTokensWithoutKv,
-            "one-token replay boundary failed");
-    executor.end(20);
-
+    // the codes the composite state holds. The cold run goes first and leaves
+    // the KV that both attend: the checks above have written the snapshot's own
+    // pages again in longer commands, whose KV of the same tokens is only as
+    // close as any two partitions' (Qwen4-35B-A3B's next tokens followed it).
     const std::vector<uint32_t> coldReplayPages = pageRange(21, 5);
     EngineRequest coldExtended = makeRequest(21, prompt129, 2);
     beginCold(executor, coldExtended, 0);
@@ -8322,9 +8309,25 @@ int main(int argc, char **argv) {
                      std::span<const uint32_t>(prompt129).subspan(128, 1),
                      coldReplayPages),
         21, 129, coldReplayPages);
+    executor.end(21);
+
+    EngineRequest extended = makeRequest(20, prompt129, 2);
+    beginCold(executor, extended, 0);
+    restoreActivePrefix(executor, 20, prompt129.size(), 128, promptSnapshot);
+    ModelStepResult extendedResult = firstStep(
+        executor,
+        prefillChunk(executor, 20, 128,
+                     std::span<const uint32_t>(prompt129).subspan(128, 1),
+                     coldReplayPages),
+        20, 129, coldReplayPages);
+    require(!extendedResult.outputTokens.empty() &&
+                states.metadata(0).lengths.targetTokens ==
+                    129 + extendedResult.outputTokens.size() -
+                        extendedResult.outputTokensWithoutKv,
+            "one-token replay boundary failed");
     require(coldExtendedResult.outputTokens == extendedResult.outputTokens,
             "teacher-forced cached suffix diverged from cold prompt");
-    executor.end(21);
+    executor.end(20);
 
     // Recurrent cache entries are policy-neutral. The consumer replays one
     // teacher-forced token, then selects from the regenerated final hidden
