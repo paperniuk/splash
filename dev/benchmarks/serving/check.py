@@ -127,8 +127,10 @@ CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
 # run_drift).
 GROWING_TURNS = ("first", "loop", "build")
 # Conversation: a growing turn's request finds at least this share of its
-# conversation's previous prompt cached. Of 583 such requests in five runs
-# on two Macs the least found 0.994; a request that lost it finds 0.
+# conversation's previous prompt cached, of the whole KV pages it fills, which
+# are what the cache holds: a drift run's first prompt of 143 tokens leaves the
+# next turn 128. Of 583 such requests in five runs on two Macs the least found
+# 0.994 of the prompt; a request that lost it finds 0.
 CACHED_SHARE = 0.9
 # Conversation: a growing turn's first tokens come within this many times
 # its new tokens' prefill at the run's median time per new token of such a
@@ -763,15 +765,17 @@ def growing_turns(run: Run) -> dict[int, dict]:
 
 
 def conversation_failures(run: Run) -> list[str]:
-    """The conversation gate of an agent or edit run: each growing turn's
-    requests found their conversations' previous prompts cached
+    """The conversation gate of an agent, edit or drift run: each growing
+    turn's requests found their conversations' previous prompts cached
     (CACHED_SHARE), and its first tokens came in time for its new tokens
     (GROWING_TTFT_MARGIN)."""
     failures = []
     turns = growing_turns(run)
+    page = value(run.samples[0]["status"] if run.samples else {}, "kv.block_tokens", 1)
     for index, turn in sorted(turns.items()):
         for record in turn["requests"]:
-            if record["cached"] < CACHED_SHARE * record["previous"]:
+            whole = record["previous"] // page * page
+            if record["cached"] < CACHED_SHARE * whole:
                 failures.append(
                     f"conversation: turn {index}, conversation {record['conv']} "
                     f"found {record['cached']} of its previous {record['previous']} "

@@ -2224,6 +2224,49 @@ class ConversationScenarioTests(unittest.TestCase):
                     ],
                 )
 
+    def test_a_short_prompt_s_whole_pages_are_what_its_cache_holds(self):
+        """A drift run whose second turn finds the 128 tokens of the first
+        prompt's 143 that fill KV pages of 32, all the cache can hold of it,
+        and one that finds a page less."""
+        directory = Path(self.directory)
+        for cached, failures in (
+            (128, []),
+            (
+                96,
+                [
+                    "conversation: turn 1, conversation 0 found 96 of its previous "
+                    "143 prompt tokens cached, under 90%"
+                ],
+            ),
+        ):
+            turns = [
+                {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": kind,
+                    "conv": 0,
+                    "prompt": prompt,
+                    "cached": found,
+                    "ttft_ms": 100,
+                }
+                for turn, (kind, prompt, found) in enumerate(
+                    (("first", 143, 0), ("loop", 317, cached))
+                )
+            ]
+            label = f"short{cached}"
+            write_jsonl(directory / f"{label}.events.jsonl", turns)
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            with self.subTest(cached=cached):
+                self.assertEqual(
+                    check.conversation_failures(check.Run(directory, label)), failures
+                )
+
     def test_the_check_notes_what_a_run_measured(self):
         fake = FakeCachingServer(requests=6, late=2)
         self.run_scenario(clients.run_agent, fake, "a", conversations=2, turns=3)
