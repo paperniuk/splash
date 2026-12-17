@@ -1591,9 +1591,10 @@ experts' gate and up in one pass `moe_expert_gguf_m<rows>_gate_up` and their dow
 `gguf_decode_sg_fused_l<lanes>` in decode and in prefill chunks
 of up to 64 rows, and in longer prefill chunks one `gguf_prefill_<format>_a` per format over that
 format's segments (or, on the int8-activation tile, `gguf_prefill_int8_quantize` and one
-`gguf_prefill_int8_<format>_a` per format alike). A `gguf_decode_fused_m<rows>` pipeline decodes
-its segments' formats alone, and a MoE expert pass's (`moe_expert_gguf_*`) its routed and
-shared formats alone, which specialize it as Metal function constants
+`gguf_prefill_int8_<format>_a` per format alike). A `gguf_decode_fused_m<rows>` or
+`gguf_decode_sg_fused_l<lanes>` pipeline decodes its segments' formats alone, and a MoE expert
+pass's (`moe_expert_gguf_*`) its routed and shared formats alone, which specialize it as Metal
+function constants
 (`ComputeDispatch::constants`, a pipeline per name and values), so its first use compiles a
 loop for each of those formats rather than for every one. The matrix tile's down pass takes the
 column tiles a threadgroup runs as a constant more, so one tile and several are two pipelines. The

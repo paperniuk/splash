@@ -1718,20 +1718,23 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   // What each dispatch of one tensor stores is its pipeline's constant on both decode tiles: the sum, with the residual,
   // and of a gate/up pair the gate's sum, then the up value times silu of it.
   const Projection up(5120, 17408, BlockWeights{{segment(5120, 0)}});
+  const auto bound = [&](const LinearPlan &each) {
+    const LinearScratchSize size = each.scratchSize();
+    LinearBuffers tensors = buffers;
+    tensors.residual = allocate(backend, uint64_t{each.storageRows()} * 5120 * 2);
+    tensors.gateScratch = allocate(backend, each.gateScratchBytes());
+    tensors.scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
+                       allocate(backend, size.counters)};
+    return tensors;
+  };
   for (const LinearTile tile : {LinearTile::GgufStaged, LinearTile::GgufRegister})
     for (const auto &[epilogue, stores] :
          {std::pair{LinearEpilogue::None, std::vector<uint32_t>{GGUF_DECODE_PLAIN}},
           {LinearEpilogue::Residual, {GGUF_DECODE_RESIDUAL}},
           {LinearEpilogue::GateUp, {GGUF_DECODE_PLAIN, GGUF_DECODE_UP_WITH_GATE}}}) {
       const LinearPlan each = Linear::plan({{5120, 17408}, 8, epilogue}, {.tile = tile}, FloatOutput::BFloat16);
-      const LinearScratchSize size = each.scratchSize();
-      LinearBuffers tensors = buffers;
-      tensors.residual = allocate(backend, uint64_t{each.storageRows()} * 5120 * 2);
-      tensors.gateScratch = allocate(backend, each.gateScratchBytes());
-      tensors.scratch = {allocate(backend, size.input), allocate(backend, size.sums), allocate(backend, size.partials),
-                         allocate(backend, size.counters)};
       metal::CommandGraph graph;
-      (void)linear.add(graph, tensors, up, each, epilogue == LinearEpilogue::GateUp ? &matching : nullptr);
+      (void)linear.add(graph, bound(each), up, each, epilogue == LinearEpilogue::GateUp ? &matching : nullptr);
       std::vector<uint32_t> constants;
       for (const metal::ComputeDispatch &dispatch : graph.dispatches())
         if (dispatch.pipelineName.starts_with("gguf_decode_")) constants.push_back(decodeEpilogue(dispatch));
@@ -1739,6 +1742,21 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                                        " dispatches of epilogue " + std::to_string(unsigned(epilogue)) +
                                        " do not store what it asks");
     }
+  // A dispatch of several tensors holds their formats alone, each once and ascending, the last repeated to three.
+  const Projection mixed(5120, 17408,
+                         BlockWeights{{segmentPlanes(backend, GGUF_FMT_Q80, 4096, 17408, 0),
+                                       segmentPlanes(backend, GGUF_FMT_Q4K, 768, 17408, 4096),
+                                       segmentPlanes(backend, GGUF_FMT_Q4K, 256, 17408, 4864)}});
+  for (const auto &[tile, kernel] : {std::pair{LinearTile::GgufStaged, std::string("gguf_decode_fused_m8")},
+                                     {LinearTile::GgufRegister, "gguf_decode_sg_fused_l1"}}) {
+    const LinearPlan each = Linear::plan({{5120, 17408}, 8}, {.tile = tile}, FloatOutput::BFloat16);
+    metal::CommandGraph graph;
+    (void)linear.add(graph, bound(each), mixed, each);
+    const metal::ComputeDispatch &fused = graph.dispatches()[graph.dispatches().size() - 1];
+    require(fused.pipelineName == kernel &&
+                fused.constants == std::vector<uint32_t>{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80},
+            kernel + " does not hold its dispatch's formats alone");
+  }
   // A vocabulary head past a decode tile's rows in a decode step: one plan on the matrix or prefill tile, whose row groups
   // share a pass over the weights, and on Apple9's staged tile passes of 64 rows, two row groups of 32, and the rest
   // (headPassRows), one or two rows on the column tile. Its storage reaches the rows its plans store, whole 32 where the

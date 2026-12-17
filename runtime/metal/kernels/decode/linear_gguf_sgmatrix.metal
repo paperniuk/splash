@@ -25,6 +25,7 @@
 // row sums (kernels/common/gguf_sgmatrix.h).
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
@@ -369,9 +370,11 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 // Fused projections (qkv|z|ab, q|k|v): up to three column segments of any
 // formats in one dispatch, so the small segments do not run as dispatches of
 // their own. The threadgroup's tile picks its segment, and the segment's
-// format picks the decode; every segment takes the same K splits.
-#define GGUF_SG_SEGMENT(i, w0, w1, m) \
-  device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
+// format picks the decode among those the pipeline holds, its dispatch's alone
+// (fused_register_formats): with all 53 of them the four pipelines made a first
+// start of the 27B or the 35B 4.3 s longer on a 10-core M4, and the one of four
+// table tiles spilled 784 bytes a thread, where it spills 32 in Q4_K alone.
+// Every segment takes the same K splits.
 template <uint L>
 inline void gguf_sg_fused(device const bfloat *table, device const float *sums, device uchar *w0a, device uchar *w1a,
                           device uchar *ma, device uchar *w0b, device uchar *w1b, device uchar *mb, device uchar *w0c,
@@ -385,7 +388,7 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
   const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
-  quant_register_format_switch(p.fmt[s], [&](auto format) {
+  fused_register_formats()(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
     gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, local, tid,
@@ -395,7 +398,7 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
 #define GGUF_SG_FUSED(L)                                                                                          \
   kernel void gguf_decode_sg_fused_l##L(                                                                   \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
-      GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb), GGUF_SG_SEGMENT(8, w0c, w1c, mc),       \
+      GGUF_SEGMENT(2, w0a, w1a, ma), GGUF_SEGMENT(5, w0b, w1b, mb), GGUF_SEGMENT(8, w0c, w1c, mc),                \
       device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                  \
       device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],                  \
       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
@@ -411,4 +414,3 @@ GGUF_SG_FUSED(2)
 GGUF_SG_FUSED(3)
 GGUF_SG_FUSED(4)
 #undef GGUF_SG_FUSED
-#undef GGUF_SG_SEGMENT
