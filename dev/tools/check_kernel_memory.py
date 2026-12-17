@@ -693,13 +693,14 @@ def shared(module: Module) -> Iterator[tuple[str, str, str]]:
         written = [p for p in uses if any(not h.startswith("reads") for h in uses[p])]
         if not written:
             yield kernel, "nothing", "no write that this check sees"
-        seen = set()
+        shares: dict[str, dict[str, str]] = defaultdict(dict)
         for place in written:
-            memory = label(place, names)
-            how = {h: w for p in uses if overlap(p, place) for h, w in uses[p].items()}
-            if memory in seen or all(h.startswith("writes") for h in how):
+            for other in uses:
+                if overlap(other, place):
+                    shares[label(place, names)] |= uses[other]
+        for memory, how in shares.items():
+            if all(h.startswith("writes") for h in how):
                 continue
-            seen.add(memory)
             coherent = {"reads coherently", "writes coherently"} & how.keys()
             unfenced = function.fences < 2 and (coherent or "reads atomically" in how)
             if unfenced:

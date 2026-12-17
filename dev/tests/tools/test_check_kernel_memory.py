@@ -136,6 +136,21 @@ kernel void lanes_in_turn(constant ulong *lanes [[buffer(0)]],
   splash_lane_buffer<float>(lanes, 0, 2, 1)[tid] = sum;
 }
 
+// The first entry is handed over rightly. Any entry is written too, so also the
+// second, which is read plainly.
+kernel void lanes_crossed(constant ulong *lanes [[buffer(0)]],
+                          constant uint &any [[buffer(1)]],
+                          device atomic_uint *counter [[buffer(2)]],
+                          device float *output [[buffer(3)]],
+                          uint group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+  device coherent(device) float *partials = splash_lane_buffer<float>(lanes, 0);
+  PUBLISH
+  device coherent(device) float *written = splash_lane_buffer<float>(lanes, any);
+  written[tid] = partials[32 + tid];
+  output[tid] = splash_lane_buffer<const float>(lanes, 1)[tid];
+}
+
 // An address that the check does not follow.
 kernel void untold(device float *values [[buffer(0)]],
                    uint index [[thread_position_in_grid]]) {
@@ -168,7 +183,7 @@ class CheckKernelMemoryTests(unittest.TestCase):
 
     def test_kernels_that_hand_over_without_coherence_are_found(self):
         count, found = check_kernel_memory.check(self.air)
-        self.assertEqual(count, 15)
+        self.assertEqual(count, 16)
         self.assertEqual(
             sorted(found),
             [
@@ -188,6 +203,11 @@ class CheckKernelMemoryTests(unittest.TestCase):
                     "fenced_once",
                     "partials (unfenced)",
                     "reads coherently, writes coherently",
+                ),
+                (
+                    "lanes_crossed",
+                    "*lanes (handed over)",
+                    "reads coherently, reads plainly, writes coherently",
                 ),
                 ("lanes_in_place", "*(lanes + 1)", "reads plainly, writes plainly"),
                 ("lanes_in_turn", "*(lanes + 1)", "reads plainly, writes plainly"),
@@ -221,13 +241,14 @@ class CheckKernelMemoryTests(unittest.TestCase):
         own = (
             ("as_* ca* multiplied plain product", "partials (fenced)", "a test"),
             ("atomics_* fenced_once", "partials (unfenced)", "a test"),
+            ("lanes_crossed", "*lanes (handed over)", "a test"),
             ("lanes_in_*", "*(lanes + 1)", "a test"),
             ("lanes_next", "*lanes", "a test"),
             ("own_*", "values", "each thread its own"),
             ("untold", "nothing, unknown", "a test"),
         )
         status, lines = self.run_main(own)
-        self.assertEqual((status, lines), (0, ["kernel memory: 15 kernels of 1 files"]))
+        self.assertEqual((status, lines), (0, ["kernel memory: 16 kernels of 1 files"]))
         # Each pattern with each memory, not an entry as a whole, has to be needed.
         status, lines = self.run_main((*own, ("gone_* own_*", "values", "a test")))
         self.assertEqual(status, 1)
