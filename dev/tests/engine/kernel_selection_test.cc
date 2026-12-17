@@ -23,7 +23,7 @@
 // activations on and off, must be a function of the metallib (Pipelines).
 //
 //   kernel-selection <golden>                      compare against the golden
-//   kernel-selection --write <golden>              write it
+//   kernel-selection --write <golden>              write it, then check as against it
 //   kernel-selection --dump <dir> [...]            also write the plan lines
 //   kernel-selection --library <metallib> [...]    also look up their pipelines
 #include "AttentionSplitsReference.hpp"
@@ -1843,18 +1843,22 @@ std::map<std::string, std::string> read(const std::string &path) {
   return entries;
 }
 
+// A file a device and section, whose groups follow one another in the golden's
+// order: one open at a time, as all of them would pass a process's 256 files.
 void dumpLines(const Golden &golden, const std::string &directory) {
   std::filesystem::create_directories(directory);
-  std::map<std::string, std::ofstream> files;
+  std::string open;
+  std::ofstream stream;
   for (const auto &[key, group] : golden.groups()) {
     std::istringstream parts(key);
     std::string device, section, name;
     parts >> device >> section >> name;
     std::string file = device + "_" + section + ".txt";
     std::replace(file.begin(), file.end(), ',', '_');
-    auto [it, inserted] = files.try_emplace(file);
-    if (inserted) it->second.open(std::filesystem::path(directory) / file);
-    for (const std::string &line : group.lines()) it->second << name << " | " << line << '\n';
+    if (file != open) stream = std::ofstream(std::filesystem::path(directory) / file);
+    open = file;
+    for (const std::string &line : group.lines()) stream << name << " | " << line << '\n';
+    test::require(stream.flush().good(), "cannot write " + file + " in " + directory);
   }
 }
 
@@ -1893,7 +1897,7 @@ int main(int argc, char **argv) {
       file << "# kernel_selection_test.cc: FNV-1a-64 of each group's plan lines\n";
       for (const auto &[key, group] : computed.groups()) file << key << ' ' << hex(group.hash()) << '\n';
       std::cout << "wrote " << computed.groups().size() << " groups to " << *write << '\n';
-      return 0;
+      golden = write;
     }
     const std::map<std::string, std::string> expected = read(*golden);
     std::vector<std::string> differ;
