@@ -318,7 +318,6 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
-  metal::MetalBuffer gdnQueries;
   metal::MetalBuffer gdnKeys;
   metal::MetalBuffer gdnValues;
   metal::MetalBuffer gdnDecay;

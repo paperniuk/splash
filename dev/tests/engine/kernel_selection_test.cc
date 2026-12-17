@@ -1,16 +1,15 @@
 // The kernel selection golden: every plan the device policy picks for the
-// projections, float tiles, MoE blocks, attention and hyper-connection mix
-// norms of the families Splash serves, on each device class and core count,
-// over their formats and loads,
-// with int8 activations on. Each (device, section, group) holds the
-// FNV-1a-64 of its plan lines; the golden file holds one line per group. A
-// plain prefill plan's line also names the formats whose dispatch runs the
-// narrow tile (prefillColumns), where any does, and an int8 prefill plan's its
-// walk (int8PrefillWalk) and the formats whose threadgroups stack row tiles
-// (int8PrefillStack). A change of selection shows as the groups it changes, and
-// --dump <dir> writes every plan line to diff them. With int8 activations off
-// every plan must be its golden plan in bf16 activations (int8ActivationsOff).
-// It also checks
+// projections, float tiles, MoE blocks, attention, hyper-connection mix norms
+// and prefill GDN scans of the families Splash serves, on each device class and
+// core count, over their formats and loads, with int8 activations on. Each
+// (device, section, group) holds the FNV-1a-64 of its plan lines; the golden
+// file holds one line per group. A plain prefill plan's line also names the
+// formats whose dispatch runs the narrow tile (prefillColumns), where any does,
+// and an int8 prefill plan's its walk (int8PrefillWalk) and the formats whose
+// threadgroups stack row tiles (int8PrefillStack). A change of selection shows
+// as the groups it changes, and --dump <dir> writes every plan line to diff
+// them. With int8 activations off every plan must be its golden plan in bf16
+// activations (int8ActivationsOff). It also checks
 // that startup warmup's prefill chunks select every plan a prefill chunk
 // selects, with int8 activations on and off (warmupCovers), that a decode
 // step of any rows selects its class's plans (decodeClassesHold), that a
@@ -41,6 +40,7 @@
 #include "ops/BlockIndexer.hpp"
 #include "ops/DenseLinear.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/GDN.hpp"
 #include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/LaneRows.hpp"
@@ -577,6 +577,28 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
         line += linear.ggufFloatTile(rows, columns, format) == FloatTile::NeuralAccelerator ? 'a' : 's';
       group.add(line);
     }
+  }
+}
+
+// ---- GDN ----------------------------------------------------------------------
+
+// The rows, as ranges, of the runs of a prefill chunk whose GDN scan runs in
+// blocks (GDN::prefillInBlocks), in each family's layer shapes.
+void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
+  for (const GdnShape &shape : test::familyGdnShapes()) {
+    std::string line = "in blocks:";
+    bool last = false;
+    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET + 1; ++rows) {
+      const bool blocks =
+          rows <= SPLASH_PREFILL_TOKEN_BUDGET && GDN::prefillInBlocks(shape, rows, plans.gdnPrefillBlockRows());
+      if (blocks != last) line += blocks ? ' ' + std::to_string(rows) + '-' : std::to_string(rows - 1);
+      last = blocks;
+    }
+    golden
+        .group(name, "gdn-prefill",
+               "kh" + std::to_string(shape.keyHeads) + "-vh" + std::to_string(shape.valueHeads) + "-p" +
+                   std::to_string(shape.packedWidth))
+        .add(line);
   }
 }
 
@@ -1348,11 +1370,12 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // prompt past 2,048 tokens, whose kernels a verify does not run). No class's
 // chunk repeats the most rows'. A hyper-connected target's warmup chunks,
 // its own classes', select each kernel of its mix norms a chunk selects
-// (ExecutionPlans::hyperNormGroupRows). Adds each that is not to `misses`. It
-// checks one matrix shape and the columns of kFloatColumns; the other kernels
-// a chunk's rows pick, the staged norm (a single threshold today, whose sides
-// the chunks of one row and of the most take) and those of GDN, the draft and
-// vision, only the backend's count of pipelines created while serving checks.
+// (ExecutionPlans::hyperNormGroupRows), and a target's GDN scans by tokens and
+// in blocks. Adds each that is not to `misses`. It checks one matrix shape and
+// the columns of kFloatColumns; the other kernels a chunk's rows pick, the
+// staged norm (a single threshold today, whose sides the chunks of one row and
+// of the most take) and those of the draft and vision, only the backend's
+// count of pipelines created while serving checks.
 void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
   // Warmup's chunks: each class's and the most rows', which no class's
   // repeats.
@@ -1415,6 +1438,9 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), noHistory,
             [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
+  for (const GdnShape &shape : test::familyGdnShapes())
+    check("gdn vh" + std::to_string(shape.valueHeads), noHistory,
+          [&](uint32_t rows, uint32_t) { return GDN::prefillInBlocks(shape, rows, plans.gdnPrefillBlockRows()); });
   check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
         warmed(plans.prefillRowClasses(std::nullopt, {}, {}, true)));
   model::forEachFamily([&](const auto &family) {
@@ -1815,6 +1841,7 @@ Golden selections(bool dump, Pipelines *library) {
     attentionPlans(golden, name, plans, library);
     relativeAttentionPlans(golden, name, plans, library);
     hyperNorms(golden, name, plans, library);
+    gdnScans(golden, name, plans);
     // The pipelines of the plans in bf16 activations, which the golden holds
     // as these plans (int8ActivationsOff).
     if (library) {

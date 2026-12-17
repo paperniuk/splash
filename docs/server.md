@@ -1030,8 +1030,9 @@ BF16 halves the recurrent state each lane holds, and a decode step reads and
 writes half the state. The kernels compute in FP32 either way and round the
 state to BF16 where they store it: at the end of each prefill chunk, at each
 state a chunk captures inside it (a replay point, junction or checkpoint), and
-at the end of each decode step. So where a prompt's chunks end and its states
-are captured also changes its state in the last bits
+at the end of each decode step. Where a prompt's chunks end and its states are
+captured changes a state's last bits in either format: a GDN scan in blocks
+starts them again there, and BF16 rounds the state
 ([sampling](api.md#sampling)). Cached states take the same codes in either
 format, and the SSD cache keeps them for both, unless `--cached-states exact`
 keeps them in the running format. Restart to switch formats. Omit

@@ -378,8 +378,10 @@ of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also
 come from the cached boundary a request resumes from, from a boundary another
 request waits to resume from, and from one whose state, or the KV past it,
-memory could not hold. With `--state-format bf16` the state is also rounded at
-each state a chunk captures (a replay point, junction or checkpoint). So under
+memory could not hold. A GDN state rounds by the states a chunk captures too (a
+replay point, junction or checkpoint): a scan in blocks starts its blocks again
+after each ([Kernels](internals.md#kernels)), and with `--state-format bf16` the
+state itself is rounded there. So under
 `--verify-rows all` a greedy or seeded request repeats its output when it runs
 alone with the same cached prefixes and memory to spare (below); alongside other
 requests, or with other prefixes cached, it can differ. A request's own repeat

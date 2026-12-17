@@ -644,6 +644,42 @@ The Neural Engine split, which takes whole chunks, leaves the read rows to the
 GPU, so in a chunk it takes their last FFN rounds as the GPU's alone. On a
 16-core M5 Pro this takes about 2% off the 35B's prefill of 8K tokens.
 
+A prompt's GDN scan carries each value head's 128 x 128 fp32 state through a
+chunk's rows (`kernels/prefill/gdn.metal`): a row decays the state, reads it
+with its key, adds its update and reads it with its query, four passes over the
+state a row on the ALUs. On the neural accelerators of Apple10 and Apple11 it
+runs in blocks of 16 rows (`kernels/prefill/gdn_blocks.metal`,
+`metal/abi/GDN.h`). What a block's rows read of the state before the block is
+one matrix product with their keys and queries; their updates follow from it
+through coefficients that depend on the block's keys, queries and gates alone,
+which `prefill_gdn_solve` finds for every block and value head before the scan;
+and the updates reach the state as another product with the keys. The
+accelerators take no fp32 operand at their rate, so each fp32 operand enters as
+two half parts, which lose at most a unit of its last place, and the sums are
+fp32. A state stays in the sums of its simdgroup through the chunk, each row
+scaled by a power of two that follows a bound on its growth. Against the
+recurrence in fp64, over 36 chunks of real inputs, the states of
+Qwen3.6-35B-A3B come out 6.3 of 2^-24 of their root mean square off where the
+scan by rows is 31.5 off (the worst head 27 against 311), and those of
+Qwen3.8-27B 5.0 against 12.2 (17 against 109); 0.017% and 0.016% of the outputs
+are not the recurrence's rounded to bf16, 0.027% and 0.019% by rows. Over the
+102,400 rows of one prompt, chunk after chunk, two layers of the 35B drift 32
+and 37 such units in blocks and 1605 and 1444 by rows, whose product with a
+decay just under one rounds the same way every row; two of the 27B drift 10 and
+11 against 93 and 79. Of the 1,440 heads of those chunks 587 come out further off
+in blocks, by 3.9 such units at most, all but ten of them heads that the scan by
+rows has within 5. What a block's rows write over under the same key stays in
+the state to some 2^-24 of its loudest value until the next block, where the
+scan by rows reads what its rounding left and writes that over within two rows.
+The gate divides a row's outputs of a head by the root of their mean square plus
+1e-6, so it tells where a head falls silent: the normed outputs are then off by
+5e-4 after values of 46, the loudest over 19 million value rows of the two
+models, 5e-3 after 460 and 0.05 after 4,600, where rounding any outputs to bf16
+may put them off by 3.9e-3. `gdn-metal` holds the scan in blocks to the error of
+the scan by rows on the same inputs, at every length of a last block, and any
+output to 2^-21 of the most its state row can give, or after values written over
+to 2^-18.
+
 A decode step's rows are laid out on the GPU by its draft's selector
 (`ops::DraftSelector::addVerifyRows`): each lane's first row among the step's
 packed rows and its row count (`SplashLaneRows`, `DecodeTensor::LaneLayout`),
@@ -1036,16 +1072,27 @@ The rules:
    Apple10; never on Apple9, whose matrix operations share the FP32 pipe); a
    command's sequences share the choice.
 
+6. *GDN.* A prompt's scan runs in blocks ([Kernels](#kernels)) over each run of
+   a chunk's rows, up to a state captured inside them or their end, of two rows
+   a core or more, and at least 32 (`ExecutionPlans::gdnPrefillBlockRows`), on
+   Apple10 and Apple11; Apple9 has no accelerators for it. The pass that solves
+   the blocks takes as long on every GPU, so a shorter run's costs more than the
+   blocks save. The blocks' scratch lies in the run's own rows of the layer's
+   output, which hold it at 32 rows and from 52 on, and at some counts between
+   (`ops::GDN::prefillInBlocks`). A decode step's threadgroups, a value head of
+   a lane each, take sixteen simdgroups where they are no more than the cores
+   and eight where they share them (`ops::GDN::decodeSimdgroups`).
+
 The register-against-staged boundaries are measured table entries, not a
 cost model: the wave law, which describes the Apple10 staged tiles, does not
 describe the register tile (`KernelCalibration.hpp`). `kernel-selection`
 (`dev/tests/engine/kernel_selection_test.cc`) pins every plan of every
 family's projections (a rotated PQ2_0 unit's with its int8 activations), float
-tiles, MoE blocks and attention on nineteen device classes and core counts, with
-int8 activations on, as a golden of one FNV-1a-64 per device, section and
-group, and `--dump <dir>` writes the plan lines; a change of a rule or an entry
-shows as the groups it changes. Kernels and their instances do not depend on
-any of this.
+tiles, MoE blocks and attention, and the rows its GDN scans take in blocks, on
+nineteen device classes and core counts, with int8 activations on, as a golden
+of one FNV-1a-64 per device, section and group, and `--dump <dir>` writes the
+plan lines; a change of a rule or an entry shows as the groups it changes.
+Kernels and their instances do not depend on any of this.
 
 ### Warmup and pipelines
 
@@ -1093,15 +1140,15 @@ every projection
   over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
-  tile, the staged norm, the block
+  tile, the staged norm, the GDN scan in blocks, the block
   residual mix's kernel of a threadgroup a row from 65 rows, Inkling-2-Mini's
   message gates' `message_gate_rows` from 129 rows, where 128 and fewer run a
   decode step's two fused kernels on the rows their mixes normalized, and the
   Neural Engine split, which takes no class's first chunk), so the chunks of
   one row and of the most take both
   sides. `kernel-selection` checks that
-  every projection, float and MoE tile a chunk of 1 to 2048 rows selects on
-  its nineteen devices, and the kernels its prefill attention runs after each
+  every projection, float and MoE tile and GDN scan a chunk of 1 to 2048 rows
+  selects on its nineteen devices, and the kernels its prefill attention runs after each
   history it plans, are these chunks', and that no class's chunk repeats the
   most rows'. Each prefill also creates, without running them, its chunk's
   kernels after the longest history the target serves, the
@@ -3581,7 +3628,9 @@ A prefill chunk captures each state at a row of its rows
 (`ModelBatchItem::stateCaptures`) into buffers reserved before it runs: every
 GDN layer's dispatches stop at a state inside the rows, store its convolution
 rows in the state's cell and go on from them, while the recurrent state goes
-on in the lane's cell in place, and a dispatch of the codec stores the codes
+on in the lane's cell in place (a scan in blocks starts its blocks again there,
+so the rows after a state differ by fp32 roundings from those of a chunk that
+captures none), and a dispatch of the codec stores the codes
 of the state the layer reached there; the state's window is a copy of the
 lane's as the chunk finds it plus the chunk's rows before the boundary, since
 the chunk's later rows take the slots of the state's oldest rows in the lane's

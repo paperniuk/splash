@@ -329,13 +329,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       ops::GDN::addPrefill(
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
-           sequence.convolutionOut[layer], u16(b.gdnQueries, geometry_.gdnKeyWidth()),
-           u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
-           mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+           sequence.convolutionOut[layer], u16(b.gdnKeys, 2 * geometry_.gdnKeyWidth()),
+           u16(b.gdnValues, geometry_.attentionWidth), mixer.decay, mixer.timeBias,
+           f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes);
+          geometry_.stateLayout.cachedCodes, operators_.gdnPrefillBlockRows());
     }
   }
   linear.add(step.graph,

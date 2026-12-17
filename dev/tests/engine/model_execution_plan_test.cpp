@@ -994,7 +994,7 @@ void checkArenasWithoutGdnLayers() {
   using model::DecodeTensor;
   using model::PrefillTensor;
   using model::TargetTensor;
-  constexpr std::array gdnTarget{TargetTensor::GdnPacked, TargetTensor::GdnQueries, TargetTensor::GdnKeys,
+  constexpr std::array gdnTarget{TargetTensor::GdnPacked, TargetTensor::GdnKeys,
                                  TargetTensor::GdnValues, TargetTensor::GdnDecay,   TargetTensor::GdnBeta,
                                  TargetTensor::Recurrent, TargetTensor::GdnHidden,  TargetTensor::GdnOutput};
   constexpr std::array gdnPrefill{PrefillTensor::GroupCell};

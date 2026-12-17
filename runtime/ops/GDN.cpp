@@ -114,26 +114,50 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
                       recurrentBytes(shape, strides.format));
 }
 
+// The simdgroups of a threadgroup of the scan in blocks, each 16 state rows of
+// its own: one takes 2-4% longer over 2048 rows on a 12-core M6, a 16-core M5
+// Pro and a 32-core M5 Max, four as long as two within 1.2%.
+constexpr uint32_t kBlockSimdgroups = 2;
+
+// The blocks of a run of `rows` rows scanned in blocks, and where they go: the
+// solutions at the start of the run's hidden rows, then the keys and queries
+// of a partial last block, which need a whole block's room.
+struct BlockLayout final {
+  uint32_t count;
+  bool partial;
+  uint64_t keyBytes, solutionBytes, scratchBytes;
+
+  BlockLayout(const GdnShape &shape, uint32_t rows)
+      : count((rows + SPLASH_GDN_BLOCK_ROWS - 1) / SPLASH_GDN_BLOCK_ROWS),
+        partial(rows % SPLASH_GDN_BLOCK_ROWS != 0),
+        keyBytes(uint64_t{shape.keyHeads} * SPLASH_GDN_KEY_BLOCK_BYTES),
+        solutionBytes(uint64_t{count} * shape.valueHeads * sizeof(GDNBlockSolution)),
+        scratchBytes(rows * valueWidth(shape) * 2) {}
+  [[nodiscard]] bool fits() const noexcept { return solutionBytes + (partial ? keyBytes : 0) <= scratchBytes; }
+};
+
 } // namespace
+
+bool GDN::prefillInBlocks(const GdnShape &shape, uint32_t rows, uint32_t blockRows) noexcept {
+  return rows >= blockRows && BlockLayout(shape, rows).fits();
+}
 
 void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
-                     std::span<const GdnPrefillCapture> captures, bool codes) {
+                     std::span<const GdnPrefillCapture> captures, bool codes, uint32_t blockRows) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   const std::string gate = normKernel(std::string("prefill_gdn_gate") + std::string(kernel.suffix),
                                       buffers.mixerNorm, shape.headDimension);
   const uint64_t keyWidth = uint64_t{shape.keyHeads} * shape.headDimension;
-  const uint64_t keyRows = tokens * keyWidth * 2;
   const uint64_t valueRows = tokens * valueWidth(shape) * 2;
   requireBytes(buffers.packed, packedBytes(shape, tokens), "GDN packed");
   requireMixerWeights(shape, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias);
   requireBytes(buffers.convolutionIn, carriedBytes(shape), "GDN convolution state");
   requireBytes(buffers.convolutionOut, carriedBytes(shape), "GDN next convolution state");
-  requireBytes(buffers.queries, keyRows, "GDN query");
-  requireBytes(buffers.keys, keyRows, "GDN key");
+  requireBytes(buffers.keyRows, uint64_t{tokens} * 2 * keyWidth * 2, "GDN key");
   requireBytes(buffers.values, valueRows, "GDN value");
   requireGates(shape, tokens, buffers.decay, buffers.beta);
   requireBytes(buffers.recurrentIn, recurrentBytes(shape, state), "GDN recurrent state");
@@ -163,6 +187,9 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const std::string scan =
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
+  const std::string solve = std::string("prefill_gdn_solve") + std::string(kernel.scanSuffix);
+  const std::string scanBlocks =
+      stateKernel(std::string("prefill_gdn_scan_blocks") + std::string(kernel.scanSuffix), state);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
@@ -176,24 +203,45 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     const auto rows = [&](const metal::MetalBuffer &buffer, uint64_t stride, uint64_t width, uint64_t bytes) {
       return backend.view(buffer, begin * stride * bytes, rowBytes(end - begin, stride, width, bytes));
     };
-    const metal::MetalBuffer queries = rows(buffers.queries, keyWidth, keyWidth, 2);
-    const metal::MetalBuffer keys = rows(buffers.keys, keyWidth, keyWidth, 2);
+    const uint32_t count = end - begin;
+    const BlockLayout blocks(shape, count);
+    const bool inBlocks = prefillInBlocks(shape, count, blockRows);
+    const metal::MetalBuffer keyRows = rows(buffers.keyRows, 2 * keyWidth, 2 * keyWidth, 2);
+    const metal::MetalBuffer scratch = rows(buffers.hidden, valueWidth(shape), valueWidth(shape), 2);
+    // Whole blocks fill the run's key rows; a partial last one, whose padding
+    // they do not hold, lies after the solutions. A scan by tokens binds its
+    // queries here.
+    const metal::MetalBuffer lastKeys =
+        !inBlocks        ? backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2)
+        : blocks.partial ? backend.view(scratch, blocks.solutionBytes, blocks.keyBytes)
+                         : backend.view(keyRows, uint64_t{blocks.count - 1} * blocks.keyBytes, blocks.keyBytes);
+    const metal::MetalBuffer keys =
+        inBlocks ? keyRows : backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);
     const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
     const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
     const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
-    const GDNPrefillParams params{end - begin};
+    const GDNPrefillParams params{count, inBlocks ? 1u : 0u};
     graph.add(prepare,
               {rows(buffers.packed, shape.packedWidth, packedValues(shape), 2), buffers.convolutionWeights,
-               convolution, convolutionOut, queries, keys, values, buffers.decayWeights, buffers.timeBias, decay,
+               convolution, convolutionOut, lastKeys, keys, values, buffers.decayWeights, buffers.timeBias, decay,
                beta},
               params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
-    // A threadgroup loads the rows it carries before it stores them, and no
-    // other one reads or writes those rows, so a run continues in place.
-    graph.add(scan,
-              {queries, keys, values, decay, beta, recurrent, recurrentOut,
-               rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
-              {SPLASH_GDN_SCAN_THREADS, 1, 1});
+    const metal::MetalBuffer recurrentRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
+    // Either scan's threadgroup loads the rows it carries before it stores
+    // them, and no other one reads or writes those rows, so a run continues
+    // in place.
+    if (inBlocks) {
+      const metal::MetalBuffer solutions = backend.view(scratch, 0, blocks.solutionBytes);
+      graph.add(solve, {keys, lastKeys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
+                {32 * (shape.valueHeads / shape.keyHeads), 1, 1});
+      graph.add(scanBlocks, {keys, lastKeys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
+                {uint64_t{shape.valueHeads} * shape.headDimension / (16 * kBlockSimdgroups), 1, 1},
+                {32 * kBlockSimdgroups, 1, 1});
+    } else {
+      graph.add(scan, {lastKeys, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
+                {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+                {SPLASH_GDN_SCAN_THREADS, 1, 1});
+    }
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)
         StateCodec::addQuantize(graph, recurrentOut, captures[index].recurrent, codec);

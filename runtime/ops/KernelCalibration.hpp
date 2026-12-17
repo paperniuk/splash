@@ -295,12 +295,16 @@ struct DraftKernelCalibration final {
   uint32_t topThreadgroupsPerFourCores;
 };
 
-// A decode step's GDN threadgroups (kernels/decode/gdn.metal), a value head
-// of a lane each: the simdgroups each takes where the step's threadgroups are
-// no more than the GPU's cores, a core each (GDN::decodeSimdgroups); eight
-// where they share cores.
 struct GdnKernelCalibration final {
+  // A decode step's GDN threadgroups (kernels/decode/gdn.metal), a value head
+  // of a lane each: the simdgroups each takes where the step's threadgroups
+  // are no more than the GPU's cores, a core each (GDN::decodeSimdgroups);
+  // eight where they share cores.
   uint32_t ownCoreSimdgroups;
+  // The rows a core from which a run of a prompt's scan runs in blocks
+  // (ExecutionPlans::gdnPrefillBlockRows): the pass that solves them takes as
+  // long on every GPU, the scan by tokens a time its cores share; kNever never.
+  uint32_t prefillBlockRowsPerCore;
 };
 
 // A mix norm of decode's rows (ops::HyperConnection::addNorm), a threadgroup
@@ -919,7 +923,7 @@ inline constexpr uint32_t kApple9MoeNarrowRows = 8;
 // past it at 2 (119.6 against 4 shards' 111.0). Apple9 takes it unmeasured.
 inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCores = 6};
 
-// ---- GDN decode ---------------------------------------------------------------
+// ---- GDN ----------------------------------------------------------------------
 
 // A threadgroup's chain of state rows sets a GDN decode layer's time, below
 // DRAM's rate while each threadgroup has a core: sixteen simdgroups halve
@@ -931,8 +935,19 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // ABBA blocks). Where threadgroups share cores they run at DRAM's rate and
 // sixteen take longer: 0.10 ms more a step at 8 rows on a 20-core M5 Pro,
 // whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured.
-inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16};
-inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8};
+//
+// A prompt's layer in blocks (its prepare, solve, scan and gate, every state
+// from DRAM) took this much less or more than by tokens, with 32 and with 48
+// value heads, in percent:
+//
+//                    32         48         56         64        128       2048 rows
+//   M6, 12 cores  -10 -13    -24 -26    -24 -27    -31 -34    -41 -42    -41 -50
+//   M5 Pro, 16     -4  -9    -21 -24    -25 -26    -31 -32    -44 -43    -51 -47
+//   M5 Max, 32    +24  +4     +6 -11     +3 -14     -5 -21    -26 -40    -37 -47
+//
+// Below 32 rows no GPU gains. Apple9 has no accelerators for the products.
+inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16, .prefillBlockRowsPerCore = 2};
+inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = kNever};
 
 // ---- Hyper-connection mix norm ------------------------------------------------
 

@@ -128,6 +128,10 @@ public:
   // The simdgroups of each threadgroup of a decode step's GDN over `lanes`
   // lanes (GDN::decodeSimdgroups).
   [[nodiscard]] uint32_t gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
+  // The rows from which a run of a prompt's GDN scan runs in blocks
+  // (GDN::prefillInBlocks): GdnKernelCalibration::prefillBlockRowsPerCore a
+  // core, and two blocks at least.
+  [[nodiscard]] uint32_t gdnPrefillBlockRows() const;
   // The rows each threadgroup of a hyper-connection mix norm of `rows` rows
   // takes (HyperConnection::normGroupRows).
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
