@@ -747,6 +747,9 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # past host-sized scratch fails here instead of corrupting memory under the
 # real model. (The API debug layer is not enabled: it misestimates the 32-row
 # prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
+# The kernels that validation compiles to other values than they give without it
+# run again without it: gguf-projection's af8g32 prefill on Apple9, and the
+# bitwise sections of the tests that have them.
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
@@ -829,6 +832,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_DEQUANT_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_ROTATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
+	GGUF_PROJECTION_ONLY=prefill SPLASH_TEST_FORMATS=af8g32 $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_LINEAR) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)

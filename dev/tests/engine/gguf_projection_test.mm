@@ -149,6 +149,16 @@ bool spreadRuns(const Linear &linear) { return linear.calibration().projection.s
 // (ProjectionCalibration::onePassFromCores: Apple10's and Apple11's rows).
 bool onePassRuns(const Linear &linear) { return linear.calibration().projection.onePassFromCores != kNever; }
 
+// Whether a run under shader validation leaves the prefill tile of `format` and `epilogue` to one without it. On an
+// Apple9 GPU (10-core M4, macOS 26.6.2) the validated gguf_prefill_af8g32_r sums 4 of every 32 columns of its groups
+// of 32 rows wrong, by 0.03 on the mean and the same in every run, and the validator reports nothing; without
+// validation the kernel lies within fp64 and kept its bits over 12,000 runs. test-engine-metal runs the format's
+// prefill cases again without validation.
+bool leftToPlainRun(const MetalBackend &backend, Fmt format, LinearEpilogue epilogue) {
+  return std::getenv("MTL_SHADER_VALIDATION") && backend.capabilities().appleGpuFamily == 9 &&
+         format == fmtNamed("af8g32") && epilogue == LinearEpilogue::Residual;
+}
+
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
 }
@@ -1238,8 +1248,12 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], 1024, K);
     const Projection p = projection({&w}, w.N);
-    for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
-      chunks(p, {&w}, e, fmtName(w.format));
+    for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
+      if (leftToPlainRun(backend, w.format, e))
+        std::cout << "  " << fmtName(w.format) << ' ' << epilogueName(e) << " left to the run without shader validation\n";
+      else
+        chunks(p, {&w}, e, fmtName(w.format));
+    }
     // A gate/up pair of a decode tile's rows as one plan: a gate pass into the gate scratch, then the up pass over it.
     const Tensor g = tensor(backend, formats[(i + 3) % formats.size()], w.N, K);
     const Projection gate = projection({&g}, g.N);
