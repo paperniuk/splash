@@ -832,17 +832,16 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // of 8 pages or more scores INT8 queries, repaying their quantization once
 // per threadgroup: splits of 1-5 pages took up to 31% more, of 9 less (M6,
 // 20-core M5 Pro).
-// Relative attention's part costs are fitted to 99 cases of forced splits on a
+// Relative attention's part costs are fitted to 123 cases of forced splits on a
 // 32-core M5 Max, a 16-core M5 Pro and a 12-core M6: one lane of 1 to 16 rows
-// after 256 to 32,768 tokens, 2 to 24 lanes after 2,048 and 8,192 and chunks of
-// 32 to 600 rows after 2,048 to 65,536. The splits they pick, of two pages or
-// more each, took 1.1% longer than the fastest forced ones, at the worst 8%
-// (128 rows after 8,192 tokens on the M6). They miss short steps of several
-// lanes: after 256 and 512 tokens 2 to 8 lanes of 8 rows took 16% longer on the
-// M5 Max, four after 256 tokens 39 us a layer in one split for 28 in five.
-// Other core counts are unmeasured. In passes a chunk of 2,048 rows read
-// 131,072 tokens in 62 ms a layer for 68 at once (M5 Max), 122 for 132 (M5 Pro)
-// and 141 for 158 (M6), and 32,768 tokens at most 2% faster.
+// after 256 to 32,768 tokens, 2 to 24 lanes after 2,048 and 8,192 and, but for
+// the M5 Pro, 2 to 8 lanes after 256 and 512, and chunks of 32 to 600 rows
+// after 2,048 to 65,536. The splits they pick, of two pages or more each, took
+// 0.8% longer than the fastest forced ones, at the worst 7% (128 rows after
+// 8,192 tokens on the M6). Other core counts are unmeasured. In passes a chunk
+// of 2,048 rows read 131,072 tokens in 62 ms a layer for 68 at once (M5 Max),
+// 122 for 132 (M5 Pro) and 141 for 158 (M6), and 32,768 tokens at most 2%
+// faster.
 // The dense tile's costs are fitted to steps of 2 to 64 equal lanes of 1 to 32
 // splits each, after 1,024 to 32,768 tokens and of 6 and 12 rows a lane, of
 // the 27B's, the 35B's, the 122B's and Flint's shapes (199 on each GPU,
@@ -918,14 +917,14 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
 // its matrix operations sharing the FP32 pipe. Its matmul2d leaves a lane pairs
 // of a product's columns, not runs of four. Its relative attention's part costs
-// are fitted on the M4 to 33 cases as kApple10Attention's are: the splits they
-// pick took 0.8% longer than the fastest forced ones, at the worst 6% (a lane
-// of 16 rows after 8,192 tokens). Larger Apple9 GPUs, unmeasured, share that
-// pipe too. The dense tile shows no edge of the threadgroups a core keeps
-// resident: its threadgroups of one core take nearly one after the other's
-// time, so a step runs fastest where its splits divide evenly among the cores,
-// and those these costs pick took 0.3% longer than the fastest forced ones and
-// 5% at the worst step (kApple10Attention's steps, on the M4).
+// are fitted on the M4 to 45 cases as kApple10Attention's are: the splits they
+// pick took 0.5% longer than the fastest forced ones, at the worst 6% (32 rows
+// after 2,048 tokens). Larger Apple9 GPUs, unmeasured, share that pipe too. The
+// dense tile shows no edge of the threadgroups a core keeps resident: its
+// threadgroups of one core take nearly one after the other's time, so a step
+// runs fastest where its splits divide evenly among the cores, and those these
+// costs pick took 0.3% longer than the fastest forced ones and 5% at the worst
+// step (kApple10Attention's steps, on the M4).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;

@@ -133,10 +133,15 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
           std::min<uint64_t>(slots / groups, (pages[s] + kStepPages - 1) / kStepPages), 1,
           SPLASH_RELATIVE_ATTENTION_SPLITS));
       const ChunkRuns runs = chunkRuns(part, calibration.cores, kHeadDimension, groups, pages[s], plan.passPages_);
+      // Each part's last split combines it, where a dense chunk's sequences take
+      // a reduce each: chunkSplits counts one for a sequence's parts, or for as
+      // many of all the sequences' as the GPU has cores.
+      const uint64_t combined = std::max<uint64_t>(
+          groups, std::min<uint64_t>((work + pages[s] - 1) / pages[s], calibration.cores));
       // A sequence that reads its history in passes takes one split of it.
       sequence.passes = runs.passes;
       sequence.splits = runs.passes > 1 ? 1
-                                        : chunkSplits(part, calibration.cores, kHeadDimension, groups, pages[s], work,
+                                        : chunkSplits(part, calibration.cores, kHeadDimension, combined, pages[s], work,
                                                       runs.fewestSplits, most);
     }
     sequence.splits = static_cast<uint32_t>(std::min<uint64_t>(sequence.splits, pages[s]));
