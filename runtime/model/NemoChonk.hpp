@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneNemoFfn.hpp"
 #include "ops/AneNemoMixer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -50,6 +51,10 @@ struct NemoChonkOptions final {
   uint32_t aneGdpMoeBlocks = 4;    // 0..4 blocks of [4608, 3072] on GDP+MoE layers (overlapped with Shortcut MoE)
   uint32_t aneGdpDenseBlocks = 1;  // 0..3 blocks of [4608, 3072] on non-MoE GDP layers (1 ANE + 3 GPU balanced)
   bool aneDsaMoe = true;           // Offload dsaQkv [4608, 3072] on DSA+MoE layers (overlapped with Shortcut MoE)
+  bool aneFfn = true;              // Channel-split MoE Shared Experts & Dense FFNs onto ANE (FP16 clamped-ReLU^2)
+  uint32_t aneFfnBlockCols = 1536; // Intermediate channels per ANE FFN eval (1024, 1536, 2048)
+  uint32_t aneDenseFfnBlocks = 3;  // Blocks of aneFfnBlockCols per Dense FFN layer (4608 ANE / 7680 GPU balanced)
+  uint32_t aneSharedFfnBlocks = 1; // Blocks of aneFfnBlockCols per MoE Shared Expert layer (1536 ANE / 2560 GPU balanced)
   uint32_t aneMinRows = 256;       // Minimum prefill chunk rows to trigger ANE offload
 };
 
@@ -72,8 +77,11 @@ public:
   [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
   [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
   [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
-  [[nodiscard]] uint64_t aneBytes() const noexcept { return aneMixer_ ? aneMixer_->allocatedBytes() : 0; }
+  [[nodiscard]] uint64_t aneBytes() const noexcept {
+    return (aneMixer_ ? aneMixer_->allocatedBytes() : 0) + (aneFfn_ ? aneFfn_->allocatedBytes() : 0);
+  }
   [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
+  [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
 
   // Reset all recurrent GDP states and DSA KV/IK caches to position 0.
   void reset();
@@ -137,6 +145,7 @@ private:
   void loadWeights(const std::filesystem::path &ggufPath);
   void allocateStateAndScratch();
   void initAneMixer();
+  void initAneFfn();
   void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
@@ -164,6 +173,7 @@ private:
   metal::MetalBuffer slotTable_;
   metal::MetalBuffer expertScales_;
   metal::MetalBuffer zeroLatent_;
+  metal::MetalBuffer zeroHidden_;
 
   // Scratch buffers.
   metal::MetalBuffer tokensBuf_;
@@ -206,6 +216,7 @@ private:
   ops::MoeScratch moeScratch_{};
   ops::LinearScratch linearScratch_{};
   std::unique_ptr<ops::AneNemoMixer> aneMixer_;
+  std::unique_ptr<ops::AneNemoFfn> aneFfn_;
 
   uint32_t position_ = 0;
   uint64_t weightBytes_ = 0;

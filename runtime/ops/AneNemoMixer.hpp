@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,8 +36,10 @@ class AneNemoMixer final {
 public:
   static constexpr uint32_t kMaxBlocksPerLayer = 4;
   static constexpr uint32_t kMinimumFunctionRows = 256;
-  // Apple7 (M1 Max) ANE hardware rejects >~100 concurrently queued shared-event requests with status=0x16.
-  static constexpr uint32_t kMostInFlight = 100;
+  static constexpr uint32_t kMaxJobsPerCommand = 256;
+  // Keep at most 24 requests queued ahead in the ANE hardware ring (well below M1 Max's ~100 limit)
+  // while staying ~6-8 layers ahead of GPU execution via sliding-window enqueue in hostBeside.
+  static constexpr uint32_t kInFlightWindow = 24;
 
   struct Served final {
     uint64_t commands = 0;
@@ -101,6 +104,12 @@ private:
     uint32_t rows = 0;
   };
 
+  struct Window final {
+    std::mutex mutex;
+    std::vector<Job> jobs;
+    size_t cursor = 0;
+  };
+
   struct Memory final {
     metal::MetalBuffer sxF32;
     metal::MetalBuffer status;
@@ -112,6 +121,7 @@ private:
 
   void addUnpack(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst, uint32_t rows,
                  uint32_t dstStride, uint32_t dstOffset);
+  void topUp(const std::shared_ptr<Window> &window, size_t count);
   void queue(const Job &job);
   void warnStopped();
 
@@ -132,6 +142,7 @@ private:
   std::vector<std::vector<std::vector<ane::Program::Binding>>> bindings_;
 
   std::vector<Job> jobs_;
+  std::shared_ptr<Window> window_;
   std::optional<Pending> pending_;
   uint32_t joined_ = 0;
   uint32_t committedEvaluations_ = 0;

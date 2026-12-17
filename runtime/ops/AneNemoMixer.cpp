@@ -21,7 +21,7 @@ using Element = ane::Surface::Element;
 constexpr auto kHandoffBound = std::chrono::seconds(2);
 static_assert(kHandoffBound < supervision::kGpuWaitLimit);
 constexpr auto kProgramLimit = std::chrono::seconds(210);
-constexpr uint32_t kPermitCount = AneNemoMixer::kMostInFlight + 1u;
+constexpr uint32_t kPermitCount = AneNemoMixer::kMaxJobsPerCommand + 1u;
 
 std::string dims4(uint64_t n, uint64_t c, uint64_t h, uint64_t w) {
   return "[" + std::to_string(n) + ", " + std::to_string(c) + ", " + std::to_string(h) + ", " + std::to_string(w) + "]";
@@ -159,8 +159,8 @@ AneNemoMixer::AneNemoMixer(metal::MetalBackend &backend, std::span<const NemoAne
   }
 
   if (!totalBlocks_) throw std::invalid_argument("AneNemoMixer has zero offloaded blocks");
-  if (totalBlocks_ > kMostInFlight)
-    throw std::invalid_argument("AneNemoMixer queues more evaluations than the Neural Engine holds in flight");
+  if (totalBlocks_ > kMaxJobsPerCommand)
+    throw std::invalid_argument("AneNemoMixer exceeds kMaxJobsPerCommand");
 
   const auto makeBuffer = [&](uint64_t size, const char *label) {
     metal::MetalBuffer buf = backend_.allocateBuffer(size, metal::BufferStorage::Shared, label);
@@ -244,6 +244,7 @@ bool AneNemoMixer::begin() {
     warnStopped();
   }
   jobs_.clear();
+  window_ = std::make_shared<Window>();
   pending_.reset();
   committedEvaluations_ = 0;
   committedRows_ = 0;
@@ -288,8 +289,10 @@ void AneNemoMixer::start(metal::CommandGraph &graph, uint32_t layer, const metal
 
   memory_.permit = backend_.view(memory_.permits, ++joined_ * sizeof(uint32_t), sizeof(uint32_t));
   graph.hostBeside(
-      [event = handoff_.event(), ready, wait = handoff_.hostJoin(doneLast), permit = memory_.permit] {
+      [this, window = window_, blocks, event = handoff_.event(), ready, wait = handoff_.hostJoin(doneLast),
+       permit = memory_.permit] {
         event.signal(ready);
+        topUp(window, blocks);
         if (wait()) *static_cast<uint32_t *>(permit.contents()) = 1;
       },
       metal::HostStepGpu::Idle, {memory_.permit});
@@ -323,22 +326,47 @@ void AneNemoMixer::join(metal::CommandGraph &graph, const metal::MetalBuffer &ds
 
 void AneNemoMixer::cancelPending(const std::string &reason) {
   jobs_.clear();
+  window_.reset();
   pending_.reset();
   unfinished_ = false;
   handoff_.cancel(reason);
   warnStopped();
 }
 
+void AneNemoMixer::topUp(const std::shared_ptr<Window> &window, size_t count) {
+  if (!window || !count || handoff_.retired()) return;
+  std::vector<Job> batch;
+  {
+    std::lock_guard lock(window->mutex);
+    const size_t avail = window->jobs.size() - window->cursor;
+    const size_t take = std::min(avail, count);
+    if (!take) return;
+    batch.assign(window->jobs.begin() + static_cast<std::ptrdiff_t>(window->cursor),
+                 window->jobs.begin() + static_cast<std::ptrdiff_t>(window->cursor + take));
+    window->cursor += take;
+  }
+  for (const Job &job : batch) {
+    if (handoff_.retired()) break;
+    queue(job);
+  }
+}
+
 void AneNemoMixer::enqueuePending() {
   if (pending_) throw std::logic_error("AneNemoMixer enqueuePending() called with unjoined layer");
-  if (jobs_.size() > kMostInFlight)
-    throw std::logic_error("AneNemoMixer command queues more evaluations than the Neural Engine holds in flight");
-  const std::vector<Job> jobs = std::exchange(jobs_, {});
+  if (jobs_.size() > kMaxJobsPerCommand)
+    throw std::logic_error("AneNemoMixer command exceeds kMaxJobsPerCommand");
+  std::vector<Job> jobs = std::exchange(jobs_, {});
   unfinished_ = !jobs.empty();
   committedEvaluations_ = static_cast<uint32_t>(jobs.size());
   committedRows_ = jobs.empty() ? 0 : jobs.front().rows;
   committedFuncRows_ = jobs.empty() ? 0 : functionRows_[jobs.front().evalIndex];
-  for (const Job &job : jobs) queue(job);
+  if (!window_) window_ = std::make_shared<Window>();
+  {
+    std::lock_guard lock(window_->mutex);
+    window_->jobs = std::move(jobs);
+    window_->cursor = 0;
+  }
+  topUp(window_, kInFlightWindow);
 }
 
 bool AneNemoMixer::finish(const metal::CommandTiming &timing) {

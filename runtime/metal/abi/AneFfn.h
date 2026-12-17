@@ -112,6 +112,22 @@ struct AneMixerUnpackParams {
   uint32_t block_stride;
 };
 
+struct AneNemoDequantColsParams {
+  uint32_t groups;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t format;
+  uint32_t rows;
+  uint32_t col_offset;
+};
+
+struct AneNemoFfnJoinParams {
+  uint32_t hidden;
+  uint32_t rows;
+  uint32_t src_stride;
+  float scale;
+};
+
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 32, "ANE FFN weight parameters are 32 bytes");
@@ -120,3 +136,5 @@ static_assert(sizeof(AneMixerRowScaleParams) == 8, "ANE mixer row scale paramete
 static_assert(sizeof(AneMixerPackParams) == 12, "ANE mixer pack parameters are 12 bytes");
 static_assert(sizeof(AneMixerDequantParams) == 32, "ANE mixer dequant parameters are 32 bytes");
 static_assert(sizeof(AneMixerUnpackParams) == 28, "ANE mixer unpack parameters are 28 bytes");
+static_assert(sizeof(AneNemoDequantColsParams) == 24, "ANE NemoChonk dequant cols parameters are 24 bytes");
+static_assert(sizeof(AneNemoFfnJoinParams) == 16, "ANE NemoChonk FFN join parameters are 16 bytes");

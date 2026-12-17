@@ -397,3 +397,95 @@ kernel void ane_mixer_unpack(device const half *src [[buffer(0)]],
   if (simd_any(nonfinite != 0u) && simd_is_first())
     atomic_store_explicit(status, 1u, memory_order_relaxed);
 }
+// Per-token fp16 peak scale for NemoChonk FP16 ANE FFN offload (ops/AneNemoFfn.cpp):
+// writes identical exact fp16 value to sx_f32 (for ane_mixer_pack_checked) and sx_fp16 (for ANE).
+kernel void ane_nemo_row_scale(device const bfloat *input [[buffer(0)]],
+                               device float *sx_f32 [[buffer(1)]],
+                               device half *sx_fp16 [[buffer(2)]],
+                               device const uint *permit [[buffer(3)]],
+                               constant AneMixerRowScaleParams &params [[buffer(4)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint simd_group [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint simd_groups [[simdgroups_per_threadgroup]]) {
+  if (!*permit) return;
+  if (row >= params.rows) {
+    if (tid == 0) {
+      sx_f32[row] = 1.0f;
+      sx_fp16[row] = half(1.0h);
+    }
+    return;
+  }
+  threadgroup float peaks[32];
+  float peak = 0.0f;
+  const ulong base = ulong(row) * params.hidden;
+  for (uint c = tid; c < params.hidden; c += 256u)
+    peak = max(peak, fabs(float(input[base + c])));
+  peak = simd_max(peak);
+  if (lane == 0) peaks[simd_group] = peak;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float row_peak = 0.0f;
+    for (uint g = 0; g < simd_groups; ++g) row_peak = max(row_peak, peaks[g]);
+    const half s = half(max(row_peak, ANE_MIXER_SCALE_FLOOR));
+    sx_f32[row] = float(s);
+    sx_fp16[row] = s;
+  }
+}
+
+// One-time startup dequantization of an input-column slice [col_offset, col_offset + width)
+// of a GGUF_FMT_* projection into fp16 [rows, stride] for ops/AneNemoFfn.cpp down weights.
+kernel void ane_nemo_dequant_cols(device uchar *a [[buffer(0)]],
+                                  device uchar *b [[buffer(1)]],
+                                  device uchar *c [[buffer(2)]],
+                                  device half *output [[buffer(3)]],
+                                  constant AneNemoDequantColsParams &params [[buffer(4)]],
+                                  uint2 tile [[threadgroup_position_in_grid]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group;
+  const uint col = tile.y * 128u + lane * 4u;
+  if (row >= params.rows || col >= params.width) return;
+  float v[4];
+  quant_format_switch(params.format, [&](auto format) {
+    ane_ffn_gguf_values<decltype(format)>(v, a, b, c, params.groups, row, params.col_offset + col);
+  });
+  *(device half4 *)(output + ulong(row) * params.stride + col) = half4(v[0], v[1], v[2], v[3]);
+}
+
+// Tiled 32x32 transpose-add of channel-major fp16 ANE FFN partial [hidden, src_stride]
+// scaled by constant `scale` into row-major bf16 dst [rows, hidden]: dst += src^T * scale.
+kernel void ane_nemo_ffn_join(device const half *src [[buffer(0)]],
+                              device bfloat *dst [[buffer(1)]],
+                              device atomic_uint *status [[buffer(2)]],
+                              device const uint *permit [[buffer(3)]],
+                              constant AneNemoFfnJoinParams &params [[buffer(4)]],
+                              uint2 tile [[threadgroup_position_in_grid]],
+                              uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
+  const bool valid = *permit != 0;
+  const uint row_base = tile.x * ANE_FFN_TILE;
+  const uint chan_base = tile.y * ANE_FFN_TILE;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + position.x;
+    staged[j][position.x] =
+        valid && r < params.rows ? src[ulong(chan_base + j) * params.src_stride + r] : half(0.0h);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint nonfinite = 0u;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + j;
+    if (r < params.rows) {
+      const half raw = staged[position.x][j];
+      const bool invalid = ane_ffn_not_finite(raw);
+      nonfinite |= uint(invalid);
+      const ulong idx = ulong(r) * params.hidden + chan_base + position.x;
+      if (!invalid && valid) {
+        dst[idx] = bfloat(float(dst[idx]) + float(raw) * params.scale);
+      }
+    }
+  }
+  if (simd_any(nonfinite != 0u) && simd_is_first())
+    atomic_store_explicit(status, 1u, memory_order_relaxed);
+}

@@ -181,6 +181,7 @@ NemoChonkModel::NemoChonkModel(metal::MetalBackend &backend, const std::filesyst
   loadWeights(ggufPath);
   allocateStateAndScratch();
   initAneMixer();
+  initAneFfn();
   reset();
 }
 
@@ -558,6 +559,8 @@ void NemoChonkModel::allocateStateAndScratch() {
   moeNormed_ = allocScratch(uint64_t{maxStoreRows} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-normed");
   zeroLatent_ = allocScratch(uint64_t{maxChunk} * config_.moeLatent * sizeof(uint16_t), "nemochonk/moe-zero-latent");
   std::memset(zeroLatent_.contents(), 0, zeroLatent_.sizeBytes());
+  zeroHidden_ = allocScratch(uint64_t{maxStoreRows} * config_.hidden * sizeof(uint16_t), "nemochonk/zero-hidden");
+  std::memset(zeroHidden_.contents(), 0, zeroHidden_.sizeBytes());
 
   const uint64_t maxRoutes = uint64_t{maxChunk} * config_.expertsPerToken;
   const uint32_t maxTileRows = 32;
@@ -619,6 +622,39 @@ void NemoChonkModel::initAneMixer() {
 
   aneMixer_ = std::make_unique<ops::AneNemoMixer>(backend_, specs, kAneBlockWidth, options_.aneMinRows,
                                                   options_.maxChunkRows);
+}
+
+void NemoChonkModel::initAneFfn() {
+  if (!options_.aneFfn || !options_.aneFfnBlockCols) return;
+  if (const auto why = ane::unavailable()) {
+    logWarning("NemoChonk ANE FFN disabled (", *why, ")");
+    return;
+  }
+  const uint32_t blockCols = options_.aneFfnBlockCols;
+  std::vector<ops::NemoAneFfnLayer> specs(layers_.size());
+  uint32_t totalBlocks = 0;
+  for (size_t i = 0; i < layers_.size(); ++i) {
+    const LayerWeights &l = layers_[i];
+    if (l.hasDenseFfn && options_.aneDenseFfnBlocks > 0) {
+      const uint32_t maxBlocks = (config_.denseFfn - 64u) / blockCols;
+      const uint32_t blocks = std::min(options_.aneDenseFfnBlocks, maxBlocks);
+      if (blocks > 0 && (config_.denseFfn - blocks * blockCols) % 64u == 0) {
+        specs[i] = {&l.ffnUp, &l.ffnDown, blocks};
+        totalBlocks += blocks;
+      }
+    } else if (l.hasMoe && options_.aneSharedFfnBlocks > 0) {
+      const uint32_t maxBlocks = (config_.moeExpertFfn - 64u) / blockCols;
+      const uint32_t blocks = std::min(options_.aneSharedFfnBlocks, maxBlocks);
+      if (blocks > 0 && (config_.moeExpertFfn - blocks * blockCols) % 64u == 0) {
+        specs[i] = {&l.sharedUp, &l.sharedDown, blocks};
+        totalBlocks += blocks;
+      }
+    }
+  }
+  if (!totalBlocks) return;
+
+  aneFfn_ = std::make_unique<ops::AneNemoFfn>(backend_, specs, blockCols, config_.reluClamp, options_.aneMinRows,
+                                              options_.maxChunkRows);
 }
 
 void NemoChonkModel::addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const {
@@ -721,8 +757,9 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
 
   std::memcpy(tokensBuf_.contents(), tokens.data(), uint64_t{rows} * sizeof(uint32_t));
 
-  const bool useAne = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
-  metal::CommandGraph graph(useAne ? 1536 : 1024);
+  const bool useAneMixer = aneMixer_ && aneMixer_->offloads(rows) && aneMixer_->begin();
+  const bool useAneFfn = aneFfn_ && aneFfn_->offloads(rows) && aneFfn_->begin();
+  metal::CommandGraph graph((useAneMixer || useAneFfn) ? 2048 : 1024);
   const uint32_t H = config_.hidden;
   const uint32_t convChannels = config_.ssmHeads * (config_.ssmKeyDim +
                                                     config_.householder * (config_.ssmKeyDim + config_.ssmValDim));
@@ -745,10 +782,10 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
                 {rows, 1, 1}, {256, 1, 1});
     }
 
-    // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer offload.
+    // 2. Run all 40 layers with fused wide-residual write+read boundaries and optional ANE mixer/FFN offload.
     for (uint32_t il = 0; il < config_.blocks; ++il) {
       const LayerWeights &l = layers_[il];
-      const bool aneLayer = useAne && aneMixer_->offloadsLayer(il);
+      const bool aneLayer = useAneMixer && aneMixer_->offloadsLayer(il);
       bool shortcutMoeRan = false;
 
       if (!l.isDsa) {
@@ -877,28 +914,62 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
                 NemoWideReadParams{rows, H, config_.rmsEps, 0u, 0u},
                 {rows, 1, 1}, {256, 1, 1});
 
+      bool routedFused = false;
+      const bool aneFfnLayer =
+          useAneFfn && aneFfn_->offloadsLayer(il) &&
+          linearPrefill_.plan(aneFfn_->gpuDown(il), rows, ops::LinearEpilogue::Residual).configuration().splits == 1;
+
       if (l.hasDenseFfn) {
-        addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
-        const uint64_t count = uint64_t{rows} * config_.denseFfn;
-        graph.add("nemo_clamped_relu2_bf16", {denseInter_},
-                  NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp},
-                  {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
-        addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
+        if (aneFfnLayer) {
+          aneFfn_->start(graph, il, normOut_, rows);
+          const uint32_t gpuCols = aneFfn_->gpuChannels(il);
+          addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
+          const uint64_t count = uint64_t{rows} * gpuCols;
+          graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                    NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp},
+                    {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
+          linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), zeroHidden_, subUpdate_,
+                                               rows, linearScratch_);
+          aneFfn_->join(graph, subUpdate_);
+        } else {
+          addLinear(graph, normOut_, l.ffnUp, denseInter_, rows);
+          const uint64_t count = uint64_t{rows} * config_.denseFfn;
+          graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                    NemoClampedRelu2Params{count, config_.reluClamp, 1.0f / config_.reluClamp},
+                    {(count + 1023) / 1024, 1, 1}, {256, 1, 1});
+          addLinear(graph, denseInter_, l.ffnDown, subUpdate_, rows);
+        }
       } else {
         if (!shortcutMoeRan) {
           addShortcutMoe(graph, l, rows);
         }
-        // Shared expert on post-mixer normOut_ (routedOut_ is added inside the fused FFN wide-residual write below).
-        addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
-        const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
-        graph.add("nemo_clamped_relu2_bf16", {denseInter_},
-                  NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp},
-                  {(shCount + 1023) / 1024, 1, 1}, {256, 1, 1});
-        addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
+        // Shared expert on post-mixer normOut_.
+        if (aneFfnLayer) {
+          aneFfn_->start(graph, il, normOut_, rows);
+          const uint32_t gpuCols = aneFfn_->gpuChannels(il);
+          addLinear(graph, normOut_, aneFfn_->gpuUp(il), denseInter_, rows);
+          const uint64_t shCount = uint64_t{rows} * gpuCols;
+          graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                    NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp},
+                    {(shCount + 1023) / 1024, 1, 1}, {256, 1, 1});
+          // Fuse routedOut_ residual directly into the GPU leading-inputs down projection;
+          // ANE join then adds the remaining channel partial into subUpdate_.
+          linearPrefill_.addResidualProjection(graph, denseInter_, aneFfn_->gpuDown(il), routedOut_, subUpdate_,
+                                               rows, linearScratch_);
+          aneFfn_->join(graph, subUpdate_);
+          routedFused = true;
+        } else {
+          addLinear(graph, normOut_, l.sharedUp, denseInter_, rows);
+          const uint64_t shCount = uint64_t{rows} * config_.moeExpertFfn;
+          graph.add("nemo_clamped_relu2_bf16", {denseInter_},
+                    NemoClampedRelu2Params{shCount, config_.reluClamp, 1.0f / config_.reluClamp},
+                    {(shCount + 1023) / 1024, 1, 1}, {256, 1, 1});
+          addLinear(graph, denseInter_, l.sharedDown, subUpdate_, rows);
+        }
       }
 
-      // Fuse FFN write (+ optional MoE routedOut_ add) with next layer's pre-mixer read (or final head read).
-      const uint32_t hasAdd = l.hasMoe ? 1u : 0u;
+      // Fuse FFN write (+ optional MoE routedOut_ add if not already fused into sharedDown) with next read.
+      const uint32_t hasAdd = (l.hasMoe && !routedFused) ? 1u : 0u;
       if (il + 1 < config_.blocks) {
         const LayerWeights &nxt = layers_[il + 1];
         graph.add("nemo_wide_residual_write_read_rms",
@@ -931,17 +1002,25 @@ NemoChonkStepStats NemoChonkModel::runChunk(std::span<const uint32_t> tokens, bo
       graph.add("nemo_argmax_f32", {logitsF32_, argmaxBuf_}, config_.vocab, {kArgmaxGroups, 1, 1}, {256, 1, 1});
     }
   } catch (const std::exception &e) {
-    if (useAne) aneMixer_->cancelPending(e.what());
+    if (useAneMixer) aneMixer_->cancelPending(e.what());
+    if (useAneFfn) aneFfn_->cancelPending(e.what());
     throw;
   } catch (...) {
-    if (useAne) aneMixer_->cancelPending("exception while encoding NemoChonk command");
+    if (useAneMixer) aneMixer_->cancelPending("exception while encoding NemoChonk command");
+    if (useAneFfn) aneFfn_->cancelPending("exception while encoding NemoChonk command");
     throw;
   }
 
-  if (useAne && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
+  if (useAneMixer && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
+  if (useAneFfn && aneFfn_->hasJobs()) aneFfn_->enqueuePending();
   const metal::CommandTiming t = backend_.submitCommandAsync(graph.command()).wait();
-  if (useAne && !aneMixer_->finish(t)) {
+  const bool okMixer = !useAneMixer || aneMixer_->finish(t);
+  const bool okFfn = !useAneFfn || aneFfn_->finish(t);
+  if (!okMixer) {
     throw std::runtime_error("NemoChonk ANE mixer failed: " + aneMixer_->reason());
+  }
+  if (!okFfn) {
+    throw std::runtime_error("NemoChonk ANE FFN failed: " + aneFfn_->reason());
   }
   position_ += rows;
   return {t.gpuSeconds, t.wallSeconds};
