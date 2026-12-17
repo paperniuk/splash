@@ -117,8 +117,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " reduce, a dispatch later, reads the partials and writes over the queries",
     ),
     (
-        "attention_q8q_split* relative_attention_q8q_split*"
-        " relative_attention_q8q_direct*",
+        "attention_q8q_split*",
         "partials",
         "a split's query codes lie in its own slot, which its partials then take",
     ),
@@ -129,15 +128,14 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " left in its slot, which its query codes and its partials take too",
     ),
     (
-        "relative_attention_*_decode_*",
-        "partials (handed over)",
-        "a split stages its queries and states in a slot of its own, apart from the"
-        " slots of the partials",
+        "relative_attention_*_lanes*",
+        "**page_tables (fenced)",
+        "a threadgroup stores the step's K/V on the pages that it alone reads",
     ),
     (
-        "relative_attention_*_decode_*",
-        "**page_tables (fenced)",
-        "a split stores the step's K/V on the pages that it alone reads",
+        "relative_attention_*",
+        "hidden (fenced)",
+        "a threadgroup reads back the rows it wrote",
     ),
     (
         "hyper_connection_combine_norm_loaded_*",

@@ -254,7 +254,8 @@ struct DecodeTileCosts final {
 };
 
 // A prompt chunk's part on a GPU family, of heads of 256 dimensions
-// (chunk_attention_tile.h), fitted to forced splits (chunkSplits,
+// (chunk_attention_tile.h), or relative attention's, its costs as if of such
+// heads (relative_attention_part.h), fitted to forced splits (chunkSplits,
 // AttentionPlanning.hpp): its threadgroups the GPU keeps resident, every four
 // cores; and in ns a split's fixed time, a page's for a threadgroup alone on
 // its core and what each other one there adds to it, the combine of a split in
@@ -285,30 +286,21 @@ struct AttentionCalibration final {
   // (chunkRuns): what the GPU's caches hold while every part of the head reads
   // them. 0 bounds neither and reads every history in one pass.
   uint32_t chunkPassBytes;
-  // Relative attention's tile shapes (RelativeAttention.cpp): a prompt
-  // chunk's direct tiles take directRows rows, and a tile of at most
-  // boundedRescaleRows fused rows (3 a row) bounds its running output's
-  // rescale by its rows, a taller one rescales every row
-  // (relative_attention_tile.h).
-  uint32_t directRows;
-  uint32_t boundedRescaleRows;
-  // A decode step's relative attention (RelativeAttention::decodeSplits):
-  // the threadgroups every four cores keep resident of its single pass's
-  // tiles, a narrow lane cap's and a verify block's (twice the fused rows),
-  // which the step's lanes' history splits share: a split past them waits for
-  // a second wave. kNever: no share binds, each lane takes what it repays
-  // alone.
-  uint32_t decodeThreadgroupsPerFourCores;
-  uint32_t decodeWideThreadgroupsPerFourCores;
+  // A part's costs of relative attention (RelativeAttention::plan), a prompt
+  // chunk's and a decode step's alike, and whether the family's matmul2d leaves
+  // a simdgroup's lanes pairs of a product's columns or runs of four
+  // (kernels/common/matmul_lanes.h), which its kernels are compiled for.
+  ChunkPartCosts relativePart;
+  bool relativePairs;
   DecodeTileCosts denseDecodeTile;
   // A sparse plan of verify lanes (PagedAttention::plan) runs its tiles in
   // parts, its splits filling this many threadgroups a GPU core where the
   // device is known (`cores`), no more.
   uint32_t sparseVerifyThreadgroupsPerCore;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
-  // attention fills (PagedAttention::addStepSplits,
-  // RelativeAttention::decodeSplits); 0 in a row no device made, by which no
-  // decode step of several dense lanes plans.
+  // attention fills (PagedAttention::addStepSplits) and by which relative
+  // attention takes its splits (RelativeAttention::plan); 0 in a row no device
+  // made, by which no decode step of several dense lanes plans.
   uint32_t cores = 0;
 };
 
@@ -824,23 +816,17 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // of 8 pages or more scores INT8 queries, repaying their quantization once
 // per threadgroup: splits of 1-5 pages took up to 31% more, of 9 less (M6,
 // 20-core M5 Pro).
-// Relative attention's direct tiles of 21 rows (63 fused rows as 64) took a
-// 2,048-row chunk's full layer 14-15% less time than tiles of 16 after 32K
-// and 1M tokens (20-core M5 Pro). Without the rows' bound in the rescale the
-// 21-row tiles took 24-32% less time, and tiles of 24 and 48 fused rows (the
-// split's, a decode step's 8- and 16-row lanes') 4-23% more (16-core M5 Pro;
-// the same on an M6 and an M5 Max).
-// A decode step's lanes share 19 threadgroups every four cores of a narrow
-// lane cap's tiles and 14 of a verify block's (4.75 and 3.5 a core). They are
-// fitted, not measured residency: rounding the lanes' share at them gives the
-// fastest four-lane splits measured on 16, 20 and 32 cores. Four lanes over a
-// full layer's 8K tokens (us a layer) ran fastest at 2 splits each on a
-// 16-core M5 Pro (8 rows 441, 16 rows 611; 3 took 462 and 681), 3 and 2 on a
-// 20-core (361 and 582) and 4-5 and 4 on a 32-core M5 Max (280-294 and 367; 6
-// and 5 took 297 and 482). Measured residency differs: a 16-row tile held 64 to
-// 79 threadgroups on both M5 Pros, 16 and 20 cores (80 took one lane 30-46%
-// longer). One lane keeps its own most (RelativeAttention::decodeMostSplits),
-// under its share from 16 cores.
+// Relative attention's part costs are fitted to 99 cases of forced splits on a
+// 32-core M5 Max, a 16-core M5 Pro and a 12-core M6: one lane of 1 to 16 rows
+// after 256 to 32,768 tokens, 2 to 24 lanes after 2,048 and 8,192 and chunks of
+// 32 to 600 rows after 2,048 to 65,536. The splits they pick, of two pages or
+// more each, took 1.1% longer than the fastest forced ones, at the worst 8%
+// (128 rows after 8,192 tokens on the M6). They miss short steps of several
+// lanes: after 256 and 512 tokens 2 to 8 lanes of 8 rows took 16% longer on the
+// M5 Max, four after 256 tokens 39 us a layer in one split for 28 in five.
+// Other core counts are unmeasured. In passes a chunk of 2,048 rows read
+// 131,072 tokens in 62 ms a layer for 68 at once (M5 Max), 122 for 132 (M5 Pro)
+// and 141 for 158 (M6), and 32,768 tokens at most 2% faster.
 // The dense tile's costs are fitted to steps of 2 to 64 equal lanes of 1 to 32
 // splits each, after 1,024 to 32,768 tokens and of 6 and 12 rows a lane, of
 // the 27B's, the 35B's, the 122B's and Flint's shapes (199 on each GPU,
@@ -884,10 +870,13 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                                                     .combineNs = 200,
                                                                                     .reduceNs = 2'000},
                                                         .chunkPassBytes = 4 << 20,
-                                                        .directRows = 21,
-                                                        .boundedRescaleRows = 48,
-                                                        .decodeThreadgroupsPerFourCores = 19,
-                                                        .decodeWideThreadgroupsPerFourCores = 14,
+                                                        .relativePart = {.residentPerFourCores = 9,
+                                                                         .splitNs = 24'000,
+                                                                         .pageNs = 1'500,
+                                                                         .corePageNs = 800,
+                                                                         .combineNs = 300,
+                                                                         .reduceNs = 1'000},
+                                                        .relativePairs = false,
                                                         .denseDecodeTile = {.residentPerFourCores = 12,
                                                                             .splitNs = 48'000,
                                                                             .pageNs = 4'000,
@@ -896,34 +885,28 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .sparseVerifyThreadgroupsPerCore = 4};
 
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
-// its matrix operations sharing the FP32 pipe. Its relative attention runs
-// direct tiles of 16 rows, which took a 2,048-row chunk's sliding layer 10%
-// less time than tiles of 21 and a full layer's 6% after 2K tokens; and it
-// bounds the rescale of tiles of 24 fused rows alone: the bound took them
-// 3-15% less time, but 16-row lanes' tiles of 48 rows 7-17% more and direct
-// tiles of 16 and of 21 rows 15% more (10-core M4). Larger Apple9 GPUs,
-// unmeasured, share that pipe too. A decode step's single pass showed no
-// edge of the threadgroups a core keeps resident up to 26 (four lanes of 8
-// splits each): more of them hide more of that pipe's latency, so its lanes
-// share none and each takes the most a lane's combine repays (steps of more
-// than four lanes, past 26 a core, unmeasured). One lane over a full layer's
-// 32K tokens ran at 8 to 10 splits within 5% (8 rows 1.81-1.91 ms, 16 rows
-// 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
-// faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
-// 2.47 against 2.64; 10-core M4). The dense tile shows no edge either: its
-// threadgroups of one core take nearly one after the other's time, so a step
-// runs fastest where its splits divide evenly among the cores, and those these
-// costs pick took 0.3% longer than the fastest forced ones and 5% at the worst
-// step (kApple10Attention's steps, on the M4).
+// its matrix operations sharing the FP32 pipe. Its matmul2d leaves a lane pairs
+// of a product's columns, not runs of four. Its relative attention's part costs
+// are fitted on the M4 to 33 cases as kApple10Attention's are: the splits they
+// pick took 0.8% longer than the fastest forced ones, at the worst 6% (a lane
+// of 16 rows after 8,192 tokens). Larger Apple9 GPUs, unmeasured, share that
+// pipe too. The dense tile shows no edge of the threadgroups a core keeps
+// resident: its threadgroups of one core take nearly one after the other's
+// time, so a step runs fastest where its splits divide evenly among the cores,
+// and those these costs pick took 0.3% longer than the fastest forced ones and
+// 5% at the worst step (kApple10Attention's steps, on the M4).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
   row.chunkPart = std::nullopt;
   row.chunkPassBytes = 0;
-  row.directRows = 16;
-  row.boundedRescaleRows = 24;
-  row.decodeThreadgroupsPerFourCores = kNever;
-  row.decodeWideThreadgroupsPerFourCores = kNever;
+  row.relativePart = {.residentPerFourCores = 9,
+                      .splitNs = 8'000,
+                      .pageNs = 3'000,
+                      .corePageNs = 400,
+                      .combineNs = 1'500,
+                      .reduceNs = 2'000};
+  row.relativePairs = true;
   row.denseDecodeTile = {.residentPerFourCores = 12, .splitNs = 20'000, .pageNs = 8'000, .corePageNs = 7'200};
   return row;
 }();

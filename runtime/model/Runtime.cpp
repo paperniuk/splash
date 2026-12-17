@@ -901,24 +901,18 @@ struct Runtime::Impl {
         [](const ops::ProjectionShape &shape) { return ops::unitFormats(shape).decodeInt8Takes; });
     const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
-                                   .relativeAttention = !layout.relativeAttention().empty(),
                                    .hyperNorms = layout.hyperConnected(),
                                    .decodeInt8 = decodeInt8};
     }, geometry.layout);
-    for (uint32_t lanes = 1; lanes <= geometry.target.lanes; ++lanes)
-      stepClasses.push_back(operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes));
+    stepClasses.assign(geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, rowKernels));
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
-    // A target whose layers attend through relative attention picks those
-    // kernels by a chunk's rows too, in each variant its layout states
-    // (QwenHybridLayout::relativeAttention), over its KV pages.
     relativeAttention = std::visit(
         [](const auto &layout) {
           const auto variants = layout.relativeAttention();
           return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
         },
         geometry.layout);
-    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
-                                                 geometry.target.hyperConnected());
+    prefillClasses = operators.prefillRowClasses(moe, geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {

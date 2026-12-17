@@ -75,13 +75,29 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
     }
   }
   for (const Inkling2LoopLayerWeights &layer : weights_.layers) keyValues_.push_back(keyValueProjection(layer));
+  const metal::MetalBuffer tables = steps_.verifyScratch().biasTables;
+  for (size_t index = 0; index < weights_.layers.size(); ++index)
+    biases_.push_back({backend.view(tables, index * ops::RelativeAttention::kBiasTableBytes,
+                                    ops::RelativeAttention::kBiasTableBytes),
+                       false});
+  for (size_t index = 0; index < biases_.size(); ++index) biases_[index].low = writeBiasTable(index);
+}
+
+bool Inkling2LoopTarget::writeBiasTable(size_t layer) const {
+  const metal::MetalBuffer &bias = weights_.layers[layer].mixer.relativeBias, &table = biases_[layer].table;
+  return ops::RelativeAttention::writeBiasTable(
+      {static_cast<const float *>(bias.contents()), bias.sizeBytes() / sizeof(float)},
+      {static_cast<uint16_t *>(table.contents()), table.sizeBytes() / sizeof(uint16_t)});
 }
 
 QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::scratchBuffers() const { return steps_.buffers(); }
 
-void Inkling2LoopTarget::writeScratchConstants() const { steps_.writeConstants(); }
+void Inkling2LoopTarget::writeScratchConstants() const {
+  steps_.writeConstants();
+  for (size_t layer = 0; layer < biases_.size(); ++layer) static_cast<void>(writeBiasTable(layer));
+}
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
@@ -107,13 +123,10 @@ void Inkling2LoopTarget::planRelativeAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   const ops::Linear &linear = this->linear(step);
-  // A decode step's lanes run the tile of its most rows a lane (ops::RelativeAttention::decodeLaneRows).
-  const uint32_t laneRows = step.decode ? ops::RelativeAttention::decodeLaneRows(step.decode->step) : 0;
   const auto plan = [&](ops::RelativeAttentionVariant variant) {
     return ops::RelativeAttention::plan(step.attentionSequences(), geometry_.kvLayout,
                                         operators_.calibration().attention, linear.int8Activations(), workspace,
-                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill,
-                                        laneRows);
+                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
   };
   // The full layers' variant and the sliding layers', as its layout states
   // them (Inkling2LoopLayout::relativeAttention).
@@ -363,29 +376,24 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(kvLayer)];
   const ops::AttentionRows attentionRows{b.laneRows, rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const ops::RelativeAttentionRows layerRows{b.fullPacked, s.convolvedKeys, s.convolvedValues};
-  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, mixer.relativeBias};
-  const ops::RelativeAttentionPlan &plan = full ? *step.fullAttention : *step.slidingAttention;
+  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, biases_[weightLayer]};
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, rows);
   const ops::AttentionOutputRows output{b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every,
                                         b.linearScratch, outputPlan.input()};
-  ops::PreparedInput gated;
-  if (step.decode) {
-    if (step.spilled.active()) throw std::logic_error("an Inkling-2-Mini decode step over spilled K/V");
-    gated = ops::RelativeAttention::addDecode(step.graph, plan, layerRows, weights, step.kvLayers[kvLayer], pageTables,
-                                              sequences, attentionRows,
-                                              {b.attentionPartials, b.attentionStatistics, s.attentionCounters},
-                                              output);
-  } else {
-    const ops::RelativeAttentionStaging staging{b.fullQueries, s.relativeStates, s.rowSinks};
-    ops::RelativeAttention::addProjection(step.graph, layerRows, weights, staging, step.kvLayers[kvLayer], pageTables,
-                                          sequences, attentionRows, geometry_.kvLayout,
-                                          full ? weights_.layout.fullAttention() : weights_.layout.slidingAttention());
-    std::vector<ops::AttentionHistory> histories(sequences.size());
-    const ops::LaneTable historyTables = addPrefillHistories(step, kvLayer, histories);
-    gated = ops::RelativeAttention::addAttention(step.graph, plan, staging, weights, b.attentionPartials,
-                                                 b.attentionStatistics, sequences, historyTables, histories,
-                                                 attentionRows, output);
-  }
+  const ops::RelativeAttentionPlan &attention = full ? *step.fullAttention : *step.slidingAttention;
+  std::vector<ops::AttentionHistory> histories(sequences.size(), {step.kvLayers[kvLayer]});
+  ops::LaneTable historyTables = pageTables;
+  if (attention.storesApart())
+    ops::RelativeAttention::addStore(step.graph, layerRows, step.kvLayers[kvLayer], pageTables, sequences,
+                                     attentionRows, geometry_.kvLayout);
+  if (!step.decode)
+    historyTables = addPrefillHistories(step, kvLayer, histories);
+  else if (step.spilled.active())
+    throw std::logic_error("an Inkling-2-Mini decode step over spilled K/V");
+  const ops::PreparedInput gated = ops::RelativeAttention::addAttention(
+      step.graph, attention, layerRows, weights,
+      {b.attentionPartials, b.attentionStatistics, s.attentionCounters}, sequences, historyTables, histories,
+      attentionRows, output);
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
              mixer.outputProjection, outputPlan);

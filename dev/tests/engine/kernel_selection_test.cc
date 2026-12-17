@@ -204,25 +204,19 @@ public:
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);
   }
-  // A relative attention plan's (ops::RelativeAttention) split and reduce
-  // kernels, or a decode plan's single pass, those that write rows plain and
-  // writing the out-projection's table, and its direct kernel, which writes
-  // them plain alone; and a layer's prepare of a variant and the path commit
-  // of its pages.
+  // A relative attention plan's (ops::RelativeAttention) kernel, and of a
+  // layer's pages a prompt chunk's store and a decode step's path commit.
   void attention(const std::string &where, const RelativeAttentionPlan &plan) {
-    const std::string &output = plan.step == StepKind::Decode ? plan.decodePipeline() : plan.reducePipeline();
-    for (const std::string &name :
-         {plan.splitPipeline(), output, output + tableSuffix(LinearInput::Table16), plan.directPipeline()})
-      if (!name.empty()) names_.try_emplace(name, where);
+    names_.try_emplace(plan.pipeline(), where);
+    if (!plan.alternate().empty()) names_.try_emplace(plan.alternate(), where);
   }
-  void relativePrepare(const std::string &where, kv::Layout layout, RelativeAttentionVariant variant) {
+  void relativePages(const std::string &where, kv::Layout layout) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
       const LaneTable tables = laneTable({std::array{b}});
       const std::array<uint32_t, 1> committed{0};
-      RelativeAttention::addProjection(graph, {b, b, b}, {b, b, b}, {b, b, b}, SplashKvLayer{}, tables, sequences,
-                                       {b, kv::kPageTokens}, layout, variant);
+      RelativeAttention::addStore(graph, {b, b, b}, SplashKvLayer{}, tables, sequences, {b, kv::kPageTokens}, layout);
       RelativeAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
     });
   }
@@ -1013,17 +1007,12 @@ std::string describe(const AttentionPlan &plan) {
 }
 
 std::string describe(const RelativeAttentionPlan &plan) {
-  const bool decode = plan.step == StepKind::Decode;
-  std::string line =
-      (decode ? plan.decodePipeline() : plan.splitPipeline() + " " + plan.reducePipeline()) + " splits ";
+  std::string line = plan.pipeline() + " splits ";
   for (const RelativeAttentionPlan::Sequence &sequence : plan.sequences())
-    line += std::to_string(sequence.splits) + (&sequence == &plan.sequences().back() ? "" : ",");
+    line += std::to_string(sequence.splits) + (sequence.passes > 1 ? "x" + std::to_string(sequence.passes) : "") +
+            (&sequence == &plan.sequences().back() ? "" : ",");
   for (const RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches())
-    line += " [" + std::to_string(dispatch.sequences) + " tiles " + std::to_string(dispatch.tiles) + " groups " +
-            (plan.direct(dispatch) ? plan.directPipeline() + " " + describe(plan.directGroups(dispatch))
-                                   : describe(plan.splitGroups(dispatch)) +
-                                         (decode ? "" : " " + describe(plan.reduceGroups(dispatch)))) +
-            "]";
+    line += " [" + std::to_string(dispatch.sequences) + " slots " + std::to_string(dispatch.slots) + "]";
   return line + " workspace " + describe(plan.workspace());
 }
 
@@ -1187,11 +1176,10 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
 // The relative attention (ops::RelativeAttention) of each family whose
 // layers attend through it, in the groups attentionPlans fills for the shared
 // attention's families, at the same rows, histories and lanes: a prompt
-// chunk's plans and a decode step's single pass, of lanes of the narrow cap
-// and of a verify block's rows, in each variant its layers attend in (named
-// by its window), in INT8 and BF16 pages, its workspaces, and with a library
-// its pipelines, its layers' prepare, plain and position-scaled, and its
-// pages' path commit.
+// chunk's plans and a decode step's, of lanes of the narrow cap and of a
+// verify block's rows, in each variant its layers attend in (named by its
+// window), in INT8 and BF16 pages, its workspaces, and with a library its
+// pipelines, its pages' store and their path commit.
 void relativeAttentionPlans(Golden &golden, const std::string &name, const ExecutionPlans &plans,
                             Pipelines *library) {
   model::forEachFamily([&](const auto &family) {
@@ -1228,11 +1216,8 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
                                    " history " + std::to_string(history),
                                [&] { return relativeStepPlan(plans, each, cap, layout, v); }));
             }
-        if (library)
-          for (const bool scaled : {false, true})
-            library->relativePrepare(name + " " + f + " " + variant + (scaled ? " scaled" : "") + " prepare", layout,
-                                     {.windowTokens = window, .positionScaled = scaled});
       }
+      if (library) library->relativePages(name + " " + f + " " + fmt + " relative pages", layout);
       workspace.add(fmt + " prefill chunk: " +
                     attempt([&] { return describe(RelativeAttention::sequenceWorkspace(layout)); }));
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
@@ -1444,9 +1429,8 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // router tile, of the classes of the target's shape, router format and
 // experts' formats (each a kernel of its own, so each warmed by some chunk);
 // and after each of kAttentionHistories,
-// its attention's kernels (relative attention's as its dispatches run them,
-// direct or split and reduce, of its own classes) and whether its block
-// indexer selects its rows' blocks (BlockIndexer::sparse: Flash-Next's
+// its attention's kernels (relative attention's of its own classes) and
+// whether its block indexer selects its rows' blocks (BlockIndexer::sparse: Flash-Next's
 // prompt past 2,048 tokens, whose kernels a verify does not run). No class's
 // chunk repeats the most rows'. A hyper-connected target's warmup chunks,
 // its own classes', select each kernel of its mix norms a chunk selects
@@ -1481,11 +1465,8 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() : 0);
   };
   // Of one matrix, whose shape the tile a chunk's rows pick does not follow,
-  // in each set of formats the plans tell apart; and the input each reads
-  // as an attention's out-projection, by rows, which the attention's last
-  // kernel writes (a register tile's table: LinearPlan::input).
+  // in each set of formats the plans tell apart.
   std::vector<UnitFormats> units;
-  std::set<std::vector<LinearInput>> outputInputs;
   for (const FormatSet &set : formatSets()) {
     std::optional<Projection> p;
     try {
@@ -1497,9 +1478,6 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     const UnitFormats formats = unitFormats(std::span(&unit, 1));
     if (std::ranges::find(units, formats) != units.end()) continue;
     units.push_back(formats);
-    std::vector<LinearInput> inputs(SPLASH_PREFILL_TOKEN_BUDGET + 1);
-    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) inputs[rows] = linear.plan(*p, rows).input();
-    outputInputs.insert(std::move(inputs));
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
       std::vector<uint32_t> whole(SPLASH_PREFILL_TOKEN_BUDGET + 1), read(SPLASH_PREFILL_TOKEN_BUDGET + 1);
       for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
@@ -1519,7 +1497,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     check("gdn vh" + std::to_string(shape.valueHeads), noHistory,
           [&](uint32_t rows, uint32_t) { return plans.gdnPrefill().inBlocks(shape, rows); });
   check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
-        warmed(plans.prefillRowClasses(std::nullopt, {}, {}, true)));
+        warmed(plans.prefillRowClasses(std::nullopt, true)));
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
     if (family.ffnKind == model::QwenFfnKind::SparseMoe) {
@@ -1527,7 +1505,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         MoeShape shape = family.moeBlockShape();
         const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
         const std::vector<uint32_t> chunks =
-            warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}, {}, {}, family.hyperConnected()));
+            warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}, family.hyperConnected()));
         const auto config = [&](uint32_t rows) { return plans.moe(shape, routerFormat, rows, StepKind::Prefill).configuration(); };
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) {
@@ -1567,53 +1545,24 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
             family.nativeContextTokens);
       }
     }
-    // Relative attention's kernels as a chunk runs them, a dispatch's direct
-    // kernel, which writes plain rows alone, or its split and reduce, the
-    // reduce writing the out-projection's input (outputInputs); its warmup's
-    // chunks, its own classes' (fewer than a MoE target's, its experts'
-    // passes adding classes of their own), run from no history and created
-    // after the longest history its context holds: its chunks of the most
-    // rows run the direct kernel after no history, the split over INT8
-    // queries only after a long one. No chunk runs the direct kernel where
-    // its out-projection reads a table (RelativeAttention::addAttention
-    // refuses it).
+    // Relative attention's kernel of its warmup's chunks, its own classes'
+    // (fewer than a MoE target's, its experts' passes adding classes of their
+    // own), run from no history and created after the longest history its
+    // context holds.
     if (relativeAttention(family))
       for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
         kv::Layout layout = family.kvLayout();
         layout.format = format;
         const std::vector<RelativeAttentionVariant> variants = relativeVariants(family);
-        const std::vector<uint32_t> chunks = warmed(plans.prefillRowClasses(std::nullopt, variants, layout));
-        for (const RelativeAttentionVariant &variant : variants) {
-          const uint32_t window = variant.windowTokens;
-          std::map<std::pair<uint32_t, uint32_t>, std::pair<std::string, std::string>> kernels;
-          const auto planned = [&](uint32_t rows, uint32_t history) -> const std::pair<std::string, std::string> & {
-            const auto [at, added] = kernels.try_emplace({rows, history});
-            if (added) {
-              const RelativeAttentionPlan plan = relativeChunkPlan(plans, rows, history, layout, variant);
-              for (const RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches())
-                at->second = plan.direct(dispatch) ? std::pair{std::string(), plan.directPipeline()}
-                                                   : std::pair{plan.splitPipeline(), plan.reducePipeline()};
-            }
-            return at->second;
-          };
-          const std::string what = "relative attention " + f + (format == kv::Format::Int8 ? " int8" : " bf16") +
-                                   " window " + std::to_string(window);
-          for (const std::vector<LinearInput> &inputs : outputInputs)
-            check(what, kAttentionHistories,
-                  [&](uint32_t rows, uint32_t history) {
-                    const auto &[split, last] = planned(rows, history);
-                    return split.empty() ? last : split + " " + last + tableSuffix(inputs[rows]);
-                  },
-                  family.nativeContextTokens, chunks);
-          for (const auto &[at, kernel] : kernels)
-            for (const std::vector<LinearInput> &inputs : outputInputs)
-              if (kernel.first.empty() && inputs[at.first] != LinearInput::Plain) {
-                misses.push_back(name + " " + what + ": a chunk of " + std::to_string(at.first) + " rows after " +
-                                 std::to_string(at.second) +
-                                 " tokens runs the direct kernel where its out-projection reads a table");
-                break;
-              }
-        }
+        const std::vector<uint32_t> chunks = warmed(plans.prefillRowClasses(std::nullopt));
+        for (const RelativeAttentionVariant &variant : variants)
+          check("relative attention " + f + (format == kv::Format::Int8 ? " int8" : " bf16") + " window " +
+                    std::to_string(variant.windowTokens),
+                kAttentionHistories,
+                [&](uint32_t rows, uint32_t history) {
+                  return relativeChunkPlan(plans, rows, history, layout, variant).pipeline();
+                },
+                family.nativeContextTokens, chunks);
       }
     if (const uint32_t top = family.indexerTopBlocks)
       check("block indexer " + f, kAttentionHistories,
@@ -1703,8 +1652,7 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
 // pick: its projections' tile and staged height in each set of formats
 // the plans tell apart, its float tiles, a MoE target's plan (MoeConfig)
 // and whether it is narrow (MoePlan::narrow), and a target's message
-// gates' kernels (MessageGate::plan), relative attention's tile
-// (RelativeAttention::decodeTileRows), hyper-connection mix norms' kernel
+// gates' kernels (MessageGate::plan), hyper-connection mix norms' kernel
 // (ExecutionPlans::hyperNormGroupRows), a rotated PQ2_0 unit's plan up to a
 // step's most rows where a target's projections take the int8 decode tiles,
 // whose classes up to the decode tiles' rows are the others', and, of the
@@ -1814,40 +1762,19 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   check("message gates", plans.decodeRowClasses(most, std::nullopt, {.messageGates = true}), gateKernels);
   const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
   check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
-  // Relative attention's tile at each lane cap a step of `lanes` lanes runs
-  // at its rows: the wide cap at any rows, the narrow cap up to a draft's
-  // block a lane (verifyLaneCap), where the start prepares the class's last
-  // rows or a draft's block a lane, the fewer (model::Runtime's
-  // preparedSteps).
-  const auto attentionTile = [](uint32_t lanes, uint32_t cap) {
-    return [=](uint32_t rows) {
-      return RelativeAttention::decodeTileRows(StepRows{lanes, std::min(rows, lanes * cap), cap});
-    };
-  };
-  const auto attentionTilesHold = [&](const std::string &at, std::span<const uint32_t> classes, uint32_t lanes) {
-    for (const uint32_t cap : {kNarrowLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-      check("relative attention tile" + at + " cap " + std::to_string(cap), classes, attentionTile(lanes, cap),
-            model::ExecutionLimits::stepRows(lanes));
-  };
-  for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
-    attentionTilesHold(" B" + std::to_string(lanes),
-                       plans.decodeRowClasses(model::ExecutionLimits::stepRows(lanes), std::nullopt,
-                                              {.relativeAttention = true}, lanes),
-                       lanes);
   model::forEachFamily([&](const auto &family) {
     if (family.ffnKind != model::QwenFfnKind::SparseMoe) return;
     const std::string f(family.family);
     for (const MoeFormatSet &set : moeFormatSets()) {
       MoeShape shape = family.moeBlockShape();
       const uint32_t routerFormat = takeFormats(shape, moeBlocks(shape, set));
-      // Each width's classes (a kernel may pick by a step's rows and lanes)
-      // up to its step's most rows, checked at the checked widths.
-      const bool attends = !family.relativeAttention().empty();
+      // Each width's classes up to its step's most rows, checked at the
+      // checked widths.
       std::vector<std::vector<uint32_t>> widths;
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         widths.push_back(plans.decodeRowClasses(
             model::ExecutionLimits::stepRows(lanes), std::pair{shape, routerFormat},
-            {family.messageGates(), attends, family.hyperConnected()}, lanes));
+            {.messageGates = family.messageGates(), .hyperNorms = family.hyperConnected()}));
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
         const uint32_t stepRows = model::ExecutionLimits::stepRows(lanes);
         const std::vector<uint32_t> &classes = widths[lanes - 1];
@@ -1858,7 +1785,6 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         }, stepRows);
         if (family.messageGates()) check("message gates" + at, classes, gateKernels, stepRows);
         if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup, stepRows);
-        if (attends) attentionTilesHold(at, classes, lanes);
         // The family whose checkpoints may be oQh: a class holds one kernel of
         // an oQh projection, which its tile's rows name.
         if (f == "Qwen4-35B-A3B")

@@ -304,11 +304,8 @@ struct QwenTargetDimensions {
 // run, relativeAttention: the variants of relative attention
 // (ops::RelativeAttention) its layers attend in, each layer one of them, or
 // none where they attend through the shared attention (ops::PagedAttention).
-// Each architecture's target is compiled against it, the start warms each
-// variant's kernels (ops::ExecutionPlans::prefillRowClasses), a target that
-// runs any splits its decode step classes at their tile's changes
-// (decodeRowClasses), and the kernel tests take the families' attention
-// kernels from it.
+// Each architecture's target is compiled against it, and the kernel tests take
+// the families' attention kernels from it.
 struct QwenHybridLayout : QwenTargetDimensions {
   static constexpr bool flatConfig = false;
   // The text model types its checkpoints name beside modelType, which a

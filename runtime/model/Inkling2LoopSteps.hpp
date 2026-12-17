@@ -28,14 +28,15 @@ namespace splash::model {
 // projections and their convolved rows (kvWidth each), a decode step's of one
 // row side by side (2 kvWidth, keys then values: model/Inkling2Loop.hpp
 // keyValueProjection), and a full layer's dynamic taps of each (KV heads x
-// taps a row); a prompt chunk's relative states and row sinks the attention's
-// projection stages for its split (fp32, in the queries' staged rows); the
-// message gates' scratch (ops::MessageGate::scratchBytes), its counters zero
-// between calls; zero rows, which the MoE adds its weighted sum to
-// (ops::MoeBuffers::residual); and a decode step's convolution inputs of every
-// application, rows of stateColumns() values, which its commit reads, and its
-// relative attention's counters (ops::RelativeAttention::kCountersBytes, zero
-// between layers). Non-overlapping mix/gate and attention tensors share one
+// taps a row); the message gates' scratch
+// (ops::MessageGate::scratchBytes), its counters zero between calls; zero
+// rows, which the MoE adds its weighted sum to
+// (ops::MoeBuffers::residual); the relative attention's counters
+// (ops::RelativeAttention::kCountersBytes, zero between layers); and a decode
+// step's convolution inputs of every application, rows of stateColumns()
+// values, which its commit reads, and, for prompts too, each weight layer's
+// bias table (ops::RelativeAttention::writeBiasTable), which the target
+// writes. Non-overlapping mix/gate and attention tensors share one
 // page-aligned transient region past the persistent tensors.
 struct Inkling2LoopScratch final {
   metal::MetalBuffer stack;
@@ -52,8 +53,6 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer valueTaps;
   metal::MetalBuffer convolvedKeys;
   metal::MetalBuffer convolvedValues;
-  metal::MetalBuffer relativeStates;
-  metal::MetalBuffer rowSinks;
   metal::MetalBuffer gateSums;
   metal::MetalBuffer gatedRows;
   metal::MetalBuffer gateSquares;
@@ -61,6 +60,7 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer zeros;
   metal::MetalBuffer tape;
   metal::MetalBuffer attentionCounters;
+  metal::MetalBuffer biasTables;
   // The rows each plane of `stack` and `previous` holds.
   uint32_t planeRows = 0;
 };

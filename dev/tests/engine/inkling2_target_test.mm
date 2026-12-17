@@ -1019,15 +1019,15 @@ int runScratchLayout(metal::MetalBackend &backend) {
       }
       const model::Inkling2LoopScratch p = steps.prefillScratch(0);
       for (const metal::MetalBuffer &b :
-           {p.gateRows, p.keyInput, p.valueInput, p.gateCounters, p.zeros})
+           {p.gateRows, p.keyInput, p.valueInput, p.gateCounters, p.zeros, p.attentionCounters})
         persistent.push_back(spanOf(b));
       requireAllZero(p.zeros, "prefill zeros");
       requireAllZero(p.gateCounters, "prefill gateCounters");
+      requireAllZero(p.attentionCounters, "prefill attentionCounters");
       const std::array<Span, 4> prefillGate{spanOf(p.mixed), spanOf(p.gateSums), spanOf(p.gatedRows),
                                             spanOf(p.gateSquares)};
-      const std::array<Span, 8> prefillAttention{spanOf(p.keys),          spanOf(p.values),        spanOf(p.keyTaps),
-                                                 spanOf(p.valueTaps),     spanOf(p.convolvedKeys), spanOf(p.convolvedValues),
-                                                 spanOf(p.relativeStates), spanOf(p.rowSinks)};
+      const std::array<Span, 6> prefillAttention{spanOf(p.keys),      spanOf(p.values),        spanOf(p.keyTaps),
+                                                 spanOf(p.valueTaps), spanOf(p.convolvedKeys), spanOf(p.convolvedValues)};
       const auto withPersistent = [&](std::span<const Span> phase) {
         std::vector<Span> all = persistent;
         all.insert(all.end(), phase.begin(), phase.end());
@@ -1043,16 +1043,16 @@ int runScratchLayout(metal::MetalBackend &backend) {
       for (const Span &s : prefillAttention) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
       require(allocated.prefill < unaliasedPrefill, "prefill step scratch aliasing saved no memory");
 
-      // Decode: persistent views (including tape and attentionCounters), Gate,
-      // and Attention (separate K/V and paired keyValues).
+      // Decode: persistent views (including tape, attentionCounters and
+      // biasTables), Gate, and Attention (separate K/V and paired keyValues).
       const model::Inkling2LoopScratch d = steps.verifyScratch();
       requireAllZero(d.zeros, "decode zeros");
       requireAllZero(d.gateCounters, "decode gateCounters");
       requireAllZero(d.attentionCounters, "decode attentionCounters");
-      const std::array<Span, 10> decodePersistent{
+      const std::array<Span, 11> decodePersistent{
           spanOf(d.stack),    spanOf(d.previous),   spanOf(d.residual),     spanOf(d.gateRows),
           spanOf(d.keyInput), spanOf(d.valueInput), spanOf(d.gateCounters), spanOf(d.zeros),
-          spanOf(d.tape),     spanOf(d.attentionCounters)};
+          spanOf(d.tape),     spanOf(d.attentionCounters), spanOf(d.biasTables)};
       const std::array<Span, 4> decodeGate{spanOf(d.mixed), spanOf(d.gateSums), spanOf(d.gatedRows),
                                            spanOf(d.gateSquares)};
       const std::array<Span, 6> decodeAttentionSplit{spanOf(d.keys),      spanOf(d.values),        spanOf(d.keyTaps),

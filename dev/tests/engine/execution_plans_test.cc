@@ -8,6 +8,9 @@
 #include <array>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -669,7 +672,7 @@ void precisionLineNamesWhatThePlansSelect() {
             queries |= RelativeAttention::plan(sequence, layout, plans.calibration().attention,
                                                Int8Activations::On, RelativeAttention::sequenceWorkspace(layout),
                                                variant)
-                           .splitPipeline()
+                           .pipeline()
                            .find("q8q") != std::string::npos;
         }
         } catch (const std::exception &error) {
@@ -698,6 +701,78 @@ void precisionLineNamesWhatThePlansSelect() {
     });
   }
 }
+
+// A decode step whose lanes are one part a KV head stores their K/V in the
+// attention's own dispatch, plainly, and reads it there, which is right only
+// while no threadgroup reads a page that another one writes: a GPU of two dies
+// may hand it the page as it was, and no GPU of one die shows that. By the
+// kernel's own functions (metal/abi/RelativeAttention.h), over lanes of uneven
+// rows whose histories end anywhere in a page, at the splits every device's law
+// takes and at each count forced: every row is stored once, on a page that the
+// threadgroup storing it alone reads. And whatever its histories, a step runs
+// one of the two kernels that a start creates of any (CommandGraph::alternate).
+void relativeStepsStoreOnPagesOfTheirOwn() {
+  std::mt19937 rng(7);
+  const auto pick = [&](uint32_t count) { return uint32_t(rng() % count); };
+  const kv::Layout layout{.attentionLayers = 1, .kvHeads = RelativeAttention::kKvHeads,
+                          .headDimension = RelativeAttention::kHeadDimension, .format = kv::Format::Int8};
+  uint32_t apart = 0;
+  for (const uint32_t family : {9U, 10U, 11U})
+    for (uint32_t cores = 1; cores <= 80; ++cores) {
+      DeviceCapabilities capabilities = device(family);
+      capabilities.gpuCoreCount = cores;
+      const AttentionCalibration calibration = KernelCalibration::of(capabilities).attention;
+      for (uint32_t forced = 0; forced <= SPLASH_RELATIVE_ATTENTION_SPLITS; ++forced) {
+        const uint32_t lanes = 1 + pick(4), bound = 1 + pick(kNarrowLaneRows);
+        const uint32_t window = pick(2) ? RelativeAttention::kWindowTokens : 0;
+        std::vector<uint32_t> rows;
+        std::vector<kv::ChunkedPrefillParams> sequences;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          rows.push_back(1 + pick(bound));
+          sequences.push_back(sequenceOf(pick(pick(2) ? 1200 : 40'000), bound));
+        }
+        const RelativeAttentionPlan plan = RelativeAttention::plan(
+            sequences, layout, calibration, Int8Activations::On, RelativeAttention::stepWorkspace(layout, lanes),
+            {.windowTokens = window, .positionScaled = !window}, StepKind::Decode,
+            forced ? std::optional(forced) : std::nullopt);
+        require(!plan.storesApart(), "a decode step of one part a KV head stores its K/V in a dispatch of its own");
+        const std::string end = std::string(family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
+        require(std::set{plan.pipeline(), plan.alternate()} ==
+                    std::set{"relative_attention_q8" + end, family == 9 ? "" : "relative_attention_q8q" + end},
+                "a decode step picks a kernel that a start after another history does not create");
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          const RelativeAttentionPlan::Sequence &sequence = plan.sequences()[lane];
+          const uint32_t history = sequence.historyTokens, pages = (history + rows[lane] + 31) / 32;
+          const uint32_t first = (window && history > window ? history - window : 0) / 32;
+          // By KV head and page the threadgroups that store rows there and
+          // those that read it, and by KV head and row the times it is stored.
+          std::map<std::pair<uint32_t, uint32_t>, std::set<uint32_t>> writers, readers;
+          std::map<std::pair<uint32_t, uint32_t>, uint32_t> stored;
+          for (uint32_t group = 0; group < plan.threadgroups(sequence); ++group) {
+            const auto place = splash_relative_attention_place(group, plan.parts(sequence), sequence.splits);
+            const auto run = splash_relative_attention_run(first, pages, sequence.splits, place.split, 0, 0, 1);
+            for (uint32_t page = std::max(run.begin, history / 32); page < run.end; ++page)
+              readers[{place.kv_head, page}].insert(group);
+            for (uint32_t row = 0; row < rows[lane]; ++row)
+              if (const uint32_t page = (history + row) / 32; splash_relative_attention_stores(run, page)) {
+                writers[{place.kv_head, page}].insert(group);
+                ++stored[{place.kv_head, row}];
+              }
+          }
+          require(stored.size() == size_t{layout.kvHeads} * rows[lane] &&
+                      std::ranges::all_of(stored, [](const auto &row) { return row.second == 1; }),
+                  "a decode step's row is stored other than once");
+          for (const auto &[page, groups] : writers)
+            require(groups.size() == 1 && readers[page] == groups,
+                    "a decode step's threadgroup reads a page that another one writes");
+          apart += writers.size() == 2 * size_t{layout.kvHeads} &&
+                   writers.begin()->second != std::next(writers.begin())->second;
+        }
+      }
+    }
+  require(apart > 100, "no decode step's rows lie on two splits' pages");
+}
+
 } // namespace
 
 int main() {
@@ -714,6 +789,7 @@ int main() {
     workspaceBounds();
     draftGateUpScratch();
     invalidLookupsAndContextEdges();
+    relativeStepsStoreOnPagesOfTheirOwn();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
                  "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
     return 0;

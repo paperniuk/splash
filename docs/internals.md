@@ -575,9 +575,7 @@ known. The plan (`ops::MessageGate::plan`) takes the kernels, the splits and
 the slices from the device's row (`MessageGateCalibration`) by the call's
 gated rows a core, so that a lane's gates, as its relative attention, may add
 their sums in another order as other lanes join its step. The decode step
-classes split where a step's gates change kernels
-and, each width's, where relative attention's decode tile changes
-(`ops::RelativeAttention::decodeTileRows`), as its layout states them
+classes split where a step's gates change kernels, as its layout states them
 (`ops::DecodeRowKernels`, `ops::ExecutionPlans::decodeRowClasses`): the
 start creates each class's kernels from its last rows alone, so no class may
 hold a kernel change but between the bf16 prefill tile's own stages and the
@@ -1110,6 +1108,13 @@ The rules:
    Apple9, whose matrix operations share the FP32 pipe); a command's sequences
    share the choice.
 
+   Relative attention (`ops::RelativeAttention`, Inkling-2-Mini's) runs a KV
+   head's fused rows, a row each of its three query heads', in parts of up to
+   32 on every GPU, a prompt chunk's and a decode step's lanes' alike, in the
+   splits and passes of a dense chunk's parts (`chunkSplits`, `chunkRuns`) by
+   costs of its own (`AttentionCalibration::relativePart`). The last split of a
+   part to finish combines them, with no reduce after it.
+
 6. *GDN.* A prompt's scan runs in blocks ([Kernels](#kernels)) over each run of
    a chunk's rows, up to a state captured inside them or their end, of two rows
    a core or more, and at least 32 (`ExecutionPlans::gdnPrefill`): on the
@@ -1174,19 +1179,13 @@ every projection
   column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
   run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
   on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes and the
-  M5 Pro's 64-row passes of oQh experts are the chunk of the most rows'; and
-  the rows from which Inkling-2-Mini's relative attention after no history,
-  in each variant its layout states (a layout's `relativeAttention`), runs a
-  kernel no class before them and no chunk of the most rows runs:
-  the direct kernel over bf16 queries, from 129 rows where INT8 pages take
-  INT8 queries (Apple10 and Apple11), so that a fresh prompt of 129 to 224
-  tokens creates none while it waits; the chunk of the most rows runs it
-  over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
+  M5 Pro's 64-row passes of oQh experts are the chunk of the most rows'.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
   tile, the staged norm, the GDN scan in blocks, each of the two kernels of a
-  call of Inkling-2-Mini's message gates (`ops::MessageGate::plan`), and the
-  Neural Engine split, which takes no class's first chunk), so the chunks of
+  call of Inkling-2-Mini's message gates (`ops::MessageGate::plan`), its
+  relative attention over bf16 or INT8 queries (`ops::RelativeAttention::plan`),
+  and the Neural Engine split, which takes no class's first chunk), so the chunks of
   one row and of the most take both
   sides. `kernel-selection` checks that
   every projection, float and MoE tile and GDN scan a chunk of 1 to 2048 rows
@@ -1763,8 +1762,8 @@ geometry in a format, `24x4-dense-int8`) it runs that section alone, in one hold
 `make benchmark-attention-sweep ATTENTION_SWEEP_ARGS='--shapes flint-window,flint-full'` times
 Flint's two kinds of layers with their sinks: a window of 512 keys with RoPE, and the whole
 history without; `--shapes inkling-window,inkling-full` times Inkling-2-Mini's relative attention
-(`ops::RelativeAttention`) as the model plans and encodes it: a prompt chunk's prepare and direct
-kernel (or split and reduce), a decode step's single pass of 8 or 16 rows a lane. A decode step's
+(`ops::RelativeAttention`) as the model plans and encodes it: a prompt chunk's store of its K/V and
+its attention, a decode step's of 8 or 16 rows a lane. A decode step's
 lanes fill its cap (`--verify-rows`), or hold the rows `--lane-rows` gives them (`16,6,5,5`), as a
 served step's do: timed full alone, a step hides what its empty tiles cost.
 

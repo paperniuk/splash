@@ -21,16 +21,13 @@ namespace splash::ops {
 
 // The kernels whose choice a decode step's rows move, where a target's
 // layers run them (ExecutionPlans::decodeRowClasses), beside its projections'
-// plans and MoE blocks': message gates (MessageGate::plan), relative
-// attention's decode tile (RelativeAttention::decodeTileRows), which its rows
-// and lanes move both, and hyper-connection mix norms
-// (HyperConnection::normGroupRows), as its layout states them; and the int8
-// decode tiles where its projections'
+// plans and MoE blocks': message gates (MessageGate::plan) and
+// hyper-connection mix norms (HyperConnection::normGroupRows), as
+// its layout states them; and the int8 decode tiles where its projections'
 // plans run them (UnitFormats::decodeInt8Takes: rotated PQ2_0), whose row
 // groups grow with a step's rows past the decode tiles' (stagedStorageRows).
 struct DecodeRowKernels final {
   bool messageGates = false;
-  bool relativeAttention = false;
   bool hyperNorms = false;
   bool decodeInt8 = false;
 };
@@ -67,28 +64,21 @@ public:
   [[nodiscard]] std::string activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
                                                    std::span<const RelativeAttentionVariant> relative) const;
-  // The fewest rows of each class of prefill chunk whose projections, MoE
-  // experts or relative attention run kernels of their own: each staged tile
-  // height a chunk takes, the prefill tile, each set of expert passes that
-  // neither a class before nor the chunk of the most rows runs, where `moe`
-  // names a MoE target's blocks' shape and router format, and the rows
-  // from which the relative attention of a chunk after no history runs a
-  // kernel no class before them and no chunk of the most rows runs, in each
-  // of `relativeAttention`'s variants over `kvLayout`'s pages, where they
-  // name those of a target whose layers attend through it (its layout's,
-  // model::QwenHybridLayout::relativeAttention; ExecutionPlans.cpp), and
-  // with `hyperNorms`, a hyper-connected target's, each kernel of its mix
-  // norms (HyperConnection::normGroupRows); but not a class the most rows
-  // start, whose chunk is warmup's of the most rows.
+  // The fewest rows of each class of prefill chunk whose projections or MoE
+  // experts run kernels of their own: each staged tile height a chunk takes,
+  // the prefill tile, each set of expert passes that neither a class before
+  // nor the chunk of the most rows runs, where `moe` names a MoE target's
+  // blocks' shape and router format, and with `hyperNorms`, a hyper-connected
+  // target's, each kernel of its mix norms (HyperConnection::normGroupRows;
+  // ExecutionPlans.cpp); but not a class the most rows start, whose chunk is
+  // warmup's of the most rows.
   // Startup warmup runs a chunk of each and one of the most rows;
   // kernel-selection checks that they select every projection and float
   // tile, MoE expert passes and router tile and hyper-connection mix norm a
   // chunk of any rows selects, and the kernels its prefill attention runs
   // after each history it plans.
   [[nodiscard]] std::vector<uint32_t>
-  prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
-                    std::span<const RelativeAttentionVariant> relativeAttention = {}, kv::Layout kvLayout = {},
-                    bool hyperNorms = false) const;
+  prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe, bool hyperNorms = false) const;
   // The fewest rows of each class of decode step of up to `mostRows` rows,
   // at most SPLASH_MAXIMUM_STEP_ROWS, whose kernels it picks by its rows: its
   // projections' tile and staged height, as prefillRowClasses walks them, each
@@ -98,22 +88,17 @@ public:
   // plan (selectMoe), its router's float tile among it, and whether the
   // step is narrow (MoePlan::narrow) where `moe` names its blocks' shape and
   // router format, and the kernels `kernels` says its layers run that follow
-  // its rows: its message gates' tiles (MessageGate::plan), its relative
-  // attention's tile (RelativeAttention::decodeTileRows of the step at the
-  // wide cap, whose classes hold one tile at the narrow cap too) and its
+  // its rows: its message gates' tiles (MessageGate::plan) and its
   // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
-  // A decode step's paged attention and GDN kernels follow its lane cap, not
+  // A decode step's attention and GDN kernels follow its lane cap, not
   // its rows; its norms and heads follow its projections' plans. The choice
   // of a cycle's rows prices a class by a step of its last rows
   // (model::StepCosts), and the start creates that step's kernels alone, so
   // a class holds no kernel change; kernel-selection checks the tiles and
   // heights that would.
-  // A step's classes are its width's (`lanes`), as relative attention's tile
-  // picks by its rows and lanes both: the most rows a lane its other lanes'
-  // anchors leave (RelativeAttention::decodeLaneRows).
   [[nodiscard]] std::vector<uint32_t> decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
-                                                       DecodeRowKernels kernels = {}, uint32_t lanes = 1) const;
+                                                       DecodeRowKernels kernels = {}) const;
 
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it.
