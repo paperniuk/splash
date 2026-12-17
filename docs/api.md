@@ -111,18 +111,22 @@ carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
-`preserve_thinking`, which reaches the template (the Qwen templates keep earlier
-turns' reasoning with it), `max_completion_tokens` or `max_tokens`,
-`ignore_eos` and the [sampling](#sampling) fields. The reply's reasoning comes
-in `reasoning_content`, beside `content`, in the message and in each stream
-delta, and an assistant message sent back may carry its `reasoning_content`
-(or `reasoning` text). Message content may hold Responses' `input_text`,
-`output_text` and `input_image` parts too, and a `refusal` part, an assistant's
-refusal, is text. What a request sends is text to the model, never one of its
-control tokens: a `<tool_call>`, `<think>` or `<|im_end|>` that a message, a
-tool result, a call or a tool definition spells reaches the model as those
-characters, in every API, and so does one that a text only begins, such as a
-call's name ending in `<|im_end|` before the `>` the template writes after it
+`preserve_thinking`, which reaches the template (Qwen3.6's keeps the reasoning
+of turns before the last user message only with it, Qwen3.8's and Qwen4's unless
+it is `false`), `max_completion_tokens` or `max_tokens`, `ignore_eos` and the
+[sampling](#sampling) fields. The reply's reasoning comes in
+`reasoning_content`, beside `content`, in the message and in each stream
+delta. Send an assistant message back with its `reasoning_content` (or
+`reasoning` text): the templates of Qwen3.8 and Qwen4 render a think block for
+every earlier turn, an empty one where the reasoning is missing, and over a
+history of empty blocks the model often stops reasoning and plans in its answer.
+Message content may hold Responses' `input_text`, `output_text` and
+`input_image` parts too, and a `refusal` part, an assistant's refusal, is text.
+What a request sends is text to the model, never one of its control tokens: a
+`<tool_call>`, `<think>` or `<|im_end|>` that a message, a tool result, a call
+or a tool definition spells reaches the model as those characters, in every API,
+and so does one that a text only begins, such as a call's name ending in
+`<|im_end|` before the `>` the template writes after it
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates)). The
 reply is read the same way: a tag ends the reasoning, frames the answer or opens
 a call only where the model wrote the tag's token, and one the model spells in
