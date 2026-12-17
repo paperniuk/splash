@@ -364,10 +364,11 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
               plan.workspace().statisticsBytes <= data.statistics.length,
           "attention splits exceed the shared arena");
   // A sequence of one split writes its rows itself; another's splits leave
-  // partials for the reduce.
+  // partials for the reduce. Its history is too short for two passes.
+  require(plan.sequences()[0].passes == 1, "the chunk reads its history in passes");
   const SplashAttentionChunkParams params{
       .attention = overrideParams ? *overrideParams : sequenceParams(data, plan.sequences()[0].splits),
-      .sequence = 0, .entry_shift = 0, .place_sequence = {}};
+      .sequence = 0, .entry_shift = 0, .pass = 0, .pass_pages = plan.passPages(), .passes = {1}, .place_sequence = {}};
   const auto split = plan.splitGroups(plan.dispatches()[0]), reduce = plan.chunkReduceGroups(plan.sequences()[0]);
   [encoder setComputePipelineState:pipelines.split];
   [encoder setBuffer:data.queries offset:0 atIndex:0];

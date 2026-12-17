@@ -310,17 +310,27 @@ static_assert(sizeof(SplashAttentionParams) ==
 // of a part, which take a quarter of its partials' bytes: all a part that
 // writes its rows takes of the workspace. It is a multiple of
 // SPLASH_ATTENTION_CHUNK_CODE_SLOTS, a slot of partials.
+// A sequence of one split may read its history in passes, passes[s] of them, 1
+// for all of it at once, a dispatch of the split each, `pass` of them: pass p
+// reads the pages from p * pass_pages on, pass_pages of them or, its last,
+// every one left. A part leaves its state in its partials' slot for the next
+// pass, and its rows with the pass that reads their last pages.
 #define SPLASH_ATTENTION_CHUNK_ENTRIES 896u
 #define SPLASH_ATTENTION_CHUNK_CODE_SLOTS 4u
 struct SplashAttentionChunkParams {
   SplashAttentionParams attention;
   uint32_t sequence;
   uint32_t entry_shift;
+  uint32_t pass;
+  uint32_t pass_pages;
+  uint8_t passes[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint8_t place_sequence[SPLASH_ATTENTION_CHUNK_ENTRIES];
 };
 
-static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 8 + SPLASH_ATTENTION_CHUNK_ENTRIES,
+static_assert(sizeof(SplashAttentionChunkParams) == sizeof(SplashAttentionParams) + 16 + SPLASH_MAXIMUM_BATCH_WIDTH +
+                                                        SPLASH_ATTENTION_CHUNK_ENTRIES,
               "Chunk attention parameters are the same size on both sides");
+static_assert(sizeof(SplashAttentionChunkParams) <= 4096, "a dispatch binds its parameters inline");
 
 // The commit of each lane's accepted path after a decode step
 // (ops::PagedAttention::addPathCommit): a step stores a lane's rows at the

@@ -78,27 +78,28 @@ inline uint64_t residentParts(const ChunkPartCosts &part, uint32_t cores, uint32
 }
 
 // The history splits of one of a dense prompt chunk's sequences, whose `groups`
-// parts (metal/abi/PagedAttention.h), of every KV head, read `pages` pages each:
-// the count, at most `most`, whose modeled time is least on `cores` cores, the
-// fewest of equals. `work` is the pages all the chunk's parts read, every
-// sequence's, by which a sequence that has the GPU alone splits to fill it and
-// one of many takes its share: the time is that of as many sequences like it as
-// read `work` pages. Their splits run in waves of the threadgroups the GPU keeps
-// resident, the last wave of the rest: a wave takes a split's fixed time and each
-// of its pages a page's, more for every other threadgroup on its busiest core,
-// by the simdgroups of its head's dimensions; and each sequence of several
-// splits takes a reduce of its own, which combines them.
+// parts (metal/abi/PagedAttention.h), of every KV head, read `pages` pages
+// each: the count, from `fewest` to at most `most`, whose modeled time is least
+// on `cores` cores, the fewest of equals. `work` is the pages all the chunk's
+// parts read, every sequence's, by which a sequence that has the GPU alone
+// splits to fill it and one of many takes its share: the time is that of as
+// many sequences like it as read `work` pages. Their splits run in waves of the
+// threadgroups the GPU keeps resident, the last wave of the rest: a wave takes
+// a split's fixed time and each of its pages a page's, more for every other
+// threadgroup on its busiest core, by the simdgroups of its head's dimensions;
+// and each sequence of several splits takes a reduce of its own, which combines
+// them.
 inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint64_t groups,
-                            uint64_t pages, uint64_t work, uint32_t most) {
+                            uint64_t pages, uint64_t work, uint32_t fewest, uint32_t most) {
   if (!cores) return 1;
   const uint64_t resident = residentParts(part, cores, headDimension), parts = (work + pages - 1) / pages;
   const auto wave = [&](uint64_t live, uint64_t per) {
     const uint64_t others = (live + cores - 1) / cores - 1;
     return part.splitNs + per * (part.pageNs + others * part.corePageNs * headDimension / 256);
   };
-  uint32_t best = 1;
+  uint32_t best = std::min(fewest, most);
   uint64_t least = std::numeric_limits<uint64_t>::max();
-  for (uint32_t splits = 1; splits <= std::min<uint64_t>(most, pages); ++splits) {
+  for (uint32_t splits = best; splits <= std::min<uint64_t>(most, pages); ++splits) {
     const uint64_t per = (pages + splits - 1) / splits, threadgroups = parts * splits;
     // A count of which not every split reads takes as long as a smaller one.
     if ((pages + per - 1) / per != splits) continue;
@@ -111,6 +112,32 @@ inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t
     }
   }
   return best;
+}
+
+// How a dense prompt chunk's sequence of `groups` parts, of every KV head, reads
+// `pages` pages of history that fill two of the runs the GPU's caches hold
+// (AttentionPlan::passPages): run by run where its parts fill the GPU's resident
+// threadgroups one and a half times, since the parts that start as others end
+// would read a longer one again from memory. From four times on the runs are
+// passes, of all its parts each; fewer waves lose more to the last of each
+// pass, which leaves some of the GPU idle, and take at least as many splits
+// instead. Of chunks of 1 to 512 rows after 8K to 128K tokens on a 32-core M5
+// Max, a 16-core M5 Pro and a 12-core M6, 454 cases, these picks took 1.7%
+// longer on average than the fastest of every count of splits and of passes;
+// without the splits' bound 1.9% and on the M6 2.4%, with passes from two waves
+// on 2.3%, and with the splits alone 2.9%. The last pass reads what is left of a
+// history of more passes than a byte counts.
+struct ChunkRuns final {
+  uint32_t passes = 1;
+  uint32_t fewestSplits = 1;
+};
+inline ChunkRuns chunkRuns(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint32_t groups,
+                           uint64_t pages, uint32_t passPages) {
+  const uint64_t resident = residentParts(part, cores, headDimension);
+  if (!passPages || !cores || 2 * uint64_t{groups} < 3 * resident || pages < 2 * uint64_t{passPages}) return {};
+  const auto runs =
+      static_cast<uint32_t>(std::min<uint64_t>(pages / passPages, std::numeric_limits<uint8_t>::max()));
+  return groups < 4 * resident ? ChunkRuns{.fewestSplits = runs} : ChunkRuns{.passes = runs};
 }
 
 // The command's sequences' bounds and staging: each sequence's first staged

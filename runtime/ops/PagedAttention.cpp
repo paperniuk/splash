@@ -263,13 +263,13 @@ uint32_t AttentionPlan::chunkParts(const Sequence &sequence) const noexcept {
 AttentionPlan::Dispatch AttentionPlan::chunkShare(const Sequence &sequence) const noexcept {
   const uint32_t places = chunkParts(sequence) * sequence.splits, threadgroups = places * layout.kvHeads;
   constexpr uint32_t kPartials = SPLASH_ATTENTION_CHUNK_CODE_SLOTS;
+  const bool codesAlone = sequence.splits == 1 && sequence.passes == 1;
   // Whole partials' slots, though its codes alone may fill fewer: the next
   // sequence's partials start at one.
   return {.sequences = 1,
           .tiles = places,
           .splits = sequence.splits,
-          .slots = sequence.splits == 1 ? (threadgroups + kPartials - 1) / kPartials * kPartials
-                                        : threadgroups * kPartials};
+          .slots = codesAlone ? (threadgroups + kPartials - 1) / kPartials * kPartials : threadgroups * kPartials};
 }
 
 AttentionPlan::ChunkPlaces AttentionPlan::chunkPlaces(const Dispatch &dispatch) const noexcept {
@@ -324,6 +324,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                   capacity.statisticsBytes / slot.statisticsBytes);
   AttentionPlan plan(layout, queryHeads, sparse, inParts, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
+  if (inParts && !variant.windowTokens) {
+    // Whole steps of a page a simdgroup (chunk_attention_tile.h).
+    const uint32_t step = layout.headDimension / 32;
+    plan.passPages_ =
+        calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead()) / step * step;
+  }
   // The pages of each split of the longest tile at the splits its sequence
   // takes alone, whatever its step's lanes take on the device: no step's lanes
   // move their queries to INT8 (int8Queries below).
@@ -370,16 +376,21 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       lastWork += sequencePages[s] * layout.kvHeads;
     }
     for (size_t s = 0; s < chunk.size(); ++s) {
-      const auto partSplits = [&](uint32_t parts, uint64_t chunkWork) {
+      const auto partSplits = [&](uint32_t parts, uint64_t chunkWork, uint32_t fewest) {
         // As many as the workspace holds the partials of.
         const uint32_t groups = layout.kvHeads * parts;
         const uint32_t most = std::clamp(plan.workspaceSlots / (groups * SPLASH_ATTENTION_CHUNK_CODE_SLOTS), 1U,
                                          kv::kAttentionMaximumSplits);
         return chunkSplits(*calibration.chunkPart, calibration.cores, layout.headDimension, groups, sequencePages[s],
-                           chunkWork, most);
+                           chunkWork, fewest, most);
       };
-      chunk[s].splits = partSplits(partsOf(chunk[s].rows), work);
-      chunk[s].lastSplits = partSplits(1, lastWork);
+      const uint32_t parts = partsOf(chunk[s].rows);
+      const ChunkRuns runs = chunkRuns(*calibration.chunkPart, calibration.cores, layout.headDimension,
+                                       layout.kvHeads * parts, sequencePages[s], plan.passPages_);
+      // A sequence that reads its history in passes takes one split of it.
+      chunk[s].passes = runs.passes;
+      chunk[s].splits = runs.passes > 1 ? 1 : partSplits(parts, work, runs.fewestSplits);
+      chunk[s].lastSplits = partSplits(1, lastWork, 1);
     }
   }
   // A sparse plan of verify lanes, each at most kLaneTiles tiles, runs its
@@ -456,7 +467,7 @@ AttentionPlan PagedAttention::lastTiles(const AttentionPlan &plan) {
   if (plan.stepSplits()) throw std::invalid_argument("a decode step reads every row of its lanes");
   AttentionPlan tails = plan;
   for (AttentionPlan::Sequence &sequence : std::span(tails.sequences_).first(tails.sequenceCount_)) {
-    if (plan.chunk) sequence.splits = sequence.lastSplits;
+    if (plan.chunk) sequence.splits = sequence.lastSplits, sequence.passes = 1;
     else sequence.firstTile = kv::attentionTiles(sequence.rows) - 1;
   }
   tails.lastRows_ = true;
@@ -715,8 +726,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                                     .tile_sequence = {}},
                                       .sequence = 0,
                                       .entry_shift = plan.chunkPlaces(dispatch).entryShift,
+                                      .pass = 0,
+                                      .pass_pages = plan.passPages(),
+                                      .passes = {},
                                       .place_sequence = {}};
-    uint32_t place = 0, slot = 0;
+    uint32_t place = 0, slot = 0, passes = 1;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
       const uint32_t s = dispatch.first + d;
       const AttentionPlan::Dispatch share = plan.chunkShare(planned[s]);
@@ -728,6 +742,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       placeParts(params, d, place, end);
       place = end;
       slot += share.slots;
+      passes = std::max(passes, planned[s].passes);
+      params.passes[d] = static_cast<uint8_t>(planned[s].passes);
     }
     metal::BufferList split{queries, partials, statistics, gates, output.hidden, rows.layout};
     metal::BufferList reduce{partials, statistics, gates, output.hidden, rows.layout};
@@ -735,9 +751,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       split.push_back(sinks);
       reduce.push_back(sinks);
     }
-    graph.add(std::string(plan.splitPipeline()), std::move(split), params, plan.splitGroups(dispatch),
-              headThreads(plan.layout));
-    graph.addresses(pageTables);
+    for (; params.pass < passes; ++params.pass) {
+      graph.add(std::string(plan.splitPipeline()), split, params, plan.splitGroups(dispatch), headThreads(plan.layout));
+      graph.addresses(pageTables);
+    }
+    params.pass = 0;
     for (; params.sequence < dispatch.sequences; ++params.sequence) {
       const AttentionPlan::Sequence &sequence = planned[dispatch.first + params.sequence];
       if (sequence.splits > 1)

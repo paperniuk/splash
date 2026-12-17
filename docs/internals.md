@@ -1724,12 +1724,19 @@ powers of two from a reference its split's first step sets and a later score rai
 range asks, so its bits follow its own scores, whatever rows share its part. The split's grid is the
 parts and splits its sequences take and no more, and it writes the rows of a sequence of one split
 itself, which then holds none of the workspace but its INT8 query codes; a reduce combines each other
-sequence's splits. Every part reads all its split's pages, so a tall chunk over a long history asks
-for many times what the memory gives, and reaches the accelerator's rate only where its threadgroups
-share what they read. They run split by split and in each KV head by KV head, so that those of a
-moment read the same pages. A layer of the 27B took 32 ms for 2,048 rows after 32K tokens on a
-32-core M5 Max, where tiles of 8 rows took 49. Apple9's matmul2d leaves a simdgroup's lanes other
-elements of a product, so its chunks attend in the tiles.
+sequence's splits. A part of one split reads its KV head's whole history, so a tall chunk over a
+long one asks for many times what the memory gives, and reaches the accelerator's rate only where
+its threadgroups share what they read. They run split by split and in each KV head by KV head, so
+that those of a moment read the same pages; and a chunk whose parts fill the GPU's resident
+threadgroups four times reads a history of twice `AttentionCalibration::chunkPassBytes` of a KV
+head's keys and values or more (4 MiB on Apple10 and Apple11, 8,192 tokens of a 256-wide INT8 head)
+in passes of as many (`AttentionPlanning.hpp` `chunkRuns`), a dispatch each, and one whose parts fill
+them one and a half times in at least as many splits. Every part of a head reads a pass's pages, out
+of the GPU's caches, before any reads the next pass's, and carries its state, the running output and
+its rows' references and sums, in the slot of its partials. The dispatches of a command run one after
+another, so that each reads the state the one before it wrote. A layer of the 27B took 115 ms for
+2,048 rows after 128K tokens on a 32-core M5 Max, where tiles of 8 rows took 189. Apple9's matmul2d
+leaves a simdgroup's lanes other elements of a product, so its chunks attend in the tiles.
 Over INT8 pages each dense split kernel (`…q8_split…`) also has a
 `…q8q_split…` entry, `q8q` for INT8 queries: it quantizes its tile's queries once (absmax / 127
 per row, by the int8-activation rule) and scores them against the INT8 keys (kernel selection,

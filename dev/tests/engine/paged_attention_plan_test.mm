@@ -185,9 +185,22 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
         require(groups.x == uint64_t{kvHeads} * parts * splits && groups.y == 1 && groups.z == 1 && reduced.x == kvHeads &&
                     reduced.y == uint64_t{rows} * group && reduced.z == 1,
                 "a chunk's grids are not its parts' splits and its fused rows");
-        // Codes alone take whole slots of partials too.
-        const uint64_t threadgroups = uint64_t{parts} * kvHeads * splits,
-                       slots = splits == 1 ? (threadgroups + 3) / 4 * 4 : threadgroups * 4;
+        const uint64_t threadgroups = uint64_t{parts} * kvHeads * splits;
+        // Parts that fill the GPU's two threadgroups a core four times read a
+        // history of twice 4 MiB of a KV head's keys and values or more in one
+        // split and in passes of 4 MiB, the last of what is left.
+        const uint32_t pass = (4 << 20) / (2 * 32 * layout.dataBytesPerTokenHead()),
+                       passes = parts * kvHeads < 8 * cores || pages < 2 * pass ? 1 : std::min(pages / pass, 255U);
+        require(plan.passPages() == pass && plan.sequences()[0].passes == passes && (passes == 1 || splits == 1),
+                "a chunk does not read its history in passes of 4 MiB of a KV head");
+        // From one and a half times on they take as many splits instead, or as
+        // the workspace holds.
+        const uint32_t runs = passes > 1 || parts * kvHeads < 3 * cores || pages < 2 * pass ? 1 : pages / pass;
+        require(splits >= std::min(runs, 64 * queryHeads / (parts * kvHeads)),
+                "a chunk's splits read more than 4 MiB of a KV head");
+        // Codes alone take whole slots of partials too, and a part that
+        // pauses between passes leaves partials.
+        const uint64_t slots = splits == 1 && passes == 1 ? (threadgroups + 3) / 4 * 4 : threadgroups * 4;
         const auto written = plan.workspace();
         require(written.partialsBytes == slots * codes && written.statisticsBytes == slots * 64,
                 "a chunk's workspace is not its parts' codes or partials");
@@ -266,7 +279,8 @@ void checkChunkPlan(uint32_t queryHeads, kv::Layout layout) {
     lastRows.push_back(sequenceOf(sequence.committed_tokens + sequence.chunk_tokens - 1, 1));
   const auto rowsAlone = chunkPlanOf(lastRows, queryHeads, layout);
   for (size_t s = 0; s < sequences.size(); ++s)
-    require(tails.chunkParts(tails.sequences()[s]) == 1 && tails.chunkReduceGroups(tails.sequences()[s]).y == group &&
+    require(tails.chunkParts(tails.sequences()[s]) == 1 && tails.sequences()[s].passes == 1 &&
+                tails.chunkReduceGroups(tails.sequences()[s]).y == group &&
                 tails.sequences()[s].splits == rowsAlone.sequences()[s].splits,
             "a chunk's last rows do not split as a chunk of them alone");
   rejects([&] { (void)chunkPlanOf(std::array{sequenceOf(0, 2048)}, queryHeads, layout, 16, 1); },
@@ -1079,6 +1093,9 @@ struct Run final {
   // kApple10On32Cores.
   ops::StepKind step = ops::StepKind::Prefill;
   uint32_t cores = 16;
+  // The pages of a pass of a chunk's histories, 0 for one pass each, where not
+  // the GPU's own; its queries are then INT8 in every split, or in none.
+  std::optional<uint32_t> passPages{};
   bool lastTiles = false;
   bool testBounds = false;
   // The out-projection's table the reduce writes beside its rows, and the
@@ -1095,8 +1112,13 @@ struct Run final {
 ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &data, const Run &how) {
   if (how.step == ops::StepKind::Decode) return kApple10On32Cores;
   if (selectsBlocks(data.layout)) return kApple10Row;
-  return test::onCores(backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row,
-                       how.cores);
+  ops::AttentionCalibration row = test::onCores(
+      backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row, how.cores);
+  if (how.passPages) {
+    row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * data.layout.dataBytesPerTokenHead();
+    if (row.int8QueriesFromPages != ops::kNever) row.int8QueriesFromPages = 1;
+  }
+  return row;
 }
 
 // The store and attention of a case's lanes as the runtime encodes a
@@ -1182,8 +1204,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   // a reduce each, on the planned dispatch's partial slots.
   const auto &dispatches = graph.dispatches();
   size_t encoded = attention;
-  // A chunk's run is a split, which writes the rows of its sequences of one
-  // split, and a reduce of each other sequence's partials.
+  // A chunk's run is a split for each pass its sequences take, which writes the
+  // rows of its sequences of one split, and a reduce of each other sequence's
+  // partials.
   const auto checkChunk = [&](uint32_t first, uint32_t past) {
     ops::AttentionPlan::Dispatch run{.first = first};
     for (uint32_t s = first; s < past; ++s) run.add(plan.chunkShare(plan.sequences()[s]));
@@ -1197,7 +1220,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       require(attention.sequences == run.sequences && attention.first_sequence == first && attention.rows == command.rows &&
                   attention.tiles == run.tiles && !attention.trees && attention.last_rows == (how.lastTiles ? 1U : 0U) &&
                   attention.kv.offset == histories[first].kv.offset &&
-                  attention.kv.extent_pages == histories[first].kv.extent_pages,
+                  attention.kv.extent_pages == histories[first].kv.extent_pages &&
+                  read.pass_pages == plan.passPages(),
               "a chunk's parameters do not hold its sequences");
       uint32_t place = 0, slot = 0;
       for (uint32_t d = 0; d < run.sequences; ++d) {
@@ -1209,7 +1233,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                     sequence.stage_row == data.stageRow(lane) &&
                     sequence.chunk_stride == data.stores[lane].chunk_stride &&
                     sequence.page_table_entries == data.stores[lane].page_table_entries &&
-                    sequence.split_count == share.splits && sequence.first_tile == place && sequence.first_slot == slot,
+                    sequence.split_count == share.splits && sequence.first_tile == place &&
+                    sequence.first_slot == slot && read.passes[d] == plan.sequences()[lane].passes,
                 "a chunk's recorded sequences are not its plan's");
         for (uint32_t p = place; p < place + share.tiles; ++p)
           require(read.place_sequence[p >> read.entry_shift] == d, "a chunk's places do not name their sequence");
@@ -1220,11 +1245,16 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       return read;
     };
     const metal::DispatchSize groups = plan.splitGroups(run);
-    const metal::ComputeDispatch &split = dispatches[encoded++];
-    require(split.pipelineName == plan.splitPipeline() && split.threadgroups.x == groups.x &&
-                split.threadgroups.y == groups.y && split.threadgroups.z == groups.z && split.addresses.buffers == pageTables,
-            "a chunk's split departed from its plan");
-    (void)params(split);
+    uint32_t passes = 1;
+    for (uint32_t s = first; s < past; ++s) passes = std::max(passes, plan.sequences()[s].passes);
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+      require(encoded < dispatches.size(), "a chunk runs fewer passes than its longest history takes");
+      const metal::ComputeDispatch &split = dispatches[encoded++];
+      require(split.pipelineName == plan.splitPipeline() && split.threadgroups.x == groups.x &&
+                  split.threadgroups.y == groups.y && split.threadgroups.z == groups.z &&
+                  split.addresses.buffers == pageTables && params(split).pass == pass,
+              "a chunk's split departed from its plan");
+    }
     for (uint32_t d = 0; d < run.sequences; ++d) {
       const ops::AttentionPlan::Sequence &sequence = plan.sequences()[first + d];
       if (sequence.splits == 1) continue;
@@ -1233,7 +1263,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       const metal::ComputeDispatch &reduce = dispatches[encoded++];
       require(reduce.pipelineName == plan.reducePipeline() && reduce.threadgroups.x == reduced.x &&
                   reduce.threadgroups.y == reduced.y &&
-                  reduce.threadgroups.z == reduced.z && !reduce.addresses.buffers && params(reduce).sequence == d,
+                  reduce.threadgroups.z == reduced.z && !reduce.addresses.buffers && params(reduce).sequence == d &&
+                  !params(reduce).pass,
               "a chunk's reduce departed from its plan");
     }
   };
@@ -1430,6 +1461,75 @@ void checkLastTiles(metal::MetalBackend &backend, uint32_t heads, kv::Layout lay
   }
   std::cout << "paged attention last tiles: format=" << kv::formatName(layout.format) << " q=" << heads
             << " lanes=" << data.lanes << (masks ? " (block lists)" : "") << " PASS\n";
+}
+
+// A chunk's history read in passes (AttentionPlan::Sequence::passes) against the
+// same read in one: passes of eight pages, over lengths of fewer than two, of
+// two, of two and a half and of three, on a pass's edge and a token to each side
+// of it, for chunks whose rows end in one pass, in two and in three. The passes
+// add up what one pass does, in its order: a value may round to the next BF16,
+// and no more than that. The sequences of a command take their own passes, one
+// for a chunk of few rows, and so have the bits each has alone; and a chunk's
+// last rows alone take one.
+void checkPasses(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, ops::Int8Activations int8) {
+  constexpr uint32_t kPass = 8, kTokens = kPass * kv::kPageTokens;
+  const auto inPasses = [&](const Case &data, const Run &how) {
+    return planOf(data.sequences(), ops::StepKind::Prefill, heads, layout, int8, how.slots, rowOf(backend, data, how));
+  };
+  // One core, where two threadgroups stay resident or three, takes a history in
+  // one split, and in passes from eight or twelve threadgroups on.
+  const Run passes{.int8 = int8, .cores = 1, .passPages = kPass}, one{.int8 = int8, .cores = 1, .passPages = 0};
+  uint64_t values = 0, apart = 0;
+  for (const uint32_t rows : {24U, 77U, 2 * kTokens + 40})
+    for (const uint32_t end : {2 * kTokens - 32, 2 * kTokens - 31, 2 * kTokens - 1, 2 * kTokens, 2 * kTokens + 1,
+                               5 * kTokens / 2 + 3, 3 * kTokens - 1, 3 * kTokens, 3 * kTokens + 1}) {
+      if (end < rows) continue;
+      const std::array lane{Lane{rows, end - rows, 0}};
+      auto data = makeCase(backend, heads, layout, lane);
+      const ops::AttentionPlan plan = inPasses(data, passes);
+      if (!plan.chunk) return;
+      const uint32_t pages = (end + kv::kPageTokens - 1) / kv::kPageTokens;
+      require(plan.sequences()[0].splits == 1 &&
+                  plan.sequences()[0].passes == (pages < 2 * kPass ? 1 : pages / kPass) &&
+                  inPasses(data, one).sequences()[0].passes == 1,
+              "a chunk takes other passes than its history's");
+      const std::vector<uint16_t> output = run(backend, data, passes), whole = run(backend, data, one);
+      checkReference(data, output);
+      values += whole.size();
+      for (size_t i = 0; i < whole.size(); ++i) {
+        if (output[i] == whole[i]) continue;
+        ++apart;
+        const float value = bf16ToFloat(whole[i]);
+        require(std::fabs(bf16ToFloat(output[i]) - value) <= ulpBf16(value),
+                "a chunk of " + std::to_string(rows) + " rows that ends at token " + std::to_string(end) +
+                    " attends otherwise in passes");
+      }
+    }
+  require(apart * 1000 < values, "a chunk's passes change more than the rounding of its sums");
+  const std::array lanes{Lane{40, 100, 0}, Lane{33, 700, 1}, Lane{1, 1500, 2}, Lane{300, 1000, 3}, Lane{24, 1500, 4}};
+  auto data = makeCase(backend, heads, layout, lanes);
+  std::vector<uint32_t> taken;
+  for (const ops::AttentionPlan::Sequence &sequence : inPasses(data, passes).sequences()) taken.push_back(sequence.passes);
+  require(taken == std::vector<uint32_t>{1, 2, 1, 5, 6}, "a command's sequences do not take their own passes");
+  const std::vector<uint16_t> together = run(backend, data, passes);
+  checkReference(data, together);
+  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+    auto alone = makeCase(backend, heads, layout, std::span(lanes).subspan(lane, 1));
+    const std::vector<uint16_t> output = run(backend, alone, passes);
+    require(std::equal(output.begin(), output.end(), together.begin() + std::ptrdiff_t(data.outputIndex(lane, 0, 0, 0))),
+            "a sequence beside others attends otherwise in its passes than alone");
+  }
+  Run tails = passes;
+  tails.lastTiles = true;
+  const std::vector<uint16_t> last = run(backend, data, tails);
+  for (uint32_t lane = 0; lane < data.lanes; ++lane)
+    for (uint32_t i = 0; i < heads * layout.headDimension; ++i)
+      require(std::fabs(bf16ToFloat(last[data.outputIndex(lane, 0, 0, 0, true) + i]) -
+                        bf16ToFloat(together[data.outputIndex(lane, 0, data.rows[lane] - 1, 0) + i])) < 0.02f,
+              "a sequence's last row alone departs from its row in passes");
+  std::cout << "chunk passes: format=" << kv::formatName(layout.format) << " q=" << heads
+            << (int8 == kInt8 ? " int8 queries, " : ", ") << apart << " of " << values
+            << " values round otherwise than in one pass PASS\n";
 }
 
 // A prefill that reads its history staged, as one whose history has pages
@@ -3232,6 +3332,9 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
            {{0, 1}, {33, 7}, {255, 17}, {1023, 8}, {0, 2048}, {4093, 1057}, {16383, 257}, {100, 77}, {8064, 130},
             {6145, 2048}}})
     checkPrefill(backend, heads, layout, history, rows);
+  if (!selectsBlocks(layout))
+    for (const ops::Int8Activations int8 : {kInt8, kBf16})
+      if (int8 == kBf16 || format == kv::Format::Int8) checkPasses(backend, heads, layout, int8);
   for (const std::vector<Lane> &lanesOfTails :
        {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
         std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},

@@ -280,6 +280,11 @@ struct AttentionCalibration final {
   // the splits of a dense prompt chunk's sequences follow (chunkSplits). A GPU
   // without them runs the chunk in the decode step's tiles.
   std::optional<ChunkPartCosts> chunkPart;
+  // The keys and values of a KV head, in bytes, that a chunk's pass reads
+  // (AttentionPlan::passPages), or a split of a chunk of fewer parts
+  // (chunkRuns): what the GPU's caches hold while every part of the head reads
+  // them. 0 bounds neither and reads every history in one pass.
+  uint32_t chunkPassBytes;
   // Relative attention's tile shapes (RelativeAttention.cpp): a prompt
   // chunk's direct tiles take directRows rows, and a tile of at most
   // boundedRescaleRows fused rows (3 a row) bounds its running output's
@@ -879,6 +884,12 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // 3 us a layer more at the most (1 to 8 rows of the 35B's after 256 tokens on
 // the M5 Max, 16 us against 13). A split's pages counted in whole steps of a
 // page a simdgroup, as it reads them, fitted them worse.
+// A pass of 4 MiB of a KV head's keys and values (chunkPassBytes) brought 2,048
+// rows of the 27B's and the 35B's shapes after 8K to 128K tokens to 74-91% of
+// what the accelerators of the M5 Max and the M6 can multiply, INT8 and BF16
+// pages, against 64-89% in one pass. Half as much took 1-4% longer, twice
+// between 1% less and 2% more but for one case (8%, the 35B's after 32K tokens
+// on the M6), and four times 1-9%.
 // A sparse verify step's splits fill four threadgroups a core: past them a
 // step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
 // 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
@@ -891,6 +902,7 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                                                     .corePageNs = 700,
                                                                                     .combineNs = 200,
                                                                                     .reduceNs = 2'000},
+                                                        .chunkPassBytes = 4 << 20,
                                                         .directRows = 21,
                                                         .boundedRescaleRows = 48,
                                                         .decodeThreadgroupsPerFourCores = 19,
@@ -926,6 +938,7 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
   row.chunkPart = std::nullopt;
+  row.chunkPassBytes = 0;
   row.directRows = 16;
   row.boundedRescaleRows = 24;
   row.decodeThreadgroupsPerFourCores = kNever;

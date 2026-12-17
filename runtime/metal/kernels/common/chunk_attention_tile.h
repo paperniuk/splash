@@ -90,14 +90,16 @@ inline uint splash_chunk_parts(constant SplashAttentionParams &params, constant 
   return params.last_rows ? 1 : SPLASH_ATTENTION_CHUNK_PARTS(sequence.row_bound, QueryHeadsPerKVHead);
 }
 
-// Part `part` of a sequence of one KV head (splash_chunk_parts): the
+// Part `part` of sequence s of one KV head (splash_chunk_parts): the
 // sequence's fused rows (`rows`, its layout entry's) from `first` on, `active`
 // of them, none of a part past its rows or of a sequence that fails the
 // contract, at positions from first_position to last_position; its partial
 // slots from `slot` on, a split's splash_chunk_slot_stride apart; and the pages
 // its rows see, whose balanced runs of pages_per_split the splits read
-// (`written` of them read any). Split and reduce take their parts from here, so
-// they agree on every offset.
+// (`written` of them read any), or of them the pass's, with whether an earlier
+// pass left the part's state in its slot (`resumes`) and whether a later one
+// takes it from there (`pauses`). Split and reduce take their parts from here,
+// so they agree on every offset.
 struct SplashChunkPart {
   ulong slot;
   uint first;
@@ -109,15 +111,17 @@ struct SplashChunkPart {
   uint pages_per_split;
   uint written;
   bool writes_rows;
+  bool resumes;
+  bool pauses;
 };
 // The slots a split takes, of the INT8 query codes of a part or, with partials,
 // of their four times as many bytes.
 inline uint splash_chunk_slot_stride(bool writes_rows) { return writes_rows ? 1 : SPLASH_ATTENTION_CHUNK_CODE_SLOTS; }
 
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint Window>
-inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &chunk,
-                                         constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
+inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &chunk, uint s, SplashAttentionRows rows,
                                          uint kv_head, uint part) {
+  constant SplashAttentionSequence &sequence = chunk.attention.sequence[s];
   SplashChunkPart result{};
   const uint fused = rows.rows * QueryHeadsPerKVHead;
   const uint first = chunk.attention.last_rows ? fused - min(fused, SplashChunkRows) : part * SplashChunkRows;
@@ -129,12 +133,20 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   result.last_position = sequence.committed_tokens + (first + result.active - 1) / QueryHeadsPerKVHead;
   result.page_begin = splash_attention_first_page<Window>(result.first_position);
   result.page_end = splash_attention_pages(result.last_position + 1);
+  const uint passes = chunk.passes[s], pass_begin = chunk.pass * chunk.pass_pages;
+  const uint pass_end = chunk.pass + 1 < passes ? pass_begin + chunk.pass_pages : result.page_end;
+  if (chunk.pass >= passes || pass_begin >= result.page_end)
+    return {};
+  result.resumes = result.page_begin < pass_begin;
+  result.pauses = result.page_end > pass_end;
+  result.page_begin = max(result.page_begin, pass_begin);
+  result.page_end = min(result.page_end, pass_end);
   const uint pages = result.page_end - result.page_begin;
   result.pages_per_split = splash_attention_pages_per_split(pages, sequence.split_count);
   result.written = (pages + result.pages_per_split - 1) / result.pages_per_split;
   result.writes_rows = sequence.split_count == 1;
   result.slot = ulong(sequence.first_slot) + (ulong(part) * KVHeads + kv_head) * sequence.split_count *
-                                                 splash_chunk_slot_stride(result.writes_rows);
+                                                 splash_chunk_slot_stride(result.writes_rows && passes == 1);
   return result;
 }
 
@@ -144,7 +156,8 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
 // its packed row where the layer is Gated, with the layer's sinks, one a query
 // head, where the layer has them; another's partials and statistics
 // ({reference, sum}, in the scores' natural units) go to its slot for the
-// reduce. Int8Queries scores the rows' INT8 codes against INT8 keys, exact in
+// reduce, and where the part pauses, the reference in its own units, for the
+// next pass. Int8Queries scores the rows' INT8 codes against INT8 keys, exact in
 // int32; the codes lie in the part's own slot, which nothing else reads
 // before its output.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
@@ -178,6 +191,41 @@ inline void splash_attention_chunk_split(
   const auto position = [&](ushort row) __attribute__((always_inline)) {
     return sequence.committed_tokens + (part.first + min(uint(row), part.active - 1)) / QueryHeadsPerKVHead;
   };
+
+  constexpr auto qk_descriptor = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto pv_descriptor =
+      matmul2d_descriptor(M, 32, N, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_descriptor, execution_simdgroup> qk;
+  matmul2d<pv_descriptor, execution_simdgroup> pv;
+  const auto key_tokens = [](device CacheElement *keys) __attribute__((always_inline)) {
+    return tensor(keys, extents<int, D, N>(), array<int, 2>{1, D});
+  };
+  const auto page_weights = [](threadgroup half *weights) __attribute__((always_inline)) {
+    return tensor(weights, extents<int, N, M>(), array<int, 2>{1, N});
+  };
+  const auto value_columns = [](device CacheElement *values) __attribute__((always_inline)) {
+    return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
+  };
+  // The output as it runs, from an earlier pass the part's state, read before
+  // the codes below take its place in the slot.
+  auto running = pv.template get_destination_cooperative_tensor<
+      decltype(page_weights(nullptr)), decltype(value_columns(nullptr)), float>();
+  device float *state = reinterpret_cast<device float *>(slot);
+  device float2 *state_statistics =
+      reinterpret_cast<device float2 *>(statistics) +
+      (part.slot / SPLASH_ATTENTION_CHUNK_CODE_SLOTS + split) * SplashChunkRows;
+#pragma unroll
+  for (ushort e = 0; e < M; e += Run) {
+    const auto index = running.get_multidimensional_index(e);
+    Few value(0.0f);
+    if (part.resumes)
+      value = *reinterpret_cast<device const Few *>(state + index[1] * D + simd_group * 32 + index[0]);
+#pragma unroll
+    for (ushort i = 0; i < Run; ++i)
+      running[e + i] = value[i];
+  }
+  if (Int8Queries && part.resumes)
+    threadgroup_barrier(mem_flags::mem_device);
 
   // The rows' queries, and each row's score scale in powers of two. A row past
   // the chunk's scores nothing.
@@ -216,34 +264,15 @@ inline void splash_attention_chunk_split(
       scratch.scales[thread_index] = thread_index < part.active ? ScoreScale : 0.0f;
   }
   if (thread_index < M) {
-    scratch.reference[thread_index] = -INFINITY;
-    scratch.sums[thread_index] = 0.0f;
+    const float2 resumed = part.resumes ? state_statistics[thread_index] : float2(-INFINITY, 0.0f);
+    scratch.reference[thread_index] = resumed.x;
+    scratch.sums[thread_index] = resumed.y;
   }
   if (thread_index == 0)
-    atomic_store_explicit(&scratch.raised, ~0u, memory_order_relaxed);
+    atomic_store_explicit(&scratch.raised, part.resumes ? 0u : ~0u, memory_order_relaxed);
   threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
 
-  constexpr auto qk_descriptor = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto pv_descriptor =
-      matmul2d_descriptor(M, 32, N, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<qk_descriptor, execution_simdgroup> qk;
-  matmul2d<pv_descriptor, execution_simdgroup> pv;
   auto query_rows = tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
-  const auto key_tokens = [](device CacheElement *keys) __attribute__((always_inline)) {
-    return tensor(keys, extents<int, D, N>(), array<int, 2>{1, D});
-  };
-  const auto page_weights = [](threadgroup half *weights) __attribute__((always_inline)) {
-    return tensor(weights, extents<int, N, SplashChunkRows>(), array<int, 2>{1, N});
-  };
-  const auto value_columns = [](device CacheElement *values) __attribute__((always_inline)) {
-    return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
-  };
-  auto running = pv.template get_destination_cooperative_tensor<
-      decltype(page_weights(nullptr)), decltype(value_columns(nullptr)), float>();
-#pragma unroll
-  for (ushort e = 0; e < M; ++e)
-    running[e] = 0.0f;
-
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
@@ -412,9 +441,9 @@ inline void splash_attention_chunk_split(
     }
     return true;
   };
-  // The first step sets every row's reference.
+  // The first step sets every row's reference, which a later pass goes on from.
   const uint plain_begin = max(whole.begin, page_begin), plain_end = min(whole.end, page_end);
-  bool raise = true;
+  bool raise = !part.resumes;
   for (uint first = page_begin; first < page_end;) {
     const bool plain = !raise && first >= plain_begin && first + Pages <= plain_end;
     raise = !(plain ? step(first, false, false_type()) : step(first, raise, true_type()));
@@ -428,7 +457,9 @@ inline void splash_attention_chunk_split(
   if (thread_index < M) {
     // The statistics' maximum, in the scores' natural units.
     const float sum = scratch.sums[thread_index], maximum = scratch.reference[thread_index] / SplashLog2E;
-    if (part.writes_rows) {
+    if (part.pauses) {
+      state_statistics[thread_index] = float2(scratch.reference[thread_index], sum);
+    } else if (part.writes_rows) {
       // The row's weight and denominator beside its sink, as the reduce's.
       float weight = 1.0f, denominator = sum;
       if constexpr (sizeof...(Sinks) != 0) {
@@ -441,12 +472,10 @@ inline void splash_attention_chunk_split(
       scratch.scales[thread_index] = weight;
       scratch.rescale[thread_index] = denominator;
     } else {
-      reinterpret_cast<device float2 *>(statistics)[(part.slot / SPLASH_ATTENTION_CHUNK_CODE_SLOTS + split) * M +
-                                                    thread_index] = float2(maximum, sum);
+      state_statistics[thread_index] = float2(maximum, sum);
     }
   }
-  if (!part.writes_rows) {
-    device float *output = reinterpret_cast<device float *>(slot);
+  if (!part.writes_rows || part.pauses) {
 #pragma unroll
     for (ushort e = 0; e < M; e += Run) {
       const auto index = running.get_multidimensional_index(e);
@@ -454,7 +483,7 @@ inline void splash_attention_chunk_split(
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
         value[i] = running[e + i];
-      *reinterpret_cast<device Few *>(output + index[1] * D + simd_group * 32 + index[0]) = value;
+      *reinterpret_cast<device Few *>(state + index[1] * D + simd_group * 32 + index[0]) = value;
     }
     return;
   }
@@ -511,7 +540,7 @@ inline void splash_attention_chunk_phase(
   const uint index = group - sequence.first_tile * KVHeads, split = index / (parts * KVHeads);
   const uint place = index % (parts * KVHeads), kv_head = place / parts;
   const SplashChunkPart part =
-      splash_chunk_part<KVHeads, QueryHeadsPerKVHead, Window>(chunk, sequence, rows, kv_head, place % parts);
+      splash_chunk_part<KVHeads, QueryHeadsPerKVHead, Window>(chunk, s, rows, kv_head, place % parts);
   if (!part.active || split >= part.written)
     return;
   splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries>(
@@ -531,12 +560,11 @@ inline void splash_attention_chunk_reduce_phase(
     uint3 group, uint thread_index, threadgroup float2 *weights, threadgroup float *group_values, Sinks... sinks) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.sequence;
-  constant SplashAttentionSequence &sequence = params.sequence[s];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
   const uint kv_head = group.x;
   const uint fused = group.y + (params.last_rows && rows.rows ? (rows.rows - 1) * QueryHeadsPerKVHead : 0);
   const SplashChunkPart part = splash_chunk_part<KVHeads, QueryHeadsPerKVHead, Window>(
-      chunk, sequence, rows, kv_head, params.last_rows ? 0 : fused / SplashChunkRows);
+      chunk, s, rows, kv_head, params.last_rows ? 0 : fused / SplashChunkRows);
   const uint row = fused - part.first;
   if (row >= part.active || thread_index >= HeadDim)
     return;

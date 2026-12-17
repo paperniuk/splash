@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -133,12 +134,15 @@ struct Case final {
   // attend in parts (AttentionCalibration::chunkPart; Apple9's do in tiles).
   uint32_t cores = 16;
   bool parts = true;
+  // The pages of a pass of a prompt chunk's histories, where not the GPU's own.
+  std::optional<uint32_t> passPages{};
 
   [[nodiscard]] uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / kPageTokens]; }
   // The plans' attention row: INT8 queries in every split, or none.
   [[nodiscard]] ops::AttentionCalibration attention() const {
     ops::AttentionCalibration row = test::attentionRow(int8Queries ? 1U : ops::kNever);
     if (!parts) row.chunkPart.reset();
+    if (passPages) row.chunkPassBytes = *passPages * 2 * kPageTokens * layout.dataBytesPerTokenHead();
     return row;
   }
 
@@ -499,8 +503,8 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
 // the most a decode step's several lanes take, of which the device lists theirs,
 // once, over the grid it writes. A prompt chunk in parts splits each sequence by
 // its own law (chunkSplits) and takes a thread per dimension and the sinks in
-// its split too, which writes the rows of each sequence of one split: a reduce
-// follows for each other.
+// its split too, a dispatch for each pass of its longest history, which writes
+// the rows of each sequence of one split: a reduce follows for each other.
 void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
                const metal::CommandGraph &graph, ops::StepKind step) {
   const std::string window = data.variant.windowTokens ? "_w" + std::to_string(data.variant.windowTokens) : "";
@@ -513,11 +517,15 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
                                             "_chunk_kv4_g8_d128" + window &&
                 plan.reducePipeline() == "attention_chunk_reduce_kv4_g8_d128" + window + "_sinks",
             "a chunk's plan names another variant's kernels");
-    require(chunk.size() > 1 && chunk[1].pipelineName == plan.splitPipeline() &&
-                chunk[1].threadsPerThreadgroup.x == kHeadDimension && chunk[1].buffers.size() == 7 &&
-                chunk[1].buffers[4].buffer.sameView(staging.output) && chunk[1].buffers[6].buffer.sameView(data.sinks),
-            "a chunk's split binds no output rows or no sinks");
-    size_t next = 2;
+    uint32_t passes = 1;
+    for (const ops::AttentionPlan::Sequence &sequence : plan.sequences()) passes = std::max(passes, sequence.passes);
+    for (uint32_t pass = 1; pass <= passes; ++pass)
+      require(chunk.size() > pass && chunk[pass].pipelineName == plan.splitPipeline() &&
+                  chunk[pass].threadsPerThreadgroup.x == kHeadDimension && chunk[pass].buffers.size() == 7 &&
+                  chunk[pass].buffers[4].buffer.sameView(staging.output) &&
+                  chunk[pass].buffers[6].buffer.sameView(data.sinks),
+              "a chunk's split binds no output rows or no sinks");
+    size_t next = 1 + passes;
     for (const ops::AttentionPlan::Sequence &sequence : plan.sequences()) {
       require(!data.variant.windowTokens || sequence.splits <= kv::windowAttentionPages(kWindow),
               "a windowed chunk takes more splits than its window's pages");
@@ -895,6 +903,36 @@ void checkChunkSplits(metal::MetalBackend &backend, kv::Format format, bool int8
     require(counts.front() == 1 && counts.size() > 1, "a chunk's split counts do not follow the cores");
   }
   std::cout << "chunk split counts: " << formatLabel(format, int8Queries) << " on 1 to 80 cores PASS\n";
+}
+
+// A chunk whose sequences read their whole histories in passes of their own
+// numbers (AttentionPlan::Sequence::passes) gives the reference, the sinks of
+// heads of 128 dimensions in the rows its last passes write; and a value rounds
+// to no more than the next BF16 of the one it has in one pass.
+void checkChunkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kRows = 24;
+  Case data = makeCase(backend, format, int8Queries, kWhole, 3, kRows, {100, 1100, 3000});
+  if (!data.parts) return;
+  data.cores = 1;
+  const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
+  const auto outputs = [&](uint32_t passPages, const std::array<uint32_t, 3> &passes) {
+    data.passPages = passPages;
+    const ops::AttentionPlan plan = planOf(data, staging, ops::StepKind::Prefill);
+    for (uint32_t lane = 0; lane < data.lanes; ++lane)
+      require(plan.sequences()[lane].passes == passes[lane], "a chunk takes other passes than its history's");
+    std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
+    run(backend, data, staging, plan);
+    checkOutput(data, staging, describe(data, "chunk in passes of ") + std::to_string(passPages) + " pages");
+    // The command's rows, short of those its staging holds.
+    const auto *begin = contents<uint16_t>(staging.output);
+    return std::vector<uint16_t>(begin, begin + size_t{data.lanes} * kRows * kQueryHeads * kHeadDimension);
+  };
+  const std::vector<uint16_t> whole = outputs(0, {1, 1, 1}), passes = outputs(16, {1, 2, 5});
+  for (size_t i = 0; i < whole.size(); ++i) {
+    const float value = bf16ToFloat(whole[i]);
+    require(std::fabs(bf16ToFloat(passes[i]) - value) <= ulpBf16(value), "a chunk attends otherwise in passes");
+  }
+  std::cout << "chunk passes: " << formatLabel(format, int8Queries) << " of 16 pages, 1, 2 and 5 PASS\n";
 }
 
 // Writes a history token's key or value (SPLASH_KV_KEYS or SPLASH_KV_VALUES)
@@ -1398,6 +1436,7 @@ int main(int argc, char **argv) {
       checkRaggedTreeVerify(backend, format, int8Queries, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
       checkSplitCounts(backend, format, int8Queries);
       checkChunkSplits(backend, format, int8Queries);
+      checkChunkPasses(backend, format, int8Queries);
       checkChunkReferences(backend, format, int8Queries);
       checkWindowWithinHistory(backend, format, int8Queries);
     }

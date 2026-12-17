@@ -232,6 +232,10 @@ public:
     uint32_t splits = 0;
     // A chunk's splits of its last row's part, where it alone runs (lastTiles).
     uint32_t lastSplits = 0;
+    // The passes a chunk of one split reads its history in, each of
+    // AttentionPlan::passPages pages but the last: its parts then carry their
+    // state between them in their partials' slots.
+    uint32_t passes = 1;
     [[nodiscard]] uint32_t tiles() const noexcept { return kv::attentionTiles(rows); }
     [[nodiscard]] uint32_t lists() const noexcept { return kv::attentionLists(rows); }
   };
@@ -303,6 +307,9 @@ public:
     uint32_t places = 0;
   };
   [[nodiscard]] ChunkPlaces chunkPlaces(const Dispatch &dispatch) const noexcept;
+  // The pages of a pass of its sequences' histories, 0 where each takes one, as
+  // a window's few do.
+  [[nodiscard]] uint32_t passPages() const noexcept { return passPages_; }
   [[nodiscard]] Dispatch chunkShare(const Sequence &sequence) const noexcept;
   [[nodiscard]] metal::DispatchSize chunkReduceGroups(const Sequence &sequence) const noexcept;
 
@@ -319,6 +326,7 @@ private:
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
+  uint32_t passPages_ = 0;
   bool lastRows_ = false;
 };
 

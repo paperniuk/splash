@@ -9,10 +9,10 @@
 // itself, and the reduce of one other sequence's splits.
 
 // Bindings: the staged queries, the partials and statistics (of a split that
-// writes its rows, its INT8 query codes alone), the packed rows, from which a
-// gated geometry's gates are read, the out-projection's input rows, the
-// command's layout, a layer's sinks where its geometry has them, then the
-// parameters and the command's page tables.
+// writes its rows, its INT8 query codes and, between its passes, its state),
+// the packed rows, from which a gated geometry's gates are read, the
+// out-projection's input rows, the command's layout, a layer's sinks where its
+// geometry has them, then the parameters and the command's page tables.
 #define ATTENTION_CHUNK(Name, Heads, Group, HeadDim, Window, Gated, CacheElement, Int8Queries)                        \
   kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
                    device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],            \
