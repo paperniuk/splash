@@ -512,7 +512,9 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     interrupted installation left. Each is a directory (_directories):
     anything else there, such as the .DS_Store Finder leaves, is not an
     installation's. A remaining assembly whose record cannot be read links
-    files no one can tell, so then no Hub cache file goes. Call it under the
+    files no one can tell, so then no Hub cache file goes; nor does one an
+    installation of another models root links, pinned or not, nor any while
+    one of those cannot be read (_linked_elsewhere). Call it under the
     installation lock, where all of these are written. The assemblies in
     removed, which a removal unlinked, go as a deletion asks; any other
     goes as the update that replaced it leaves it, whichever collection
@@ -563,8 +565,15 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     for stage in _directories(models_root.glob(f"*/{models.LINK_STAGING}*")):
         with models.freeing():
             shutil.rmtree(stage)
-    if not known:
+    if not known or not (deleted or replaced):
         return 0
+    # Another models root may link the same files without a pin, as one an
+    # earlier release installed or one of local files the Hub cache holds:
+    # what the others link stays, and where one cannot be read, all of it.
+    elsewhere = _linked_elsewhere(models_root)
+    if elsewhere is None:
+        return 0
+    kept |= elsewhere
     owners = {owner for path in (*links, *remaining) for owner in hub.pin_owners(path)}
     # A failure to tell the files kept apart frees none of them. What a
     # removal asks for goes first, so that the files the others link are
@@ -573,6 +582,48 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
         freed = hub.release(deleted, kept, owners)
         return freed + hub.release(replaced, kept, owners, keep_shared=True)
     return 0
+
+
+def _linked_elsewhere(models_root: Path):
+    """The files the installations of the other models roots this account
+    knows link (hub.known_models_roots), by their records' paths: every
+    assembly's, whether a selection links it, a server holds it or its
+    root's next collection removes it; None where a root or a record of one
+    cannot be read, or the roots cannot be told, as they may link any
+    file. An assembly that goes while it is read links nothing."""
+    roots = hub.known_models_roots()
+    if roots is None:
+        return None
+    linked = set()
+    for root in roots:
+        with suppress(OSError):
+            if os.path.samefile(root, models_root):
+                continue
+        try:
+            entries = _directories(
+                path
+                for path in (root / ".resolved").iterdir()
+                if not path.name.startswith(models.ENTRY_STAGING)
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # nothing installed there
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                files = models.read_json(entry / "model.json").get("files")
+            except models.ModelError:
+                if entry.exists():
+                    return None
+                continue
+            if not isinstance(files, dict):
+                return None
+            for file in files.values():
+                path = file.get("path") if isinstance(file, dict) else None
+                if not isinstance(path, str):
+                    return None
+                linked.add(Path(path))
+    return linked
 
 
 def _hub_entries(record):
