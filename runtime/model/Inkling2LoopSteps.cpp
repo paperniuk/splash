@@ -115,12 +115,30 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
   decodeTensors_ = place(geometry_, shape_, true, 1, decodeBytes);
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
-  writeConstants();
+  const metal::MetalBuffer tables = verifyScratch().biasTables;
+  for (uint32_t layer = 0; layer < shape_.weightLayers; ++layer)
+    biasTables_.push_back(backend_.view(tables, layer * ops::RelativeAttention::kBiasTableBytes,
+                                        ops::RelativeAttention::kBiasTableBytes));
+  writeZeros();
 }
 
 std::vector<metal::MetalBuffer> Inkling2LoopSteps::buffers() const { return {prefill_, decode_}; }
 
-void Inkling2LoopSteps::writeConstants() const {
+std::vector<bool> Inkling2LoopSteps::writeConstants(const Inkling2LoopWeights &weights) const {
+  if (weights.layers.size() != biasTables_.size())
+    throw std::invalid_argument("Inkling-2-Mini weights do not match its loop and attention");
+  writeZeros();
+  std::vector<bool> low;
+  for (size_t layer = 0; layer < biasTables_.size(); ++layer) {
+    const metal::MetalBuffer &bias = weights.layers[layer].mixer.relativeBias, &table = biasTables_[layer];
+    low.push_back(ops::RelativeAttention::writeBiasTable(
+        {static_cast<const float *>(bias.contents()), bias.sizeBytes() / sizeof(float)},
+        {static_cast<uint16_t *>(table.contents()), table.sizeBytes() / sizeof(uint16_t)}));
+  }
+  return low;
+}
+
+void Inkling2LoopSteps::writeZeros() const {
   // The rows the MoE adds its weighted sum to, which nothing writes, and the
   // message gates' and the attention's counters, which each call of gates and
   // each layer's attention leaves zero.

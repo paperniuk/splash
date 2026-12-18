@@ -15,7 +15,7 @@ namespace splash::engine {
 // memory's parts, which come back in this order,
 // - the weights' images,
 // - the runtime's step scratch (model::StepScratch), whose restore writes its
-//   constants again, some from the weights (Inkling2LoopTarget's relative
+//   constants again, some from the weights (Inkling2LoopSteps' relative
 //   bias tables), so after the images,
 // - any store of streamed weights (model::ExpertStore), whose elastic chunks
 //   the control pass grows once the store is back, into memory every step's

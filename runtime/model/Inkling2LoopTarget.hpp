@@ -111,9 +111,6 @@ private:
   void addRestart(const PrefillStep &step) const;
   // The relative attention's plans of a step's sequences.
   void planRelativeAttention(PrefillStep &step) const;
-  // Writes a weight layer's bias table from its weights, and returns whether
-  // its second rows hold anything.
-  bool writeBiasTable(size_t layer) const;
   // The application's q, k and v inputs, normalized: q into
   // buffers.normalized, k and v into the scratch's, or the q input's own
   // rows where the three are one row.
@@ -154,11 +151,9 @@ private:
   // Each weight layer's key and value projections side by side
   // (keyValueProjection), which a decode step runs where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
-  // Each weight layer's relative bias as the attention's kernels read it, in
-  // the scratch, whose constants they are (writeScratchConstants): written
-  // again from the weights, which come back before the scratch does
-  // (engine::ReleasableMemory).
-  std::vector<ops::RelativeAttentionBias> biases_;
+  // Whether each weight layer's bias table's second rows hold anything
+  // (Inkling2LoopSteps::writeConstants).
+  std::vector<bool> biasLow_;
 };
 
 } // namespace splash::model

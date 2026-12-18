@@ -82,29 +82,14 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
     }
   }
   for (const Inkling2LoopLayerWeights &layer : weights_.layers) keyValues_.push_back(keyValueProjection(layer));
-  const metal::MetalBuffer tables = steps_.verifyScratch().biasTables;
-  for (size_t index = 0; index < weights_.layers.size(); ++index)
-    biases_.push_back({backend.view(tables, index * ops::RelativeAttention::kBiasTableBytes,
-                                    ops::RelativeAttention::kBiasTableBytes),
-                       false});
-  for (size_t index = 0; index < biases_.size(); ++index) biases_[index].low = writeBiasTable(index);
-}
-
-bool Inkling2LoopTarget::writeBiasTable(size_t layer) const {
-  const metal::MetalBuffer &bias = weights_.layers[layer].mixer.relativeBias, &table = biases_[layer].table;
-  return ops::RelativeAttention::writeBiasTable(
-      {static_cast<const float *>(bias.contents()), bias.sizeBytes() / sizeof(float)},
-      {static_cast<uint16_t *>(table.contents()), table.sizeBytes() / sizeof(uint16_t)});
+  biasLow_ = steps_.writeConstants(weights_);
 }
 
 QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::scratchBuffers() const { return steps_.buffers(); }
 
-void Inkling2LoopTarget::writeScratchConstants() const {
-  steps_.writeConstants();
-  for (size_t layer = 0; layer < biases_.size(); ++layer) static_cast<void>(writeBiasTable(layer));
-}
+void Inkling2LoopTarget::writeScratchConstants() const { static_cast<void>(steps_.writeConstants(weights_)); }
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
@@ -381,7 +366,8 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(kvLayer)];
   const ops::AttentionRows attentionRows{b.laneRows, rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const ops::RelativeAttentionRows layerRows{b.fullPacked, s.convolvedKeys, s.convolvedValues};
-  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, biases_[weightLayer]};
+  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale,
+                                              {steps_.biasTable(weightLayer), biasLow_[weightLayer]}};
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, rows);
   const ops::AttentionOutputRows output{b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every,
                                         b.linearScratch, outputPlan.input()};
