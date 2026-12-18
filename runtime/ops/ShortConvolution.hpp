@@ -90,7 +90,9 @@ struct ShortConvCapture final {
 // `matrices`, laneTable), each row's input into the tape at the state's
 // columns, which another operator's kernel runs in its own dispatch
 // (ShortConvolution::verifyParams): a block residual mix's of its current
-// rows, Sum (BlockResidualStates::convolution).
+// rows, Sum (BlockResidualStates::convolution), or a MoE combine's of the
+// rows it combines, RoundedSum onto buffers.residual into buffers.output
+// (MoE::addCombineConvolution).
 struct ShortConvVerify final {
   ShortConvBuffers buffers;
   ShortConvShape shape;

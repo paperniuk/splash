@@ -545,7 +545,7 @@ layer, and its target (`Inkling2LoopTarget.hpp`) runs its own operators; a
 decode step's MoE combine also runs the FFN's convolution along the lanes'
 trees, in the combine's dispatch, a lane's rows a threadgroup's, which pass
 their combined values through threadgroup memory
-(`ops::MoeCombineConvolution`): the bits the combine and the convolution
+(`ops::MoE::addCombineConvolution`): the bits the combine and the convolution
 write apart. Its FFN mix likewise runs the mixer's output convolution, each
 row's threadgroup its row's before it mixes it, a thread the four columns it
 then mixes (`ops::BlockResidualStates::convolution`, the `_convolved`

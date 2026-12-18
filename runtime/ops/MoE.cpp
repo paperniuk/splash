@@ -436,9 +436,9 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
 } // namespace
 
 // The combine, or with `convolution` the combine running a verify step's
-// convolution of its rows (MoeCombineConvolution).
+// convolution of its rows (addCombineConvolution).
 void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
-                     const MoeCombineConvolution *convolution) {
+                     const ShortConvVerify *convolution) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
   const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken()};
@@ -535,14 +535,14 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
 
 void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                     const BlockMoeWeights &weights, const MoePlan &plan,
-                    const MoeCombineConvolution *convolution) {
+                    const ShortConvVerify *convolution) {
   addExpertOutputs(graph, buffers, weights, plan);
   addCombine(graph, buffers, plan, convolution);
 }
 
 void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
-                                const MoeCombineConvolution &convolution) {
-  const MoeCombineConvolution &c = convolution;
+                                const ShortConvVerify &convolution) {
+  const ShortConvVerify &c = convolution;
   // A lane's rows are a threadgroup's, its verify block's at most.
   requireLayoutRows(c.rows, MOE_COMBINE_CONVOLUTION_ROWS);
   const MoeCombineParams &sums = combine.params;

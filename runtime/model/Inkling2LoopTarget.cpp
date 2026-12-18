@@ -428,10 +428,10 @@ void Inkling2LoopTarget::addConvolution(const PrefillStep &step, uint32_t applic
 
 // A prompt chunk's MoE sum goes to the rows its convolution then reads; a
 // decode step's combine runs the convolution of its lanes' rows along their
-// trees itself, a lane's rows a threadgroup's (ops::MoeCombineConvolution),
-// the same bits in one dispatch fewer an application. The convolution of a
-// prompt's rows, which may outnumber a threadgroup's and write the states
-// after them, stays a dispatch of its own.
+// trees itself, a lane's rows a threadgroup's
+// (ops::MoE::addCombineConvolution), the same bits in one dispatch fewer an
+// application. The convolution of a prompt's rows, which may outnumber a
+// threadgroup's and write the states after them, stays a dispatch of its own.
 void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t application) const {
   const Inkling2LoopLayerWeights &layer = weights_.layers[schedule_.weightLayer(application)];
   const ops::ShortConvBuffers convolution{.input = step.buffers.attentionOutput,
@@ -440,7 +440,7 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
                                           .output = rows(step, schedule_.output(application))};
   const ops::ShortConvShape shape{.channels = geometry_.hiddenSize};
   if (const QwenTargetDecodeBuffers *d = step.decode) {
-    const ops::MoeCombineConvolution combined{
+    const ops::ShortConvVerify combined{
         .buffers = convolution,
         .shape = shape,
         .matrices = step.auxiliary,

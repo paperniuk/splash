@@ -510,12 +510,12 @@ kernel void moe_combine_vec(
 }
 
 // A verify step's combine and the short convolution of its rows
-// (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
-// and then short_convolution's RoundedSum (ops::ShortConvOutput) of its rows
-// write, in one dispatch: threadgroup (channel group, lane) runs the lane's
-// rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y) the lane's
-// row y at the group's channel x. Each combines its row's channel as
-// moe_combine does into the threadgroup's rows and the tape; then each
+// (MoeCombineConvolutionParams, ops::MoE::addCombineConvolution), what
+// moe_combine and then short_convolution's RoundedSum (ops::ShortConvOutput)
+// of its rows write, in one dispatch: threadgroup (channel group, lane) runs
+// the lane's rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y)
+// the lane's row y at the group's channel x. Each combines its row's channel
+// as moe_combine does into the threadgroup's rows and the tape; then each
 // convolves it along its row's path from those rows (and before the lane's
 // anchor its state, its entry of `lanes`) onto the residual. No combined row
 // reaches memory but the tape. A lane whose rows run past the step's writes
