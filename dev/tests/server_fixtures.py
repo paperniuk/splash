@@ -127,6 +127,27 @@ def byte_backend(fragments):
     return backend
 
 
+class TextTokenizer:
+    """A tokenizer whose tokens are `texts`' values by their IDs, which a
+    CallbackStreamer streams and decodes as it does a model's."""
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.backend_tokenizer = byte_backend(texts)
+
+    def decode(self, token_ids, **_options):
+        return "".join(self.texts[token] for token in token_ids)
+
+
+def streamed(tokenizer, token_ids, tags=()):
+    """The CallbackStreamer of an output of token_ids that ended, through
+    `tokenizer`, its chat format's `tags` read as tags."""
+    streamer = backend_api.CallbackStreamer(tokenizer, lambda _text: None, tags=tags)
+    streamer.put_tokens(token_ids)
+    streamer.end()
+    return streamer
+
+
 def grammar_tokenizers():
     """A tokenizer with a token per byte, the call and thinking delimiters
     and <eos>, and its llguidance tokenizer, to compile and match grammars."""
