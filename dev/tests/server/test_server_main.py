@@ -310,8 +310,8 @@ class ServerMainTests(unittest.TestCase):
         )
 
     def main_started(self, args):
-        """main() on args up to serving: its status lines, and the call that
-        made its FrontendServer."""
+        """main() on args up to serving: its status lines, and the calls that
+        made its FrontendServer and its runtime."""
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(131072)
         with contextlib.ExitStack() as stack:
@@ -320,7 +320,11 @@ class ServerMainTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(api, "check_capabilities"))
             status = stack.enter_context(mock.patch.object(api, "print_status"))
             api.main()
-            return status.call_args_list, api.FrontendServer.call_args
+            return (
+                status.call_args_list,
+                api.FrontendServer.call_args,
+                api.engine_runtime.MultiplexedRuntime.call_args,
+            )
 
     def test_main_serves_the_context_the_engine_announces(self):
         """The engine is authoritative for its context: it refuses a
@@ -965,7 +969,7 @@ class ServerMainTests(unittest.TestCase):
             ([ANY_ORIGIN], "key", False),
         ):
             with self.subTest(origins=origins, key=key):
-                status, server = self.main_started(
+                status, server, _ = self.main_started(
                     main_args(allowed_origin=origins, api_key=key)
                 )
                 self.assertEqual(server.kwargs["allowed_origins"], origins)
@@ -986,13 +990,52 @@ class ServerMainTests(unittest.TestCase):
             ("unix:/tmp/splash.sock", None, False),
         ):
             with self.subTest(host=host, key=key):
-                status, _ = self.main_started(main_args(host=host, api_key=key))
+                status, _, _ = self.main_started(main_args(host=host, api_key=key))
                 warning = mock.call(
                     f"Warning · --host {host} without --api-key lets any device "
                     "that can reach this server use it",
                     error=True,
                 )
                 self.assertIs(warning in status, warned)
+
+    def test_main_raises_a_queue_size_below_the_lanes_with_a_warning(self):
+        # A --queue-size below --max-concurrent-requests admits the lanes, in
+        # the runtime's pending limit and the server's capacity alike, and
+        # the start says so; auto and a size at or above the lanes start as
+        # they are, without the warning.
+        for queue, lanes, admitted in (
+            (3, 4, 4),
+            (32, 64, 64),
+            (4, 4, 4),
+            (64, 8, 64),
+            (None, 8, 32),
+            (None, 64, 128),
+        ):
+            with self.subTest(queue=queue, lanes=lanes):
+                status, server, runtime = self.main_started(
+                    main_args(queue_size=queue, max_concurrent_requests=lanes)
+                )
+                self.assertEqual(runtime.kwargs["pending_limit"], admitted)
+                self.assertEqual(server.kwargs["request_capacity"], admitted)
+                warnings = [
+                    line
+                    for line in status
+                    if line.args[0].startswith("Warning · --queue-size")
+                ]
+                raised = queue is not None and queue < lanes
+                self.assertEqual(
+                    warnings,
+                    [
+                        mock.call(
+                            f"Warning · --queue-size {queue} admits fewer "
+                            f"requests than --max-concurrent-requests {lanes} "
+                            f"runs; it admits {admitted}",
+                            error=True,
+                        )
+                    ]
+                    if raised
+                    else [],
+                )
 
     def test_main_cleans_up_when_native_startup_fails_after_reserved_bind(self):
         args = main_args(max_context=128, max_memory=32 * 1024**3)
