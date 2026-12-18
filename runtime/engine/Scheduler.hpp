@@ -271,7 +271,10 @@ public:
   Scheduler(SchedulerConfig config, const model::CommandLimits &limits, const model::PrefillWorkSource &work);
   // What one prefill command may hold from the next plan on, before any
   // request: a Neural Engine split joined the model's commands
-  // (model::RuntimeModel::setAneFfn).
+  // (model::RuntimeModel::setAneFfn). Its one caller passes the model's
+  // limits (Engine::refreshCommandLimits), whose faster path takes a row at
+  // least as the constructor requires: model::commandLimits and the
+  // CommandLimits default give it one where no split joined.
   void setLimits(const model::CommandLimits &limits) noexcept { limits_ = limits; }
 
   void submit(RequestSpec request);

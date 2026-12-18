@@ -92,6 +92,9 @@ Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits,
     throw std::invalid_argument("the long-prompt share must be above none and at most all");
   if (!limits_.commandRows || !limits_.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
+  // The fewest rows of the faster path start the unit's cuts (rowsWithin).
+  if (!limits_.minimumUnitRows)
+    throw std::invalid_argument("a prefill command's faster path must take at least a row");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
 }
 
