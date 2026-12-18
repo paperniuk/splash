@@ -100,6 +100,10 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
                   "the sums fit a stage");
     threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
+    // Past the products, of the stage the park takes, a threadgroup barrier before the lanes go on, as the prompt
+    // attention's steps (splash_attention_chunk_split): a partial tile's simdgroups all park, as tile.rows is the
+    // threadgroup's.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     gguf_elements(acc, [&](uint row, uint column, float v) {
       park[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
     });
