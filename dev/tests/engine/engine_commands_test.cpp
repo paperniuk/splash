@@ -1238,6 +1238,10 @@ void testOneLaneStartsPromptsInArrivalOrder() {
   harness.runUntil([&] { return harness.events.tokenTimes.contains(5); }, "the waiting prompts did not answer");
   require(harness.events.startIds == std::vector<uint64_t>{1, 2, 3, 4, 5},
           "at one lane the prompts did not start in arrival order");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led == 0.0, "at one lane the long prompts took " + std::to_string(led) + " ms from the long-prompt share");
 }
 
 // A prefill command of each lane's rows as the model ran it.

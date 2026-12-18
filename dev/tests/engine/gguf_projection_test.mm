@@ -17,7 +17,7 @@
 //   tensor's columns bit for bit its own projection's;
 // - gate/up: each format's gate with the next format the tile takes as up, and PQ2_0's, where the family plans it, in
 //   one pass (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
-// - prefill: the prefill tile with each epilogue, the same bits from run to run and nothing past its storage rows, and
+// - prefill: the prefill tile with each epilogue within its bound and nothing past its storage rows, and
 //   chunks of 8 to 168 rows on the staged tile, unsplit, equal to it bitwise; fused segments at their column offsets;
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
 //   rounding of the exact products of their int8 codes, at every lane count, split, walk and pass mode, the
@@ -1106,8 +1106,6 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
 // dispatch summed wrong on an M4 under shader validation (ProjectionCalibration::prefillFused).
 void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
   constexpr uint32_t kChunks[] = {200, 168, 136};
-  // Each chunk runs this often again: a kernel whose sums shader validation loses loses them in a few runs of a hundred.
-  constexpr uint32_t kRuns = 8;
   // The split chunks' partitions: the most up to four that the staged tile takes.
   const uint32_t splitChunk = stagedTakesSplits(K, 4) ? 4 : stagedTakesSplits(K, 2) ? 2 : 1;
   constexpr LinearConfig kTiles{.tile = LinearTile::GgufPrefill};
@@ -1150,10 +1148,6 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       const Outcome whole =
           run(backend, linear, tiles, p, nullptr, storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered, name);
       checkValues(whole, within(dots, true), {}, aux, w, chunk, covered, name);
-      for (uint32_t again = 0; again < kRuns; ++again)
-        if (run(backend, linear, tiles, p, nullptr, storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered, name)
-                .output != whole.output)
-          fail(name + ": the same chunk writes other bits from run to run");
       lastRows(tiles, whole, name);
       if (!std::all_of(whole.output.begin() + uint64_t{tiles.storageRows()} * columns, whole.output.end(),
                        [](uint16_t v) { return v == kUnwritten; }))

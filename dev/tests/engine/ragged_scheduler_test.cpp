@@ -349,11 +349,12 @@ void testRejectedCommitCountsNothing() {
   require(sim.scheduler.snapshot().decodeBatches == 1, "the remaining request's decode was not counted");
 }
 
-// A decode takes the runtime's lanes, two, the default's four or eight, and
-// the next takes the requests the last left out first.
+// A decode takes the runtime's lanes, two, the default's four or the most,
+// and the next takes the requests the last left out first. The lanes run on a
+// profile that measured decode up to the most lanes (the 27B's ends at four).
 void testDecodeLanesRotate() {
   for (const uint32_t lanes : {2U, model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth}) {
-    DenseSim sim(0.0, lanes);
+    Sim sim(test::k48GQwen4, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), lanes), 0.0);
     for (uint64_t id = 1; id <= lanes + 2; ++id)
       sim.decoder(id);
     const BatchPlan first = sim.plan();
