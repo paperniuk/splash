@@ -908,9 +908,10 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # each but the last: by default, with two staging buffers, and at 32K tokens
 # with the cache's default window, so a --spill-tokens here replaces the
 # size of each. The last checks a branched lane's path against the
-# same step with its tree's other rows replaced, on a backend that runs every
-# expert tile on the staged tile (--siblings-only). Each stops before its
-# prompts, naming what fits, where the memory
+# same step with its tree's other rows replaced, and on a target whose expert
+# tiles follow their routes the states captured inside commands, on a backend
+# that runs every expert tile on the staged tile (--siblings-only). Each stops
+# before its prompts, naming what fits, where the memory
 # plan's limit leaves less than it holds beside the weights: up to 4.3 GB
 # for Qwen3.8-Flash-Next's default checks, and 5.9 GB for its 32K check (on
 # the 24 GB M6, 11-02: the spill runtime's arenas 2.27 GB, four FP32 lane
