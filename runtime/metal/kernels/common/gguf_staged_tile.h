@@ -334,11 +334,6 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
   gguf_staged_walk(step_begin, step_end, step_first, run_step);
 }
 
-// Any format's switch (quant_format_switch), the one staged_accumulate_any takes unless given another.
-struct any_quant_format {
-  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
-};
-
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop, for each format `formats` switches to
 template <ushort Rows, ushort Cols, ushort KS, class Acc, class Formats = any_quant_format, size_t InputRows = Rows,
