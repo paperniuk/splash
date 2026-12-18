@@ -2343,8 +2343,10 @@ def run_load(
     left unanswered, its client starting the next. Each request ends in one
     record: done, cut, refused, http_error or unanswered (SERVED, FAILED).
     Once the clients are done the run waits for the server to go idle, and
-    the summary (LoadSummary) adds its recovery: how long that took; and,
-    read POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
+    the summary (LoadSummary) adds its recovery: how long that took
+    (idle_s) and when, in seconds into the run (idle_at), past which its
+    /status samples hold at most the one under way; and, read
+    POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
     server's request counters from the idle before the load, both idles'
     /status values and what the idle after held beyond the idle before
     (memory_left); then, once the cache's writes have gone quiet
@@ -2496,12 +2498,13 @@ def run_load(
             ) from error
         finished = time.time()
         wait_idle(port, 0)
-        idle_s = round(time.time() - finished, 2)
         done.set()
+        idle = time.time()
         after = wait_idle(port, POOL_TRIM_SECONDS)
         poller.join(timeout=poll_seconds + 35)
         recovery = {
-            "idle_s": idle_s,
+            "idle_s": round(idle - finished, 2),
+            "idle_at": recorder.seconds(idle),
             "requests": counter_deltas(before, after, REQUEST_COUNTERS, ()),
             "before": load_values(before),
             "after": load_values(after),

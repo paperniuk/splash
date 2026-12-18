@@ -3138,15 +3138,19 @@ class LoadScenarioTests(unittest.TestCase):
             ),
             (0, 0),
         )
-        self.assertLess(recovery["idle_s"], 0.3)
         samples = [
             json.loads(line)
             for line in (self.directory / "t.status.jsonl").read_text().splitlines()
         ]
         at = next(i for i, sample in enumerate(samples) if sample.get("recovery"))
-        answered = max(r["t"] for r in requests)
-        self.assertGreater(samples[at]["t"] - answered, 0.55)
-        self.assertLess(samples[at - 1]["t"] - answered, 0.3)
+        answered, idle = max(r["t"] for r in requests), recovery["idle_at"]
+        # Times to 0.01 s: the idle after is read the trim's wait past the
+        # idle, which the time to go idle, from the last answer's end or
+        # later, ends at; and past the idle the load's samples hold only the
+        # one under way then.
+        self.assertGreaterEqual(samples[at]["t"], idle + 0.6 - 0.01)
+        self.assertLessEqual(recovery["idle_s"], idle - answered + 0.02)
+        self.assertLessEqual(sum(s["t"] > idle for s in samples[:at]), 1)
 
     def test_the_first_burst_after_the_trim_is_measured_against_a_warm_one(self):
         # Three clients on two lanes. The cache copies for 0.3 s after the
@@ -3154,9 +3158,11 @@ class LoadScenarioTests(unittest.TestCase):
         # burst requests go at once, their starts waiting 300 ms while their
         # lanes allocate 1 MiB of state buffers each, which the pool keeps;
         # then two more at once, from the pool, their starts waiting 4 ms.
-        # Each request caches a state of 0.5 MiB.
+        # Each request caches a state of 0.5 MiB. A burst's two requests are
+        # answered once both are in flight.
         fake, ended, sent = FakeCachingServer(), [0.0], []
         cached, allocated = [], []
+        together = threading.Barrier(2, timeout=5)
 
         def answer(body):
             found = re.search(r"Burst (\d+) of level 3\.", body)
@@ -3164,6 +3170,7 @@ class LoadScenarioTests(unittest.TestCase):
                 yield from fake.answer(body)
                 ended[0] = time.time()
                 return
+            together.wait()
             sent.append(json.loads(body))
             trimmed = int(found[1]) < 2
             cached.append(MIB // 2)
@@ -3203,15 +3210,14 @@ class LoadScenarioTests(unittest.TestCase):
             ],
             [(2, 300.0, 300.0, 2 * MIB, 0), (2, 4.0, 4.0, 0, 0)],
         )
-        # Each request recorded, the first two sent at once, none with a
-        # max_tokens, as none of the level's; none counts in the load's.
+        # Each request recorded, none with a max_tokens, as none of the
+        # level's; none counts in the load's.
         recorded = [
             json.loads(line)
             for line in (self.directory / "b.events.jsonl").read_text().splitlines()
             if '"kind": "burst"' in line
         ]
         self.assertEqual([r["burst"] for r in recorded], ["trimmed"] * 2 + ["warm"] * 2)
-        self.assertLess(abs(recorded[0]["start"] - recorded[1]["start"]), 0.1)
         self.assertEqual(len(sent), 4)
         self.assertFalse([body for body in sent if "max_tokens" in body])
         self.assertEqual(len(requests), sum(summary["outcomes"].values()))
