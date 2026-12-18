@@ -36,13 +36,36 @@ static_assert(kPrefillRows == 2 * kPrefillSimdgroupRows && GGUF_TILE_COLUMNS == 
 static_assert(GGUF_STAGED_STEP == kStep, "decode tiles split K like the staged tile");
 
 // One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
+// A codebook chunk's pair-table entries are dequant_chunk's, found by byte offsets two to a word:
+// (q & 0x00FF00FF) << 2 holds those of index bytes 0 and 2 in its 16-bit halves, (q >> 6) & 0x03FC03FC those of
+// bytes 1 and 3, and the threadgroup loads take the halves as they are. Two operations for two addresses, where each
+// byte's own took two or three (a mask or shifts, then the scale to a half2 entry).
 template <class F>
 inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                         threadgroup half *dst) {
-  dequant32_chunks<F>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
+  if constexpr (F::Kind == QuantCodebook) {
+    typedef typename F::Scale S;
+    QuantCoef k;
+    if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
+    threadgroup const uchar *table = reinterpret_cast<threadgroup const uchar *>(tl);
+    const auto entry = [&](ushort offset, float s) {
+      return half2(vec<S, 2>(*reinterpret_cast<threadgroup const half2 *>(table + offset)) * S(s));
+    };
 #pragma unroll
-    for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
-  });
+    for (ushort c = 0; c < 4; ++c) {
+      const uint q = F::indices(F::chunk(w, c));
+      const ushort2 even = as_type<ushort2>((q & 0x00FF00FFu) << 2), odd = as_type<ushort2>((q >> 6) & 0x03FC03FCu);
+      const half4 lo = half4(entry(even.x, k.s.x), entry(odd.x, k.s.x));
+      const half4 hi = half4(entry(even.y, k.s.y), entry(odd.y, k.s.y));
+#pragma unroll
+      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+    }
+  } else {
+    dequant32_chunks<F>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
+#pragma unroll
+      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+    });
+  }
 }
 
 // Where lane l finds its A elements in a simdgroup's stage: its offset, added once a step, and then that of column
