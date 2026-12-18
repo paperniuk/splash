@@ -226,6 +226,22 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
                                                    simd_lane, simd_group, row_scores, ordered);
 }
 
+// The biased selection on SPLASH_MOE_WIDE_EXPERT_SLOTS (512) slots (NemoChonk).
+kernel void moe_route_select_f32_e512_sigmoid_biased_s0(device const float *scores [[buffer(0)]],
+                                                        device const float *bias [[buffer(1)]],
+                                                        device uint *selected [[buffer(2)]],
+                                                        device float *routing_weights [[buffer(3)]],
+                                                        constant MoeBiasedRouteParams &p [[buffer(4)]],
+                                                        uint group [[threadgroup_position_in_grid]],
+                                                        uint thread_index [[thread_index_in_threadgroup]],
+                                                        uint simd_lane [[thread_index_in_simdgroup]],
+                                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float row_scores[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  threadgroup float ordered[SPLASH_MOE_WIDE_EXPERT_SLOTS];
+  moe_route_select_biased<SPLASH_MOE_WIDE_EXPERT_SLOTS>(scores, bias, selected, routing_weights, p, group,
+                                                        thread_index, simd_lane, simd_group, row_scores, ordered);
+}
+
 // Whether a verified grouping leaves routed route `route` out: its row lies
 // in no lane's rows, which no lane verifies (MoeGroupParams).
 template <uint Shared, bool Verified>
@@ -412,6 +428,8 @@ MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512_s0, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512_s0, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY

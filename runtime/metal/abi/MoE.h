@@ -110,7 +110,7 @@ constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
 constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
   return format == GGUF_FMT_Q20 ||
          (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || quant_affine_format(format) ||
-                             moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
+                             moe_mma_nvfp4_format(format) || format == GGUF_FMT_MXFP4 || format == GGUF_FMT_IQ4NL ||
                              moe_mma_eight_bit_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_IQ4XS ||
                              format == GGUF_FMT_Q6K || format == GGUF_FMT_Q3K));
 }

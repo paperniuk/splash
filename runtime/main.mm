@@ -165,6 +165,7 @@ void printUsage(std::string_view executable) {
              " [--prefill-bound-scope buffer|command] [--contended-prefill-rows ROWS]"
            : ""));
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
+  writeStderrLine("       " + command + " model-check mistral none CONFIG HEADERS");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
   writeStderrLine("       " + command + " device-check");
@@ -321,6 +322,100 @@ int refuseStart(engine::FdTransport &transport, std::string_view executable) {
   return exit;
 }
 
+// Single-sequence resident targets own their KV extent and recurrent state.
+// They share the native scheduler, framing, memory governor and idle weight
+// release with targets whose external draft and paged state need a full plan.
+int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &transport) {
+  using namespace engine;
+  auto &resources = config.resources;
+  auto &core = config.nativeLoop.engine;
+  metal::MetalBackend backend(resources.metallibPath);
+  const auto &device = backend.capabilities();
+  const auto physical = device.physicalMemoryBytes;
+  const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
+                                                         resources.maximumMemoryBytes, physical);
+  const bool aneEnabled = ResidentModel::aneRequested(resources.aneFfn.enabled);
+  const uint32_t context = core.maxContext ? core.maxContext : ResidentModel::autoContext(limit, aneEnabled);
+  core.maxContext = context;
+  core.maxImagePatches = 0;
+  logLine("Resident target: context " + std::to_string(context) + " tokens, Neural Engine " +
+          (aneEnabled ? "on" : "off"));
+
+  MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
+                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
+  governor.setPressure(resources.memoryPressure());
+  auto admit = governor.allocationAdmission();
+  std::unique_ptr<ResidentModel> target;
+  const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
+  {
+    MemoryGovernor::Scope start(governor, claim);
+    const auto bytes = ResidentModel::requiredBytes(context, aneEnabled);
+    const auto result = admit(bytes, [&] {
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, aneEnabled);
+    });
+    if (!result) {
+      throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
+                       metal::allocationFailureName(result.failure));
+    }
+  }
+  governor.ledger().close(claim);
+
+  KvPool pool(*target, target->pageCount());
+  Cache cache(pool, nullptr, {});
+  core.prefillCheckpointTokens = 0;
+  core.vocabularySize = ResidentModel::vocabulary;
+  core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000.0};
+  connectToGovernor(core, governor);
+
+  protocol::ProtocolLimits limits;
+  limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
+  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
+  MemoryControl control(governor, backend, loop);
+  loop.serveStatus([&] {
+    const bool healthy = backend.healthy();
+    const auto ane = target->aneStats();
+    AneFfnSnapshot aneSnap;
+    if (ane.active || (ane.configured && ane.released)) {
+      aneSnap.state = AneFfnSnapshot::State::Split;
+      aneSnap.minimumRows = ane.minimumRows;
+      aneSnap.reason = ane.description;
+      aneSnap.commands = ane.commands;
+      aneSnap.evaluations = ane.evaluations;
+      aneSnap.aneMilliseconds = ane.milliseconds;
+    } else {
+      aneSnap.state = AneFfnSnapshot::State::Off;
+      aneSnap.reason = ane.configured ? "Neural Engine unavailable or retired" : "disabled";
+    }
+    return runtimeStatusJson({.engine = loop.statusSnapshot(),
+                              .resourceWait = loop.resourceWaitSnapshot(),
+                              .weights = loop.weightsSnapshot(),
+                              .metrics = loop.metricsSnapshot(),
+                              .telemetry = target->telemetry(),
+                              .metalMemory = backend.memoryStats(),
+                              .metalHealthy = healthy,
+                              .metalFailureReason = healthy ? std::string{} : backend.unhealthyReason(),
+                              .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
+                              .memoryGovernor = governor.snapshot(),
+                              .aneFfn = std::move(aneSnap),
+                              .thermalState = queryThermalState(),
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds()});
+  });
+
+  backend.beginServing();
+  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
+  loop.announceReady({.maxConcurrentRequests = 1,
+                      .maxContextTokens = context,
+                      .vision = false,
+                      .vocabularySize = core.vocabularySize,
+                      .stopTokens = {2},
+                      .maskRows = 1});
+  const auto exit = transport.run(loop);
+  if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
+  if (!backend.healthy()) _exit(static_cast<int>(exit));
+  backend.stop();
+  return static_cast<int>(exit);
+}
+
 // serve-native. Its transport is the server's pipes, open before the command
 // line is read, so that every start that fails before Ready tells the server
 // why (refuseStart), and a start whose server has gone stops: the input's end
@@ -347,6 +442,7 @@ int serveNative(int argc, char **argv) {
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
         config.nativeLoop.holdingRequests = [&](bool held) { idleSleep.hold(held); };
+      if (arguments.residentTarget) return serveResident(std::move(config), transport);
       try {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });

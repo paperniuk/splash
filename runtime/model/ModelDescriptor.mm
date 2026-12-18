@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "NemoChonk.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -1538,6 +1539,15 @@ std::vector<FamilyFacts> familyFacts() {
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
+  facts.push_back({.family = NemoChonkModel::family,
+                   .experts = true,
+                   .recurrentState = true,
+                   .sparseKv = true,
+                   .denseFfn = true,
+                   .contextTokens = NemoChonkModel::maximumContext,
+                   .maximumContextTokens = NemoChonkModel::maximumContext,
+                   .activations = "bf16",
+                   .kvFormats = kv::formatBit(kv::Format::BFloat16)});
   return facts;
 }
 
@@ -1705,6 +1715,12 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::optional<std::filesystem::path> &draft,
                                             std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
+    if (targetFormat == "mistral") {
+      if (draft || visionFormat != "none" || !targetHeaders)
+        throw std::invalid_argument("expected a resident Mistral GGUF target without an external draft");
+      NemoChonkModel::inspect(*targetHeaders);
+      return NemoChonkModel::family;
+    }
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.

@@ -71,8 +71,8 @@ MemoryAuditResult audit(const EngineMemoryPlan &memoryPlan) {
 // unless one is given.
 std::string statusOf(const EngineMemoryPlan &memoryPlan, const StatusSample &sample, const WarmupReport &warmup = {},
                      const MemoryAuditResult &memoryAudit = {}, const engine::RuntimeCacheIdentity &identity = {}) {
-  return runtimeStatusJson(
-      {.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit}, sample);
+  const StatusStart start{.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit};
+  return runtimeStatusJson(sample, &start);
 }
 
 // What one status document is written from: what the start fixed, and a
