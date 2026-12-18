@@ -114,6 +114,9 @@ inline void relative_attention_store_phase(device const bfloat *keys, device con
   constexpr uint Stride = RelativeAttentionStored::StagedStride;
   static_assert(Stride % 4 == 0 && (D - 1) * Stride + N <= RelativeAttentionStored::StagedBytes,
                 "a dimension's staged codes start at a word, and every one lies in the staged bytes");
+  // ops::RelativeAttention::addStore dispatches 2 x D threads: eight
+  // simdgroups of the rows, and two threads a dimension of the staged page.
+  static_assert(8 * 32 == 2 * D, "the store's eight simdgroups are two threads a dimension");
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
   const uint head = group.x, base = group.y * N;

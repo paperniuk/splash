@@ -173,6 +173,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   // of them those it scores, from its simdgroup's band's on.
   constexpr ushort HeldRows = M / 8, OwnRows = Scored / 8;
   static_assert(Scored * Bands == M && OwnRows * 8 == Scored, "the simdgroups share a step's rows out evenly");
+  static_assert(Bands * Pages == SplashRelativeSimdgroups, "the simdgroups share a step's pages out evenly");
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   static_assert(splash_kv_element_per_dimension<CacheElement>(), "a part reads one element a dimension");
   static_assert(Quantized || is_same_v<QueryElement, bfloat>, "INT8 queries take INT8 keys");
