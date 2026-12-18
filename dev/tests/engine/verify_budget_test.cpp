@@ -1002,7 +1002,7 @@ constexpr uint32_t kStreamedClasses[] = {1, 2, 3, 4, 9, 16, 17, 25};
 // 1.6.2's cost line, as a streamed-expert target's cycles fit it: a lane
 // count's decayed sums of the rows its cycles' lanes verified and of their
 // times, the least-squares line through them with its slope shrunk toward
-// the seed's (kPriorCycles cycles spread a row a lane), recomputed here from
+// the seed's (kPriorSamples cycles spread a row a lane), recomputed here from
 // the samples alone; the seed's shape (1.6.2's table). Its floor is the
 // line's slope times the tokens per ms of the same cycles, their decayed
 // tokens over their decayed times, which follows the latest cycles (the

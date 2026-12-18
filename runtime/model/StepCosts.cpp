@@ -462,26 +462,26 @@ const CostLine::Cost &CostLine::table(uint32_t lanes, bool constrained) const {
 }
 
 std::optional<std::pair<double, double>> CostLine::line(uint32_t lanes, bool constrained) const {
-  const Cost &cost = table(lanes, constrained);
-  if (cost.weight <= 0.0)
+  const auto &[weight, rows, rowsSquared, time, rowsTime, tokens] = table(lanes, constrained).sums();
+  if (weight <= 0.0)
     return std::nullopt;
-  const double meanRows = cost.rows / cost.weight, meanTime = cost.time / cost.weight;
-  const double spread = std::max(cost.rowsSquared / cost.weight - meanRows * meanRows, 0.0);
-  const double covariance = cost.rowsTime / cost.weight - meanRows * meanTime;
-  // The seed's slope at the cycles' level, worth kPriorCycles cycles whose
+  const double meanRows = rows / weight, meanTime = time / weight;
+  const double spread = std::max(rowsSquared / weight - meanRows * meanRows, 0.0);
+  const double covariance = rowsTime / weight - meanRows * meanTime;
+  // The seed's slope at the cycles' level, worth kPriorSamples cycles whose
   // rows spread by a row a lane.
   const double priorSlope =
       seedSlope(lanes) * meanTime / seed(lanes, static_cast<uint32_t>(std::lround(meanRows)));
   const double priorSpread = double(lanes) * lanes;
   const double slope = std::max(
-      (cost.weight * covariance + kPriorCycles * priorSpread * priorSlope) /
-          (cost.weight * spread + kPriorCycles * priorSpread),
+      (weight * covariance + Cost::kPriorSamples * priorSpread * priorSlope) /
+          (weight * spread + Cost::kPriorSamples * priorSpread),
       0.0);
   return std::pair{meanTime - slope * meanRows, slope};
 }
 
 double CostLine::floor(uint32_t lanes, bool constrained) const {
-  const Cost &cost = table(lanes, constrained);
+  const auto &[weight, rows, rowsSquared, time, rowsTime, tokens] = table(lanes, constrained).sums();
   if (cycles_[constrained ? 1 : 0][lanes - 1] % kExploreCycles == kExploreCycles - 1)
     return 0.0;
   // Before a sample, the seed's slope at the rate of the one cycle whose
@@ -495,7 +495,7 @@ double CostLine::floor(uint32_t lanes, bool constrained) const {
   // many rows) would put the floor over the cycles' tokens a row, and over 1
   // where they retained every row, which leaves out a forced chain's rows,
   // estimated 1, that the target is certain to accept.
-  return std::min(fit->second, cost.time / cost.rows) * cost.tokens / cost.time;
+  return std::min(fit->second, time / rows) * tokens / time;
 }
 
 StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chances, std::span<const uint32_t> holds,
@@ -530,20 +530,13 @@ void CostLine::observe(uint32_t lanes, bool constrained, uint32_t rows, uint32_t
   const size_t policy = constrained ? 1 : 0;
   ++cycles_[policy][lanes - 1];
   Cost &cost = tables_[policy][lanes - 1];
-  // A cycle counts at most twice the larger of its line's price and the
-  // mean: the mean keeps the bound up where a stall tilted the line to next
-  // to nothing, since a bound at the line alone would hold it there, and a
-  // cycle the bound cuts still counts, so that costs that step up and stay
-  // up move the line.
   double counted = milliseconds;
-  if (const auto fit = line(lanes, constrained))
-    counted = std::min(counted, 2.0 * std::max(fit->first + fit->second * rows, cost.time / cost.weight));
-  cost.weight = kDecay * cost.weight + 1.0;
-  cost.rows = kDecay * cost.rows + rows;
-  cost.rowsSquared = kDecay * cost.rowsSquared + double(rows) * rows;
-  cost.time = kDecay * cost.time + counted;
-  cost.rowsTime = kDecay * cost.rowsTime + rows * counted;
-  cost.tokens = kDecay * cost.tokens + tokens;
+  if (const auto fit = line(lanes, constrained)) {
+    const auto &[weight, rowSum, rowsSquared, time, rowsTime, tokenSum] = cost.sums();
+    counted = Cost::counted(counted, fit->first + fit->second * rows, time / weight);
+  }
+  const double r = rows;
+  cost.add({1.0, r, r * r, counted, r * counted, double(tokens)});
 }
 
 } // namespace splash::model

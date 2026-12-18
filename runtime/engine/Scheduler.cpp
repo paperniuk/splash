@@ -596,16 +596,16 @@ bool Scheduler::withinPairs(std::span<const model::PrefillLane> lanes) const {
 }
 
 std::optional<PrefillCost::Line> PrefillCost::line() const noexcept {
-  const auto [weight, rowSum, pairSum, timeSum, rowsRows, rowsPairs, pairsPairs, rowsTime, pairsTime] = sums_;
+  const auto [weight, rowSum, pairSum, timeSum, rowsRows, rowsPairs, pairsPairs, rowsTime, pairsTime] = sums_.sums();
   if (weight <= 0.0)
     return std::nullopt;
   const double rows = rowSum / weight, pairs = pairSum / weight, time = timeSum / weight;
-  // The prior, kPriorCommands commands whose rows spread by a tile and whose
+  // The prior, kPriorSamples commands whose rows spread by a tile and whose
   // pairs by a tile's at their mean pairs a row, pulls the fixed part toward
   // none, as `prior` commands of no rows at no time would, which centres the
   // sums on less than their weight, and the pair's part toward none as much;
   // then the pair's part, no less than none, and the row's given it.
-  const double prior = kPriorCommands * kTileRows * kTileRows / (rows * rows), centred = weight - prior;
+  const double prior = Sums::kPriorSamples * kTileRows * kTileRows / (rows * rows), centred = weight - prior;
   const double rowSpread = rowsRows - centred * rows * rows, both = rowsPairs - centred * rows * pairs;
   const double pairSpread = pairsPairs - (centred - prior) * pairs * pairs;
   const double rowTime = rowsTime - centred * rows * time, pairTime = pairsTime - centred * pairs * time;
@@ -620,11 +620,9 @@ std::optional<PrefillCost::Line> PrefillCost::line() const noexcept {
 void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) noexcept {
   double t = milliseconds;
   if (const std::optional<Line> fit = line())
-    t = std::min(t, 2.0 * std::max(fit->at(rows, pairs), sums_[3] / sums_[0]));
+    t = Sums::counted(t, fit->at(rows, pairs), sums_.sums()[3] / sums_.sums()[0]);
   const double r = double(rows), p = double(pairs);
-  const std::array terms{1.0, r, p, t, r * r, r * p, p * p, r * t, p * t};
-  for (size_t term = 0; term < sums_.size(); ++term)
-    sums_[term] = kDecay * sums_[term] + terms[term];
+  sums_.add({1.0, r, p, t, r * r, r * p, p * p, r * t, p * t});
 }
 
 PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {

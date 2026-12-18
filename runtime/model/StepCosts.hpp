@@ -54,6 +54,7 @@
 // cycle's draws, and from the table: no row is admitted by its own draws, so
 // a sampled lane stays exact.
 
+#include "DecayedSums.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 
@@ -372,12 +373,6 @@ public:
   // Every kExploreCycles-th cycle of a lane count verifies every row, which
   // keeps the rows of the cost fit spread.
   static constexpr uint32_t kExploreCycles = 32;
-  // Each cycle weighs kDecay times the next (about the last 33 cycles), as
-  // what a row costs follows the requests served.
-  static constexpr double kDecay = 0.97;
-  // The slope shrinks toward the seed's as much as kPriorCycles spread
-  // cycles would pull it.
-  static constexpr double kPriorCycles = 5.0;
 
   // The lines of a runtime of `lanes` lanes, each lane count's over
   // `classes`, the fewest rows of each class of a decode step's kernels
@@ -420,15 +415,10 @@ public:
   void observe(uint32_t lanes, bool constrained, uint32_t rows, uint32_t tokens, double milliseconds);
 
 private:
-  // The weighted sums of the latest cycles' rows R, times t and tokens.
-  struct Cost final {
-    double weight = 0.0;
-    double rows = 0.0;
-    double rowsSquared = 0.0;
-    double time = 0.0;
-    double rowsTime = 0.0;
-    double tokens = 0.0;
-  };
+  // The decayed sums of the latest cycles' 1, rows R, RR, times t, Rt and
+  // tokens, whose line slopes toward the seed's as much as
+  // kPriorSamples cycles spread by a row a lane would pull it.
+  using Cost = DecayedSums<6>;
 
   // The seed's slope: what a row adds to a cycle's cost, from a row a lane
   // to a draft's block a lane.

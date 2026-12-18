@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DecayedSums.hpp"
 #include "engine/Types.hpp"
 #include "model/CommandCost.hpp"
 #include "model/LatencyHistogram.hpp"
@@ -181,14 +182,11 @@ struct SchedulerSnapshot final {
 
 // What a prefill command costs: a fixed part, a part a row and a part a
 // query-key pair over its attention layers (CommandWork::attentionPairs),
-// fitted as model::CostLine fits a decode cycle's rows, over one more
-// regressor: least squares over the latest such commands, each weighing kDecay
-// times the next (about the last 33), the fixed part and the pair's part shrunk
-// toward none as much as kPriorCommands commands spread by a tile's rows and
-// pairs would pull them, a command counted at most twice the larger of its
-// line's price and the mean. Where their rows barely vary, which leaves the
-// fixed part to the prior, the line runs through their mean at about none of
-// it.
+// fitted over the latest such commands as DecayedSums fits a cost, the
+// fixed part and the pair's part shrunk toward none as much as kPriorSamples
+// commands spread by a tile's rows and pairs would pull them. Where their
+// rows barely vary, which leaves the fixed part to the prior, the line runs
+// through their mean at about none of it.
 class PrefillCost final {
 public:
   struct Line final {
@@ -197,7 +195,6 @@ public:
       return fixed + row * double(rows) + pair * double(pairs);
     }
   };
-  static constexpr double kDecay = 0.97, kPriorCommands = 5.0;
   // None before a command.
   [[nodiscard]] std::optional<Line> line() const noexcept;
   void observe(uint64_t rows, uint64_t pairs, double milliseconds) noexcept;
@@ -205,7 +202,8 @@ public:
 private:
   // The decayed sums of 1, the rows R, the pairs P, the time t, and RR,
   // RP, PP, Rt and Pt.
-  std::array<double, 9> sums_{};
+  using Sums = DecayedSums<9>;
+  Sums sums_;
 };
 
 // One single-owner scheduling policy.
