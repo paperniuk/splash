@@ -56,6 +56,9 @@
    SPLASH_RELATIVE_ATTENTION_PART_ROWS)
 // The most splits of a part, whose last to finish combines them.
 #define SPLASH_RELATIVE_ATTENTION_SPLITS 32u
+// The fewest pages a step of a part takes, of every form the kernels run in
+// (relative_attention.metal): a split of one page takes as long.
+#define SPLASH_RELATIVE_ATTENTION_STEP_PAGES 2u
 
 // A dispatch of relative attention: `attention` with each sequence's slots
 // from first_slot on, as many as its KV heads' parts have splits: a slot is a

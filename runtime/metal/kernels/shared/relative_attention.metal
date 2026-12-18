@@ -107,6 +107,12 @@ template <class... Forms> constexpr ushort relative_attention_page_rows() {
   ((most = Forms::Rows * Forms::Pages > most ? Forms::Rows * Forms::Pages : most), ...);
   return most;
 }
+// The fewest pages a step of any of Forms takes.
+template <class... Forms> constexpr ushort relative_attention_step_pages() {
+  ushort fewest = 0xffff;
+  ((fewest = Forms::Pages < fewest ? Forms::Pages : fewest), ...);
+  return fewest;
+}
 
 // Bindings: the projection rows, the convolved K and V rows and the learned
 // scales of the queries and states, the bias table
@@ -143,6 +149,9 @@ template <class... Forms> constexpr ushort relative_attention_page_rows() {
 #define RELATIVE_QUAD_FORMS RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 2>, RelativeAttentionForm<32, 2>
 #define RELATIVE_PAIR_FORMS \
   RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 4>, RelativeAttentionForm<24, 4>, RelativeAttentionForm<32, 2>
+static_assert(relative_attention_step_pages<RELATIVE_QUAD_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES &&
+                  relative_attention_step_pages<RELATIVE_PAIR_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES,
+              "a plan counts a step's pages as the fewest any form takes");
 #define RELATIVE_ATTENTION_FORMATS(Suffix, Decode, Window)                                                    \
   RELATIVE_ATTENTION(relative_attention_q8##Suffix, Decode, Window, int8_t, bfloat, MatmulLaneQuads,          \
                      RELATIVE_QUAD_FORMS)                                                                     \

@@ -22,9 +22,7 @@ static_assert(RelativeAttention::kQueryHeads ==
 static_assert(SPLASH_RELATIVE_ATTENTION_PARTS(kNarrowLaneRows) == 1, "a lane of the narrow cap's rows is one part");
 // The grid's threads: a simdgroup per 32 of a head's dimensions.
 constexpr metal::DispatchSize kPartThreads{RelativeAttention::kHeadDimension, 1, 1};
-// The least pages a part's step takes (relative_attention.metal's forms): one
-// page takes it as long.
-constexpr uint32_t kStepPages = 2;
+constexpr uint32_t kStepPages = SPLASH_RELATIVE_ATTENTION_STEP_PAGES;
 
 void requireLayout(kv::Layout layout) {
   if (!RelativeAttention::stores(layout)) throw std::invalid_argument("no relative attention kernel for layout");

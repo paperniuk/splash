@@ -45,6 +45,13 @@ constant constexpr ushort SplashRelativeSimdgroups = SplashRelativeHeadDim / 32;
 // short of the part's least position: a part's positions lie within 16 and a
 // page's tokens within 32.
 constant constexpr ushort SplashRelativeSpan = 48, SplashRelativeSlack = 15;
+static_assert(SPLASH_TARGET_VERIFY_ROWS - 1 <= SplashRelativeSlack, "a tree's depths lie within the slack");
+static_assert(SPLASH_RELATIVE_ATTENTION_PART_ROWS / SPLASH_RELATIVE_ATTENTION_GROUP + 1 <= SplashRelativeSlack,
+              "a chain part's positions lie within the slack");
+static_assert(SplashRelativeSpan == SplashKvPageTokens + SplashRelativeSlack + 1,
+              "a page's product takes its tokens' distances and the slack's");
+static_assert(SPLASH_RELATIVE_ATTENTION_TABLE_PAD >= SplashRelativeSpan,
+              "a page's product that starts past the table's top reads its zeros alone");
 constant constexpr float SplashLog2E = 1.44269504088896f;
 constant constexpr float SplashRelativeHead = 4.0f;
 // What the sum of a lane's eight weights of a page, each at the largest value
@@ -322,6 +329,10 @@ RELATIVE_INLINE inline void relative_attention_pages(
                   const uint before = (1u << min(token - part.origin, 31u)) - 1u;
                   distance = int(place[r].position - part.origin) - int(popcount(place[r].ancestors & before));
                 }
+              // A plain step's page lies wholly before the part's least
+              // position (splash_attention_whole_pages) and its rows within
+              // the slack past it (the asserts by SplashRelativeSpan): its
+              // columns lie in [0, Span) unclamped.
               const int column = General ? clamp(top - distance, 0, int(Span) - 1) : top - distance;
               added[i] = float(own[(y + 8 * r) * Span + column]);
             }
