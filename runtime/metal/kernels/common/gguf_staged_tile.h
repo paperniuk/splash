@@ -341,15 +341,15 @@ struct any_quant_format {
 
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop, for each format `formats` switches to
-template <ushort Rows, ushort Cols, ushort KS, ushort Partitions = 1, class Acc,
-          class Formats = any_quant_format, size_t InputRows = Rows, class Input>
+template <ushort Rows, ushort Cols, ushort KS, class Acc, class Formats = any_quant_format, size_t InputRows = Rows,
+          class Input>
 inline void staged_accumulate_any(uint fmt, Input input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint origin,
                            threadgroup half *stage, threadgroup half2 *tl, uint thread_index, uint simd_lane, uint sb, uint se,
                            uint sf, thread Acc &acc, Formats formats = Formats(),
                            extents<int, InputRows> input_rows = {}) {
   formats(fmt, [&](auto format) {
     typedef decltype(format) F;
-    quant_pair_table<F>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
+    quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
     staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf,
                                           acc, input_rows);
   });

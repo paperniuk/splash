@@ -196,29 +196,29 @@ struct MoeSiluGate {
 struct MoeColumnRows {
   device bfloat *row[GGUF_COLUMN_ROWS];
 };
-// The gate/up pass's column tile (moe_column_tile): a simdgroup's sums of its 32 columns over groups [g_begin, g_end)
-// of K, out of line: inlined in every format, it grew the 32-row kernel until a 10-core M4 (Apple9) under shader
-// validation summed one element of the staged accumulator wrongly, the same kernel right without validation.
+// The gate/up pass's column tile (moe_column_tile): a simdgroup's sums of its 32 columns over all of K, out of line:
+// inlined in every format, it grew the 32-row kernel until a 10-core M4 (Apple9) under shader validation summed one
+// element of the staged accumulator wrongly, the same kernel right without validation.
 __attribute__((noinline)) void moe_gate_up_column(MoeColumnRows x, uint rows, uint K, MoeGgufSegment s, uint column,
-                                                  uint g_begin, uint g_end, threadgroup half2 *table,
-                                                  thread float (&sums)[GGUF_COLUMN_ROWS]) {
+                                                  threadgroup half2 *table, thread float (&sums)[GGUF_COLUMN_ROWS]) {
   moe_formats<4>()(s.format, [&](auto f) {
     column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>([&](uint r) { return x.row[r]; }, rows, K, s.w0, s.w1, s.meta,
-                                                   column, g_begin, g_end, table, sums);
+                                                   column, 0, K / 32, table, sums);
   });
 }
-// A gate/up simdgroup's staged tile of R rows in format F over steps [step_begin, step_end) of K
-// (moe_expert_gguf_gate_up), out of line as the column tile is, parking its sums times `scale` as bf16 in `my`, its
-// stage, which its loop no longer reads. Inlined in the pass, a 10-core M4 (Apple9) under shader validation summed one
-// element of the shared expert's staged accumulator wrongly once the pass decoded its formats alone (moe_formats).
+// A gate/up simdgroup's staged tile of R rows in format F over all of K (moe_expert_gguf_gate_up), out of line as the
+// column tile is, parking its sums times `scale` as bf16 in `my`, its stage, which its loop no longer reads. Inlined in
+// the pass, a 10-core M4 (Apple9) under shader validation summed one element of the shared expert's staged accumulator
+// wrongly once the pass decoded its formats alone (moe_formats).
 template <class F, ushort R>
 __attribute__((noinline)) void moe_gate_up_staged(device bfloat *x, MoeGgufSegment s, float scale, uint K,
                                                   uint origin, threadgroup half *my, threadgroup half2 *table,
-                                                  uint simd_lane, uint step_begin, uint step_end) {
+                                                  uint simd_lane) {
+  const uint steps = K / GGUF_STAGED_STEP;
   auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, K, my);
   gguf_zero(acc);
   staged_accumulate<F, R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, s.w0, s.w1, s.meta, K, origin, my, table,
-                                                                 simd_lane, step_begin, step_end, step_begin, acc);
+                                                                 simd_lane, 0, steps, 0, acc);
   gguf_elements(acc, [&](uint row, uint column, float v) {
     reinterpret_cast<threadgroup bfloat *>(my)[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
   });
@@ -257,7 +257,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   const MoeGgufSegment s = up ? us : gs;
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up ? 1 : 0);
   threadgroup half2 *table = tl + (Tables == 2 && up ? kQuantPairTableEntries : 0);
-  const uint K = p.input_size, N = p.output_size, steps = K / GGUF_STAGED_STEP;
+  const uint K = p.input_size, N = p.output_size;
   // The input row of the tile's live row `row`: of its grouped row, or a narrow step's row of its route in place.
   const auto input_row = [&](uint row) -> uint {
     return p.input_rows ? grouped_routes[tile.first_row + row] / p.routes_per_row : tile.first_row + row;
@@ -271,7 +271,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
     for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row)
       x.row[row] = input + ulong(input_row(min(row, tile.rows - 1))) * K;
     float sums[GGUF_COLUMN_ROWS];
-    moe_gate_up_column(x, tile.rows, K, s, origin + simd_lane, 0, steps, table, sums);
+    moe_gate_up_column(x, tile.rows, K, s, origin + simd_lane, table, sums);
     if (!up)
       for (uint row = 0; row < tile.rows; ++row)
         gate[row * GGUF_STAGED_COLUMNS + simd_lane] = bfloat(sums[row] * scale);
@@ -292,7 +292,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
     static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
                   "the gate fits a stage");
     moe_formats<4>()(s.format, [&](auto f) {
-      moe_gate_up_staged<decltype(f), R>(x, s, scale, K, origin, my, table, simd_lane, 0, steps);
+      moe_gate_up_staged<decltype(f), R>(x, s, scale, K, origin, my, table, simd_lane);
     });
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (up) {

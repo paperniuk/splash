@@ -10,11 +10,10 @@
 template <class Formats, class Input>
 __attribute__((noinline)) void moe_expert_column(uint format, Input x, uint rows, uint input_size,
                                                  device uchar *w0, device uchar *w1, device uchar *meta, uint column,
-                                                 uint g_begin, uint g_end, threadgroup half2 *tl, uint thread_index,
-                                                 uint threads, thread float (&sums)[GGUF_COLUMN_ROWS],
-                                                 Formats formats) {
-  column_dot_any<GGUF_COLUMN_ROWS>(format, x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
-                                   thread_index, threads, sums, formats);
+                                                 threadgroup half2 *tl, uint thread_index,
+                                                 thread float (&sums)[GGUF_COLUMN_ROWS], Formats formats) {
+  column_dot_any<GGUF_COLUMN_ROWS>(format, x, rows, input_size, w0, w1, meta, column, 0, input_size / 32, tl,
+                                   thread_index, GGUF_STAGED_THREADS, sums, formats);
 }
 
 // A chained down tile can read only its own live rows: the next expert
@@ -67,8 +66,8 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   if (column_tiles && moe_column_tile(tiles, t)) {
     float sums[GGUF_COLUMN_ROWS];
-    moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0, steps, tl,
-                      simd_group * 32 + simd_lane, GGUF_STAGED_THREADS, sums, formats);
+    moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, tl,
+                      simd_group * 32 + simd_lane, sums, formats);
     for (uint row = 0; row < tile.rows; ++row)
       store(out + ulong(row) * p.output_size + origin + simd_lane, sums[row] * scale);
     return;
@@ -77,7 +76,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     constexpr ushort R = decltype(rows)::value;
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP, 1>(
+    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         0, steps, 0, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
     // A tile of R live rows stores its sums as they are. A partial tile parks
