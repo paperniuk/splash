@@ -137,15 +137,15 @@ FIRST_TOKEN_MARGIN = 1.5
 THERMAL_HOT = ("serious", "critical")
 # The scenarios whose runs end in clients.write_summary's summary.
 CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
-# The turns of those whose conversations grow: each request sends its
-# conversation's previous one and more (clients.run_agent, run_edit,
-# run_drift).
-GROWING_TURNS = ("first", "loop", "build")
-# Conversation: a growing turn's request finds at least this share of its
-# conversation's previous prompt cached, of the whole KV pages it fills, which
-# are what the cache holds: a drift run's first prompt of 143 tokens leaves the
-# next turn 128. Of 583 such requests in five runs on two Macs the least found
-# 0.994 of the prompt; a request that lost it finds 0.
+# Conversation: a growing turn's request (clients.GROWING_TURNS) finds at
+# least this share cached of the tokens its prompt shares with its
+# conversation's previous one (clients.Turns' `shared`), of the whole KV pages
+# they fill, which are what the cache holds: a drift run's first prompt of 143
+# tokens leaves the next turn 128. Of 583 such requests in five runs on two
+# Macs the least found 0.994 of the prompt; a request that lost it finds 0. A
+# template that renders an earlier turn otherwise once a later one follows it
+# (one that drops the reasoning of replies before a user message) changes the
+# prompt from that turn on, and the cache holds no more of it.
 CACHED_SHARE = 0.9
 # Conversation: a growing turn's first tokens come within this many times
 # its new tokens' prefill at the run's median time per new token of such a
@@ -335,8 +335,7 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     DONE for a reason that is not the server's (G8 judges those), it served
     another build, the experts did not stream from the start when they
     were to, or a decode measurement lacks its output token count. check_run
-    adds an agent or edit run without consistent prompt usage, which its
-    conversation gate reads."""
+    adds a conversation run whose turns it cannot judge (unjudged)."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -767,13 +766,17 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
 def growing_turns(run: Run) -> dict[int, dict]:
     """Each growing turn after a conversation's first, by its index: its
     requests, each with its conversation's previous prompt (`previous`), the
-    tokens the turn's requests added to their conversations (`new`) and its
-    last first token's milliseconds (`ttft_ms`). The run check requires
-    complete usage before evaluating these turns."""
+    tokens the turn's requests hold past what they share with those
+    (`new`), which they prefill, and its last first token's milliseconds
+    (`ttft_ms`). The run check requires complete usage, and the shared
+    tokens, before evaluating these turns (unjudged)."""
     previous: dict[int, int] = {}
     turns: dict[int, dict] = {}
     for record in run.events:
-        if record.get("kind") != "request" or record["turn_kind"] not in GROWING_TURNS:
+        if (
+            record.get("kind") != "request"
+            or record["turn_kind"] not in clients.GROWING_TURNS
+        ):
             continue
         before = previous.get(record["conv"])
         previous[record["conv"]] = record["prompt"]
@@ -783,27 +786,69 @@ def growing_turns(run: Run) -> dict[int, dict]:
             record["turn"], {"requests": [], "new": 0, "ttft_ms": 0}
         )
         turn["requests"].append({**record, "previous": before})
-        turn["new"] += record["prompt"] - before
+        turn["new"] += record["prompt"] - record["shared"]
         turn["ttft_ms"] = max(turn["ttft_ms"], record["ttft_ms"])
     return turns
 
 
+def unjudged(run: Run) -> list[str]:
+    """Why a conversation run's turns cannot be judged: it made no request,
+    or one's answer lacks its prompt length or a cached token count of at
+    most that length; a growing turn's request lacks its prompt's tokens or,
+    after its conversation's first, how many of them it shares with the
+    previous one's (clients.Turns), as a run recorded before those does; or
+    the client tokenized its prompt to another count than the server's,
+    which leaves those shared tokens unknown (clients.prompt_tokens)."""
+    requests = [e for e in run.events if e.get("kind") == "request"]
+    if not requests or any(
+        type(e.get("prompt")) is not int
+        or type(e.get("cached")) is not int
+        or not 0 <= e["cached"] <= e["prompt"]
+        or not e["prompt"]
+        for e in requests
+    ):
+        return ["conversation: missing or inconsistent prompt usage"]
+    reasons, seen = [], set()
+    for e in requests:
+        if e["turn_kind"] not in clients.GROWING_TURNS:
+            continue
+        first = e["conv"] not in seen
+        seen.add(e["conv"])
+        shared = e.get("shared")
+        if first:
+            known = shared is None
+        else:
+            known = type(shared) is int and 0 <= shared <= e["prompt"]
+        if type(e.get("tokenized")) is not int or not known:
+            return [
+                "conversation: growing requests without the tokens their prompts "
+                "share with their previous ones"
+            ]
+        if e["tokenized"] != e["prompt"]:
+            reasons.append(
+                f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt "
+                f"tokenized to {e['tokenized']} tokens, not the server's {e['prompt']}"
+            )
+    return reasons
+
+
 def conversation_failures(run: Run) -> list[str]:
     """The conversation gate of an agent, edit or drift run: each growing
-    turn's requests found their conversations' previous prompts cached
-    (CACHED_SHARE), and its first tokens came in time for its new tokens
-    (GROWING_TTFT_MARGIN)."""
+    turn's requests found what their prompts share with their conversations'
+    previous ones cached (CACHED_SHARE), and its first tokens came in time
+    for its new tokens (GROWING_TTFT_MARGIN)."""
     failures = []
     turns = growing_turns(run)
     page = value(run.samples[0]["status"] if run.samples else {}, "kv.block_tokens", 1)
     for index, turn in sorted(turns.items()):
         for record in turn["requests"]:
-            whole = record["previous"] // page * page
+            whole = record["shared"] // page * page
             if record["cached"] < CACHED_SHARE * whole:
                 failures.append(
                     f"conversation: turn {index}, conversation {record['conv']} "
-                    f"found {record['cached']} of its previous {record['previous']} "
-                    f"prompt tokens cached, under {CACHED_SHARE:.0%}"
+                    f"found {record['cached']} of the {record['shared']} tokens "
+                    f"its prompt shares with its previous one of "
+                    f"{record['previous']} cached, under {CACHED_SHARE:.0%}"
                 )
     paces = sorted(t["ttft_ms"] / t["new"] for t in turns.values() if t["new"] > 0)
     if not paces:
@@ -1118,9 +1163,8 @@ def check_run(
     window, every client served, the store line and its first tokens' waits
     (FIRST_TOKEN_MARGIN). An agent, edit or drift run also on its
     conversations (conversation_failures), and notes what it measured
-    (write_notes), a drift run its comparisons too (drift); one with no
-    request, or with an answer that lacks its prompt length or a cached
-    token count of at most that length, is invalid instead. A load
+    (write_notes), a drift run its comparisons too (drift); one whose turns
+    cannot be judged (unjudged) is invalid instead. A load
     run's check notes its summaries (load_notes), and judges a soak's drift
     (soak)."""
     result = {
@@ -1130,17 +1174,9 @@ def check_run(
     }
     scenario = run.meta.get("scenario", "churn")
     if scenario in CONVERSATION_SCENARIOS:
-        requests = [e for e in run.events if e.get("kind") == "request"]
-        if not requests or any(
-            type(e.get("prompt")) is not int
-            or type(e.get("cached")) is not int
-            or not 0 <= e["cached"] <= e["prompt"]
-            or not e["prompt"]
-            for e in requests
-        ):
-            result["invalid"].append(
-                "conversation: missing or inconsistent prompt usage"
-            )
+        reasons = unjudged(run)
+        if reasons:
+            result["invalid"] += reasons
             return result
         result["failures"] += conversation_failures(run)
         result["notes"] += write_notes(run)

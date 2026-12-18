@@ -117,17 +117,23 @@ def token_count(value) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def get_json(port: int, path: str, timeout: float = 60, method: str = "GET"):
+def get_json(
+    port: int,
+    path: str,
+    timeout: float = 60,
+    method: str = "GET",
+    body: str | None = None,
+):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.request(method, path, headers=HEADERS)
+        connection.request(method, path, body=body, headers=HEADERS)
         response = connection.getresponse()
-        body = response.read()
+        answer = response.read()
     finally:
         connection.close()
     if response.status != 200:
-        raise RuntimeError(f"{method} {path}: {response.status} {body[:200]!r}")
-    return json.loads(body)
+        raise RuntimeError(f"{method} {path}: {response.status} {answer[:200]!r}")
+    return json.loads(answer)
 
 
 def served_model(port: int) -> str:
@@ -1303,6 +1309,32 @@ def write_summary(
     }
 
 
+# The turns of a conversation scenario whose conversations grow: each request
+# sends its conversation's previous one and more (run_agent, run_edit's build,
+# run_drift).
+GROWING_TURNS = ("first", "loop", "build")
+
+
+def prompt_tokens(port: int, body: str) -> list[int]:
+    """A chat request's prompt as the server prefills it: the text its chat
+    template renders (/apply-template), tokenized (/tokenize). The server
+    encodes a message's text that spells an added token as plain text, which
+    /tokenize reads as the added token: Turns records the count beside the
+    request's own, and check.py takes a run where the two differ as
+    invalid."""
+    text = get_json(port, "/apply-template", method="POST", body=body)["prompt"]
+    tokenize = json.dumps({"content": text})
+    return get_json(port, "/tokenize", method="POST", body=tokenize)["tokens"]
+
+
+def shared_prefix(earlier: list[int], later: list[int]) -> int:
+    """How many tokens two prompts share from their start."""
+    for index, (left, right) in enumerate(zip(earlier, later)):
+        if left != right:
+            return index
+    return min(len(earlier), len(later))
+
+
 class Turns:
     """A conversation scenario's turns. Each sends its requests at the same
     instant and lasts until `gap` seconds after the last of them was
@@ -1310,7 +1342,11 @@ class Turns:
     LABEL.events.jsonl (start, each request, each turn with its counters'
     changes, the tail, the summary, end) and LABEL.status.jsonl (the /status
     at each turn's start and after the tail). Each request may take `timeout`
-    seconds (Stream)."""
+    seconds (Stream). A growing turn's request records the tokens of its
+    prompt (prompt_tokens: `tokenized`) and how many of them it shares with
+    its conversation's previous growing request's (`shared`, None for its
+    first): a chat template may render an earlier turn otherwise once later
+    ones follow it, so that a prompt need not extend the previous one."""
 
     def __init__(
         self,
@@ -1327,6 +1363,8 @@ class Turns:
         self.recorder = Recorder(directory, label)
         self.requests: list[dict] = []
         self.turns: list[dict] = []
+        # Each conversation's last growing request's prompt tokens.
+        self.grown: dict[int, list[int]] = {}
         self.digest = hashlib.sha256()
         self.recorder.emit(
             "start",
@@ -1355,6 +1393,12 @@ class Turns:
         without a token, raises RequestFailed; one whose stream failed
         raises what failed it."""
         index = len(self.turns)
+        # A growing turn's prompts as the server tokenizes them, asked for
+        # before the requests go out together, which delays none of them.
+        prompts = [
+            prompt_tokens(self.port, body) if kind in GROWING_TURNS else None
+            for _, body in requests
+        ]
         streams = send_together(self.port, [body for _, body in requests], self.timeout)
         for (conversation, _), stream in zip(requests, streams):
             if isinstance(stream, Exception):
@@ -1364,15 +1408,22 @@ class Turns:
                     f"{kind} turn {index}, conversation {conversation}: "
                     f"{stream.status} {stream.error_body}"
                 )
-        records = [
-            {
+        records = []
+        for (conversation, _), stream, prompt in zip(requests, streams, prompts):
+            record = {
                 "turn": index,
                 "turn_kind": kind,
                 "conv": conversation,
                 **turn_request_record(stream, self.recorder),
             }
-            for (conversation, _), stream in zip(requests, streams)
-        ]
+            if prompt is not None:
+                previous = self.grown.get(conversation)
+                record["tokenized"] = len(prompt)
+                record["shared"] = (
+                    None if previous is None else shared_prefix(previous, prompt)
+                )
+                self.grown[conversation] = prompt
+            records.append(record)
         for record in records:
             self.recorder.emit("request", **record)
         time.sleep(self.gap)
