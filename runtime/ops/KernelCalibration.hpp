@@ -939,16 +939,16 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .sparseVerifyThreadgroupsPerCore = 4};
 
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
-// its matrix operations sharing the FP32 pipe. It runs no prompt chunk in parts
-// (MatmulLanes::Pairs). Its relative attention's part costs are fitted on the
-// M4 to 45 cases as kApple10Attention's are: the splits they pick took 0.5%
-// longer than the fastest forced ones, at the worst 6% (32 rows after 2,048
-// tokens). Larger Apple9 GPUs, unmeasured, share that pipe too. The dense tile
-// shows no edge of the threadgroups a core keeps resident: its threadgroups of
-// one core take nearly one after the other's time, so a step runs fastest where
-// its splits divide evenly among the cores, and those these costs pick took
-// 0.3% longer than the fastest forced ones and 5% at the worst step
-// (kApple10Attention's steps, on the M4).
+// its matrix operations sharing the FP32 pipe, which larger Apple9 GPUs,
+// unmeasured, share too. It runs no prompt chunk in parts (MatmulLanes::Pairs).
+// Its relative attention's part costs are fitted on the M4 to 45 cases as
+// kApple10Attention's are: the splits they pick took 0.5% longer than the
+// fastest forced ones, at the worst 6% (32 rows after 2,048 tokens). The dense
+// tile shows no edge of the threadgroups a core keeps resident: its
+// threadgroups of one core take nearly one after the other's time, so a step
+// runs fastest where its splits divide evenly among the cores, and those these
+// costs pick took 0.3% longer than the fastest forced ones and 5% at the worst
+// step (kApple10Attention's steps, on the M4).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
