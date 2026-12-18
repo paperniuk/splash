@@ -122,7 +122,10 @@ struct ShortConvolution final {
   // verify blocks of at most 32 rows, whose taps follow each row's path, and
   // `tape`, rows of the state's stride for the command's rows, into which
   // each row's input goes at the state's columns; the commit then writes the
-  // lanes' states (addCommit).
+  // lanes' states (addCommit). No step runs this tree form, a verify step's
+  // convolutions running fused (verifyParams) or paired (addConvolutionPair):
+  // it stays as convolution-mix-kernels' bit-for-bit oracle of those, the same
+  // arithmetic in a dispatch of its own.
   static void addConvolution(metal::CommandGraph &graph, const ShortConvBuffers &buffers, ShortConvShape shape,
                              ShortConvOutput output, const LaneTable &matrices, ShortConvState state,
                              metal::MetalBuffer layout, const LayoutRows &rows,
