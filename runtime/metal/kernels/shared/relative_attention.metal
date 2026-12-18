@@ -62,7 +62,10 @@ inline void relative_attention_phase(
       group - sequence.first_slot, SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound), sequence.split_count);
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
   const uint fused = rows.rows * SplashRelativeGroup, first = place.part * MostRows;
-  if (!splash_attention_contract_valid(params, sequence) || place.kv_head >= SplashRelativeKvHeads || first >= fused)
+  // A part's merge holds SPLASH_RELATIVE_ATTENTION_SPLITS splits, fewer than
+  // the paged attention's contract allows.
+  if (!splash_attention_contract_valid(params, sequence) || sequence.split_count > SPLASH_RELATIVE_ATTENTION_SPLITS ||
+      place.kv_head >= SplashRelativeKvHeads || first >= fused)
     return;
   const RelativeAttentionPart part{sequence.committed_tokens, first, min(MostRows, fused - first),
                                    Decode && params.trees ? tree + rows.first : nullptr};
