@@ -87,6 +87,13 @@ typedef struct {
 } NemoDsaIndexerParams;
 
 typedef struct {
+  uint32_t first_pos;
+  uint32_t top_k;
+  uint32_t groups;
+  uint32_t pass;
+} NemoDsaTopkPassParams;
+
+typedef struct {
   uint32_t q_rows;
   uint32_t first_pos;
   uint32_t kv_len;

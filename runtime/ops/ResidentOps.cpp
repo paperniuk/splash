@@ -2,6 +2,7 @@
 
 #include "metal/abi/Gguf.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <string>
@@ -75,11 +76,29 @@ void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, cons
 
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
                         const metal::MetalBuffer &iw, const metal::MetalBuffer &scores,
-                        const metal::MetalBuffer &pageTable, const metal::MetalBuffer &topk,
-                        const NemoDsaIndexerParams &params) {
-  graph.add("nemo_dsa_indexer_scores", {iq, ikCache, iw, scores, pageTable}, params,
-            {(params.kv_len + 31) / 32, params.q_rows, 1}, {32, 4, 1});
-  graph.add("nemo_dsa_indexer_topk", {scores, topk}, params, {params.q_rows, 1, 1}, {256, 1, 1});
+                        const metal::MetalBuffer &pageTable, const metal::MetalBuffer &topkScratch,
+                        const metal::MetalBuffer &topk, const NemoDsaIndexerParams &params) {
+  if (params.q_rows >= 8u) {
+    graph.add("nemo_dsa_indexer_scores_prefill", {iq, ikCache, iw, scores, pageTable}, params,
+              {(params.kv_len + 31u) / 32u, (params.q_rows + 15u) / 16u, 1}, {32, 4, 1});
+  } else {
+    graph.add("nemo_dsa_indexer_scores", {iq, ikCache, iw, scores, pageTable}, params,
+              {(params.kv_len + 127u) / 128u, params.q_rows, 1}, {32, 4, 1});
+  }
+  if (params.q_rows == 1u) {
+    const uint32_t n = params.first_pos + 1u;
+    const uint32_t groups = std::clamp((n + 1023u) / 1024u, 1u, 64u);
+    for (uint32_t pass = 0; pass < 3u; ++pass) {
+      const NemoDsaTopkPassParams tp{params.first_pos, params.top_k, groups, pass};
+      graph.add("nemo_dsa_topk_decode_hist", {scores, topkScratch}, tp, {groups, 1, 1}, {256, 1, 1});
+      graph.add("nemo_dsa_topk_decode_step", {topkScratch}, tp, {1, 1, 1}, {256, 1, 1});
+    }
+    const NemoDsaTopkPassParams gp{params.first_pos, params.top_k, groups, 0u};
+    graph.add("nemo_dsa_topk_decode_gather_gt", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
+    graph.add("nemo_dsa_topk_decode_gather_eq", {scores, topkScratch, topk}, gp, {groups, 1, 1}, {256, 1, 1});
+  } else {
+    graph.add("nemo_dsa_indexer_topk", {scores, topk}, params, {params.q_rows, 1, 1}, {256, 1, 1});
+  }
 }
 
 void addDsaMqaDecode(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,

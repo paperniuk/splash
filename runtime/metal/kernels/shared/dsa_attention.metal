@@ -1,3 +1,4 @@
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/NemoChonk.h"
 #include "metal/kernels/common/sgmatrix.h"
 
@@ -5,7 +6,8 @@
 using namespace metal;
 
 inline ulong dsa_phys_pos(device const uint *page_table, uint logical_pos) {
-  return (ulong(page_table[logical_pos >> 6]) << 6) | ulong(logical_pos & 63u);
+  return ulong(page_table[logical_pos / SPLASH_TARGET_KV_BLOCK_TOKENS]) * SPLASH_TARGET_KV_BLOCK_TOKENS +
+         ulong(logical_pos % SPLASH_TARGET_KV_BLOCK_TOKENS);
 }
 
 // Write K, V (from fused qkv [rows, 4608]) and LayerNorm'd indexer K (from ik_raw [rows, 128])
@@ -52,10 +54,11 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
   ik_cache[pos * p.idx_dim + tid] = bfloat(diff * rstd * k_norm_w[tid] + k_norm_b[tid]);
 }
 
-// Compute Lightning Indexer scores:
+// Compute Lightning Indexer scores for decode / small q_rows (< 8):
 // score[r, s] = sum_{h=0..3} (iw[r, h] * weight_scale) * max(0, dot(iq[r, h], ik_cache[s]))
-// for s <= first_pos + r, and -INFINITY for s > first_pos + r.
-// Grid: ((kv_len + 31) / 32, q_rows, 1), TG: (32, 4, 1) = 128 threads.
+// Each simdgroup scans one full 32-token physical page sequentially with Q kept in registers
+// (zero threadgroup memory, zero barriers, one page-table lookup per 32 keys).
+// Grid: ((kv_len + 127) / 128, q_rows, 1), TG: (32, 4, 1) = 128 threads.
 kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
                                     device const bfloat *ik_cache [[buffer(1)]],
                                     device const float *iw [[buffer(2)]],
@@ -65,39 +68,159 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float4 sq[4][32];
-  threadgroup float sw[4];
-
+  static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS == 32u, "indexer scores assume 32-token KV pages");
   const uint r = group.y;
-  const uint k_base = group.x * 32;
   if (r >= p.q_rows) return;
   const uint pos = p.first_pos + r;
   if (pos + 1 <= p.top_k) return;
 
-  const uint tid = sg * 32 + lane;
-  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(r) * p.idx_heads * p.idx_dim);
-  sq[tid / 32][tid % 32] = float4(iq4[tid]);
-  if (tid < p.idx_heads) {
-    sw[tid] = iw[ulong(r) * p.iw_stride + tid] * p.weight_scale;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint s_base = group.x * 128u + sg * 32u;
+  if (s_base >= p.kv_len) return;
 
+  device const bfloat4 *iq4 = reinterpret_cast<device const bfloat4 *>(iq + ulong(r) * p.idx_heads * p.idx_dim);
+  const float4 q0 = float4(iq4[0u * 32u + lane]);
+  const float4 q1 = float4(iq4[1u * 32u + lane]);
+  const float4 q2 = float4(iq4[2u * 32u + lane]);
+  const float4 q3 = float4(iq4[3u * 32u + lane]);
+
+  device const float *iw_row = iw + ulong(r) * p.iw_stride;
+  const float w0 = iw_row[0] * p.weight_scale;
+  const float w1 = iw_row[1] * p.weight_scale;
+  const float w2 = iw_row[2] * p.weight_scale;
+  const float w3 = iw_row[3] * p.weight_scale;
+
+  const ulong page_phys = ulong(page_table[s_base >> 5]) << 5;
   device float *dst_row = scores + ulong(r) * p.score_stride;
-  for (uint j = 0; j < 8; ++j) {
-    const uint s = k_base + sg * 8 + j;
-    if (s >= p.kv_len) break;
+  const uint limit = min(32u, p.kv_len - s_base);
+
+  for (uint j = 0; j < limit; ++j) {
+    const uint s = s_base + j;
     if (s > pos) {
       if (lane == 0) dst_row[s] = -INFINITY;
       continue;
     }
-    const ulong phys_s = dsa_phys_pos(page_table, s);
-    const float4 kv = float4(*reinterpret_cast<device const bfloat4 *>(ik_cache + phys_s * p.idx_dim + lane * 4));
-    float total = 0.0f;
-    for (uint h = 0; h < 4; ++h) {
-      const float d = simd_sum(dot(sq[h][lane], kv));
-      if (lane == 0) total += max(d, 0.0f) * sw[h];
+    const float4 kv = float4(*reinterpret_cast<device const bfloat4 *>(
+        ik_cache + (page_phys + j) * p.idx_dim + lane * 4));
+    const float d0 = simd_sum(dot(q0, kv));
+    const float d1 = simd_sum(dot(q1, kv));
+    const float d2 = simd_sum(dot(q2, kv));
+    const float d3 = simd_sum(dot(q3, kv));
+    if (lane == 0) {
+      dst_row[s] = max(d0, 0.0f) * w0 + max(d1, 0.0f) * w1 + max(d2, 0.0f) * w2 + max(d3, 0.0f) * w3;
     }
-    if (lane == 0) dst_row[s] = total;
+  }
+}
+
+// Query-tiled 16x32 simdgroup MMA Lightning Indexer scores for prefill (q_rows >= 8).
+// Loads one 32-token page of ik_cache once into TG memory and shares it across 16 query rows
+// and all 4 indexer heads (16x less DRAM bandwidth vs single-row scoring).
+// TG memory: 12,928 B <= 16 KiB (2 concurrent TGs/core on Apple7).
+// Grid: ((kv_len + 31) / 32, (q_rows + 15) / 16, 1), TG: (32, 4, 1) = 128 threads.
+kernel void nemo_dsa_indexer_scores_prefill(device const bfloat *iq [[buffer(0)]],
+                                            device const bfloat *ik_cache [[buffer(1)]],
+                                            device const float *iw [[buffer(2)]],
+                                            device float *scores [[buffer(3)]],
+                                            device const uint *page_table [[buffer(4)]],
+                                            constant NemoDsaIndexerParams &p [[buffer(5)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS == 32u, "indexer scores prefill assumes 32-token KV pages");
+  constexpr uint kStride = 132u;  // 128 + 4 halfs padding
+  threadgroup half sk[32u * kStride];  // 8,448 B
+  threadgroup half sq[16u * kStride];  // 4,224 B
+  threadgroup float sw[16u * 4u];      // 256 B
+
+  const uint r_base = group.y * 16u;
+  const uint k_base = group.x * 32u;
+  if (r_base >= p.q_rows || k_base >= p.kv_len) return;
+  const uint r_len = min(16u, p.q_rows - r_base);
+  const uint k_len = min(32u, p.kv_len - k_base);
+  const uint max_pos = p.first_pos + r_base + r_len - 1u;
+  if (max_pos + 1u <= p.top_k) return;
+
+  const uint tid = sg * 32u + lane;
+  if (k_base > max_pos) {
+    for (uint idx = tid; idx < r_len * k_len; idx += 128u) {
+      const uint rl = idx / k_len;
+      const uint j = idx - rl * k_len;
+      const uint pos = p.first_pos + r_base + rl;
+      if (pos + 1u > p.top_k) {
+        scores[ulong(r_base + rl) * p.score_stride + (k_base + j)] = -INFINITY;
+      }
+    }
+    return;
+  }
+
+  const ulong page_phys = ulong(page_table[group.x]) << 5;
+  for (uint idx = tid; idx < 1024u; idx += 128u) {
+    const uint j = idx >> 5;
+    const uint vec = idx & 31u;
+    half4 v = half4(0.0h);
+    if (j < k_len) {
+      v = half4(float4(*reinterpret_cast<device const bfloat4 *>(
+          ik_cache + (page_phys + j) * 128u + vec * 4u)));
+    }
+    *reinterpret_cast<threadgroup half4 *>(sk + j * kStride + vec * 4u) = v;
+  }
+  if (tid < 64u) {
+    const uint rl = tid >> 2;
+    const uint h = tid & 3u;
+    sw[tid] = (rl < r_len) ? (iw[ulong(r_base + rl) * p.iw_stride + h] * p.weight_scale) : 0.0f;
+  }
+
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint k0_row = sg * 8u + l.fn;
+  const uint k1_row = k0_row + 1u;
+  float2 total0 = float2(0.0f);
+  float2 total1 = float2(0.0f);
+
+  for (uint h = 0; h < 4u; ++h) {
+    for (uint idx = tid; idx < 512u; idx += 128u) {
+      const uint rl = idx >> 5;
+      const uint vec = idx & 31u;
+      half4 v = half4(0.0h);
+      if (rl < r_len) {
+        v = half4(float4(*reinterpret_cast<device const bfloat4 *>(
+            iq + (ulong(r_base + rl) * 4u + h) * 128u + vec * 4u)));
+      }
+      *reinterpret_cast<threadgroup half4 *>(sq + rl * kStride + vec * 4u) = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 d0 = float2(0.0f);
+    float2 d1 = float2(0.0f);
+    for (uint d = 0; d < 128u; d += 8u) {
+      const half2 a0 = *reinterpret_cast<threadgroup const half2 *>(sq + ulong(l.fm) * kStride + d + l.fn);
+      const half2 a1 = *reinterpret_cast<threadgroup const half2 *>(sq + ulong(8u + l.fm) * kStride + d + l.fn);
+      const half2 bk = half2(sk[k0_row * kStride + d + l.fm], sk[k1_row * kStride + d + l.fm]);
+      sgmatrix::mma_acc<half>(d0, a0, bk);
+      sgmatrix::mma_acc<half>(d1, a1, bk);
+    }
+    total0 += max(d0, float2(0.0f)) * sw[l.fm * 4u + h];
+    total1 += max(d1, float2(0.0f)) * sw[(8u + l.fm) * 4u + h];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint s0 = k_base + k0_row;
+  const uint s1 = k_base + k1_row;
+  if (l.fm < r_len) {
+    const uint r0 = r_base + l.fm;
+    const uint pos0 = p.first_pos + r0;
+    if (pos0 + 1u > p.top_k) {
+      device float *dst0 = scores + ulong(r0) * p.score_stride;
+      if (s0 < p.kv_len) dst0[s0] = (s0 <= pos0) ? total0.x : -INFINITY;
+      if (s1 < p.kv_len) dst0[s1] = (s1 <= pos0) ? total0.y : -INFINITY;
+    }
+  }
+  if (8u + l.fm < r_len) {
+    const uint r1 = r_base + 8u + l.fm;
+    const uint pos1 = p.first_pos + r1;
+    if (pos1 + 1u > p.top_k) {
+      device float *dst1 = scores + ulong(r1) * p.score_stride;
+      if (s0 < p.kv_len) dst1[s0] = (s0 <= pos1) ? total1.x : -INFINITY;
+      if (s1 < p.kv_len) dst1[s1] = (s1 <= pos1) ? total1.y : -INFINITY;
+    }
   }
 }
 
@@ -108,7 +231,8 @@ inline uint nemo_float_to_ordered(float f) {
   return bits ^ mask;
 }
 
-// Exact 4-pass 8-bit radix select for top_k (=2048) causal positions per query row.
+// Exact 3-pass (11+11+10-bit) radix select for top_k (=2048) causal positions per query row (prefill).
+// Uses 2048-bin TG histograms (8 KiB TG mem -> 2 TGs/core on Apple7) and parallel prefix scan.
 // Grid: (q_rows, 1, 1), TG: (256, 1, 1).
 kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
                                   device uint *topk_idx [[buffer(1)]],
@@ -117,80 +241,88 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
                                   uint tid [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[2048];
   threadgroup uint sg_totals[8];
   threadgroup uint shared_state[3];
 
   const uint r = group;
   if (r >= p.q_rows) return;
   const uint pos = p.first_pos + r;
-  const uint n = pos + 1;
+  const uint n = pos + 1u;
   if (n <= p.top_k) return;
 
   device const float *row_scores = scores + ulong(r) * p.score_stride;
   device uint *row_topk = topk_idx + ulong(r) * p.top_k;
 
-  uint prefix = 0;
-  uint prefix_mask = 0;
+  uint prefix = 0u;
+  uint prefix_mask = 0u;
   uint rem = p.top_k;
 
-  for (uint pass = 0; pass < 4; ++pass) {
-    const uint shift = 24 - pass * 8;
-    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  for (uint pass = 0; pass < 3u; ++pass) {
+    const uint shift = (pass == 0u) ? 21u : ((pass == 1u) ? 10u : 0u);
+    const uint nbins = (pass == 2u) ? 1024u : 2048u;
+    const uint bin_mask = nbins - 1u;
+    const uint per_thread = nbins >> 8;  // 8 or 4
+
+    for (uint b = tid; b < nbins; b += 256u) {
+      atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < n; i += 256) {
+    for (uint i = tid; i < n; i += 256u) {
       const uint key = nemo_float_to_ordered(row_scores[i]);
-      if ((key & prefix_mask) == prefix) {
-        atomic_fetch_add_explicit(&hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+      if (pass == 0u || (key & prefix_mask) == prefix) {
+        atomic_fetch_add_explicit(&hist[(key >> shift) & bin_mask], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0) {
-      uint cum = 0;
-      uint chosen = 0;
-      for (int b = 255; b >= 0; --b) {
-        const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
-        if (cum + c >= rem) {
-          chosen = uint(b);
+    // Parallel descending scan across 256 threads (each thread owns `per_thread` contiguous high-to-low bins).
+    uint local_c[8];
+    uint my_sum = 0u;
+    const uint b_hi = nbins - 1u - tid * per_thread;
+    for (uint k = 0; k < per_thread; ++k) {
+      const uint c = atomic_load_explicit(&hist[b_hi - k], memory_order_relaxed);
+      local_c[k] = c;
+      my_sum += c;
+    }
+    const uint sg_ex = simd_prefix_exclusive_sum(my_sum);
+    if (lane == 31u) sg_totals[sg] = sg_ex + my_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_before = 0u;
+    for (uint s = 0; s < sg; ++s) sg_before += sg_totals[s];
+    const uint before = sg_before + sg_ex;
+    if (before < rem && rem <= before + my_sum) {
+      uint cum = before;
+      for (uint k = 0; k < per_thread; ++k) {
+        if (cum + local_c[k] >= rem) {
+          const uint chosen = b_hi - k;
+          shared_state[0] = prefix | (chosen << shift);
+          shared_state[1] = rem - cum;
           break;
         }
-        cum += c;
+        cum += local_c[k];
       }
-      shared_state[0] = prefix | (chosen << shift);
-      shared_state[1] = rem - cum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     prefix = shared_state[0];
     rem = shared_state[1];
-    prefix_mask |= (0xFFu << shift);
+    prefix_mask |= (bin_mask << shift);
   }
 
   const uint threshold = prefix;
-  if (tid == 0) atomic_store_explicit(&hist[0], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  for (uint i = tid; i < n; i += 256) {
-    if (nemo_float_to_ordered(row_scores[i]) > threshold) {
-      const uint slot = atomic_fetch_add_explicit(&hist[0], 1u, memory_order_relaxed);
-      if (slot < p.top_k) row_topk[slot] = i;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint out_count = atomic_load_explicit(&hist[0], memory_order_relaxed);
-
-  for (uint base = 0; base < n && out_count < p.top_k; base += 256) {
+  uint out_count = 0u;
+  for (uint base = 0; base < n; base += 256u) {
     const uint idx = base + tid;
-    const uint match = (idx < n && nemo_float_to_ordered(row_scores[idx]) == threshold) ? 1u : 0u;
+    const uint match = (idx < n && nemo_float_to_ordered(row_scores[idx]) > threshold) ? 1u : 0u;
     const uint sg_rank = simd_prefix_exclusive_sum(match);
-    if (lane == 31) sg_totals[sg] = sg_rank + match;
+    if (lane == 31u) sg_totals[sg] = sg_rank + match;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint block_prefix = 0;
-    uint chunk_total = 0;
-    for (uint s = 0; s < 8; ++s) {
+    uint block_prefix = 0u;
+    uint chunk_total = 0u;
+    for (uint s = 0; s < 8u; ++s) {
       if (s < sg) block_prefix += sg_totals[s];
       chunk_total += sg_totals[s];
     }
@@ -199,6 +331,249 @@ kernel void nemo_dsa_indexer_topk(device const float *scores [[buffer(0)]],
       if (dst_slot < p.top_k) row_topk[dst_slot] = idx;
     }
     out_count += chunk_total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint base = 0; base < n && out_count < p.top_k; base += 256u) {
+    const uint idx = base + tid;
+    const uint match = (idx < n && nemo_float_to_ordered(row_scores[idx]) == threshold) ? 1u : 0u;
+    const uint sg_rank = simd_prefix_exclusive_sum(match);
+    if (lane == 31u) sg_totals[sg] = sg_rank + match;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint block_prefix = 0u;
+    uint chunk_total = 0u;
+    for (uint s = 0; s < 8u; ++s) {
+      if (s < sg) block_prefix += sg_totals[s];
+      chunk_total += sg_totals[s];
+    }
+    if (match) {
+      const uint dst_slot = out_count + block_prefix + sg_rank;
+      if (dst_slot < p.top_k) row_topk[dst_slot] = idx;
+    }
+    out_count += chunk_total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Scratch layout for multi-TG decode radix top-K (uint32_t array):
+//   [0 .. 2047]    : global histogram (2048 bins, kept zeroed between calls)
+//   [2048]         : prefix
+//   [2049]         : prefix_mask
+//   [2050]         : rem
+//   [2051]         : out_count
+//   [2052 .. 2115] : tg_ties[0..63]
+constant constexpr uint kTopkStateBase = 2048u;
+constant constexpr uint kTopkTiesBase = 2052u;
+
+// Pass 0/1/2 histogram across G threadgroups for q_rows=1 decode.
+// Grid: (groups, 1, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_hist(device const float *scores [[buffer(0)]],
+                                      device atomic_uint *scratch [[buffer(1)]],
+                                      constant NemoDsaTopkPassParams &p [[buffer(2)]],
+                                      uint group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint tg_hist[2048];
+  const uint n = p.first_pos + 1u;
+  if (n <= p.top_k || group >= p.groups) return;
+
+  const uint shift = (p.pass == 0u) ? 21u : ((p.pass == 1u) ? 10u : 0u);
+  const uint nbins = (p.pass == 2u) ? 1024u : 2048u;
+  const uint bin_mask = nbins - 1u;
+
+  for (uint b = tid; b < nbins; b += 256u) {
+    atomic_store_explicit(&tg_hist[b], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint prefix = (p.pass == 0u) ? 0u : atomic_load_explicit(&scratch[kTopkStateBase + 0u], memory_order_relaxed);
+  const uint pmask = (p.pass == 0u) ? 0u : atomic_load_explicit(&scratch[kTopkStateBase + 1u], memory_order_relaxed);
+  const uint chunk = (n + p.groups - 1u) / p.groups;
+  const uint s0 = group * chunk;
+  const uint s1 = min(n, s0 + chunk);
+
+  for (uint i = s0 + tid; i < s1; i += 256u) {
+    const uint key = nemo_float_to_ordered(scores[i]);
+    if (p.pass == 0u || (key & pmask) == prefix) {
+      atomic_fetch_add_explicit(&tg_hist[(key >> shift) & bin_mask], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint b = tid; b < nbins; b += 256u) {
+    const uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+    if (c) atomic_fetch_add_explicit(&scratch[b], c, memory_order_relaxed);
+  }
+}
+
+// Single-TG reduction over global_hist[0..nbins-1] + instant reset to zero.
+// Grid: (1, 1, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
+                                      constant NemoDsaTopkPassParams &p [[buffer(1)]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint sg_totals[8];
+  const uint n = p.first_pos + 1u;
+  if (n <= p.top_k) return;
+
+  const uint shift = (p.pass == 0u) ? 21u : ((p.pass == 1u) ? 10u : 0u);
+  const uint nbins = (p.pass == 2u) ? 1024u : 2048u;
+  const uint per_thread = nbins >> 8;
+
+  uint local_c[8];
+  uint my_sum = 0u;
+  const uint b_hi = nbins - 1u - tid * per_thread;
+  for (uint k = 0; k < per_thread; ++k) {
+    const uint b = b_hi - k;
+    const uint c = scratch[b];
+    scratch[b] = 0u;
+    local_c[k] = c;
+    my_sum += c;
+  }
+
+  const uint sg_ex = simd_prefix_exclusive_sum(my_sum);
+  if (lane == 31u) sg_totals[sg] = sg_ex + my_sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint sg_before = 0u;
+  for (uint s = 0; s < sg; ++s) sg_before += sg_totals[s];
+  const uint before = sg_before + sg_ex;
+
+  const uint prefix = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 0u];
+  const uint pmask = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 1u];
+  const uint rem = (p.pass == 0u) ? p.top_k : scratch[kTopkStateBase + 2u];
+  if (p.pass == 0u && tid == 0u) {
+    scratch[kTopkStateBase + 3u] = 0u;
+  }
+
+  if (before < rem && rem <= before + my_sum) {
+    uint cum = before;
+    for (uint k = 0; k < per_thread; ++k) {
+      if (cum + local_c[k] >= rem) {
+        const uint chosen = b_hi - k;
+        scratch[kTopkStateBase + 0u] = prefix | (chosen << shift);
+        scratch[kTopkStateBase + 1u] = pmask | ((nbins - 1u) << shift);
+        scratch[kTopkStateBase + 2u] = rem - cum;
+        break;
+      }
+      cum += local_c[k];
+    }
+  }
+}
+
+// Multi-TG scatter of indices strictly > threshold + per-TG tie counts.
+// Grid: (groups, 1, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_gather_gt(device const float *scores [[buffer(0)]],
+                                           device atomic_uint *scratch [[buffer(1)]],
+                                           device uint *topk_idx [[buffer(2)]],
+                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
+                                           uint group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint sg_totals[8];
+  threadgroup uint shared_base;
+  const uint n = p.first_pos + 1u;
+  if (n <= p.top_k || group >= p.groups) return;
+
+  const uint threshold = atomic_load_explicit(&scratch[kTopkStateBase + 0u], memory_order_relaxed);
+  const uint chunk = (n + p.groups - 1u) / p.groups;
+  const uint s0 = group * chunk;
+  const uint s1 = min(n, s0 + chunk);
+
+  uint eq_local = 0u;
+  for (uint base = s0; base < s1; base += 256u) {
+    const uint idx = base + tid;
+    const bool valid = idx < s1;
+    const uint key = valid ? nemo_float_to_ordered(scores[idx]) : 0u;
+    const uint is_gt = (valid && key > threshold) ? 1u : 0u;
+    eq_local += (valid && key == threshold) ? 1u : 0u;
+
+    const uint sg_rank = simd_prefix_exclusive_sum(is_gt);
+    if (lane == 31u) sg_totals[sg] = sg_rank + is_gt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint block_prefix = 0u;
+    uint chunk_total = 0u;
+    for (uint s = 0; s < 8u; ++s) {
+      if (s < sg) block_prefix += sg_totals[s];
+      chunk_total += sg_totals[s];
+    }
+    if (chunk_total > 0u) {
+      if (tid == 0u) {
+        shared_base = atomic_fetch_add_explicit(&scratch[kTopkStateBase + 3u], chunk_total, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (is_gt) {
+        const uint dst = shared_base + block_prefix + sg_rank;
+        if (dst < p.top_k) topk_idx[dst] = idx;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  const uint sg_eq = simd_sum(eq_local);
+  if (lane == 0u) sg_totals[sg] = sg_eq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint tot = 0u;
+    for (uint s = 0; s < 8u; ++s) tot += sg_totals[s];
+    atomic_store_explicit(&scratch[kTopkTiesBase + group], tot, memory_order_relaxed);
+  }
+}
+
+// Multi-TG deterministic ascending-index scatter of ties (== threshold).
+// Grid: (groups, 1, 1), TG: (256, 1, 1).
+kernel void nemo_dsa_topk_decode_gather_eq(device const float *scores [[buffer(0)]],
+                                           device const uint *scratch [[buffer(1)]],
+                                           device uint *topk_idx [[buffer(2)]],
+                                           constant NemoDsaTopkPassParams &p [[buffer(3)]],
+                                           uint group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint sg_totals[8];
+  const uint n = p.first_pos + 1u;
+  if (n <= p.top_k || group >= p.groups) return;
+
+  const uint my_ties = scratch[kTopkTiesBase + group];
+  const uint rem = scratch[kTopkStateBase + 2u];
+  if (my_ties == 0u || rem == 0u) return;
+
+  uint before_ties = 0u;
+  for (uint g = 0; g < group; ++g) before_ties += scratch[kTopkTiesBase + g];
+  if (before_ties >= rem) return;
+
+  const uint threshold = scratch[kTopkStateBase + 0u];
+  const uint gt_total = scratch[kTopkStateBase + 3u];
+  const uint chunk = (n + p.groups - 1u) / p.groups;
+  const uint s0 = group * chunk;
+  const uint s1 = min(n, s0 + chunk);
+
+  uint written = 0u;
+  for (uint base = s0; base < s1 && before_ties + written < rem; base += 256u) {
+    const uint idx = base + tid;
+    const uint is_eq = (idx < s1 && nemo_float_to_ordered(scores[idx]) == threshold) ? 1u : 0u;
+    const uint sg_rank = simd_prefix_exclusive_sum(is_eq);
+    if (lane == 31u) sg_totals[sg] = sg_rank + is_eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint block_prefix = 0u;
+    uint chunk_total = 0u;
+    for (uint s = 0; s < 8u; ++s) {
+      if (s < sg) block_prefix += sg_totals[s];
+      chunk_total += sg_totals[s];
+    }
+    if (is_eq) {
+      const uint tie_pos = before_ties + written + block_prefix + sg_rank;
+      if (tie_pos < rem && gt_total + tie_pos < p.top_k) {
+        topk_idx[gt_total + tie_pos] = idx;
+      }
+    }
+    written += chunk_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

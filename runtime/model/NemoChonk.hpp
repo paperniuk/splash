@@ -101,7 +101,7 @@ public:
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
   static constexpr uint64_t pageBytes() noexcept {
-    // 8 DSA layers * 64 tokens/page * (256 K + 256 V + 128 IK) * 2 bytes (BF16).
+    // 8 DSA layers * kv::kPageTokens (32) tokens/page * (256 K + 256 V + 128 IK) * 2 bytes (BF16).
     return 8ULL * kv::kPageTokens * (2 * 256 + 128) * 2;
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
@@ -270,6 +270,7 @@ private:
   metal::MetalBuffer dsaIkRaw_;
   metal::MetalBuffer dsaIw_;
   metal::MetalBuffer dsaScores_;
+  metal::MetalBuffer dsaTopkScratch_;
   metal::MetalBuffer dsaTopk_;
   metal::MetalBuffer dsaPartialM_;
   metal::MetalBuffer dsaPartialL_;

@@ -55,8 +55,8 @@ void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, cons
 
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
                         const metal::MetalBuffer &iw, const metal::MetalBuffer &scores,
-                        const metal::MetalBuffer &pageTable, const metal::MetalBuffer &topk,
-                        const NemoDsaIndexerParams &params);
+                        const metal::MetalBuffer &pageTable, const metal::MetalBuffer &topkScratch,
+                        const metal::MetalBuffer &topk, const NemoDsaIndexerParams &params);
 
 void addDsaMqaDecode(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
                      const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,

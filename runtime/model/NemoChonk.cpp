@@ -749,6 +749,8 @@ void NemoChonkModel::allocateStateAndScratch() {
   dsaIw_ = allocScratch(uint64_t{maxChunk} * 8 * sizeof(float), "nemochonk/dsa-iw");
   dsaScores_ = allocScratch(uint64_t{std::min(maxChunk, kScoreRows)} * totalPositions_ * sizeof(float),
                             "nemochonk/dsa-scores");
+  dsaTopkScratch_ = allocScratch(uint64_t{2120} * sizeof(uint32_t), "nemochonk/dsa-topk-scratch");
+  std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   dsaTopk_ = allocScratch(uint64_t{maxChunk} * config_.idxTopK * sizeof(uint32_t), "nemochonk/dsa-topk");
   const uint64_t maxDecodePartialSlots = uint64_t{kDsaDecodeRowCutoff} * kMaxDecodeSplits * config_.attnHeads;
   dsaPartialM_ = allocScratch(maxDecodePartialSlots * sizeof(float), "nemochonk/dsa-partial-m");
@@ -898,6 +900,7 @@ void NemoChonkModel::reset() {
   }
   auto *pages = static_cast<uint32_t *>(pageTableBuf_.contents());
   for (uint32_t i = 0; i < totalPages_; ++i) pages[i] = i;
+  std::memset(dsaTopkScratch_.contents(), 0, dsaTopkScratch_.sizeBytes());
   position_ = 0;
 }
 
@@ -1071,8 +1074,8 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
                 backend_.view(dsaTopk_, uint64_t{rowOff} * topkRowBytes, uint64_t{subRows} * topkRowBytes);
             const NemoDsaIndexerParams idxP{subRows, position_ + rowOff, kvLen, config_.idxTopK, config_.idxHeads,
                                             config_.idxDim, totalPositions_, 8, weightScale};
-            ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_, subTopk,
-                                              idxP);
+            ops::resident::addDsaIndexerChunk(graph, subIq, st.ikCache, subIw, dsaScores_, pageTableBuf_,
+                                              dsaTopkScratch_, subTopk, idxP);
           }
         }
 
