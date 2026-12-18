@@ -747,13 +747,18 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # past host-sized scratch fails here instead of corrupting memory under the
 # real model. (The API debug layer is not enabled: it misestimates the 32-row
 # prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
-# The kernels that validation compiles to other values than they give without it
-# run again without it: gguf-projection's af8g32 prefill on Apple9, and the
-# bitwise sections of the tests that have them. runtime-resources and
-# pressure-serving run without it alone: a start's memory audit holds Metal's
-# own count of the process's memory to the backend's buffers and what it
-# measured outside them, and validation adds memory of its own there (226 MB
-# on a 10-core M4, 10% of the peak), which the audit has no account of.
+# The kernels that validation compiles to other values than they give without
+# it run again without it: gguf-projection's af8g32 prefill, which only
+# Apple9's compiles otherwise but every GPU runs again, as make tells no
+# family apart, and the bitwise sections of the tests that have them.
+# relative-attention runs again whole: its splits hand their partials and sums
+# to the last of them through coherent memory and fences, which validation's
+# instrumented code may order otherwise; without it they run as production
+# runs them. runtime-resources and pressure-serving run without it alone: a
+# start's memory audit holds Metal's own count of the process's memory to the
+# backend's buffers and what it measured outside them, and validation adds
+# memory of its own there (226 MB on a 10-core M4, 10% of the peak), which the
+# audit has no account of.
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
