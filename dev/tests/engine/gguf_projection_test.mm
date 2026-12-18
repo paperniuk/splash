@@ -414,11 +414,11 @@ struct Operands {
   }
 };
 
-// What a GEMM dispatch of the int8 prefill tile runs: its pipeline, its walk, the row tiles its threadgroups stack and
-// their threads.
+// What a GEMM dispatch of the int8 prefill tile runs: its pipeline, the columns of its segments and their format, its
+// walk, the row tiles its threadgroups stack and their threads.
 struct Int8Gemm {
   std::string pipeline;
-  uint32_t walk, stack;
+  uint32_t columns, formatId, walk, stack;
   uint64_t threads;
 };
 // The output rows [0, storage) of a run, for gate/up the gate its up pass read, the pipelines it dispatched and its
@@ -433,7 +433,15 @@ std::vector<Int8Gemm> int8Gemms(const CommandGraph &graph) {
   for (const ComputeDispatch &d : graph.dispatches())
     if (d.pipelineName.starts_with("gguf_prefill_int8_") && d.pipelineName != "gguf_prefill_int8_quantize") {
       const auto *params = static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data);
-      gemms.push_back({d.pipelineName, params->walk, params->stack, d.threadsPerThreadgroup.x});
+      const auto named = [&](uint32_t format) {
+        return d.pipelineName.starts_with("gguf_prefill_int8_" + std::string(kQuantFormats[format].name) + "_");
+      };
+      uint32_t format = 0;
+      while (format < GGUF_FMT_COUNT && !named(format)) ++format;
+      if (format == GGUF_FMT_COUNT) fail(d.pipelineName + ": no format of the int8 prefill tile");
+      const auto &cols = params->segments.cols;
+      gemms.push_back({d.pipelineName, cols[0] + cols[1] + cols[2], format, params->walk, params->stack,
+                       d.threadsPerThreadgroup.x});
     }
   return gemms;
 }
@@ -1695,23 +1703,18 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       DeviceCapabilities device;
       device.appleGpuFamily = shape.family;
       device.gpuCoreCount = shape.cores;
-      go(Linear(device, Int8Activations::On, StepKind::Prefill), shape,
+      go(Linear(device, Int8Activations::On, StepKind::Prefill),
          ", family " + std::to_string(shape.family) + " of " + std::to_string(shape.cores) + " cores");
     }
   };
-  // Checks the walk and the stack each GEMM dispatch of a chunk binds (int8PrefillWalk, int8PrefillStack), and the
-  // threads it runs.
+  // Checks the walk and the stack each GEMM dispatch of a chunk binds, the GPU's (int8PrefillWalk, int8PrefillStack),
+  // and the threads it runs.
   std::map<uint32_t, uint32_t> stacked, walked;
-  const auto checkShapes = [&](const Outcome &o, uint32_t rows, uint32_t K, Shape shape, const std::string &name) {
-    const uint32_t tiles = (rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+  const auto checkShapes = [&](const Outcome &o, const Linear &shaped, uint32_t rows, uint32_t K,
+                               const std::string &name) {
     for (const Int8Gemm &gemm : o.int8Gemms) {
-      const bool q80 = gemm.pipeline.find("_q80_") != std::string::npos,
-                 bytes = q80 || gemm.pipeline.find("_af8g64_") != std::string::npos,
-                 pairs = bytes && tiles % 2 == 0 && (shape.cores == 1 || tiles == 4) &&
-                         !(q80 && shape.family == 11 && K > 8192);
-      const uint32_t stack = (tiles == 3 || tiles == 5 || tiles == 7) && shape.cores == 1 ? tiles : pairs ? 2 : 1,
-                     byInputs = K <= 2048 ? 4 : shape.family == 11 && K >= 12288 && tiles % 16 <= 8 ? 16 : 8,
-                     walk = std::max(byInputs, stack);
+      const uint32_t stack = int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
+                     walk = std::max(int8PrefillWalk(shaped.calibration(), rows, K), stack);
       if (gemm.walk != walk || gemm.stack != stack ||
           gemm.threads != (stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack) * 32)
         fail(name + ": " + gemm.pipeline + " stacks " + std::to_string(gemm.stack) + " row tiles on " +
@@ -1758,11 +1761,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     };
     const std::vector<uint32_t> fp32 = epilogue == LinearEpilogue::None ? sums(linear, name) : std::vector<uint32_t>{};
     // The chunk's row tiles stacked in their threadgroups and one a threadgroup, whatever this GPU's cores pick.
-    onEachShape(rows, K, [&](const Linear &shaped, Shape shape, const std::string &gpu) {
+    onEachShape(rows, K, [&](const Linear &shaped, const std::string &gpu) {
       const std::string label = name + gpu;
       const Outcome got = run(backend, shaped, plan, p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN,
                               covered, label);
-      checkShapes(got, rows, K, shape, label);
+      checkShapes(got, shaped, rows, K, label);
       if (got.output != out.output) fail(label + ": its bits differ");
       if (epilogue == LinearEpilogue::None && sums(shaped, label) != fp32) fail(label + ": its fp32 bits differ");
     });
@@ -1895,9 +1898,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       const std::vector<uint16_t> aux = storageRows(residuals(storage, N), N, storage, storage);
       const std::string label = std::string(fmtName(f)) + " int8 leading inputs " + std::to_string(rows) + " rows";
       const Outcome repacked = run(backend, linear, plan, compact, nullptr, x, aux, kPoisonNaN, N, label);
-      onEachShape(rows, kLeading, [&](const Linear &shaped, Shape shape, const std::string &gpu) {
+      onEachShape(rows, kLeading, [&](const Linear &shaped, const std::string &gpu) {
         const Outcome got = run(backend, shaped, plan, view, nullptr, x, aux, kPoisonNaN, N, label + gpu);
-        checkShapes(got, rows, kLeading, shape, label + gpu);
+        checkShapes(got, shaped, rows, kLeading, label + gpu);
         if (got.output != repacked.output) fail(label + ": differs from the repacked leading inputs");
       });
     }
