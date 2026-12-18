@@ -385,8 +385,8 @@ inline void splash_attention_chunk_split(
   // its pages: a step one of whose weights passed the limit adds none, and runs
   // again with `raise`. A plain step takes whole pages, each held and seen by
   // every row, and raises nothing. With every step the general one a chunk took
-  // 1.4% longer on average on a 16-core M5 Pro and 0.9% on a 10-core M4 (1 to
-  // 2,048 rows of the 35B's shape), at most 4%.
+  // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
+  // shape), at most 4%.
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
     const uint page = first + simd_group;

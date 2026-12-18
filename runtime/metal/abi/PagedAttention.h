@@ -291,12 +291,13 @@ static_assert(sizeof(SplashAttentionParams) ==
                   32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
 
-// A prompt chunk's dispatches (SPLASH_ATTENTION_CHUNK_PARTS): `attention` with
-// no tiles of its own. The split's grid is one-dimensional. A sequence has a
-// threadgroup of every KV head for each of its places, its parts times its
-// splits, from place first_tile on, where the sequence before it ends: the
-// first splits of its parts of a KV head, then of the next head's, then every
-// head's second splits, and so on (splash_attention_chunk_phase). So the grid
+// A prompt chunk's dispatches (SPLASH_ATTENTION_CHUNK_PARTS): `attention`,
+// whose `tiles` counts the dispatch's places, below, which no kernel reads.
+// The split's grid is one-dimensional. A sequence has a threadgroup of every
+// KV head for each of its places, its parts times its splits, from place
+// first_tile on, where the sequence before it ends: the first splits of its
+// parts of a KV head, then of the next head's, then every head's second
+// splits, and so on (splash_attention_chunk_phase). So the grid
 // holds no threadgroup that reads nothing: the GPU gives a dispatch's
 // threadgroups to its cores partly by their place, and empty ones among them
 // left cores idle (with a sequence's places rounded up to eight, 16 sequences
