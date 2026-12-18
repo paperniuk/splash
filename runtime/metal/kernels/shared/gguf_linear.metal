@@ -373,6 +373,7 @@ kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS
                                              uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
     constexpr ushort Rows = GGUF_PREFILL_SHARED_SIMDGROUP_ROWS, Cols = GGUF_TILE_COLUMNS,                          \
                      KS = GGUF_PREFILL_SHARED_STEP;                                                                \
+    static_assert(F::Kind != QuantCodebook, "a format of 8 bits and more reads no pair table");                    \
     threadgroup half2 tl[1];                                                                                       \
     threadgroup half stage[2 * Cols * KS];                                                                         \
     constant GgufPrefillSegmentsParams &p = params.segments;                                                       \

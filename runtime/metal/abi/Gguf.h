@@ -60,9 +60,14 @@
 // Prefill tile of the staged kernels: the decode tile's threadgroup, two
 // simdgroups each staging its own GGUF_STAGED_COLUMNS columns, over one of the
 // plan's row groups: the first `whole_groups` of GGUF_PREFILL_GROUP_ROWS rows,
-// the rest of GGUF_PREFILL_SHORT_ROWS (ops::prefillWholeGroups).
+// the rest of GGUF_PREFILL_SHORT_ROWS (ops::prefillWholeGroups), three and two
+// of the matmuls' fragments of GGUF_PREFILL_FRAGMENT_ROWS rows.
+#define GGUF_PREFILL_FRAGMENT_ROWS 16u
 #define GGUF_PREFILL_GROUP_ROWS 48u
 #define GGUF_PREFILL_SHORT_ROWS 32u
+static_assert(GGUF_PREFILL_GROUP_ROWS == 3u * GGUF_PREFILL_FRAGMENT_ROWS &&
+                  GGUF_PREFILL_SHORT_ROWS == 2u * GGUF_PREFILL_FRAGMENT_ROWS,
+              "gguf_prefill_most_whole_groups takes whole groups of three fragments and short ones of two");
 // The groups that hold `rows` rows, and the first row of one.
 inline constexpr uint32_t gguf_prefill_groups(uint32_t rows, uint32_t whole_groups) {
   const uint32_t whole_rows = whole_groups * GGUF_PREFILL_GROUP_ROWS;
@@ -78,7 +83,10 @@ inline constexpr uint32_t gguf_prefill_group_row(uint32_t group, uint32_t whole_
 // do not reach into: all but the last one or two where the rows' fragments are
 // no multiple of three. A plan of at most 16 rows computes one short group.
 inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
-  const uint32_t fragments = rows > 16u ? (rows + 15u) / 16u : 2u, short_groups = (3u - fragments % 3u) % 3u;
+  const uint32_t fragments = rows > GGUF_PREFILL_FRAGMENT_ROWS
+                                 ? (rows + GGUF_PREFILL_FRAGMENT_ROWS - 1u) / GGUF_PREFILL_FRAGMENT_ROWS
+                                 : 2u,
+                 short_groups = (3u - fragments % 3u) % 3u;
   return (fragments - 2u * short_groups) / 3u;
 }
 // The same tile for weights of 8 bits and more that its row groups would read

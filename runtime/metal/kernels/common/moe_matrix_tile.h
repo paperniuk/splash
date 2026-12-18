@@ -12,6 +12,11 @@
 // and its plans take no matrix pass (ops::MatmulLanes).
 constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * kMatrixFragmentRows;
 typedef float MoeMatrixSums[kMoeMatrixFragments][16];
+// The passes take the staged tile's grid (ops/MoE.cpp: a gate/up threadgroup GGUF_STAGED_COLUMNS columns, a down one
+// GGUF_TILE_COLUMNS) and threads: a simdgroup of the matrix tile owns GGUF_COLUMN_COLUMNS of them.
+static_assert(GGUF_COLUMN_COLUMNS == GGUF_STAGED_COLUMNS &&
+                  GGUF_STAGED_THREADS / 32 == GGUF_TILE_COLUMNS / GGUF_COLUMN_COLUMNS,
+              "a matrix pass's simdgroup takes a staged simdgroup's columns");
 
 // Four lanes read a column's group, a chunk each, and need its scales. Where the group's lie packed in the header of a
 // super-block of eight, a lane parses its own column's alone and stages them for the four, the next eight pairs of a

@@ -241,7 +241,6 @@ inline MoeGateUpWeights moe_gate_up_weights(MoeTileDescriptor tile, device uchar
 template <class Activation, class RowAt, class Output>
 inline void moe_gate_up_column(RowAt row_at, uint rows, uint K, MoeGateUpWeights w, bool up, uint column, uint lane,
                                threadgroup bfloat *gate, Output output, ulong out, uint stride) {
-  static_assert(GGUF_STAGED_COLUMNS == GGUF_COLUMN_COLUMNS, "the staged and matrix passes park the gate alike");
   MoeColumnRows x;
   for (uint row = 0; row < GGUF_COLUMN_ROWS; ++row) x.row[row] = row_at(min(row, rows - 1));
   float sums[GGUF_COLUMN_ROWS];
