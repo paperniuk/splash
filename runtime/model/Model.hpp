@@ -735,15 +735,23 @@ struct ExecutionLimits final {
   // The lanes a runtime runs unless its start asks for others
   // (RuntimeResourcesConfig::lanes).
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
+  // The runway's block where the lanes of a decode warmup and of a step
+  // measurement begin, each lane's blocks after the lane's before
+  // (Runtime::warmupDecodeBatch, measureDecodeSteps), and where a decode
+  // width's preparation runs its lane (Runtime::prepareDecodeBatch). Warmups
+  // run one at a time, each ending its requests before the next begins, so
+  // they share the runway's blocks; StepCosts::requireRunway checks that
+  // each measured width's lanes fit the runway from this block.
+  static constexpr uint32_t decodeWarmupBlock = 5;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
   // pages a lane past the default's four. A start measures each measured
-  // width's decode steps on it from page 5 (Runtime::measureDecodeSteps), a
-  // lane taking StepCosts::lanePages of the rows its table's steps write of
-  // it, a lane cap's each: a table of 14 points takes at most 8 pages, so
-  // four lanes take at most 37 of the 64 pages and eight 69 of 128. 16 pages
-  // a lane hold tables of up to 28 points at the wide cap and more at the
-  // narrow one (StepCosts::requireRunway refuses more), and keep eight lanes'
+  // width's decode steps on it from decodeWarmupBlock, a lane taking
+  // StepCosts::lanePages of the rows its table's steps write of it, a lane
+  // cap's each: a table of 14 points takes at most 8 pages, so four lanes
+  // take at most 37 of the 64 pages and eight 69 of 128. 16 pages a lane
+  // hold tables of up to 28 points at the wide cap and more at the narrow
+  // one (StepCosts::requireRunway refuses more), and keep eight lanes'
   // runway to 128 pages: one extent where extents are 128 pages or more.
   // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
   // block b takes the runway's pages from b x blockPages, its base page and
