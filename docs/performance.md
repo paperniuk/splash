@@ -130,3 +130,23 @@ keeps to memory until the budget refills.
 See [the low-bit GGUF measurements](https://github.com/incoai/splash/pull/160)
 for the workloads, memory pressure, SSD settings and limitations, and
 [the Bonsai measurements](https://github.com/incoai/splash/pull/166) for PQ2_0.
+
+## Smaller GGUFs on 16 GB Macs
+
+Measured on a 16 GB M4 Mac mini (10-core GPU), each model started as the
+desktop app starts it, with four requests, its vision projector and its
+DFlash2 draft, and with ChatGPT/Codex open, which held about 0.9 GB. Its Metal
+budget is 10.84 GiB, so the routed experts a model does not hold stream from
+the SSD:
+
+| Unsloth GGUF | Experts held | Chat first token | Decode | Advertised context limit |
+| --- | ---: | ---: | ---: | ---: |
+| `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 45% | 0.9 s | 47–50 tok/s | 73,713 tokens |
+| `Inkling-2-Mini-GGUF:UD-Q2_K_XL` | 52% | 1.9 s | 25 tok/s | 66,385 tokens |
+
+A prompt of about 4,000 tokens had its first token after 6.8 s on
+Qwen3.6-35B-A3B and 13.9 s on Inkling-2-Mini. Two requests at once mostly ran
+one after the other, the second waiting 9 to 40 s for memory macOS had to
+spare. Inkling-2-Mini's UD-IQ3_XXS holds 37% of its experts there and decoded
+at 14 to 16 tokens a second, so the desktop app suggests UD-Q2_K_XL on 16 GB
+Macs and UD-IQ3_XXS from 24 GB.
