@@ -152,17 +152,14 @@ uint64_t stagedTime(uint64_t groups, uint32_t steps, uint32_t splits, uint32_t r
 
 // The wave law's split of `rows` rows (a gate/up pair's two tensors when it
 // may run in one pass), and passes, of least time; ties keep fewer
-// partitions, then one pass. A `wide` unit's tile saturates from
-// law.wideSaturating threadgroups per core. The law tells the pass modes
-// apart only where a last wave falls below its floor. Elsewhere it ties, and
-// one pass took up to 22% less time in 133 of the 152 tied cases measured, of
-// MLX 4-bit pairs. Below ProjectionCalibration::onePassFromCores a pair runs
-// two passes whatever the law.
+// partitions, then one pass. The law tells the pass modes apart only where a
+// last wave falls below its floor. Elsewhere it ties, and one pass took up to
+// 22% less time in 133 of the 152 tied cases measured, of MLX 4-bit pairs.
+// Below ProjectionCalibration::onePassFromCores a pair runs two passes
+// whatever the law.
 SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
-                       Passes passes, bool wide) {
+                       Passes passes) {
   const uint32_t tileRows = stagedTileRows(rows);
-  StagedOccupancy tile = law.tile;
-  if (wide) tile.saturating = law.wideSaturating;
   SplitChoice best;
   uint64_t least = UINT64_MAX;
   for (uint32_t splits = 1; splits <= law.maximumSplits && stagedTakesSplits(k, splits) &&
@@ -177,7 +174,7 @@ SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows
     if (passes != Passes::One) {
       // A pair's two passes take twice one tensor's time.
       const uint64_t time =
-          (passes == Passes::Either ? 2 : 1) * stagedTime(tiles, steps, splits, tileRows, bits16, cores, tile);
+          (passes == Passes::Either ? 2 : 1) * stagedTime(tiles, steps, splits, tileRows, bits16, cores, law.tile);
       if (time < least) least = time, best = {splits, false};
     }
   }
@@ -207,18 +204,11 @@ LinearConfig staged(const ProjectionCalibration &p, uint32_t n, uint32_t k, uint
   return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass, .fineRows = fine};
 }
 
-// Whether one unsplit lane of `tiles` column tiles of `bits16` sixteenths of
-// a bit per weight runs the 16-row tile: never of 0 bits (float segments
-// alone or unknown formats, unmeasured), below sixteenRowBelowBits16, and
-// from there under a wave law where its grid runs in as many waves of the
-// 16-row tile as of the 8-row tile, sixteenRowWaves at most.
-bool sixteenRowLane(const ProjectionCalibration &p, uint64_t tiles, uint32_t bits16, uint32_t cores) {
-  if (!bits16) return false;
-  if (bits16 < p.sixteenRowBelowBits16) return true;
-  const WaveLaw *law = std::get_if<WaveLaw>(&p.stagedSplits);
-  if (!law) return false;
-  const uint64_t waves16 = waves(tiles, cores, law->sixteenRowResident);
-  return waves16 <= p.sixteenRowWaves && waves16 == waves(tiles, cores, law->tile.resident);
+// Whether one unsplit lane of `bits16` sixteenths of a bit per weight runs
+// the 16-row tile: below sixteenRowBelowBits16, but never of 0 bits (float
+// segments alone or unknown formats, unmeasured).
+bool sixteenRowLane(const ProjectionCalibration &p, uint32_t bits16) {
+  return bits16 && bits16 < p.sixteenRowBelowBits16;
 }
 
 // A decode-tile plan's configuration on the register or staged tile: the
@@ -255,7 +245,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
                                   return stagedProjection(calibration, step, {w.matrix, w.rows}, tensor, {})
                                       .sixteenRows;
                                 })
-              : sixteenRowLane(p, n / GGUF_TILE_COLUMNS, unit.weightBits16, cores));
+              : sixteenRowLane(p, unit.weightBits16));
   return config;
 }
 
@@ -408,8 +398,7 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                       Passes passes) noexcept {
   if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, *tiers), false};
-  const WaveLaw &wave = std::get<WaveLaw>(law);
-  return waveSplits(wave, n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes, bits16 >= wave.wideBits16);
+  return waveSplits(std::get<WaveLaw>(law), n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes);
 }
 
 // The configuration in bf16 activations (bf16Projection), then with int8

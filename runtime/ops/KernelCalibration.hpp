@@ -67,19 +67,12 @@ struct StagedOccupancy final {
   uint32_t resident, saturating, following;
 };
 struct WaveLaw final {
-  // gguf_decode_<format>_m<rows>_<e> and gguf_decode_fused_m<rows>: two
+  // gguf_decode_<format>_m<rows> and gguf_decode_fused_m<rows>: two
   // simdgroups, 64 columns.
   StagedOccupancy tile;
   // gguf_decode_pq20_m<rows>_gate_up: one simdgroup, 32 columns of each
   // tensor.
   StagedOccupancy gateUpPair;
-  // From wideBits16 sixteenths of a bit per weight `tile`'s first wave
-  // saturates from wideSaturating threadgroups per core, each streaming that
-  // many more bytes a step; a unit of unknown formats takes `tile`'s floor.
-  uint32_t wideBits16, wideSaturating;
-  // `tile`'s residency at 16 rows, which decides only one unsplit lane's
-  // height (sixteenRowLane).
-  uint32_t sixteenRowResident;
   // Partitions keep this many inputs, maximumSplits at most.
   uint32_t partitionInputs;
   uint32_t maximumSplits;
@@ -182,11 +175,8 @@ struct ProjectionCalibration final {
   // takes, may run in one pass.
   uint32_t onePassFromCores;
   // One unsplit table tile of rows (at most 8) of fewer bits per weight than
-  // this, in sixteenths, runs the staged 16-row tile; 0 never.
+  // this, in sixteenths, runs the staged 16-row tile (sixteenRowLane); 0 never.
   uint32_t sixteenRowBelowBits16;
-  // The most waves of the 16-row tile one such plan runs in from there, under
-  // a wave law (sixteenRowLane); 0 never.
-  uint32_t sixteenRowWaves;
   // A staged plan on the decode tiles of a unit the int8 decode tiles take
   // (UnitFormats::decodeInt8Takes) runs them where it stores at least this
   // many rows (a 16-row plan counts 16).
@@ -504,26 +494,21 @@ inline constexpr std::span<const SplitTier> kApple9StagedTiers = std::span(kRegi
 // The wave law: time per byte steps up past 10 of the tile's threadgroups per
 // core and 16 of the pair's (`resident`); `saturating` and `following` are a
 // grid search's fit to every measured case's fastest split (32-core M5 Max,
-// 20-core M5 Pro, 12-core M6). On the 27B's projections its choice is at most
-// 65 us a call from the fastest, under the 5% of a decode step that would
-// refit it. Staged partitions keep 512 inputs, eight at most. At 16 rows the
-// tile steps past 9 (5120-input Q4_K and MLX 4-bit, 16-core M5 Pro and
-// 32-core M5 Max), which decides only one lane's height: splits take 10 at
-// every height, as a fit per height sped no measured Mac without slowing some
-// model.
+// 20-core M5 Pro, 12-core M6), when the 27B's projections ran this tile, where
+// its choice was at most 65 us a call from the fastest. Staged partitions keep
+// 512 inputs, eight at most. Since 1.9.0 the matrix and prefill tiles run
+// every bf16 plan of K 256 and more on Apple10 and Apple11 (runsMatrix): the
+// law splits rotated PQ2_0 units, the int8 decode tiles' and their one-pass
+// pairs', and units of fewer inputs, which no shipped model has.
 inline constexpr WaveLaw kApple10StagedLaw{
     .tile = {10, 6, 2},
     .gateUpPair = {16, 10, 3},
-    .wideBits16 = 100,
-    .wideSaturating = 6,
-    .sixteenRowResident = 9,
     .partitionInputs = 512,
     .maximumSplits = 8,
 };
 static_assert(kApple10StagedLaw.tile.resident >= kApple10StagedLaw.tile.saturating &&
-                  kApple10StagedLaw.tile.saturating >= kApple10StagedLaw.wideSaturating &&
                   kApple10StagedLaw.gateUpPair.resident >= kApple10StagedLaw.gateUpPair.saturating,
-              "a full wave streams at DRAM's rate, a wider unit's from fewer threadgroups");
+              "a full wave streams at DRAM's rate");
 
 // Apple9 decodes on the register tile but for a unit whose quantized segments
 // are all GridLookup, or Q2_K from two table tiles: staged, those take 6-21%
@@ -569,14 +554,10 @@ inline constexpr uint32_t kApple10OnePassFromCores = 16;
 // residency step: IQ2, IQ3 and Q3_K take 3-6% less a wave on a 16-core M5 Pro
 // and a 32-core M5 Max, and a 27B UD-IQ3_XXS lane decodes 3.3-3.6% faster on
 // a 12-core M6. Split, the padding lane's partials double the traffic. An
-// unsplit gate/up pair runs it where both its tensors' own plans do.
+// unsplit gate/up pair runs it where both its tensors' own plans do. A lane
+// of more bits keeps 8 rows: those projections run the matrix tile since
+// 1.9.0, and the 16-row tile's residency step went with them.
 inline constexpr uint32_t kApple10SixteenRowBelowBits16 = 72;
-
-// From 4.5 bits one lane runs the 16-row tile where its grid runs in as many
-// waves there as on 8 rows, two at most: a second wave for the 10th
-// threadgroup per core took 18% more (Q4_K, 16-core M5 Pro), and two is the
-// most waves measured end to end (the 27B's gate/up passes, 17 per core).
-inline constexpr uint32_t kApple10SixteenRowWaves = 2;
 
 // Rotated PQ2_0 units decode in int8 activations on Apple10 and Apple11,
 // whose neural accelerators multiply int8 operands, from 16 rows: the 8-row
@@ -637,7 +618,6 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .spreadFromCores = kNever,
     .onePassFromCores = kNever,
     .sixteenRowBelowBits16 = 0,
-    .sixteenRowWaves = 0,
     // Apple9's matrix operations share the FP32 pipe and multiply int8 at
     // 0.9x their bf16 rate (40-core M3 Max, measured): it keeps bf16
     // activations in decode and prefill, end to end unmeasured.
@@ -692,7 +672,6 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .spreadFromCores = kApple10SpreadFromCores,
     .onePassFromCores = kApple10OnePassFromCores,
     .sixteenRowBelowBits16 = kApple10SixteenRowBelowBits16,
-    .sixteenRowWaves = kApple10SixteenRowWaves,
     .decodeInt8FromRows = kApple10DecodeInt8FromRows,
     .prefillDecodeTileRows = kApple10PrefillDecodeTileRows,
     // Apple10 and Apple11 multiply int8 faster than bf16, so every chunk past
@@ -713,27 +692,10 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .int8PairStackWeights = kApple10Int8PairStackWeights,
 };
 
-// From 32 cores (the 32-core M5 Max) the staged tile's first wave of a unit of
-// 6.25 bits per weight or more (Q6_K, Q8_0, MLX 6- and 8-bit, FP8) saturates
-// from four threadgroups per core. On 28 projections of the 35B, the 27B and
-// Inkling-2-Mini in ten formats at 8 to 64 rows (macOS 27.0), four took up to
-// 36% less time than six where their splits differ (the 35B's 2048 x 4096 Q8_0
-// output projection on four partitions rather than eight, 18-36% less at 16 to
-// 64 rows, the same shape in MLX 8-bit 16-32% less at 16 to 64 and in Q6_K
-// 12-28% at 16 to 48; its fused Q8_0 attention input on one rather than two,
-// 12-36% less at 8 to 32 rows; Inkling's fused Q8_0 attention input, 16-24%
-// less at 8 and 16; Q6_K at 5120 x 6144, 11-21% less at 8 to 48), and nowhere
-// more. Narrower formats keep six: four took up to 19% more there (the IQ4_NL,
-// MXFP4, MLX 4-bit, Q4_K, IQ4_XS and NVFP4 down projections of 5120 x 17408 at
-// 8 and 16 rows), and the 12-core M6 keeps six, where four took 25% more on
-// Inkling's 3072 x 2304 Q8_0 projections at 56 and 64 rows. The 40-core M5 Max,
-// unmeasured, takes the 32-core one's.
+// The 32-core M5 Max's row, which the 40-core one, unmeasured, takes too.
 inline constexpr uint32_t kApple10LargeGpuCores = 32;
 inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   ProjectionCalibration row = kApple10Projection;
-  WaveLaw law = kApple10StagedLaw;
-  law.wideSaturating = 4;
-  row.stagedSplits = law;
   // Within 80 rows a byte units of 5120 inputs and of six bits a weight and more
   // took 25% more time on the prefill tile on a 32-core M5 Max, on the mean of 6
   // grids that fill the cores, 10-36% (the 27B's gate/up in Q8_0 at 48 rows the
@@ -769,11 +731,8 @@ inline constexpr SharedStageLaw kApple11SharedStage{
     .ownGroups = 1, .cachedRowBytes = 8192, .fromThreadgroups = 6};
 
 // Apple11 takes Apple10's row but for its matmul rate, the shared stage and
-// four values: those two, the 16-row lane from 4.5 bits and the matrix tile's
-// walk of a deep K. The M6's 16-row tile takes as long a wave as its 8-row tile
-// from there (5120-input Q4_K, 12-core M6), so its lanes keep 8 rows; 16 took
-// 10% more on the 27B UD-IQ3_XXS's Q4_K out-projections. Its matrix tile's walk
-// of a deep K pairs the groups of a plan whose last runs one fragment: that
+// three values: those two and the matrix tile's walk of a deep K. Its matrix
+// tile's walk of a deep K pairs the groups of a plan whose last runs one fragment: that
 // group takes less time a weight than the others, and walked beside two or three
 // of them the 27B's down projection (5120 x 17408, af4g64) took 9-11% longer at
 // 80 rows and 13-17% at 112 than the groups before them on the M6, in blocks of
@@ -784,7 +743,6 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.operationsPerSecond = 1'775'000'000'000;
   row.prefillSharedStage = kApple11SharedStage;
-  row.sixteenRowWaves = 0;
   row.int8LongWalkInputs = kApple11Int8LongWalkInputs;
   row.int8PairQ80Inputs = kApple11Int8PairQ80Inputs;
   row.matrixSplits.pairedTailFromInputs = kApple11PairedTailInputs;

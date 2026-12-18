@@ -37,15 +37,10 @@ using splash::test::require;
 using splash::test::requireExtent;
 
 // Whether one unsplit staged lane of a projection of `shape` runs the 16-row
-// tile on Apple10 or Apple11 (`family` 10 or later) where its bits per weight
-// decide it: below four and a half it does, and float segments alone or
-// Apple11 from four and a half do not. Elsewhere Apple10's wave law decides
-// (nullopt).
-std::optional<bool> sixteenRowsByBits(const ProjectionShape &shape, uint32_t family) {
-  if (!shape.weightBits16) return false;
-  if (shape.weightBits16 < 72) return true;
-  if (family >= 11) return false;
-  return std::nullopt;
+// tile on Apple10 or Apple11: below four and a half bits per weight it does,
+// and float segments alone or from four and a half it does not.
+bool sixteenRowsByBits(const ProjectionShape &shape) {
+  return shape.weightBits16 && shape.weightBits16 < 72;
 }
 
 // Each streams 13.5 GB/s a core (the 12-core M6's measured plain read, 161.9
@@ -1218,12 +1213,12 @@ void ggufCoreLaws() {
                 // One lane may run the 16-row tile unsplit where it stages on
                 // Apple10 or Apple11: a pair where its tensors' own plans do, a
                 // projection where its bits decide it (IQ4_XS always, Q4_K
-                // never on Apple11), else as Apple10's wave law says.
+                // never).
                 const LinearWorkload own{{n, k}, 8, LinearEpilogue::None};
                 const std::optional<bool> sixteen =
                     family < 10 || registers(1, columns) ? std::optional(false)
                     : gateUp ? std::optional(linear.plan(own, gate).configuration().sixteenRows)
-                             : sixteenRowsByBits(p.shape(), family);
+                             : std::optional(sixteenRowsByBits(p.shape()));
                 // Apple10 and Apple11 run the matrix tile at every batch width, over
                 // its fragments' rows, at one configuration: its law reads the
                 // grid and the rate, not the rows. Its partitions keep 512 inputs in

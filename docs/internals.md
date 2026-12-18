@@ -1002,10 +1002,8 @@ The rules:
    56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
    rotated PQ2_0 pair from `onePassFromCores`), its walks spread from
    `spreadFromCores`, and a plan of one table tile unsplit on the 16-row tile
-   below `sixteenRowBelowBits16` sixteenths of a bit per weight, and from
-   there under the wave law where its grid runs in as many waves of that tile
-   as of the 8-row tile, `sixteenRowWaves` at most; a pair's only where both
-   its tensors' own plans take it. A unit stages only where every quantized
+   below `sixteenRowBelowBits16` sixteenths of a bit per weight; a pair's only
+   where both its tensors' own plans take it. A unit stages only where every quantized
    segment's class does: dense measurements were taken per projection. With
    int8 activations on, a unit whose quantized segments are all rotated in a
    format the int8 decode tiles take (`UnitFormats::decodeInt8Takes`: PQ2_0)
