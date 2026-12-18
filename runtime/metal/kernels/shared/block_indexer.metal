@@ -1001,16 +1001,12 @@ kernel void block_indexer_select_hist_tree(device const float *scores [[buffer(0
                     atomic_load_explicit(&hist[2][bin], memory_order_relaxed) +
                     atomic_load_explicit(&hist[3][bin], memory_order_relaxed);
   }
-  if (shard == 0 && tid == 0) {
-    device atomic_uint *cand_count =
-        reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
-    atomic_store_explicit(cand_count, 0u, memory_order_relaxed);
-  }
 }
 
 // Reduces a row's per-shard histograms once into its first pass's threshold
-// (IndexerThreshold) and resets cand_count so every gather shard reads 16
-// bytes instead of re-summing the shard histograms.
+// (IndexerThreshold), so that every gather shard reads 16 bytes instead of
+// re-summing the shard histograms, and resets cand_count, the count of the
+// candidates the gather writes.
 kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[buffer(0)]],
                                              device const SplashLaneRows *lane_rows [[buffer(1)]],
                                              device uchar *scratch [[buffer(2)]],
