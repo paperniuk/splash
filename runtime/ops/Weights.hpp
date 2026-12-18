@@ -202,7 +202,7 @@ struct QuantizedSegment final {
     return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16;
   }
   // The plane geometry or native block of a GGUF_FMT_* format.
-  [[nodiscard]] const QuantFormat &format() const noexcept;
+  [[nodiscard]] const QuantFormat &format() const noexcept { return kQuantFormats[formatId]; }
   // The kernel name suffix of its format: its kQuantFormats name, "f32" for
   // F32 rows.
   [[nodiscard]] const char *name() const noexcept;

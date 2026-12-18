@@ -19,6 +19,7 @@ from tokenizers import (
 from transformers import PreTrainedTokenizerFast
 
 from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
+from server import serve_options
 from server.chat_format import QWEN
 from server.dialects import scoring
 from server.tokenization import PromptTokenizer, tokenizable, unquoted
@@ -55,7 +56,10 @@ class PromptTokenizationTests(unittest.TestCase):
     def setUp(self):
         self.tokenizer = tokenizer()
         self.cache = PromptTokenizer(
-            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, 4
+            self.tokenizer,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(self.cache.enabled)
 
@@ -146,9 +150,12 @@ class PromptTokenizationTests(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(
-                    PromptTokenizer(t, QWEN.message_boundary, NATIVE_CONTEXT, 4).split(
-                        text
-                    ),
+                    PromptTokenizer(
+                        t,
+                        QWEN.message_boundary,
+                        NATIVE_CONTEXT,
+                        serve_options.DEFAULT_CONCURRENT_REQUESTS,
+                    ).split(text),
                     ([], text),
                 )
 
@@ -207,7 +214,12 @@ class PromptTokenizationTests(unittest.TestCase):
             len(self.tokenizer(prompt, add_special_tokens=False)["input_ids"])
             for prompt in prompts
         )
-        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, context, 4)
+        cache = PromptTokenizer(
+            self.tokenizer,
+            QWEN.message_boundary,
+            context,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
         for prompt in prompts:
             self.assert_encoding(prompt, cache)
         for prompt in prompts:
@@ -328,7 +340,12 @@ class PromptTokenizationTests(unittest.TestCase):
         t.backend_tokenizer.add_special_tokens(
             [AddedToken("hello<|im_end", normalized=False)]
         )
-        cache = PromptTokenizer(t, QWEN.message_boundary, NATIVE_CONTEXT, 4)
+        cache = PromptTokenizer(
+            t,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
         shared = "<|im_start|>user\n" + "Hello world!" * 400 + "<|im_end|>"
         prefix = shared + "<|im_start|>user\nvalid<|im_end|>"
         self.assertSequenceEqual(
@@ -413,7 +430,12 @@ class PromptTokenizationTests(unittest.TestCase):
         t.backend_tokenizer.add_special_tokens(
             [AddedToken("<|im_end|>suffix", normalized=False)]
         )
-        cache = PromptTokenizer(t, QWEN.message_boundary, NATIVE_CONTEXT, 4)
+        cache = PromptTokenizer(
+            t,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
         self.assertFalse(cache.enabled)
         text = "Hello world!" * 500 + "<|im_end|>suffix e\u0301"
         self.assertSequenceEqual(
@@ -426,7 +448,10 @@ class PromptTokenizationTests(unittest.TestCase):
             [AddedToken("hello<|im_end", normalized=False)]
         )
         cache = PromptTokenizer(
-            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, 4
+            self.tokenizer,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(cache.enabled)
         text = "Hello world!" * 500 + "hello<|im_end|>suffix"
@@ -489,7 +514,12 @@ class PromptTokenizationTests(unittest.TestCase):
             ("one character", changed(added("\u00a7", normalized=False)), "quoted"),
         ):
             with self.subTest(name), self.assertRaisesRegex(ValueError, reason):
-                PromptTokenizer(t, QWEN.message_boundary, NATIVE_CONTEXT, 4)
+                PromptTokenizer(
+                    t,
+                    QWEN.message_boundary,
+                    NATIVE_CONTEXT,
+                    serve_options.DEFAULT_CONCURRENT_REQUESTS,
+                )
 
     def test_a_token_add_tokens_adds_is_the_templates_and_never_a_clients(self):
         """A fine-tune's add_tokens adds a normalized token, which the
@@ -503,7 +533,12 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertTrue(
             t.backend_tokenizer.get_added_tokens_decoder()[token_id].normalized
         )
-        cache = PromptTokenizer(t, QWEN.message_boundary, NATIVE_CONTEXT, 4)
+        cache = PromptTokenizer(
+            t,
+            QWEN.message_boundary,
+            NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
         history = "<|im_start|>system\n" + "Release notes. " * 400 + "<|im_end|>\n"
         template = history + "<|im_start|>assistant\n<tasK>Hello world!<|im_end|>"
         # The second encodes from the first's tokens.

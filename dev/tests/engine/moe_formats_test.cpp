@@ -25,8 +25,6 @@ MetalBuffer::MetalBuffer(MetalBuffer &&) noexcept = default;
 MetalBuffer &MetalBuffer::operator=(MetalBuffer &&) noexcept = default;
 MetalBuffer::operator bool() const noexcept { return static_cast<bool>(impl_); }
 } // namespace splash::metal
-// As ops/LinearGguf.cpp has it.
-const QuantFormat &splash::ops::QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
 
 using namespace splash;
 using splash::test::require;

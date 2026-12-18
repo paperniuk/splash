@@ -538,9 +538,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   const auto plan = [&](std::span<const kv::ChunkedPrefillParams> lanes, ops::StepKind step, uint32_t cores = kCores,
                         uint32_t slots = SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits) {
-    ops::AttentionCalibration row = attentionRow(8);
-    row.chunkPart.reset();
-    row.chunkListPart.reset();
+    ops::AttentionCalibration row = kTileRow;
     if (!sparse) row.cores = cores;
     return planOf(lanes, step, queryHeads, layout, kInt8, slots, row);
   };
