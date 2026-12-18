@@ -140,7 +140,7 @@ private:
   // state columns in each lane's matrix, the sequences' states in and out,
   // and the states captured inside them. A decode step's convolutions run
   // inside its mix (ops::ShortConvVerify) and its experts' combine
-  // (ops::MoeCombineConvolution).
+  // (ops::MoE::addCombineConvolution).
   void addPromptConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
                             const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
                             ops::ShortConvOutput output) const;
