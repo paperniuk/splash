@@ -558,7 +558,7 @@ void fillNoise(const metal::MetalBuffer &buffer, uint64_t count, uint32_t seed, 
 // A relative attention case over a fixture's pages, planned and encoded as
 // Inkling2LoopTarget plans and encodes a layer: a prompt chunk's store and
 // attention over the runtime's sequence workspace, or a decode step's
-// attention over its lanes' workspaces.
+// attention over its lanes' workspace.
 RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &fixture, bool prefill,
                           RelativeAttentionVariant variant, const ExecutionPlans &plans) {
   const AttentionFixturePlan &plan = fixture.plan();
@@ -597,7 +597,7 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
   result.output = sharedBuffer<uint16_t>(
       backend, rows * RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension, "inkling-output");
   const AttentionWorkspace capacity = prefill ? RelativeAttention::sequenceWorkspace(layout)
-                                              : RelativeAttention::stepWorkspace(layout, std::max(plan.lanes, 2u));
+                                              : RelativeAttention::stepWorkspace(layout, plan.lanes);
   const RelativeAttentionPlan attention =
       RelativeAttention::plan(sequences, layout, plans.calibration().attention, Int8Activations::On, capacity, variant,
                               prefill ? StepKind::Prefill : StepKind::Decode);

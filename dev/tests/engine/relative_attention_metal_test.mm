@@ -367,9 +367,12 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
 }
 
 // A step's plan on this device, or at `splits` a part, in the workspaces the
-// runtime holds for it, two lanes' at least, its INT8 pages scored with INT8
-// queries or never, as the case says; with passPages, that of a device whose
-// caches hold so many pages and which few parts fill.
+// runtime holds for it: a decode step's its lanes' own
+// (Inkling2LoopTarget's), in which the plan caps a lane's splits, or two
+// lanes' where `splits` forces more than one lane's holds; a prompt chunk's
+// sequences' each, two at least. Its INT8 pages are scored with INT8 queries
+// or never, as the case says; with passPages, the plan is that of a device
+// whose caches hold so many pages and which few parts fill.
 ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case &data, const Step &step,
                                   ops::StepKind kind, std::optional<uint32_t> splits = std::nullopt,
                                   uint32_t passPages = 0) {
@@ -383,7 +386,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
   const uint32_t lanes = std::max(data.lanes, 2u);
   const ops::AttentionWorkspace sequence = RelativeAttention::sequenceWorkspace(data.layout);
   const ops::AttentionWorkspace workspace =
-      decode ? RelativeAttention::stepWorkspace(data.layout, lanes)
+      decode ? RelativeAttention::stepWorkspace(data.layout, splits ? lanes : data.lanes)
              : ops::AttentionWorkspace{sequence.partialsBytes * lanes, sequence.statisticsBytes * lanes};
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, calibration, ops::Int8Activations::On, workspace,
                                  data.variant, kind, splits);
@@ -967,10 +970,12 @@ int main(int argc, char **argv) {
       // Decode steps, before, at and past the window and the extent, and past
       // 8192: chains of one to four lanes of the narrow cap's rows, and of a
       // row a lane (a cycle without a draft); trees of the narrow cap and of a
-      // verify block's rows, whole and of fewer rows on the device; a full
-      // batch of lanes at the same histories in turn; and every split count,
-      // of rows on two pages, which at some are two splits', each of which
-      // stores its own page's.
+      // verify block's rows, whole and of fewer rows on the device; a lone
+      // lane of a verify block's rows after a long history, a server's of
+      // one lane (--max-concurrent-requests 1), whose workspace of one lane
+      // caps its splits; a full batch of lanes at the same histories in
+      // turn; and every split count, of rows on two pages, which at some are
+      // two splits', each of which stores its own page's.
       for (const auto variant : {kSliding, kFull}) {
         constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
         constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};
@@ -987,6 +992,8 @@ int main(int argc, char **argv) {
         checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{9, 1, 16, 12}, true);
         checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{16, 2, 3, 2}, true,
                     {}, true);
+        checkDecode(backend, format, int8Queries, variant, std::array<uint32_t, 1>{20000}, kWide,
+                    std::array<uint32_t, 1>{kWide}, true);
         checkDecode(backend, format, int8Queries, variant, test::tiled(kEvery, SPLASH_MAXIMUM_BATCH_WIDTH), kLaneRows,
                     test::tiled(kEight, SPLASH_MAXIMUM_BATCH_WIDTH), true);
         std::vector<uint32_t> splits(SPLASH_RELATIVE_ATTENTION_SPLITS);
