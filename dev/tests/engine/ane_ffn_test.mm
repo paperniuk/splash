@@ -10,7 +10,8 @@
 //   Metal allocates what plannedBytes plans, and chunks of the fewest rows, of a count between two functions and of the
 //   most rows compute what the GPU computes alone within int8's error, as do quiet rows, whose intermediate values
 //   fp16 barely holds, and rows of a hidden channel of about 1e5; commands in two pipelined steps compute bit for bit
-//   what one step computes, and a step joins before the next and the commit; verify() passes every function of either
+//   what their halves compute as commands of one step, and within int8's error what the GPU computes alone, and a
+//   step joins before the next and the commit; verify() passes every function of either
 //   model and fails a function bound to another's procedure; layers it is given out of order are refused, and it keeps
 //   what it needs of the layers it was built from; an infinity in the ANE's output stops it; its program unloaded for
 //   the idle release and loaded again computes what it computed before, and a command encoded or in flight refuses the
@@ -518,6 +519,18 @@ void fillRows(const Chunk &chunk, uint32_t rows, Scale row) {
   for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i) values[i] = floatToBf16(normal(rng) * row(i / kHidden));
 }
 
+// The chunk's rows from row `first` on: its normalized and hidden rows; the FFN's scratch is the chunk's.
+Chunk rowsFrom(MetalBackend &backend, const Chunk &chunk, uint32_t first) {
+  const auto view = [&](const MetalBuffer &buffer) {
+    const uint64_t offset = uint64_t{first} * kHidden * 2;
+    return backend.view(buffer, offset, buffer.sizeBytes() - offset);
+  };
+  Chunk rows = chunk;
+  rows.ffn.normalized = view(chunk.ffn.normalized);
+  rows.hidden = {view(chunk.hidden[0]), view(chunk.hidden[1])};
+  return rows;
+}
+
 // A forward of every layer's FFN of a chunk's `rows` normalized rows from a zero residual, split where `split` takes
 // the chunk and on the GPU alone otherwise, as the target's prefill encodes it: in the two steps the split's first
 // step's rows cut it into (AneFfn::firstStepRows), each step's buffers its rows of the chunk's, a step's join after
@@ -536,7 +549,7 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   CommandGraph graph;
   const bool splits = split && split->splits(rows);
   if (split) static_cast<void>(split->begin(split->steps(rows)));
-  // Each step's rows from `first` of the chunk's: its normalized and hidden rows.
+  // Each step's rows from `first` of the chunk's (rowsFrom).
   struct Step {
     uint32_t first, rows;
     PrefillFfnBuffers ffn;
@@ -546,13 +559,8 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   std::vector<Step> steps;
   for (const auto &[first, count] : {std::pair{0u, firstRows}, std::pair{firstRows, rows - firstRows}}) {
     if (!count) continue;
-    const auto view = [&](const MetalBuffer &buffer) {
-      const uint64_t offset = uint64_t{first} * kHidden * 2;
-      return backend.view(buffer, offset, buffer.sizeBytes() - offset);
-    };
-    PrefillFfnBuffers rowsFfn = ffn;
-    rowsFfn.normalized = view(ffn.normalized);
-    steps.push_back({first, count, rowsFfn, {view(hidden[0]), view(hidden[1])}});
+    const Chunk at = rowsFrom(backend, chunk, first);
+    steps.push_back({first, count, at.ffn, at.hidden});
   }
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
     for (const Step &step : steps) {
@@ -711,10 +719,16 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
 }
 
 // A command the split takes from 1,024 rows runs as two steps, its halves, each on the function of its rows, whose layers
-// interleave; every row computes what one step of the command's rows computes, whose function's rows differ: the ANE
-// computes each row alike whatever its function's rows. A share of one step beside a larger share of two, which reads
-// the leading rows of the same surfaces, computes what a split of that share alone computes, the larger share's two
-// steps what that share's do alone. A step's join must come before the next add and before the commit.
+// interleave: every row computes, bit for bit, what its half computes as a command of one step, and the command lies
+// within int8's error of the GPU alone. It need not compute what one step of the command's rows does: the GPU's part of
+// a step plans its tiles at the step's rows (ops::prefillTakes), as the target plans each prefill step's, so that a
+// half may run another tile than the whole command, whose sums go in another order. On Apple10 the GGUF model's Q4_K
+// gate and up (layer 0's, and layer 2's gate) run the matrix tile at 512 rows on 20 and 32 cores, where 48 column
+// tiles of 11 row groups are fewer than 28 threadgroups a core, and the prefill tile at 1024: the command of 1024
+// rows came 0.0033% RMS from one step on a 20-core M5 Pro. 32 cores run the matrix tile at 550 rows too, and 40 cores
+// at 1024. A share of one step beside a larger share of two, which reads the leading rows of the same surfaces,
+// computes what a split of that share alone computes, the larger share's two steps what that share's do alone. A
+// step's join must come before the next add and before the commit.
 void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
   if (two->firstStepRows(AneFfn::kMaximumRows) != AneFfn::kMaximumRows / 2 || two->firstStepRows(1100) != 550 ||
@@ -722,14 +736,21 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
     fail(model.name + ": the split's first steps are not the halves of commands of 1,024 rows or more");
   fillRows(chunk, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   for (const uint32_t rows : {AneFfn::kMaximumRows, 1100u, 2 * AneFfn::kMinimumRows}) {
-    const Forward oneStep = forward(backend, linear, model, one.get(), chunk, rows);
+    const uint32_t first = two->firstStepRows(rows);
     const Forward twoSteps = forward(backend, linear, model, two.get(), chunk, rows);
-    const auto [error, finite] = difference(oneStep, twoSteps);
+    Forward halves = forward(backend, linear, model, one.get(), chunk, first);
+    const Forward second = forward(backend, linear, model, one.get(), rowsFrom(backend, chunk, first), rows - first);
+    halves.bits.insert(halves.bits.end(), second.bits.begin(), second.bits.end());
+    halves.usable &= second.usable;
+    const Forward oneStep = forward(backend, linear, model, one.get(), chunk, rows),
+                  alone = forward(backend, linear, model, nullptr, chunk, rows);
+    const auto [error, finite] = difference(alone, twoSteps);
     std::cout << "  " << model.name << ", " << rows << " rows in two steps: " << 100.0 * error
-              << "% RMS from one step, " << twoSteps.milliseconds << " ms against " << oneStep.milliseconds << " ms\n";
-    if (!oneStep.usable || !twoSteps.usable || !finite || oneStep.bits != twoSteps.bits)
-      fail(model.name + ", " + std::to_string(rows) + " rows: two steps computed other rows than one, " +
-           std::to_string(100.0 * error) + "% RMS");
+              << "% RMS from the GPU alone, " << 100.0 * difference(oneStep, twoSteps).first << "% from one step, "
+              << twoSteps.milliseconds << " ms against " << oneStep.milliseconds << " ms\n";
+    if (!halves.usable || !twoSteps.usable || !finite || !(error <= kMaximumError) || halves.bits != twoSteps.bits)
+      fail(model.name + ", " + std::to_string(rows) + " rows: two steps computed other rows than their halves in " +
+           "one step each, or " + std::to_string(100.0 * error) + "% RMS from the GPU alone");
   }
   // Shares of 4 units in one step to 1,023 rows and of 6 in two from 1,024, against each share alone.
   constexpr uint32_t kSmall = 4;
@@ -756,8 +777,9 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   test::rejects([&] { one->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows); }, "no command of this kind",
                 model.name + ": a split of one step took a command of two");
   static_cast<void>(two->begin(AneFfn::Steps::Two));
-  section("pipelined: " + model.name + " commands of 2048, 1100 and 1024 rows in two steps compute what one step does, "
-          "two shares in one program what each computes alone, and a step joins before the next and the commit");
+  section("pipelined: " + model.name + " commands of 2048, 1100 and 1024 rows in two steps compute what their halves "
+          "do in one step each and within int8's error of the GPU alone, two shares in one program what each computes "
+          "alone, and a step joins before the next and the commit");
 }
 
 // A program whose function of 640 rows is bound to the procedure of 512 rows leaves rows of the ANE's output
