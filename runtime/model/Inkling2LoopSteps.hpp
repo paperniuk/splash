@@ -80,13 +80,15 @@ public:
   // there, which its target writes at construction and again once their
   // memory came back (QwenTarget::scratchBuffers, writeScratchConstants):
   // the zeros, and each weight layer's bias table from `weights`, which come
-  // back before the scratch does (engine::ReleasableMemory). Gives whether
-  // each table's second rows hold anything (ops::RelativeAttentionBias::low).
+  // back before the scratch does (engine::ReleasableMemory), with whether
+  // its second rows hold anything (bias).
   [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
-  std::vector<bool> writeConstants(const Inkling2LoopWeights &weights) const;
-  // Weight layer `layer`'s bias table as the attention's kernels read it, in
-  // the decode scratch, which a prompt chunk's attention reads too.
-  [[nodiscard]] const metal::MetalBuffer &biasTable(uint32_t layer) const noexcept { return biasTables_[layer]; }
+  void writeConstants(const Inkling2LoopWeights &weights);
+  // Weight layer `layer`'s bias as the attention's kernels read it: its
+  // table, in the decode scratch, which a prompt chunk's attention reads too,
+  // and whether its second rows hold anything (ops::RelativeAttentionBias),
+  // as writeConstants wrote them.
+  [[nodiscard]] const ops::RelativeAttentionBias &bias(uint32_t layer) const noexcept { return biases_[layer]; }
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Inkling2LoopScratch prefillScratch(uint32_t index) const;
@@ -114,8 +116,9 @@ private:
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;
-  // Each weight layer's bias table, a view of the decode scratch's.
-  std::vector<metal::MetalBuffer> biasTables_;
+  // Each weight layer's bias: its table, a view of the decode scratch's, and
+  // its flag (writeConstants).
+  std::vector<ops::RelativeAttentionBias> biases_;
 };
 
 } // namespace splash::model

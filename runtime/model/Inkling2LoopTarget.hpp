@@ -40,7 +40,7 @@ public:
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
-  void writeScratchConstants() const override;
+  void writeScratchConstants() override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -151,9 +151,6 @@ private:
   // Each weight layer's key and value projections side by side
   // (keyValueProjection), which a decode step runs where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
-  // Whether each weight layer's bias table's second rows hold anything
-  // (Inkling2LoopSteps::writeConstants).
-  std::vector<bool> biasLow_;
 };
 
 } // namespace splash::model

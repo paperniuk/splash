@@ -535,7 +535,7 @@ public:
   // and again once the runtime's step scratch took their memory back
   // (StepScratch).
   [[nodiscard]] virtual std::vector<metal::MetalBuffer> scratchBuffers() const;
-  virtual void writeScratchConstants() const;
+  virtual void writeScratchConstants();
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;

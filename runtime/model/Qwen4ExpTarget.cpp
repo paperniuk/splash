@@ -132,7 +132,7 @@ QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { 
 
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::scratchBuffers() const { return steps_.buffers(); }
 
-void Qwen4ExpTarget::writeScratchConstants() const { steps_.writeConstants(); }
+void Qwen4ExpTarget::writeScratchConstants() { steps_.writeConstants(); }
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
