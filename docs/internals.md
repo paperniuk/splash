@@ -1521,8 +1521,9 @@ In int8 activations (`LinearConfig::decodeInt8`, rule 2) the rotation
 writes int8 rows instead (`gguf_rotate_int8`), one fp32 scale per row and
 rotation block, whose values the rotation spreads evenly, and the staged plan
 runs the int8 tiles, the staged tiles' dispatches on int8 stages
-(`gguf_decode_int8_pq20_m<rows>_<e>`, `_gate_up` and
-`gguf_decode_int8_pq20_fused_m<rows>`), at 16 or 32 rows, a decode step's plan
+(`gguf_decode_int8_pq20_m<rows>`, whose pipelines take their epilogue as the
+staged ones do, `_gate_up` and `gguf_decode_int8_pq20_fused_m<rows>`), at 16
+or 32 rows, a decode step's plan
 of more in row groups of them (`ops::int8RowGroups`): PQ2_0's two-bit
 codes q stand for q - 1, exact in int8, staged at a byte per weight, and the
 neural accelerator multiplies int8 at twice its bf16 rate. The 27B Bonsai's projections take 9-31% less time there than on

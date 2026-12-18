@@ -27,9 +27,9 @@ namespace {
 constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 static_assert(QUANT_TILE_ROWS % GGUF_TILE_COLUMNS == 0, "an int8 prefill column tile lies inside one plane tile");
 
-// A staged decode kernel of a format at `rows` rows: gguf_decode_<format>_m<rows>, whose pipeline's constant picks its
-// epilogue (specializeEpilogue), and its one-pass gate/up _gate_up; in int8 activations (LinearConfig::decodeInt8)
-// gguf_decode_int8_<format>_m<rows>_<suffix>, a kernel an epilogue.
+// A staged decode kernel of a format at `rows` rows: gguf_decode_<format>_m<rows>, or in int8 activations
+// (LinearConfig::decodeInt8) gguf_decode_int8_<format>_m<rows>, whose pipeline's constant picks its epilogue
+// (specializeEpilogue), and its one-pass gate/up _gate_up.
 std::string decodeKernel(bool int8, const char *format, uint32_t rows, std::string_view suffix = {}) {
   std::string name = std::string(int8 ? "gguf_decode_int8_" : "gguf_decode_") + format + "_m" + std::to_string(rows);
   return suffix.empty() ? name : name + "_" + std::string(suffix);
@@ -75,8 +75,8 @@ char epilogueSuffix(LinearEpilogue epilogue) noexcept {
          : epilogue == LinearEpilogue::HyperMix ? 'u'
                                                 : 'g';
 }
-// Specializes the last dispatch's pipeline, a staged or register decode tile of one tensor, to what it stores of its
-// sums (GGUF_CONSTANT_DECODE_EPILOGUE) for the epilogue of that suffix.
+// Specializes the last dispatch's pipeline, a staged, int8 or register decode tile of one tensor, to what it stores of
+// its sums (GGUF_CONSTANT_DECODE_EPILOGUE) for the epilogue of that suffix.
 void specializeEpilogue(metal::CommandGraph &graph, char suffix, FloatOutput destination) {
   graph.specialize({{GGUF_CONSTANT_DECODE_EPILOGUE, destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
                                                     : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
@@ -519,13 +519,11 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
             throw std::invalid_argument("the int8 tiles take segments of one format, whole blocks of it per split");
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(config.decodeInt8 ? kernelInstance(decodeKernel(true, s.name(), height, std::string_view(&epilogue, 1)),
-                                                 plan.destination())
-                                : decodeKernel(false, s.name(), height),
+    graph.add(decodeKernel(config.decodeInt8, s.name(), height),
               {b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, splits, n, s.columnOffset, config.spread},
               tileGrid(s.outputSize), {GGUF_STAGED_THREADS, 1, 1});
-    if (!config.decodeInt8) specializeEpilogue(graph, epilogue, plan.destination());
+    specializeEpilogue(graph, epilogue, plan.destination());
   };
   // A fused projection's segments in one dispatch (gguf_decode_fused_m*),
   // in tile order (heaviestFirst).

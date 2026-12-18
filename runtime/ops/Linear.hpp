@@ -355,7 +355,7 @@ struct LinearConfig final {
   // GgufStaged plan on a decode tile of rotated PQ2_0 segments in int8
   // activations: the rotated input as int8 rows, one scale per row and
   // rotation block (gguf_rotate_int8), into the int8 tiles
-  // (gguf_decode_int8_pq20_m<rows>_*) at the plan's storage rows, splits,
+  // (gguf_decode_int8_pq20_m<rows>*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
