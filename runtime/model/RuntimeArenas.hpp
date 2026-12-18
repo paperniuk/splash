@@ -250,7 +250,7 @@ enum class TargetTensor : uint32_t {
   Hidden1,
   Normalized,
   GdnPacked,
-  GdnKeys,
+  GdnKeyRows,
   GdnValues,
   GdnDecay,
   GdnBeta,
@@ -351,7 +351,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
   case TargetTensor::GdnPacked:
-  case TargetTensor::GdnKeys:
+  case TargetTensor::GdnKeyRows:
   case TargetTensor::GdnValues:
   case TargetTensor::GdnDecay:
   case TargetTensor::GdnBeta:

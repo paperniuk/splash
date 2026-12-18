@@ -287,7 +287,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
   buffers.normalized = t(TargetTensor::Normalized);
   buffers.gdnPacked = t(TargetTensor::GdnPacked);
-  buffers.gdnKeys = t(TargetTensor::GdnKeys);
+  buffers.gdnKeyRows = t(TargetTensor::GdnKeyRows);
   buffers.gdnValues = t(TargetTensor::GdnValues);
   buffers.gdnDecay = t(TargetTensor::GdnDecay);
   buffers.gdnBeta = t(TargetTensor::GdnBeta);

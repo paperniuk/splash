@@ -184,6 +184,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t gdnKeyWidth() const noexcept {
     return gdnKeyHeads * gdnHeadDimension;
   }
+  // A GDN row's keys and its queries (ops::GdnPrefillBuffers::keyRows).
+  [[nodiscard]] constexpr uint32_t gdnKeyRowsWidth() const noexcept { return 2 * gdnKeyWidth(); }
   [[nodiscard]] constexpr uint32_t capturedHiddenSize() const noexcept {
     return hiddenSize * captureLayerCount;
   }
@@ -324,7 +326,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
-  metal::MetalBuffer gdnKeys;
+  metal::MetalBuffer gdnKeyRows;
   metal::MetalBuffer gdnValues;
   metal::MetalBuffer gdnDecay;
   metal::MetalBuffer gdnBeta;
