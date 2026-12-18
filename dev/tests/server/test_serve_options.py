@@ -441,6 +441,18 @@ class ServeOptionsTests(unittest.TestCase):
             ),
         )
 
+    def test_the_decode_gap_is_the_engines(self):
+        # Both parsers give --decode-gap at its default, which must be the
+        # engine's G (runtime/engine/Scheduler.hpp), so that a server left at
+        # its default runs the engine at its own.
+        source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
+        engine = float(
+            re.search(r"kDefaultDecodeGapMilliseconds = ([\d.]+);", source).group(1)
+        )
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__):
+                self.assertEqual(parse(required).decode_gap, engine)
+
     def test_queue_size_follows_the_lanes(self):
         # Auto admits twice the lanes, at least 32; a size set stays, and one
         # below the lanes is raised to them, by both parsers.

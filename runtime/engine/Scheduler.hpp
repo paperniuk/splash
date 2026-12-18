@@ -27,6 +27,10 @@ enum class Phase : uint8_t {
   Failed,
 };
 
+// G's default, --decode-gap's: the server's too, which a server test holds to
+// this (dev/tests/server/test_serve_options.py).
+inline constexpr double kDefaultDecodeGapMilliseconds = 500.0;
+
 // What the scheduler plans with, which a start sets (EngineConfig::scheduling)
 // and the scheduler's constructor checks.
 struct SchedulerConfig final {
@@ -46,7 +50,7 @@ struct SchedulerConfig final {
   // rows (Scheduler::cutRows). While such a prefill waits, G bounds a decode
   // cycle too, by its step's predicted cost
   // (BatchPlan::cycleBoundMilliseconds). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
   // The most of a contended prefill unit's time, above none and at most all,
   // its commands' fixed part may take: where it would take more of G, the
   // unit takes the time it takes this share of, a long prompt's only while

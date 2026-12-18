@@ -61,7 +61,7 @@ struct NativeArguments final {
   double decodeShare = SchedulerConfig{}.decodeShare;
   // --decode-gap MS: G (SchedulerConfig::decodeGapMilliseconds), whole
   // milliseconds up to the loop-stall budget (supervision::kLoopStall).
-  double decodeGapMilliseconds = SchedulerConfig{}.decodeGapMilliseconds;
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
   // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
   // work from Ready on (NativeLoopConfig::gpuSharePercent).
   uint32_t gpuSharePercent = 100;
