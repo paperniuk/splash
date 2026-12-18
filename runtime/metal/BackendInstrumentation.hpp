@@ -113,6 +113,11 @@ public:
   // experts with it.
   static void snapshotEvery(MetalBackend &backend, std::string prefix, uint32_t fromLast);
   [[nodiscard]] static std::vector<DispatchSnapshot> takeSnapshots(MetalBackend &backend);
+  // Overrides the system memory pressure signal the Apple7/8 residency
+  // heartbeat reads: true forces pressure on, false forces it off, and
+  // std::nullopt restores the live kernel sample. No effect on Apple9 and
+  // later, whose heartbeat never rests.
+  static void setResidencyMemoryPressure(MetalBackend &backend, std::optional<bool> pressured);
 };
 
 } // namespace splash::metal

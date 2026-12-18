@@ -1247,9 +1247,10 @@ void allocationDoesNotRequestResidency(const std::string &metallibPath) {
 }
 
 // On Apple7/8 the heartbeat requests nothing while commands follow one
-// another, as a decode's do (Residency::kQuiet), and requests the set again
-// once they stop (fork issue #128). On Apple9 and later it requests it as
-// upstream does, which this test leaves to the others.
+// another near the working-set limit or under memory pressure (Residency::
+// kQuiet), and requests the set again once they stop (fork issues #128, #177).
+// On Apple9 and later it requests it as upstream does, which this test leaves
+// to the others.
 void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
     constexpr auto kBusy = std::chrono::milliseconds(2500);
     ResidencyCalls calls;
@@ -1258,6 +1259,7 @@ void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
         std::cout << "SKIP heartbeat rests while commands run: Apple9 or later\n";
         return;
     }
+    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
     MetalBuffer used = sharedBuffer(backend, static_cast<uint64_t>(getpagesize()));
     *static_cast<uint32_t *>(used.contents()) = 0;
     const uint32_t count = 1, increment = 1;
@@ -1290,8 +1292,8 @@ void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
 }
 
 // On Apple7/8 a command longer than the keep-alive and the quiet period, as
-// a long prefill is, neither requests the set nor ends residency under
-// itself: the heartbeat rests while it is in flight, and the keep-alive
+// a long prefill is, neither requests the set while resting (under pressure or
+// near the working-set limit) nor ends residency under itself: the keep-alive
 // counts from the last beat that found it in flight. The set lapses once the
 // keep-alive passes after it.
 void longCommandKeepsResidency(const std::string &metallibPath) {
@@ -1303,6 +1305,7 @@ void longCommandKeepsResidency(const std::string &metallibPath) {
         std::cout << "SKIP a long command keeps residency: Apple9 or later\n";
         return;
     }
+    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -1329,9 +1332,10 @@ void longCommandKeepsResidency(const std::string &metallibPath) {
 }
 
 // On Apple7/8 the quiet period counts from a command's completion, not its
-// submission: after a command longer than it, a gap shorter than it before
-// the next command, as an image's encode before its prefill, requests
-// nothing. The set is requested again once the quiet period passes.
+// submission: while resting (under pressure or near the working-set limit),
+// after a command longer than it, a gap shorter than it before the next
+// command, as an image's encode before its prefill, requests nothing. The set
+// is requested again once the quiet period passes.
 void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
     constexpr auto kStep = std::chrono::milliseconds(1500);
     constexpr auto kGap = std::chrono::milliseconds(600);
@@ -1341,6 +1345,7 @@ void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
         std::cout << "SKIP heartbeat rests after a long command: Apple9 or later\n";
         return;
     }
+    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
     MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
     auto *value = static_cast<volatile uint32_t *>(buffer.contents());
     *value = 0;
@@ -1360,6 +1365,46 @@ void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
             "the heartbeat did not request the set again after the quiet period");
     std::cout << "PASS heartbeat rests after a long command step_ms=" << kStep.count()
               << " gap_ms=" << kGap.count() << '\n';
+}
+
+// On Apple7/8, far from the working-set limit and without memory pressure, the
+// heartbeat keeps requesting residency while commands run back to back, as
+// upstream does (fork issue #177).
+void heartbeatRequestsFarFromLimit(const std::string &metallibPath) {
+    constexpr auto kBusy = std::chrono::milliseconds(2000);
+    ResidencyCalls calls;
+    MetalBackend backend(metallibPath);
+    if (backend.capabilities().appleGpuFamily >= 9) {
+        std::cout << "SKIP heartbeat requests far from limit: Apple9 or later\n";
+        return;
+    }
+    BackendInstrumentation::setResidencyMemoryPressure(backend, false);
+    MetalBuffer used = sharedBuffer(backend, static_cast<uint64_t>(getpagesize()));
+    *static_cast<uint32_t *>(used.contents()) = 0;
+    const uint32_t count = 1, increment = 1;
+    const ComputeDispatch dispatch{"test_add_u32", {{0, used}},
+        {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}},
+        {1, 1, 1}, {1, 1, 1}};
+    (void)backend.submitCommandAsync({&dispatch, 1}).wait();
+    require(waitFor([&] { return calls.requests != 0; }, std::chrono::seconds(1)),
+            "the set was not held before the commands");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const unsigned before = calls.requests;
+    uint32_t commands = 1;
+    const auto end = std::chrono::steady_clock::now() + kBusy;
+    while (std::chrono::steady_clock::now() < end) {
+        (void)backend.submitCommandAsync({&dispatch, 1}).wait();
+        ++commands;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const unsigned busy = calls.requests - before;
+    require(busy >= 2, "the heartbeat requested residency only " + std::to_string(busy) +
+                           " times while commands ran far from the working-set limit");
+    require(*static_cast<uint32_t *>(used.contents()) == commands,
+            "a command while the heartbeat requested far from the limit produced the wrong result");
+    require(calls.ends == 0, "the heartbeat ended residency within the keep-alive");
+    std::cout << "PASS heartbeat requests far from limit commands=" << commands
+              << " requests=" << busy << '\n';
 }
 
 // Allocating, lapsing and holding again race the heartbeat while another
@@ -4352,6 +4397,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
         {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
         {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
+        {"heartbeatRequestsFarFromLimit", [] { heartbeatRequestsFarFromLimit(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
         {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
         {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},
