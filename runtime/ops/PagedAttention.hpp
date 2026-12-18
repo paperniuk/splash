@@ -364,11 +364,12 @@ public:
   // prompt chunk's sequences', but for a dense one that runs in parts
   // (AttentionPlan::chunk), whose splits are those whose modeled time is least
   // on the device beside the chunk's other sequences (chunkSplits), so that a
-  // sequence alone fills the GPU and those of a full one take a split each. The
-  // dense lanes of a decode `step` of several, which share its lane cap, take
-  // at most those: the device picks theirs by the calibration's
-  // `denseDecodeTile` and `cores` once it has written their rows
-  // (addStepSplits). With `int8Activations` on, the plan's queries score as
+  // sequence alone fills the GPU and those of a full one take a split each (a
+  // row that gives the parts costs where its matmul lanes are not quads, the
+  // parts' layout, is refused). The dense lanes of a decode `step` of several,
+  // which share its lane cap, take at most those: the device picks theirs by
+  // the calibration's `denseDecodeTile` and `cores` once it has written their
+  // rows (addStepSplits). With `int8Activations` on, the plan's queries score as
   // INT8 against INT8 pages (the dense kernels' q8q entries) where some tile's
   // splits, as many as attentionSplits gives its sequence, read at least the
   // device's `int8QueriesFromPages` pages each: a command's sequences share the

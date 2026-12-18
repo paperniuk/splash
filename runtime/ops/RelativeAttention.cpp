@@ -116,6 +116,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   const uint32_t int8FromPages = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8
                                      ? calibration.int8QueriesFromPages
                                      : kNever;
+  // relative_attention.metal compiles INT8 queries in the quads layout alone.
+  if (int8FromPages != kNever && calibration.matmulLanes != MatmulLanes::Quads)
+    throw std::invalid_argument("no relative attention kernel scores INT8 queries in this family's matmul lanes");
   if (!decode && !splits)
     plan.passPages_ = calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead());
   // The pages every part of the sequences reads, of which each takes its share

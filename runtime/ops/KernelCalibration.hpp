@@ -298,7 +298,9 @@ struct AttentionCalibration final {
   uint32_t int8QueriesFromPages;
   // A part's costs (chunk_attention_tile.h), of heads of 256 dimensions, which
   // the splits of a dense prompt chunk's sequences follow (chunkSplits). A GPU
-  // without them runs the chunk in the decode step's tiles.
+  // without them runs the chunk in the decode step's tiles, and so does every
+  // family whose lanes are not quads, the parts' layout (PagedAttention::plan
+  // refuses a row that gives it costs).
   std::optional<ChunkPartCosts> chunkPart;
   // The same through block lists (sparse_chunk_tile.h), a page's costs those of
   // a step of a list, SPLASH_ATTENTION_CHUNK_LIST_STEP blocks.

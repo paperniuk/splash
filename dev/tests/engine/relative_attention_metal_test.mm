@@ -865,9 +865,16 @@ void checkPlans(const metal::MetalBackend &backend) {
                   chunks.parts(chunks.sequences()[0]) == 29 && chunks.dispatches().size() == 1 &&
                   chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
               "a prompt chunk's plan is not its parts'");
-      require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
-                  "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
-              "INT8 queries score INT8 pages alone");
+      // INT8 queries score INT8 pages alone, in the quads layout alone: a row
+      // of pairs that asks for them is refused.
+      if (quads || format != kv::Format::Int8)
+        require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
+                    "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
+                "INT8 queries score INT8 pages alone");
+      else
+        rejects([&] { static_cast<void>(of(prompt, 1, ops::StepKind::Prefill)); },
+                "no relative attention kernel scores INT8 queries",
+                "a row of pairs planned INT8 queries, which no kernel of its lanes scores");
       require(of(few, ops::kNever, ops::StepKind::Prefill).sequences()[0].splits >= chunks.sequences()[0].splits,
               "fewer rows take fewer splits of one history");
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {

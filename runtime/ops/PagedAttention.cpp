@@ -326,9 +326,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   const bool sparse = selectsBlocks(layout);
-  // A part's costs of a prompt chunk, where the device runs it in parts.
+  // A part's costs of a prompt chunk, where the device runs it in parts. The parts are compiled for the quads
+  // layout alone (chunk_attention_tile.h): a row that gives a family of other lanes their costs is refused.
   const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
   const bool inParts = step == StepKind::Prefill && costs;
+  if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
+    throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);

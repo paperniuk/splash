@@ -773,6 +773,48 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
   require(apart > 100, "no decode step's rows lie on two splits' pages");
 }
 
+// A prompt chunk's parts and relative attention's INT8 queries are compiled for
+// the quads layout alone (MatmulLanes): a row of Apple9's pairs given the parts'
+// costs, or asking for INT8 queries, is refused rather than planned, which would
+// permute their products' rows and columns; the same rows of quads plan them.
+void quadsKernelsRefuseOtherLanes() {
+  const AttentionCalibration apple9 = KernelCalibration::of(device(9)).attention;
+  require(apple9.matmulLanes == MatmulLanes::Pairs &&
+              KernelCalibration::of(device(10)).attention.matmulLanes == MatmulLanes::Quads &&
+              KernelCalibration::of(device(11)).matmulLanes == MatmulLanes::Quads,
+          "the families' matmul lanes are not Apple9's pairs and Apple10's and Apple11's quads");
+  const AttentionShape &shape = attentionShapes[0];
+  const std::array chunk{sequenceOf(5000, 300)};
+  const AttentionWorkspace workspace{uint64_t{1} << 30, uint64_t{1} << 30};
+  AttentionCalibration parts = apple9;
+  parts.chunkPart = kApple10Attention.chunkPart;
+  AttentionCalibration quads = parts;
+  quads.matmulLanes = MatmulLanes::Quads;
+  require(PagedAttention::plan(chunk, shape.queryHeads, shape.layout, quads, Int8Activations::Off, workspace,
+                               StepKind::Prefill)
+              .chunk,
+          "a row of quads given the parts' costs plans no prompt chunk in parts");
+  rejects([&] { (void)PagedAttention::plan(chunk, shape.queryHeads, shape.layout, parts, Int8Activations::Off,
+                                           workspace, StepKind::Prefill); },
+          "a prompt chunk's parts are not this GPU family's",
+          "a row of pairs given the parts' costs planned a prompt chunk in parts");
+  const kv::Layout relative{.attentionLayers = 1, .kvHeads = RelativeAttention::kKvHeads,
+                            .headDimension = RelativeAttention::kHeadDimension, .format = kv::Format::Int8};
+  const RelativeAttentionVariant sliding{.windowTokens = RelativeAttention::kWindowTokens};
+  AttentionCalibration int8 = apple9;
+  int8.int8QueriesFromPages = 1;
+  rejects([&] { (void)RelativeAttention::plan(chunk, relative, int8, Int8Activations::On, workspace, sliding); },
+          "no relative attention kernel scores INT8 queries",
+          "a row of pairs planned relative attention's INT8 queries");
+  require(RelativeAttention::plan(chunk, relative, int8, Int8Activations::Off, workspace, sliding).pipeline() ==
+              "relative_attention_q8_pairs_w1023",
+          "a row of pairs does not plan bf16 queries in its kernels");
+  int8.matmulLanes = MatmulLanes::Quads;
+  require(RelativeAttention::plan(chunk, relative, int8, Int8Activations::On, workspace, sliding).pipeline() ==
+              "relative_attention_q8q_w1023",
+          "a row of quads does not plan INT8 queries");
+}
+
 } // namespace
 
 int main() {
@@ -790,6 +832,7 @@ int main() {
     draftGateUpScratch();
     invalidLookupsAndContextEdges();
     relativeStepsStoreOnPagesOfTheirOwn();
+    quadsKernelsRefuseOtherLanes();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
                  "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
     return 0;
