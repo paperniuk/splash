@@ -119,19 +119,19 @@ kernel void moe_expert_int8_down(device const char *codes [[buffer(0)]], device 
                                  uint2 group [[threadgroup_position_in_grid]], uint2 grid [[threadgroups_per_grid]],
                                  ushort lane [[thread_index_in_simdgroup]],
                                  ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
-  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const uint t = moe_first_tile(tile_count, p.down.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.down.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment s =
-      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
-  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
-  const uint across = p.output_size / GGUF_TILE_COLUMNS / grid.x;
+  const MoeGgufSegment s = moe_gguf_segment<Shared>(
+      tile.expert, p.down.experts, p.down.input_size, p.down.output_size, p.down.routed_format, p.down.shared_format,
+      slots, chunks, p.down.floor_slots, p.down.chunk_slots, 2, sw0, sw1, smeta);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.down.experts, 2);
+  const uint across = p.down.output_size / GGUF_TILE_COLUMNS / grid.x;
   for (uint i = 0; i < across; ++i) {
     const uint column0 = (group.x * across + i) * GGUF_TILE_COLUMNS + simd_group * kInt8FragN;
-    moe_int8_sums<F>(codes, scales, p.routes, [&](uint row) { return tile.first_row + row; }, tile.rows, p.input_size, s,
-                     column0, lane, [&](uint row, uint column, float v) {
-                       output[ulong(tile.first_row + row) * p.output_size + column0 + column] = bfloat(v * scale);
+    moe_int8_sums<F>(codes, scales, p.routes, [&](uint row) { return tile.first_row + row; }, tile.rows,
+                     p.down.input_size, s, column0, lane, [&](uint row, uint column, float v) {
+                       output[ulong(tile.first_row + row) * p.down.output_size + column0 + column] = bfloat(v * scale);
                      });
   }
 }

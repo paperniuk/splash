@@ -421,8 +421,9 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
             {scratch.intermediateCodes, scratch.intermediateScales, scratch.tileDescriptors, scratch.tileCount,
              down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, weights.slotTable,
              weights.expertScales},
-            MoeInt8ExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
-                                floorSlots, chunkSlots, MOE_TILES_ALL, rows * shape.routesPerToken()},
+            MoeInt8ExpertParams{{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
+                                 floorSlots, chunkSlots, MOE_TILES_ALL},
+                                rows * shape.routesPerToken()},
             {group.down_columns, tiles, 1},
             metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)},
             {GGUF_PREFILL_INT8_THREADS, 1, 1});
