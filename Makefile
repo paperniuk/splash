@@ -262,6 +262,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfnMeasurement.cpp \
 	runtime/ops/AneNemoFfn.cpp \
 	runtime/ops/AneNemoMixer.cpp \
+	runtime/ops/ResidentOps.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -346,6 +347,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/NemoChonk.cpp \
+	runtime/model/ResidentDecoder.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopAdapter.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \

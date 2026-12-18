@@ -153,8 +153,14 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
             tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-        repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        repo = None
+        if inspected.family.draft_repo is not None:
+            repo = _draft(inspected.family, draft)
+            files |= upstream.draft_files(repo, inspected)
+        elif draft or lora:
+            raise ModelError(
+                "a resident target takes no external draft or adapter"
+            )
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -216,6 +222,8 @@ def _from_installation(args):
         or resolved.parent != root / ".resolved"
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
+    if record["target_format"] == "mistral" and (args.lora or args.draft_model):
+        raise ModelError("a resident target takes no external draft or adapter")
     selected = {
         name: entry
         for name, entry in record["files"].items()
@@ -279,6 +287,10 @@ def _inspect(target, mmproj, language_only, scratch):
     them, its configuration and headers written into scratch."""
     if target.is_dir():
         repo = hub.Repository.local_directory(target)
+        if upstream.is_mistral_gguf(repo):
+            if mmproj:
+                raise ModelError("a resident Mistral GGUF target takes no vision projector")
+            return repo, upstream.mistral_gguf_target(repo, scratch)
         # The files at its root are the target's: a safetensors file in a
         # subdirectory, a draft's say, makes no MLX model.
         if any("/" not in n and n.endswith(".safetensors") for n in repo.files):

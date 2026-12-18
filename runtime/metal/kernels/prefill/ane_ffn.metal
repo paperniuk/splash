@@ -280,7 +280,7 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
 }
 
 // Per-token fp32 input scale for the 16-bit ANE mixer offload
-// (ops/AneMixer.cpp): one threadgroup of 256 threads per row up to func_rows,
+// (ops/AneNemoMixer.cpp): one threadgroup of 256 threads per row up to func_rows,
 // normalizing each token by max(abs(x), ANE_MIXER_SCALE_FLOOR) so fp16 inputs
 // stay in [-1, 1] without underflow or overflow.
 kernel void ane_mixer_row_scale(device const bfloat *input [[buffer(0)]],
@@ -340,7 +340,7 @@ kernel void ane_mixer_pack_checked(device const bfloat *input [[buffer(0)]],
 }
 
 // One-time startup dequantization of a contiguous or head-interleaved slice of
-// a GGUF_FMT_* projection into fp16 [rows, stride] for ops/AneMixer.cpp.
+// a GGUF_FMT_* projection into fp16 [rows, stride] for ops/AneNemoMixer.cpp.
 kernel void ane_mixer_dequant(device uchar *a [[buffer(0)]],
                               device uchar *b [[buffer(1)]],
                               device uchar *c [[buffer(2)]],

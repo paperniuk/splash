@@ -4,8 +4,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
+inline ulong dsa_phys_pos(device const uint *page_table, uint logical_pos) {
+  return (ulong(page_table[logical_pos >> 6]) << 6) | ulong(logical_pos & 63u);
+}
+
 // Write K, V (from fused qkv [rows, 4608]) and LayerNorm'd indexer K (from ik_raw [rows, 128])
-// into the layer's caches at positions [first_pos, first_pos + rows).
+// into the layer's paged caches at logical positions [first_pos, first_pos + rows).
 // Grid: (rows, 1, 1), TG: (128, 1, 1).
 kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
                                  device const bfloat *ik_raw [[buffer(1)]],
@@ -14,7 +18,8 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
                                  device bfloat *k_cache [[buffer(4)]],
                                  device bfloat *v_cache [[buffer(5)]],
                                  device bfloat *ik_cache [[buffer(6)]],
-                                 constant NemoDsaWriteParams &p [[buffer(7)]],
+                                 device const uint *page_table [[buffer(7)]],
+                                 constant NemoDsaWriteParams &p [[buffer(8)]],
                                  uint group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
@@ -22,7 +27,7 @@ kernel void nemo_dsa_write_cache(device const bfloat *qkv [[buffer(0)]],
   threadgroup float red[4];
   const uint r = group;
   if (r >= p.rows) return;
-  const ulong pos = ulong(p.first_pos) + r;
+  const ulong pos = dsa_phys_pos(page_table, p.first_pos + r);
 
   device const bfloat *qkv_row = qkv + ulong(r) * p.qkv_stride;
   const uint k_off = p.qkv_stride - 2 * p.head_dim;
@@ -55,7 +60,8 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
                                     device const bfloat *ik_cache [[buffer(1)]],
                                     device const float *iw [[buffer(2)]],
                                     device float *scores [[buffer(3)]],
-                                    constant NemoDsaIndexerParams &p [[buffer(4)]],
+                                    device const uint *page_table [[buffer(4)]],
+                                    constant NemoDsaIndexerParams &p [[buffer(5)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -84,7 +90,8 @@ kernel void nemo_dsa_indexer_scores(device const bfloat *iq [[buffer(0)]],
       if (lane == 0) dst_row[s] = -INFINITY;
       continue;
     }
-    const float4 kv = float4(*reinterpret_cast<device const bfloat4 *>(ik_cache + ulong(s) * p.idx_dim + lane * 4));
+    const ulong phys_s = dsa_phys_pos(page_table, s);
+    const float4 kv = float4(*reinterpret_cast<device const bfloat4 *>(ik_cache + phys_s * p.idx_dim + lane * 4));
     float total = 0.0f;
     for (uint h = 0; h < 4; ++h) {
       const float d = simd_sum(dot(sq[h][lane], kv));
@@ -206,7 +213,8 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
                                  device const bfloat *v_cache [[buffer(2)]],
                                  device const uint *topk_idx [[buffer(3)]],
                                  device bfloat *out [[buffer(4)]],
-                                 constant NemoDsaMqaParams &p [[buffer(5)]],
+                                 device const uint *page_table [[buffer(5)]],
+                                 constant NemoDsaMqaParams &p [[buffer(6)]],
                                  uint3 group [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -259,7 +267,12 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
   for (uint tile_start = 0; tile_start < total_keys; tile_start += 32) {
     const uint tile_len = min(32u, total_keys - tile_start);
     if (tid < 32) {
-      tile_idx[tid] = (tid < tile_len) ? (sparse ? row_topk[tile_start + tid] : (tile_start + tid)) : 0u;
+      if (tid < tile_len) {
+        const uint log_pos = sparse ? row_topk[tile_start + tid] : (tile_start + tid);
+        tile_idx[tid] = uint(dsa_phys_pos(page_table, log_pos));
+      } else {
+        tile_idx[tid] = 0u;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -381,6 +394,7 @@ kernel void nemo_dsa_mqa_prefill(device const bfloat *qkv [[buffer(0)]],
 inline void dsa_load_kv_tile(device const bfloat *k_cache,
                              device const bfloat *v_cache,
                              device const uint *row_topk,
+                             device const uint *page_table,
                              bool sparse,
                              uint tile_start,
                              uint tile_len,
@@ -392,9 +406,10 @@ inline void dsa_load_kv_tile(device const bfloat *k_cache,
     const uint j = elem >> 6;
     const uint vec = elem & 63u;
     if (j < tile_len) {
-      const uint src_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
-      kt[elem] = *reinterpret_cast<device const bfloat4 *>(k_cache + ulong(src_pos) * 256 + vec * 4);
-      vt[elem] = *reinterpret_cast<device const bfloat4 *>(v_cache + ulong(src_pos) * 256 + vec * 4);
+      const uint log_pos = sparse ? row_topk[tile_start + j] : (tile_start + j);
+      const ulong src_pos = dsa_phys_pos(page_table, log_pos);
+      kt[elem] = *reinterpret_cast<device const bfloat4 *>(k_cache + src_pos * 256 + vec * 4);
+      vt[elem] = *reinterpret_cast<device const bfloat4 *>(v_cache + src_pos * 256 + vec * 4);
     }
   }
 }
@@ -408,7 +423,8 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
                                       device float *partial_m [[buffer(4)]],
                                       device float *partial_l [[buffer(5)]],
                                       device float *partial_o [[buffer(6)]],
-                                      constant NemoDsaMqaParams &p [[buffer(7)]],
+                                      device const uint *page_table [[buffer(7)]],
+                                      constant NemoDsaMqaParams &p [[buffer(8)]],
                                       uint3 group [[threadgroup_position_in_grid]],
                                       uint lane [[thread_index_in_simdgroup]],
                                       uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -454,7 +470,7 @@ kernel void nemo_dsa_mqa_decode_split(device const bfloat *qkv [[buffer(0)]],
 
   for (uint tile_start = k_begin; tile_start < k_end; tile_start += 16) {
     const uint tile_len = min(16u, k_end - tile_start);
-    dsa_load_kv_tile(k_cache, v_cache, row_topk, sparse, tile_start, tile_len, tid, kt, vt);
+    dsa_load_kv_tile(k_cache, v_cache, row_topk, page_table, sparse, tile_start, tile_len, tid, kt, vt);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint j = 0; j < tile_len; ++j) {

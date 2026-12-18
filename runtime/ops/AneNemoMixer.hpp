@@ -47,6 +47,8 @@ public:
     double milliseconds = 0.0;
   };
 
+  [[nodiscard]] static std::optional<std::string> unavailable();
+
   AneNemoMixer(metal::MetalBackend &backend, std::span<const NemoAneMixerLayer> layers, uint32_t blockWidth,
                uint32_t minimumRows, uint32_t maximumRows, std::function<bool()> interrupted = {});
   ~AneNemoMixer();

@@ -797,6 +797,57 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
+def _tekken_file(files):
+    for candidate in ("tekken.json", "tokenizer/tekken.json"):
+        if candidate in files:
+            return candidate
+    return None
+
+
+def _mistral_gguf_files(files):
+    root = sorted(n for n in files if "/" not in n and n.endswith(".gguf"))
+    if root:
+        return root
+    return sorted(
+        n
+        for n in files
+        if n.startswith("target/") and n.count("/") == 1 and n.endswith(".gguf")
+    )
+
+
+def is_mistral_gguf(repo):
+    return _tekken_file(repo.files) is not None and bool(
+        _mistral_gguf_files(repo.files)
+    )
+
+
+def mistral_gguf_target(repo, scratch):
+    """Check a resident Mistral GGUF checkpoint's header and Tekken tokenizer."""
+    tekken = _tekken_file(repo.files)
+    names = _mistral_gguf_files(repo.files)
+    if not tekken or not names:
+        raise models.ModelError(
+            "a Mistral GGUF checkpoint needs a .gguf file and tekken.json"
+        )
+    linked = [Path(name).name for name in names]
+    target = scratch / "target"
+    target.mkdir()
+    for link, part in zip(linked, names, strict=True):
+        with repo.open(part) as stream:
+            header = gguf.Metadata(stream, tensors=True, values=True)
+        (target / link).write_bytes(header.raw)
+    config = scratch / "tekken.json"
+    config.write_bytes(repo.file(tekken).read_bytes())
+    family = check_model("mistral", "none", config, headers=target)
+    files = {"tokenizer/tekken.json": tekken}
+    files.update(
+        {f"target/{link}": part for link, part in zip(linked, names, strict=True)}
+    )
+    if "params.json" in repo.files:
+        files["target/params.json"] = "params.json"
+    return Target("mistral", "none", config, target, family, files)
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
@@ -1529,14 +1580,16 @@ def _install(
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
-        draft, files = _draft(target, installed, draft, following)
+        files = {}
+        if draft is not None:
+            draft, files = _draft(target, installed, draft, following)
         files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft.name if draft else 'none (resident)'}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1565,7 +1618,7 @@ def _install(
         files,
         keep_tower=keep_tower,
     )
-    return draft
+    return draft or repo
 
 
 def _tokenizer(release, repo, installed, selection):
@@ -1627,8 +1680,10 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": {"target": repo.identity()},
     }
+    if draft is not None:
+        record["sources"]["draft"] = draft.identity()
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
     if target.vision_note and repo.listed:
@@ -1677,6 +1732,11 @@ def _reasoning(family, files):
     # warnings a start silences too (launcher.py).
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
+
+    if "tokenizer/tekken.json" in files:
+        from server.tekken import Tekken
+
+        return Tekken.reasoning
 
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:
@@ -1854,8 +1914,8 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    recorded = installed["sources"].get("draft")
+    if draft and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
             if draft.name == recorded["repo"]
@@ -1887,7 +1947,13 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    recorded = installed and installed["sources"]["draft"]
+    if family.draft_repo is None:
+        if selection.draft_model or selection.draft_revision:
+            raise models.ModelError(
+                "a resident target takes no external draft"
+            )
+        return None
+    recorded = installed and installed["sources"].get("draft")
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
@@ -1993,7 +2059,7 @@ def _former_draft(family, remedy, installation):
             + (f"; {remedy}." if remedy else "."),
             flush=True,
         )
-        return draft
+        return draft or repo
     return None
 
 
@@ -2015,11 +2081,17 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
-    recorded = installed and installed["sources"]["draft"]
+    if family.draft_repo is None:
+        if selection.draft_model or selection.draft_revision:
+            raise models.ModelError(
+                "a resident target takes no external draft"
+            )
+        return None
+    recorded = installed and installed["sources"].get("draft")
     if draft.identity() != recorded:
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):
-                return draft, draft_files(draft, target, following)
+                return draft or repo, draft_files(draft, target, following)
         except models.ModelError as error:
             if not recorded:
                 raise

@@ -2,10 +2,14 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/ExecutionGeometry.h"
+#include "model/WeightImages.hpp"
+#include "model/WeightMemory.hpp"
 #include "ops/AneNemoFfn.hpp"
 #include "ops/AneNemoMixer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
+#include "ops/PagedKv.hpp"
 #include "ops/Weights.hpp"
 
 #include <cstdint>
@@ -13,9 +17,12 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace splash::model {
+
+class OpenGguf;
 
 struct NemoChonkConfig final {
   uint32_t blocks = 0;
@@ -63,8 +70,47 @@ struct NemoChonkStepStats final {
   double wallSeconds = 0.0;
 };
 
+struct NemoAneStats final {
+  bool configured = false;
+  bool active = false;
+  bool released = false;
+  uint32_t minimumRows = 0;
+  uint64_t commands = 0;
+  uint64_t evaluations = 0;
+  uint64_t allocatedBytes = 0;
+  double milliseconds = 0.0;
+  std::string description;
+};
+
+struct NemoPendingCommand final {
+  metal::CommandTicket ticket;
+  uint32_t rows = 0;
+  bool useAneMixer = false;
+  bool useAneFfn = false;
+};
+
 class NemoChonkModel final {
 public:
+  static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
+  static constexpr uint32_t vocabulary = 262144;
+  static constexpr uint32_t maximumContext = 1048576;
+  static constexpr uint32_t defaultChunkRows = 512;
+  static constexpr uint32_t kScoreRows = 64;
+
+  static constexpr uint32_t pageCount(uint32_t context) noexcept {
+    return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
+  }
+  static constexpr uint64_t pageBytes() noexcept {
+    // 8 DSA layers * 64 tokens/page * (256 K + 256 V + 128 IK) * 2 bytes (BF16).
+    return 8ULL * kv::kPageTokens * (2 * 256 + 128) * 2;
+  }
+  [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
+  [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
+  [[nodiscard]] static NemoChonkOptions optionsForServing(uint32_t context, bool aneEnabled) noexcept;
+  [[nodiscard]] static std::filesystem::path findGgufInDirectory(const std::filesystem::path &path);
+  [[nodiscard]] static bool isNemoChonkDirectory(const std::filesystem::path &targetDir) noexcept;
+  static void inspect(const std::filesystem::path &targetDir);
+
   NemoChonkModel(metal::MetalBackend &backend, const std::filesystem::path &ggufPath,
                  NemoChonkOptions options = {});
   ~NemoChonkModel();
@@ -74,6 +120,7 @@ public:
   [[nodiscard]] const NemoChonkConfig &config() const noexcept { return config_; }
   [[nodiscard]] const NemoChonkOptions &options() const noexcept { return options_; }
   [[nodiscard]] uint32_t position() const noexcept { return position_; }
+  [[nodiscard]] uint32_t length() const noexcept { return position_; }
   [[nodiscard]] uint64_t weightBytes() const noexcept { return weightBytes_; }
   [[nodiscard]] uint64_t stateBytes() const noexcept { return stateBytes_; }
   [[nodiscard]] uint64_t scratchBytes() const noexcept { return scratchBytes_; }
@@ -82,9 +129,21 @@ public:
   }
   [[nodiscard]] const ops::AneNemoMixer *aneMixer() const noexcept { return aneMixer_.get(); }
   [[nodiscard]] const ops::AneNemoFfn *aneFfn() const noexcept { return aneFfn_.get(); }
+  [[nodiscard]] NemoAneStats aneStats() const;
+  [[nodiscard]] WeightMemory &weightMemory() noexcept;
 
-  // Reset all recurrent GDP states and DSA KV/IK caches to position 0.
+  // Reset all recurrent GDP states and page table to position 0.
   void reset();
+
+  // Paged KV management for Splash's resident server path.
+  void copyPage(uint32_t from, uint32_t to);
+  void clearPage(uint32_t page);
+
+  // Asynchronous chunk submission for ResidentDecoder.
+  [[nodiscard]] NemoPendingCommand submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
+                                               std::span<const uint32_t> pages,
+                                               metal::CommandCompletion completion = {});
+  [[nodiscard]] NemoChonkStepStats finishChunk(NemoPendingCommand &pending);
 
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
   // Computes FP32 logits for the final token of the sequence.
@@ -146,15 +205,23 @@ private:
   void allocateStateAndScratch();
   void initAneMixer();
   void initAneFfn();
+  void releaseAne();
+  void restoreAne();
   void addShortcutMoe(metal::CommandGraph &graph, const LayerWeights &l, uint32_t rows) const;
   NemoChonkStepStats runChunk(std::span<const uint32_t> tokens, bool computeLogits);
   ops::PreparedInput addLinear(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::Projection &proj, const metal::MetalBuffer &output,
                                uint32_t rows, ops::PreparedInput prepared = {}) const;
 
+  class ManagedWeights;
+
   metal::MetalBackend &backend_;
+  std::unique_ptr<OpenGguf> openGguf_;
+  std::unique_ptr<ManagedWeights> weightMemory_;
   NemoChonkConfig config_{};
   NemoChonkOptions options_{};
+  uint32_t totalPages_ = 0;
+  uint32_t totalPositions_ = 0;
   ops::Linear linearPrefill_;
   ops::Linear linearDecode_;
   bool useMmaMoe_ = true;
@@ -177,6 +244,7 @@ private:
 
   // Scratch buffers.
   metal::MetalBuffer tokensBuf_;
+  metal::MetalBuffer pageTableBuf_;
   metal::MetalBuffer streams_;
   metal::MetalBuffer normOut_;
   metal::MetalBuffer shortcutOut_;
@@ -222,6 +290,9 @@ private:
   uint64_t weightBytes_ = 0;
   uint64_t stateBytes_ = 0;
   uint64_t scratchBytes_ = 0;
+  uint64_t savedAneCommands_ = 0;
+  uint64_t savedAneEvaluations_ = 0;
+  double savedAneMilliseconds_ = 0.0;
 };
 
 } // namespace splash::model

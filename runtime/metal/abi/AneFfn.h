@@ -76,7 +76,7 @@ struct AneFfnJoinParams {
 };
 
 // Floor of the per-token fp16 input scale of the 16-bit ANE mixer offload
-// (ops/AneMixer.cpp): 2^-10, well above fp16's least normal (2^-14) so tiny
+// (ops/AneNemoMixer.cpp): 2^-10, well above fp16's least normal (2^-14) so tiny
 // activations stay out of subnormals.
 #define ANE_MIXER_SCALE_FLOOR 0x1p-10f
 

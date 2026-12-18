@@ -16,13 +16,23 @@
 
 namespace splash::model {
 
-WeightFile WeightImages::load(ImagePlan image) {
+metal::MetalBuffer WeightImages::allocate(const std::string &name, uint64_t bytes, const ImageWriter &write) {
   // A restore's writer holds its image in place (restore()).
   if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
-  metal::MetalBuffer buffer =
-      released_ ? backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component)
-                : backend_->allocateBuffer(image.bytes, metal::BufferStorage::Shared, image.component);
-  if (!released_) image.write(contentsOf(buffer), buffer);
+  if (released_) return backend_->reserveBuffer(bytes, metal::BufferStorage::Shared, name);
+  metal::MetalBuffer buffer = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, name);
+  write(contentsOf(buffer), buffer);
+  return buffer;
+}
+
+metal::MetalBuffer WeightImages::loadBuffer(std::string name, uint64_t bytes, ImageWriter write) {
+  metal::MetalBuffer buffer = allocate(name, bytes, write);
+  images_.push_back({std::move(name), buffer, std::move(write)});
+  return buffer;
+}
+
+WeightFile WeightImages::load(ImagePlan image) {
+  metal::MetalBuffer buffer = allocate(image.component, image.bytes, image.write);
   WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                   image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
                   std::move(image.planned), std::move(image.formats));

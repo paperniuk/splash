@@ -108,6 +108,8 @@ void addDequantDispatch(metal::CommandGraph &graph, const QuantizedSegment &seg,
 
 } // namespace
 
+std::optional<std::string> AneNemoMixer::unavailable() { return ane::unavailable(); }
+
 AneNemoMixer::AneNemoMixer(metal::MetalBackend &backend, std::span<const NemoAneMixerLayer> layers,
                            uint32_t blockWidth, uint32_t minimumRows, uint32_t maximumRows,
                            std::function<bool()> interrupted)
