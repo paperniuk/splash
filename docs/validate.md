@@ -14,7 +14,9 @@ test and the app's own tasks until it returns. `make
 check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
 tests under shader validation, then `test-sanitizers-metal`. Without validation
-it runs the Linear pipeline resource check and again what validation compiles to
+it runs the Linear pipeline resource check, the starts whose memory audit holds
+Metal's own count to the backend's (`runtime-resources`, `pressure-serving`:
+validation adds memory of its own there), and again what validation compiles to
 other values: the tests' bitwise sections and, for M3 and M4, the prefill of one
 8-bit format (`gguf-projection`, af8g32). They include loading small synthetic
 MLX, GGUF and vision sources and the GGUF kernels on synthetic tensors.
