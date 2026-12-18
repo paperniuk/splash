@@ -945,8 +945,7 @@ The [SSD cache](#ssd-cache) supports every format, preserving their stored
 bytes without further quantization.
 
 `--kv-format nvfp4` stores Qwen4-35B-A3B's KV in the 4-bit format the model was
-trained with (quantization-aware, as vLLM's `--kv-cache-dtype nvfp4` and
-SGLang's `fp4_e4m3_block16` store it): each block of 16 dimensions of a key or
+trained with (quantization-aware): each block of 16 dimensions of a key or
 value head holds 16 E2M1 codes and one E4M3 scale computed from the block, with
 no global scale. Its full-attention layers take 576 bytes a token each against
 INT8's 1,040 (6,400 B a token over its 10 layers with the block index's keys,
@@ -1617,7 +1616,7 @@ or empty, `.` or `..` path segments. This keeps model discovery URLs unambiguous
 `--default-reasoning-effort` (or `SPLASH_DEFAULT_REASONING_EFFORT`) sets the
 fallback for Chat `reasoning_effort` and Responses `reasoning.effort` when absent
 or null. Accepted values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max`; `off` is the same as `none`, as Qwen4's template and SGLang name it. An
+`max`; `off` is the same as `none`, as Qwen4's template names it. An
 explicit request value wins; the CLI flag takes precedence over the
 environment. Unset, the model's template default is unchanged. An effort, the
 default or a request's own, reaches the template as `enable_thinking`, false

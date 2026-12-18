@@ -106,7 +106,7 @@ carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
 ([structured output](#structured-output)), `reasoning_effort` (`none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
-`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+`none`, as Qwen4's template names it) and `chat_template_kwargs`
 ([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
@@ -298,9 +298,8 @@ Chat, text completions, Responses and Messages sample with `temperature`
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
 `top_p` and `top_k` are the ones the served model's family publishes in its
-`generation_config.json`, with thinking or without, as vLLM gives a Chat, text
-completions or Responses request that leaves them out and SGLang a Chat,
-Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
+`generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
+Qwen families and Flint
 (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
 `temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
@@ -438,7 +437,7 @@ invalid value returns 400 naming the field the request sent. Messages refuses
 a final assistant message (prefill) with 400; `count_tokens` still counts it.
 
 Chat, text completions, Responses and Messages accept `"ignore_eos":true`
-(default false), as llama.cpp does: the model never selects its own
+(default false): the model never selects its own
 stop tokens, and a draft proposal of one is rejected, so generation runs to its
 output budget and finishes with `length` (Messages' `max_tokens`) unless a stop
 string ends it first. Benchmarks use it
