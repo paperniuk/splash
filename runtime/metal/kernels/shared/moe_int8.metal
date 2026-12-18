@@ -51,7 +51,7 @@ inline void moe_int8_sums(device const char *codes, device const float2 *scales,
     for (ushort f = 0; f < Fragments; ++f)
 #pragma unroll
       for (ushort e = 0; e < kInt8Elements; ++e) {
-        const ushort2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
+        const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
         const uint row = coord.y + kInt8FragM * f + offset.y;
         if (row < rows) fn(row, uint(coord.x + offset.x), sums[f][e]);
       }

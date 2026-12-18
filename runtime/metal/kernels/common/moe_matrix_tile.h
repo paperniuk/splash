@@ -202,7 +202,7 @@ inline void moe_matrix_elements(uint rows, ushort lane, thread const MoeMatrixSu
   for (ushort fi = 0; fi < kMoeMatrixFragments; ++fi)
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) {
-      const ushort2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
       const uint row = fi * kMatrixFragmentRows + coord.y + offset.y;
       if (row < rows) fn(row, uint(coord.x + offset.x), sums[fi][e]);
     }

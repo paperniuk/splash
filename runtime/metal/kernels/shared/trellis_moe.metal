@@ -282,7 +282,7 @@ inline void trellis_wide_walk(device const bfloat *x, uint input_size, uint code
   each([&](ushort fi, thread auto &total) __attribute__((always_inline)) {
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) {
-      const ushort2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
       sums[fi * kMatrixFragmentRows + coord.y + offset.y][sg * 32 + coord.x + offset.x] = total[e];
     }
   });

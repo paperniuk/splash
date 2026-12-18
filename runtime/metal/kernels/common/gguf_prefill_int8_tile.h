@@ -271,7 +271,7 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
     for (ushort e = 0; e < kInt8Elements; ++e) {
-      const ushort2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
+      const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
       const uint m = m_base + i * kInt8FragM + offset.y;
       if (m >= p.rows) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + offset.x;

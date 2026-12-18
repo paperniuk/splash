@@ -839,8 +839,9 @@ passes' column tiles, `moe_column_sums`, and staged gate/up tiles), parameters
 captured by value (`gguf_decode_int8`), group offsets taken past the first row
 group (`gguf_decode`), staged K partitions that start on an even step
 (`stagedTakesSplits`), a dispatch a format on Apple9's prefill tile, Q8_0's d
-loaded at the int8 tile's fold (2-11% of the 35B's projections' time) and
-IQ1_M's scales parsed by each lane. A validated failure is first run alone and
+loaded at the int8 tile's fold (2-11% of the 35B's projections' time),
+IQ1_M's scales parsed by each lane and the matmul lanes' element offsets in 32
+bits (`MatmulLaneQuads::offset`). A validated failure is first run alone and
 without validation: one that shows only under validation changes no arithmetic,
 and plain runs judge the numbers. A shape goes once a macOS release passes the
 validated suite without it on Apple9, Apple10 and Apple11, where its cost is

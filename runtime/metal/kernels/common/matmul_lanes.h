@@ -27,9 +27,12 @@ struct MatmulLaneQuads {
   static constexpr ushort element(ushort r, ushort run, ushort runs) {
     return r / 2 * (8 * runs) + run * 8 + r % 2 * 4;
   }
-  // Element e's column and row from (x, y), element's inverse.
-  static constexpr ushort2 offset(ushort e, ushort runs) {
-    return ushort2(e / 8 % runs * Stride + e % 4, (e / (8 * runs) * 2 + e / 4 % 2) * 8);
+  // Element e's column and row from (x, y), element's inverse, in 32 bits: in
+  // 16, macOS 27's shader validation gave the matrix tile's rows 8-15 of a
+  // fragment other values (12-core M6: gguf-projection's matrix section,
+  // qwen4-kernels' hyper-connection paths), though plain runs were right.
+  static constexpr uint2 offset(uint e, uint runs) {
+    return uint2(e / 8 % runs * Stride + e % 4, (e / (8 * runs) * 2 + e / 4 % 2) * 8);
   }
   static constexpr ushort elements(ushort rows, ushort runs) { return (rows + 1) / 2 * (8 * runs); }
 };

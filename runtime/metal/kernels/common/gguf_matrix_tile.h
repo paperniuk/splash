@@ -104,7 +104,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
     fold(fi, [&](auto write) __attribute__((always_inline)) {
 #pragma unroll
       for (ushort e = 0; e < 16; ++e) {
-        const ushort2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+        const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
         write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[e]));
       }
     });
