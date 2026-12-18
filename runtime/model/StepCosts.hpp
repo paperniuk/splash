@@ -39,9 +39,9 @@
 // their warmups (Bootstrap), costs its rows' price at the widest and what its
 // lanes add at the slope of the widest two, its steps of no more rows than
 // the widest's last, while those hold more than its anchors; past that it is
-// not priced. Where a kernel picks by a step's lanes as well as its rows
-// (relative attention's tile), a width between is priced off by what that
-// choice adds, which costs throughput, never an output.
+// not priced. Where a kernel picks by a step's lanes as well as its rows, a
+// width between is priced off by what that choice adds, which costs
+// throughput, never an output.
 //
 // A step's lane cap follows its rows: the wide cap where the lanes' chances
 // give a lane more than a draft's block of them, priced at what the wide cap

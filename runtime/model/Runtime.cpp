@@ -549,8 +549,6 @@ struct Runtime::Impl {
   const LoadedModel &model;
   const RuntimeGeometry geometry;
   const ops::ExecutionPlans &operators;
-  // The target layout's relative attention variants (none: paged attention).
-  std::vector<ops::RelativeAttentionVariant> relativeAttention;
   kv::PageStorage &kvPages;
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
@@ -912,12 +910,6 @@ struct Runtime::Impl {
     pricedKernels.trellis = trellis;
     const std::vector<uint32_t> pricedClasses = operators.decodeRowClasses(mostStepRows, moe, pricedKernels);
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
-    relativeAttention = std::visit(
-        [](const auto &layout) {
-          const auto variants = layout.relativeAttention();
-          return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
-        },
-        geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
@@ -2352,9 +2344,8 @@ struct Runtime::Impl {
   // draft's part and the target's, at each of preparedSteps(lanes) after
   // `items`' history, ready to decode, without running one: the steps a
   // warmup's one cycle does not run, whose kernels a step's rows and lane cap
-  // pick (a 16-row cap's relative attention after a short history was created
-  // while serving after a start of --verify-rows all, 189 ms on a 24 GB M6).
-  // The lanes' inputs are written for them; the next decode writes its own.
+  // pick, which would else be created while serving. The lanes' inputs are
+  // written for them; the next decode writes its own.
   void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items) {
     // It writes the lanes' inputs, which a tail may read.
     dropDraftAhead();
@@ -4978,13 +4969,21 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchI
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
-  // Each attention layer's variant, where they attend through paged attention.
+  // The target layout's relative attention variants, where it has them, else
+  // each attention layer's variant of paged attention.
+  const std::vector<ops::RelativeAttentionVariant> relative = std::visit(
+      [](const auto &layout) {
+        const auto variants = layout.relativeAttention();
+        return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
+      },
+      impl_->geometry.layout);
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; impl_->relativeAttention.empty() && layer < target.kvLayout.attentionLayers; ++layer)
+  for (uint32_t layer = 0; relative.empty() && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
-  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged, impl_->relativeAttention);
+  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged,
+                                                 relative);
 }
 
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {

@@ -1212,7 +1212,7 @@ public:
 
   // The fewest rows of each class of prefill chunk whose kernels the start
   // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE
-  // blocks and relative attention).
+  // blocks and hyper-connection norms).
   [[nodiscard]] virtual std::vector<uint32_t> prefillRowClasses() const = 0;
   // What the target's plans round to int8 activations so far, at a context
   // of `contextTokens` (ops::ExecutionPlans::activationsDescription).
