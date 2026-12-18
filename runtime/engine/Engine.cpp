@@ -70,20 +70,12 @@ std::string resourceTimeoutMessage(metal::AllocationFailure failure) {
 Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                EngineEventSink &events)
     : config_(config), cache_(cache), writeBehind_(cache), model_(model), events_(events),
-      scheduler_({.decodeShare = config_.decodeShare,
-                  .decodeGapMilliseconds = config_.decodeGapMilliseconds,
-                  .prefillFixedShare = config_.prefillFixedShare,
-                  .longPromptShare = config_.longPromptShare,
-                  .decodeCycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds,
-                  .limits = model.commandLimits()},
-                 model) {
+      scheduler_(config_.scheduling, model.commandLimits(), model) {
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");
   }
   if (!config_.governor)
     throw std::invalid_argument("the engine needs its memory governor");
-  if (!std::isfinite(config_.decodeShare) || config_.decodeShare < 0.0)
-    throw std::invalid_argument("decode share must be nonnegative and finite");
   if (config_.spill.capable &&
       (!config_.spill.geometry.fullPageBytes || !config_.spill.geometry.slotBytes))
     throw std::invalid_argument("a target that can spill needs its page and slot sizes");
@@ -630,7 +622,7 @@ void Engine::decodeGap(Request &active, const model::CommandSample &sample, doub
   if (sample.work.weightReadBytes || sample.work.spilledKvReadBytes)
     since.ssdRead = true;
   const uint64_t releases = governor().ledger().poolReleases();
-  if (active.lastTokenMilliseconds && now - *active.lastTokenMilliseconds > config_.decodeGapMilliseconds) {
+  if (active.lastTokenMilliseconds && now - *active.lastTokenMilliseconds > config_.scheduling.decodeGapMilliseconds) {
     const GapCause cause = since.prefillMilliseconds > 0.0   ? GapCause::PrefillUnit
                            : since.claimWaited               ? GapCause::ClaimWait
                            : since.ssdRead                   ? GapCause::SsdRead

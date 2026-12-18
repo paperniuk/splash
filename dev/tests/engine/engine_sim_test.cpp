@@ -673,7 +673,7 @@ void testLongPromptBesideTwoDecoders() {
     served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
     const double gap = served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds;
     const double longer = std::max(gap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) /
-                                            engine::EngineConfig{}.prefillFixedShare);
+                                            engine::SchedulerConfig{}.prefillFixedShare);
     double decode = 0.0, longest = 0.0;
     uint32_t units = 0, left = 65'536;
     for (size_t index = first; index < served.harness.commands().size(); ++index) {
@@ -1062,11 +1062,12 @@ void testALoadMixBoundsItsUnits() {
             name + ": a decode gap of " + std::to_string(level.longestGap) + " ms held more than its longest unit, " +
                 std::to_string(contended) + " ms, and a decode command");
     const double longest = std::max(contended, of(engine::UnitCause::Uncontended).maximumMilliseconds);
-    require(longPrompts(level) <= engine::EngineConfig{}.longPromptShare * level.prefillMilliseconds + longest,
+    require(longPrompts(level) <= engine::SchedulerConfig{}.longPromptShare * level.prefillMilliseconds + longest,
             name + ": overdue long prompts led " + std::to_string(longPrompts(level)) + " ms of " +
                 std::to_string(level.prefillMilliseconds) + " ms of prefill");
     const std::vector<double> &shorts = level.firstTokens[static_cast<size_t>(LoadRole::Short)];
-    const double overdue = (engine::Scheduler::kOvertakeLanes - 1) * gap * (1.0 + engine::EngineConfig{}.decodeShare);
+    const double overdue =
+        (engine::Scheduler::kOvertakeLanes - 1) * gap * (1.0 + engine::SchedulerConfig{}.decodeShare);
     require(quantile(shorts, 0.99) <= overdue + kMeanWaits * mean(shorts),
             name + ": the short prompts' first tokens came at a p99 of " + std::to_string(quantile(shorts, 0.99)) +
                 " ms and a mean of " + std::to_string(mean(shorts)) + " ms");
@@ -1682,7 +1683,7 @@ void testTwoColdPromptsShareTheLongPromptShare() {
   }
   for (const engine::SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
     taken += units.longPromptMilliseconds;
-  const double share = engine::EngineConfig{}.longPromptShare;
+  const double share = engine::SchedulerConfig{}.longPromptShare;
   require(std::max(ahead, taken) <= share * prefill + longest && *served.ttft(1) < *served.ttft(2),
           "the cold prompts led " + std::to_string(ahead) + " ms of " + std::to_string(prefill) +
               " ms of prefill, long, ahead of a waiting prompt, " + std::to_string(taken) +

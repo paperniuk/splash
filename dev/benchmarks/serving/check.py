@@ -111,11 +111,14 @@ STORE_HORIZON_S = 60
 # long ones in flight prefill, the shorter prompts sent as it waits may take
 # the rest, at most 1 / share - 1 times that work, as far as they have work.
 # Where none are sent, as between a churn run's cold rounds, the long work
-# has the whole rate.
+# has the whole rate. A server from 1.9.0 on holds long prompts to
+# LONG_PROMPT_SHARE (the engine's SchedulerConfig::longPromptShare), which
+# /status does not report.
 CHUNK_TOKENS = 2048
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
 DECODE_SHARE = 0.5
+LONG_PROMPT_SHARE = 0.35
 # A first token later than this many times that work's prefill time at the
 # run's own rate starved. Judged so, as on a 1.9.0 server of four lanes, of
 # 37 churn runs of 11-09 to 12-08 on the Studio and the M6 (1.6.1 to 1.7.9;
@@ -691,13 +694,16 @@ def store_churn(run: Run) -> dict:
 
 
 def long_prompt_share(status: dict) -> float:
-    """The share of prefill time overdue long prompts lead, as a server
-    reports it in a /status document. A run whose server reports none is
-    judged at a share of 1, as if long prompts were not held to one, and as
-    if later arrivals took from a waiting request what they may now
-    (first_token_waits): one whose server let them take more can read as
-    starved."""
-    return value(status, "scheduler.long_prompt_share", 1)
+    """The share of prefill time overdue long prompts lead on the server of a
+    /status document: LONG_PROMPT_SHARE on a server from 1.9.0 on, which
+    reports its prefill unit target (scheduler.prefill_unit_target_ms). A run
+    on an older server is judged at a share of 1, as if long prompts were not
+    held to one, and as if later arrivals took from a waiting request what
+    they may now (first_token_waits): one whose server let them take more can
+    read as starved."""
+    if value(status, "scheduler.prefill_unit_target_ms") is None:
+        return 1
+    return LONG_PROMPT_SHARE
 
 
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:

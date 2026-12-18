@@ -61,34 +61,8 @@ struct EngineConfig final {
   // Host RGB reserved across pending starts, separately for Foreground and
   // for all other requests. The model's image buffers have their own claim.
   uint64_t pixelStagingBytes = 256ULL << 20;
-  // Decode time owed for each unit of time a prefill runs while requests of
-  // equal or higher priority decode. At 0.5 a stream keeps about a third of
-  // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
-  // zero alternates one command of each kind.
-  double decodeShare = 0.5;
-  // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode, as its commands'
-  // measured cost puts it; a unit takes longer only where one layer of a
-  // group does, its fixed part would take more than prefillFixedShare of G
-  // (Scheduler::unitMilliseconds), a cut at its floor does, with the Neural
-  // Engine FFN split at least its least rows, or a rest runs whole: within a
-  // tenth past the unit's time, or with the split below its least rows
-  // (Scheduler::cutRows). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
-  // The most of a contended prefill unit's time, above none and at most all,
-  // its commands' fixed part may take: where it would take more of G, the
-  // unit takes the time it takes this share of, a long prompt's only while
-  // another request waits to prefill.
-  double prefillFixedShare = 0.125;
-  // The most of prefill time, above none and at most all of it, that overdue
-  // long prompts may take leading lanes that would lead them otherwise,
-  // however many wait (Scheduler).
-  double longPromptShare = 0.35;
-  // The most a decode cycle may take by its step's predicted cost while a
-  // prefill of its priority or a higher one waits (StepCosts::choose), its
-  // anchors whatever they cost; infinity bounds none. serve-native takes G
-  // for it.
-  double decodeCycleBoundMilliseconds = 500.0;
+  // How the scheduler shares the time between prefill and decode.
+  SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;

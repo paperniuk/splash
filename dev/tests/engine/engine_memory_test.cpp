@@ -2368,7 +2368,8 @@ void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
   executor.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
     return test::CommandTimes{.wallMilliseconds = kCommandMilliseconds};
   };
-  engine::Engine engine(test::engineConfig({.decodeGapMilliseconds = kGapMilliseconds}), resources, executor, events);
+  engine::Engine engine(test::engineConfig({.scheduling = {.decodeGapMilliseconds = kGapMilliseconds}}), resources,
+                        executor, events);
   guardReleases(storage, engine);
   bool refused = true;
   executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;

@@ -37,7 +37,7 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "long_prompt_share": 0.35,
+            "prefill_unit_target_ms": 500,
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -997,9 +997,10 @@ class CheckTests(unittest.TestCase):
         # may take the prefill time the long-prompt share of 0.35 leaves
         # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
         # four count whole and twenty as that many; the one sent after its
-        # first token counts not at all, nor does any where the server holds
-        # long prompts to no share. Its own 9,000 give later arrivals the two
-        # minutes at four lanes.
+        # first token counts not at all, nor does any on a server older than
+        # 1.9.0, which reports no prefill unit target and holds long prompts
+        # to no share. Its own 9,000 give later arrivals the two minutes at
+        # four lanes.
         def requests(shorter):
             return [
                 {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
@@ -1027,13 +1028,13 @@ class CheckTests(unittest.TestCase):
                 for t in range(0, 181, 60)
             ]
 
-        unshared = samples()
-        for sample in unshared:
-            del sample["status"]["scheduler"]["long_prompt_share"]
+        older = samples()
+        for sample in older:
+            del sample["status"]["scheduler"]["prefill_unit_target_ms"]
         for name, shorter, observed, counted in (
             ("four", 4, samples(), 4000),
             ("twenty", 20, samples(), 9000 / 0.35 - 9000),
-            ("no share", 20, unshared, 0),
+            ("older server", 20, older, 0),
         ):
             with self.subTest(name):
                 run = churn_run(self.directory, name, requests(shorter), observed)

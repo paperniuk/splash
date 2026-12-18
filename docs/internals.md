@@ -724,7 +724,7 @@ compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
 prefill of the cycle's priority or a higher one waits, among the T whose cost
-is within the cycle bound (`EngineConfig::decodeCycleBoundMilliseconds`,
+is within G, the decode gap target (`SchedulerConfig::decodeGapMilliseconds`,
 `BatchPlan::cycleBoundMilliseconds`), or a row a lane where no more rows are;
 a lane holds at most eight of them unless the lanes' chances give one lane
 more, and sixteen then, which the selector packs in lane order. Beside other
@@ -3970,7 +3970,7 @@ scenario and 54% of the M6's. A long prompt, one a command of its own leaves
 short of its end, is overdue only while the units overdue long prompts lead
 ahead of lanes that would lead them otherwise stay within the long-prompt share
 of prefill time, 35%
-(`EngineConfig::longPromptShare`): every prefill command adds that share of the
+(`SchedulerConfig::longPromptShare`): every prefill command adds that share of the
 time it took to a credit, whether or not that time prices later commands, as a
 command whose completion ran the Neural Engine's FFN again does not, and one
 such unit takes all of it back; the decode in a turn adds nothing and takes
@@ -3989,7 +3989,7 @@ passes over the model's layers: on a target whose weights stream
 (`CommandLimits::streamsWeights`), or for a lane whose history has Index
 pages or may gain them, which a group reads once. A group runs in passes contended or not, each of no more layers than fit
 in G, the decode gap target, 500 ms unless `--decode-gap` sets it
-(`EngineConfig::decodeGapMilliseconds`), at the time a layer of the
+(`SchedulerConfig::decodeGapMilliseconds`), at the time a layer of the
 last command's heaviest pass took, scaled up where the group has
 more rows or its heaviest layer more attention pairs, never down: a
 command's fixed part, its experts' reads, does not shrink with its rows.
@@ -4017,7 +4017,7 @@ lines of their own, each priced by the other's until it has a command;
 before any command was timed a row costs G over 512 rows, 1.8.2's floor.
 A unit's time is G, or where the line's fixed part would take more than the
 fixed share of G, an eighth
-(`EngineConfig::prefillFixedShare`), the time that part takes that share of
+(`SchedulerConfig::prefillFixedShare`), the time that part takes that share of
 (`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
 of its units takes about that share of its prefill. A long prompt takes the
 longer units only while another request waits to prefill, whatever its priority.
@@ -4085,7 +4085,7 @@ leaves the FFN to the GPU alone and the cuts within the unit's time.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
-the cycle bound holds within G too ([kernels](#kernels)), unless a unit passes G as
+G bounds too ([kernels](#kernels)), unless a unit passes G as
 above or the gap has another of the causes `metrics.decode_gap_causes` counts.
 A smaller G keeps those gaps shorter and prefills the prompt slower: its units
 pay their commands' fixed part, or its passes their turnaround, more often.
