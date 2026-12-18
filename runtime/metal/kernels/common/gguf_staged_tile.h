@@ -9,9 +9,9 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // The staged tiles of kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal: dequantize the weights into
-// a half stage and run matmul2d on it, in the decode and prefill tiles each simdgroup its own columns alone, in the
-// expert tiles every thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)`
-// first.
+// a half stage and run matmul2d on it, in the decode, prefill and expert tiles each simdgroup its own columns alone
+// (an expert tile's simdgroup its 32 in its own stage), in the shared-stage prefill tile (gguf_prefill_shared_*) every
+// thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)` first.
 
 // The two stages of a simdgroup, and of the threadgroup's GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS simdgroups.
 constant constexpr uint kStagedSimdgroupStage = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;

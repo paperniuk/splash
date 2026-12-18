@@ -1,6 +1,8 @@
-// GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h), Apple9's passes, and the matrix tile
-// (kernels/common/moe_matrix_tile.h), every pass of Apple10 and Apple11 (ops::MoeConfig::matrixTile), each running an
-// expert's only tile of at most GGUF_COLUMN_ROWS live rows on the column tile (moe_column_sums).
+// GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h), which runs Apple9's passes and, on
+// Apple10 and Apple11, those of a target of oQh experts for its blocks of other formats, and on the matrix tile
+// (kernels/common/moe_matrix_tile.h), which runs the other passes of Apple10 and Apple11 (ops::selectMoe,
+// ops::MoeConfig::matrixTile), each running an expert's only tile of at most GGUF_COLUMN_ROWS live rows on the column
+// tile (moe_column_sums).
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/moe_matrix_tile.h"

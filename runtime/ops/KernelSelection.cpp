@@ -446,8 +446,7 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
 // The plan of the shape's flags; where the register tile may run (it runs a
 // unit of FourBitsOrMore), a unit of other formats or one it does not take
 // stages, of the most bits per weight, whose partials weigh least against the
-// weights, at the tile's floor, which a wide unit's lowers: the most K
-// partitions of each pass mode, since at one floor the law's split never
+// weights, at the tile's floor: the most K partitions of each pass mode, since at one floor the law's split never
 // falls with the bits per weight, never falls as the floor rises and never
 // rises with the rows (a split's partials grow with its rows alone, the same
 // in either pass mode);

@@ -96,9 +96,10 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
 // and writes the mean across streams (width outputSize / streams) to `output`
 // where its plan takes it (Linear::takesHyperMix).
 enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperLow, HyperMix };
-// The tiles run 64 columns per threadgroup; a one-pass gate/up
-// (LinearConfig::oneGateUpPass) runs 32 columns of both tensors per
-// threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
+// The staged, register and prefill tiles run 64 columns per threadgroup
+// (GGUF_TILE_COLUMNS) and the column and matrix tiles 32 (GGUF_COLUMN_COLUMNS);
+// a one-pass gate/up (LinearConfig::oneGateUpPass) runs 32 columns of both
+// tensors per threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
 // dequantize the weights into threadgroup memory for matmul2d.
 // GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, on
 // Apple9 of whole 8 up to 56, each simdgroup staging its own columns, with
@@ -344,8 +345,8 @@ struct LinearWorkload final {
 
 struct LinearConfig final {
   LinearTile tile = LinearTile::GgufStaged;
-  // Cross-threadgroup K partitions for GgufStaged, GgufRegister and
-  // GgufColumn, a power of two up to kMaximumSplits; GgufPrefill uses one.
+  // Cross-threadgroup K partitions for GgufStaged, GgufRegister, GgufColumn
+  // and GgufMatrix, a power of two up to kMaximumSplits; GgufPrefill uses one.
   uint32_t splits = 1;
   static constexpr uint32_t kMaximumSplits = 16;
   // GgufStaged: each column tile starts its walk over its K partition at its
