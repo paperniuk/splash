@@ -63,7 +63,7 @@ struct MessageGateInput final {
 
 // How a call runs (metal/abi/MessageGate.h): on the accelerators' kernels
 // (`matrix`) or the simdgroup matrix ones; its down projection in tiles of 16
-// rows whose inputs `splits` workers share, at most a part each; and the rest
+// rows whose inputs `splits` workers share, at least a part each; and the rest
 // in tiles of 16 rows a threadgroup or, of the simdgroup matrix kernels, of 8
 // whose columns `slices` threadgroups share (MessageGate::kSlicedTileRows),
 // fewer where a row is too short to share evenly. A row's bits are the same

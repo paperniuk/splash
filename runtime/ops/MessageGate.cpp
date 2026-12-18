@@ -118,7 +118,9 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
   const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
   for (uint32_t index = 0; index < count; ++index) {
     const MessageGateInput &gate = gates[index];
-    if (gate.input >= buffers.inputs || gate.message >= MESSAGE_GATE_MESSAGES)
+    // Its input is one of x's mixed inputs, and a slot of the rows' input_inverse.
+    if (gate.input >= buffers.inputs || gate.input >= std::size(MessageGateRow{}.input_inverse) ||
+        gate.message >= MESSAGE_GATE_MESSAGES)
       throw std::invalid_argument("invalid message gate");
     if (!gate.norm.float32) throw std::invalid_argument("a message gate norm is not F32");
     for (const QuantizedSegment &weight : {gate.weights.down, gate.weights.forget, gate.weights.gain})
