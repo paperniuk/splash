@@ -393,7 +393,8 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
 // expertOutput, which the combine reads. Each pass runs the live tiles alone,
 // times its experts' scales (BlockMoeWeights::expertScales), and is named by
 // its projections' format, which the gate, the up and their shared experts
-// share where the plan has the passes (moeInt8Experts).
+// share where the plan has the passes (moeInt8Experts): the gate/up pass
+// decodes both in it.
 void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                     const MoePlan &plan, const MoeGroupParams &group) {
   const MoeShape shape = plan.shape();
@@ -402,6 +403,10 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const uint32_t tiles = plan.maximumTiles(), floorSlots = weights.chunks.floorSlots(),
                  chunkSlots = weights.chunks.chunkSlots();
   const BlockExpertProjection &gate = weights.gate, &up = weights.up, &down = weights.down;
+  if (gate.routed.formatId != up.routed.formatId || gate.shared.formatId != gate.routed.formatId ||
+      up.shared.formatId != up.routed.formatId || down.shared.formatId != down.routed.formatId)
+    throw std::invalid_argument("the int8 expert passes decode a pass's routed and shared experts, and gate and up, "
+                                "in one format");
   const std::string slices(compiledRouting(shape).slicesSuffix);
   addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
   graph.add(std::string("moe_expert_int8_") + gate.routed.name() + "_gate_up" + slices,
