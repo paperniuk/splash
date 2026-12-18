@@ -2680,6 +2680,7 @@ int main(int argc, char **argv) {
     const splash::test::TemporaryDirectory directory("splash-gguf-preparation");
     const Goldens hashes = goldens(argv[2], @"gguf_images");
     MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPipelineOrder();
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
@@ -2706,7 +2707,9 @@ int main(int argc, char **argv) {
     guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
     guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
-    std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
+    std::printf("%s (%d failures)\n",
+                failures ? "GGUF preparation tests FAILED"
+                         : ("GGUF preparation tests " + splash::test::passed("passed")).c_str(),
                 failures);
     return failures ? 1 : 0;
   }

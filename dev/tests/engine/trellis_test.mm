@@ -389,6 +389,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       refusesShapes(backend);
       // Each code's tensors through the checkpoint's loader, every word of every tile: one stripe of 12 tiles a
       // tile row, four whole stripes (2,048 inputs), and four with a fifth of four tiles (2,112). Their 16 rotated
@@ -420,7 +421,8 @@ int main(int argc, char **argv) {
       dense<128, 2048, 2048>(backend, kTiles[6], 17);
       dense<128, 2048, 2048>(backend, kTiles[6], 129);
       test::unlessUnvalidatable("mixed", [&] { mixed(backend); });
-      std::cout << "trellis: seven codes, " << reordered << " words through the loader and dense epilogues PASS\n";
+      std::cout << "trellis: seven codes, " << reordered << " words through the loader and dense epilogues "
+                << splash::test::passed() << "\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis: FAIL: " << e.what() << '\n';
       return 1;

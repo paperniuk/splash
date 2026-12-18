@@ -862,7 +862,7 @@ int runDraftRows(Loaded &loaded) {
 // serving's cycles teach no cost of history), whose choice follows the
 // chances. Runs repeat only where no cycle changes the step costs, as none
 // does (StepCosts.hpp: the points stay as measured, or recalled).
-int runCycleRows(Loaded &loaded) {
+void runCycleRows(Loaded &loaded, int &failures) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;
   const std::filesystem::path root = loaded.root.string() + "-cycle-rows";
@@ -888,7 +888,6 @@ int runCycleRows(Loaded &loaded) {
            " tokens expected, " + std::to_string(cycle.choice.cost) + " ms), " + std::to_string(cycle.verified) +
            " verified";
   };
-  int failures = 0;
   for (const bool measured : {false, true})
     for (const bool samples : {false, true}) {
       const SamplingParameters sampling =
@@ -948,7 +947,6 @@ int runCycleRows(Loaded &loaded) {
       failures += !within;
     }
   std::filesystem::remove_all(root);
-  return failures;
 }
 
 // Inkling-2-Mini's step scratch (model/Inkling2LoopSteps.cpp) plans what it
@@ -1079,9 +1077,10 @@ int runScratchLayout(metal::MetalBackend &backend) {
 // The comparisons within bounds.
 int runComparisons(Loaded &loaded) {
   int failures = runScratchLayout(loaded.backend);
-  // The target's runs, skipped where shader validation cannot compile their pipelines
-  // (splash::test::unlessUnvalidatable).
-  splash::test::unlessUnvalidatable("the target's comparisons", [&] {
+  // The target's runs, the draft's rows and the cycles' rows, skipped together where shader validation cannot
+  // compile their pipelines (splash::test::unlessUnvalidatable): a run stopped by a pipeline leaves its lane
+  // assigned, so no later run of the same target could start.
+  splash::test::unlessUnvalidatable("the target's comparisons, draft rows and cycle rows", [&] {
     const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
     const std::vector<uint32_t> &ids = loaded.ids;
     const uint32_t hidden = layout.hiddenSize, applications = layout.layers, tokens = layout.tokens();
@@ -1150,7 +1149,9 @@ int runComparisons(Loaded &loaded) {
     std::printf("%sstreamed experts, four lanes: a prefill of four sequences and a decode step of the four ran\n",
                 finite ? "" : "FAIL: ");
     failures += !finite;
-      failures += runDraftRows(loaded) + runCycleRows(loaded);
+    // Counted as each check ends, so a skip keeps the failures found before it.
+    failures += runDraftRows(loaded);
+    runCycleRows(loaded, failures);
   });
   return failures;
 }
@@ -1393,8 +1394,12 @@ int main(int argc, char **argv) {
       if (bitwise && std::getenv("MTL_SHADER_VALIDATION"))
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
+      splash::test::skipUnvalidatableOn(loaded.backend.capabilities().isApple7Or8());
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);
-      std::printf(failures ? "inkling2-target: %d failures\n" : "inkling2-target: passed\n", failures);
+      if (failures)
+        std::printf("inkling2-target: %d failures\n", failures);
+      else
+        std::printf("inkling2-target: %s\n", splash::test::passed("passed").c_str());
       return failures ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "inkling2-target: " << error.what() << '\n';

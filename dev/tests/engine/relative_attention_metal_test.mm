@@ -1489,6 +1489,7 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: relative-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPlans();
     checkFloatTable(backend);
     for (const auto &[format, int8Queries, registerTile] :
@@ -1561,7 +1562,7 @@ int main(int argc, char **argv) {
       }
       checkWindowWithinHistory(backend, format, int8Queries);
     }
-    std::cout << "relative attention PASS\n";
+    std::cout << "relative attention " << splash::test::passed() << "\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "relative attention FAIL: " << error.what() << "\n";

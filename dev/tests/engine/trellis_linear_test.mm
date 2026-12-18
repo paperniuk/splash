@@ -256,6 +256,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
       constexpr uint32_t kMostRows = 320, kMostN = 1024, kMostK = 4096, kMostSplits = 8;
       Buffers b{sharedBuffer(backend, kMostRows * kMostK * 2), sharedBuffer(backend, kMostRows * kMostN * 4 + 256),
@@ -342,8 +343,8 @@ int main(int argc, char **argv) {
         require(refused, "an oQh plan of the matrix tile past a decode tile's rows, or of a split prefill tile");
       }
       std::cout << "trellis-linear: " << cases
-                << " projections on the matrix and prefill tiles PASS, the largest error " << std::setprecision(2)
-                << worst << " of its fp32 accumulation bound\n";
+                << " projections on the matrix and prefill tiles " << splash::test::passed() << ", the largest error "
+                << std::setprecision(2) << worst << " of its fp32 accumulation bound\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis-linear: FAIL: " << e.what() << '\n';
       return 1;

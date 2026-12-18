@@ -1199,6 +1199,8 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
 void run(const char *libraryPath) {
   testContract();
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  splash::test::skipUnvalidatableOn([device supportsFamily:MTLGPUFamilyApple7] &&
+                                    ![device supportsFamily:MTLGPUFamilyApple9]);
   if (!device)
     throw std::runtime_error("Metal device unavailable");
   NSError *error = nil;
@@ -1305,7 +1307,7 @@ void run(const char *libraryPath) {
       }
     });
   }
-  std::cout << "q8_flash_attention_metal_test: ok\n";
+  std::cout << "q8_flash_attention_metal_test: " << splash::test::passed("ok") << "\n";
 }
 
 } // namespace

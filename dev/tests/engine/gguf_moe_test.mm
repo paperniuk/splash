@@ -2491,6 +2491,7 @@ int main(int argc, const char *argv[]) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       // Skipped where shader validation cannot compile the partial-input test kernel, as on Apple7/8
       // (splash::test::unlessUnvalidatable).
       if (chained || argc == 2)
@@ -2523,7 +2524,7 @@ int main(int argc, const char *argv[]) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;
       }
-      std::cout << "gguf_moe_test: PASS\n";
+      std::cout << "gguf_moe_test: " << splash::test::passed() << "\n";
     } catch (const std::exception &error) {
       std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
       return 1;

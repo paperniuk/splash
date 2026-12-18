@@ -549,6 +549,7 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "usage: inkling-vision-metal METALLIB");
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       // A check whose pipeline shader validation cannot compile is skipped
       // (splash::test::unlessUnvalidatable).
       // Whole grids, and images padded right, bottom or both.
@@ -572,7 +573,7 @@ int main(int argc, char **argv) {
           splash::test::unlessUnvalidatable("q8 tower", [&] { checkQ8Tower(backend, q8, bf16, grid, 1e-2); });
       }
       splash::test::unlessUnvalidatable("prepared q8 tower", [&] { checkPreparedQ8Tower(backend); });
-      std::cout << "inkling_vision_metal_test: PASS\n";
+      std::cout << "inkling_vision_metal_test: " << splash::test::passed() << "\n";
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "inkling_vision_metal_test: FAIL: " << error.what() << '\n';

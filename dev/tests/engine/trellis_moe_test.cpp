@@ -600,6 +600,7 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: trellis-moe METALLIB");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
@@ -626,7 +627,8 @@ int main(int argc, char **argv) {
       static_cast<void>(check(backend, *block, rows, verified, true));
     static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
     std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS, the largest error "
+              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments " << splash::test::passed()
+              << ", the largest error "
               << std::setprecision(2) << std::max(small.worst, wide.worst) << " of its fp32 accumulation bound\n";
     return 0;
   } catch (const std::exception &error) {

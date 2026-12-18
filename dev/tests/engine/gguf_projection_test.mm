@@ -1389,7 +1389,7 @@ void registerOneGateUpPass(MetalBackend &backend, const Linear &linear) {
 // steps, runs that tile as a 40-core Apple10 picks it for so few threadgroups and the 64-column tile as Apple9 does,
 // bitwise alike. Each of `formats` ([1024, K]) at each epilogue, and a fused projection at its segments' column
 // offsets.
-void prefillOnce(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
+void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
   constexpr uint32_t kChunks[] = {168, 136}, kSimdgroupRows = 32;
   // The split chunks' partitions: the most up to four that take whole 32-input groups.
   const uint32_t splitChunk = std::gcd(K / 32, 4u);
@@ -1531,13 +1531,19 @@ void prefillOnce(MetalBackend &backend, const Linear &linear, uint32_t K, const 
     if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], 1024, K);
     const Projection p = projection({&w}, w.N);
+    // Each projection and epilogue is its own case, skipped where shader validation cannot compile its tile
+    // (test::unlessUnvalidatable).
+    const std::string at = ", K " + std::to_string(K);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
-      chunks(p, {&w}, e, fmtName(w.format));
+      test::unlessUnvalidatable(std::string(fmtName(w.format)) + " epilogue " + std::to_string(int(e)) + at,
+                                [&] { chunks(p, {&w}, e, fmtName(w.format)); });
     const Tensor b = tensor(backend, formats[(i + 3) % formats.size()], 256, K),
                  c = tensor(backend, formats[(i + 5) % formats.size()], 256, K);
     const std::vector<const Tensor *> parts{&w, &b, &c};
-    chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None,
-           std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
+    const std::string fused = std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format);
+    test::unlessUnvalidatable(fused + at, [&] {
+      chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, fused);
+    });
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
@@ -1545,12 +1551,6 @@ void prefillOnce(MetalBackend &backend, const Linear &linear, uint32_t K, const 
           ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
           "chunk's last rows alone bitwise the chunk's" +
           (K % GGUF_PREFILL_NARROW_STEP ? "" : "; a plain chunk on the narrow tile bitwise the 64-column tile's"));
-}
-
-// prefillOnce's prompt chunks, skipped where shader validation cannot compile the prefill tile
-// (test::unlessUnvalidatable).
-void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std::vector<Fmt> &formats) {
-  test::unlessUnvalidatable("prefill K=" + std::to_string(K), [&] { prefillOnce(backend, linear, K, formats); });
 }
 
 // Apple7/8 split-K 64-row prefill tiles (gguf_prefill_mma_split_*): Flash-Next's Q8_0 320x10240 shape and
@@ -2900,6 +2900,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       fp32RegisterTable = backend.capabilities().appleGpuFamily < 9;
       if (fp32RegisterTable) stagedLanes = splash::ops::kMaximumMmaStagedRows / kLaneRows;
@@ -3059,8 +3060,8 @@ int main(int argc, char **argv) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;
     }
-    std::cout << "gguf-projection: " << (failures ? "FAIL (" + std::to_string(failures) + " failures)" : "PASS")
-              << '\n';
+    std::cout << "gguf-projection: "
+              << (failures ? "FAIL (" + std::to_string(failures) + " failures)" : splash::test::passed()) << '\n';
     return failures ? 1 : 0;
   }
 }

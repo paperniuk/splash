@@ -412,6 +412,7 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "usage: dense-linear METALLIB");
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const DenseLinear dense(backend.capabilities());
       // A projection whose pipeline shader validation cannot compile is skipped (splash::test::unlessUnvalidatable).
       const auto project = [&](uint32_t rows, uint32_t outputs, uint32_t inputs, DenseEpilogue epilogue, bool q8) {
@@ -439,7 +440,7 @@ int main(int argc, char **argv) {
       splash::test::unlessUnvalidatable("offsets", [&] { testOffsets(backend, dense); });
       splash::test::unlessUnvalidatable("projection extents", [&] { testProjectionExtents(backend, dense); });
       testLayerNorm(backend);
-      std::cout << "dense_linear_metal_test: PASS\n";
+      std::cout << "dense_linear_metal_test: " << splash::test::passed() << "\n";
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "dense_linear_metal_test: FAIL: " << error.what() << '\n';
