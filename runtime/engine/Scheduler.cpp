@@ -9,16 +9,6 @@ namespace splash::engine {
 namespace {
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-// The fewest rows the pair bound halves a lane's command to, and a contended
-// unit's floor (Scheduler::cutRows).
-constexpr uint32_t kMinimumPrefillRows = 64;
-// The rows G holds before any command was measured (Scheduler::lineOf).
-constexpr uint32_t kUnmeasuredRows = 512;
-// A contended rest the line puts within a tenth past a unit's time runs
-// whole: in two halves its prompt's first token would wait out a decode
-// command and the first half's debt more, and the second half another fixed
-// part.
-constexpr double kWholeRest = 1.1;
 // A command cuts a prompt only after whole attention tiles of its rows, or at
 // the prompt's end, as a group's chunk cuts a lane (model::chunkPartRows).
 // Attention tiles each sequence's rows from its first, and a sparse tile walks

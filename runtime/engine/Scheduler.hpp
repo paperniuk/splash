@@ -266,6 +266,16 @@ public:
   // where only commands of a few rows have run, whose time a row says nothing
   // of a chunk's.
   static constexpr double kMostOvertakenMilliseconds = 120'000.0;
+  // The fewest rows the pair bound halves a lane's command to, and a
+  // contended unit's floor (cutRows).
+  static constexpr uint32_t kMinimumPrefillRows = 64;
+  // The rows G holds before any command was measured (lineOf).
+  static constexpr uint32_t kUnmeasuredRows = 512;
+  // A contended rest the line puts within a tenth past a unit's time runs
+  // whole: in two halves its prompt's first token would wait out a decode
+  // command and the first half's debt more, and the second half another
+  // fixed part.
+  static constexpr double kWholeRest = 1.1;
 
   // `limits`: what one prefill command of the model may hold.
   Scheduler(SchedulerConfig config, const model::CommandLimits &limits, const model::PrefillWorkSource &work);

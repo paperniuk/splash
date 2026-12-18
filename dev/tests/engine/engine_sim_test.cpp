@@ -45,9 +45,6 @@ using test::require;
 
 constexpr uint64_t kSlotBytes = 1'382'400;  // a Flash-Next expert as the store streams it
 constexpr uint32_t kTokensPerCommand = 8;   // DFlash2 commits 7.93-7.98 tokens a lane command (TimingProfile.cpp)
-// A contended rest within this many of a unit's time runs whole
-// (Scheduler.cpp).
-constexpr double kWholeRest = 1.1;
 
 // --- The machine ----------------------------------------------------------------------------------------------
 
@@ -686,7 +683,7 @@ void testLongPromptBesideTwoDecoders() {
       ++units;
       const double unit = waits || left <= model::ExecutionLimits::prefillTokenBudget ? longer : gap;
       left -= command.rows.front();
-      require(!decoders || units <= 3 || command.wallMilliseconds <= kWholeRest * unit,
+      require(!decoders || units <= 3 || command.wallMilliseconds <= engine::Scheduler::kWholeRest * unit,
               "unit " + std::to_string(units) + " of the long prompt took " +
                   std::to_string(command.wallMilliseconds) + " ms");
     }
@@ -1044,7 +1041,7 @@ void testALoadMixBoundsItsUnits() {
     };
     const double gap = level.scheduler.decodeGapTargetMilliseconds;
     for (const engine::UnitCause cause : {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest})
-      require(mac->profile->splitRows || of(cause).p99Milliseconds <= kWholeRest * gap,
+      require(mac->profile->splitRows || of(cause).p99Milliseconds <= engine::Scheduler::kWholeRest * gap,
               name + ": contended units of a cause took " + std::to_string(of(cause).p99Milliseconds) +
                   " ms at their p99");
     require(level.shortCommands <= level.captureCuts,
