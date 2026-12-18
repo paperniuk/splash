@@ -320,6 +320,9 @@ inline void splash_sparse_chunk_split(
       auto weights = staged_weights(stage);
       pv.run(weights, values, running);
     }
+    // As the dense chunk's step (splash_attention_chunk_split): past the
+    // products a barrier, before the lanes go on.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     first += Scratch::Entries;
   }
 

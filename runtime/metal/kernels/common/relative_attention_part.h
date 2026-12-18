@@ -441,6 +441,9 @@ RELATIVE_INLINE inline void relative_attention_pages(
       auto values = value_columns(addressing.page(page_table[first + p]).values + sg * 32 * N);
       pv.run(weights, values, running);
     }
+    // As the chunk's step (splash_attention_chunk_split): past the products a
+    // barrier, before the lanes go on, the finish too.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     return true;
   };
 

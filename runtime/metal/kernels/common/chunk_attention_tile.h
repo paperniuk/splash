@@ -522,6 +522,10 @@ inline void splash_attention_chunk_split(
       auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
       pv.run(weights, values, running);
     }
+    // Past the products a barrier, before the lanes go on: without it the
+    // driver of macOS 26.5 (Apple10) gave whole rows of a part wrong outputs,
+    // though nothing the lanes do from here on races by the language's rules.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     return true;
   };
   // The first step sets every row's reference, which a later pass goes on from.
