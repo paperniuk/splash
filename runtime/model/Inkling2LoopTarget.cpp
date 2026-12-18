@@ -213,8 +213,8 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .tree = d->tree,
         .tape = s.tape});
   } else {
-    addConvolution(step, application, Inkling2LoopConvolution::Mixer, convolution, convolutionShape,
-                   ops::ShortConvOutput::Sum);
+    addPromptConvolution(step, application, Inkling2LoopConvolution::Mixer, convolution, convolutionShape,
+                         ops::ShortConvOutput::Sum);
   }
   const ops::BlockResidualStates states{.stack = s.stack,
                                         .planeRows = s.planeRows,
@@ -414,16 +414,16 @@ ops::ShortConvState Inkling2LoopTarget::convolutionState(uint32_t application,
 }
 
 // A prompt sequence's state after its rows goes to its auxiliaryOut and a
-// state captured inside them to the capture's cell; a decode lane's rows'
-// inputs go to the step's tape, which the commit reads.
-void Inkling2LoopTarget::addConvolution(const PrefillStep &step, uint32_t application,
-                                        Inkling2LoopConvolution convolution, const ops::ShortConvBuffers &buffers,
-                                        ops::ShortConvShape shape, ops::ShortConvOutput output) const {
+// state captured inside them to the capture's cell.
+void Inkling2LoopTarget::addPromptConvolution(const PrefillStep &step, uint32_t application,
+                                              Inkling2LoopConvolution convolution,
+                                              const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
+                                              ops::ShortConvOutput output) const {
+  if (step.decode)
+    throw std::logic_error("a decode step's convolutions run inside its mix and its experts' combine");
   ops::ShortConvolution::addConvolution(step.graph, buffers, shape, output, step.auxiliary,
                                         convolutionState(application, convolution), step.buffers.laneRows,
-                                        step.layoutRows, convolutionCaptures(step),
-                                        step.decode ? step.decode->tree : metal::MetalBuffer{},
-                                        step.decode ? step.scratch.tape : metal::MetalBuffer{});
+                                        step.layoutRows, convolutionCaptures(step));
 }
 
 // A prompt chunk's MoE sum goes to the rows its convolution then reads; a
@@ -444,8 +444,7 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
         .buffers = convolution,
         .shape = shape,
         .matrices = step.auxiliary,
-        .state = {.column = schedule_.convolutionColumn(application, Inkling2LoopConvolution::Ffn),
-                  .stride = schedule_.stateColumns()},
+        .state = convolutionState(application, Inkling2LoopConvolution::Ffn),
         .layout = step.buffers.laneRows,
         .rows = step.layoutRows,
         .tree = d->tree,
@@ -454,8 +453,8 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
     return;
   }
   ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe);
-  addConvolution(step, application, Inkling2LoopConvolution::Ffn, convolution, shape,
-                 ops::ShortConvOutput::RoundedSum);
+  addPromptConvolution(step, application, Inkling2LoopConvolution::Ffn, convolution, shape,
+                       ops::ShortConvOutput::RoundedSum);
 }
 
 // A decode step's every row, and a prompt chunk's rows of its sequences'

@@ -139,12 +139,14 @@ private:
   // application in each lane's state matrix.
   [[nodiscard]] static std::vector<ops::ShortConvCapture> convolutionCaptures(const PrefillStep &step);
   [[nodiscard]] ops::ShortConvState convolutionState(uint32_t application, Inkling2LoopConvolution convolution) const;
-  // One of the application's convolutions over the step's rows: its state
-  // columns in each lane's matrix, the sequences' states in and out, the
-  // states captured inside them, and a decode step's tree and tape.
-  void addConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
-                      const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
-                      ops::ShortConvOutput output) const;
+  // One of the application's convolutions over a prompt chunk's rows: its
+  // state columns in each lane's matrix, the sequences' states in and out,
+  // and the states captured inside them. A decode step's convolutions run
+  // inside its mix (ops::ShortConvVerify) and its experts' combine
+  // (ops::MoeCombineConvolution).
+  void addPromptConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
+                            const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
+                            ops::ShortConvOutput output) const;
 
   const Inkling2LoopWeights &weights_;
   Inkling2LoopSchedule schedule_;
