@@ -966,7 +966,8 @@ inline device uchar *indexer_select_row_scratch(device uchar *scratch, uint row)
   return scratch + ulong(row) * BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
 }
 
-// Pass 1 of sharded long-context tree selection: each shard (group.x) scans a
+// The first of sharded long-context tree selection's dispatches (hist, thresh,
+// gather, select_tree): each shard (group.x) scans a
 // word-aligned slice of row group.y's scores with coalesced uint4 loads and a
 // 4-way replicated threadgroup histogram, writing its per-shard 2048-bin
 // histogram into scratch without needing a separate zeroing dispatch.
@@ -1098,10 +1099,12 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   }
 }
 
-// Pass 2 of sharded long-context tree selection: each shard reads the 16-byte
-// threshold metadata, emits its slice of bitmap words for all scores strictly
-// above or below the pass-1 threshold bin, and gathers (score_bits, block_idx)
-// candidates inside the threshold bin for finalize.
+// The gather of sharded long-context tree selection, after thresh: each shard
+// reads the 16-byte threshold metadata, emits its slice of bitmap words for all
+// scores strictly above or below the first pass's threshold bin, and gathers
+// (score_bits, block_idx) candidates inside the threshold bin for
+// block_indexer_select_tree. Where more than kShardMaxCands scores fall in
+// that bin it writes nothing, and select_tree selects the row alone.
 kernel void block_indexer_select_gather_tree(device const float *scores [[buffer(0)]],
                                              device const SplashTreeRow *tree [[buffer(1)]],
                                              device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -1166,15 +1169,15 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
   }
 }
 
-// The same for a verify lane's rows on the device, a row at its anchor's
-// position plus its depth. Its K/V sit at the slots of the lane's rows from
-// the anchor's (metal/abi/VerifyTree.h), so its bitmap names the blocks of
-// slots it reads: below the anchor's block the blocks it attends, and from
-// that block on the blocks of the slots of its path's rows in blocks it
-// attends, which it writes as its row mask (a bit per row of its lane), and,
-// as a chain's do, the words the tiles that hold it list from, by its slot.
-// The anchor's block holds the slots of the lane's first rows, at positions
-// in it whatever their depths, so its bit is the block's, as below it.
+// block_indexer_select's selection for a verify lane's rows on the device, a
+// row at its anchor's position plus its depth. Its K/V sit at the slots of the
+// lane's rows from the anchor's (metal/abi/VerifyTree.h), so its bitmap names
+// the blocks of slots it reads: below the anchor's block the blocks it attends,
+// and from that block on the blocks of the slots of its path's rows in blocks
+// it attends, which it writes as its row mask (a bit per row of its lane), and,
+// as a chain's do, the words the tiles that hold it list from, by its slot. The
+// anchor's block holds the slots of the lane's first rows, at positions in it
+// whatever their depths, so its bit is the block's, as below it.
 kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       device const SplashTreeRow *tree [[buffer(1)]],
                                       device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -1200,7 +1203,7 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     // Launched with kShardThreads (256). Unless more than kShardMaxCands
     // scores fall in the first pass's threshold bin, the gather wrote the
     // bitmap but for that bin's blocks and gathered its scores and blocks;
-    // past that, the single pass reads the row.
+    // past that, the single select reads the row.
     bool done = complete <= p.top_blocks;
     if (!done) {
       device uchar *row_scratch = indexer_select_row_scratch(select_scratch, row);

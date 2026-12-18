@@ -314,8 +314,8 @@ struct AttentionCalibration final {
   // chunk's and a decode step's alike.
   ChunkPartCosts relativePart;
   DecodeTileCosts denseDecodeTile;
-  // A sparse plan of verify lanes (PagedAttention::plan) runs its tiles in
-  // parts, its splits filling this many threadgroups a GPU core where the
+  // A sparse plan's tiles run in parts (PagedAttention::plan); one of verify
+  // lanes takes splits filling this many threadgroups a GPU core where the
   // device is known (`cores`), no more.
   uint32_t sparseVerifyThreadgroupsPerCore;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
@@ -1049,7 +1049,9 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // context, 8 and 16 rows a lane (0.24-0.32 ms of GPU time, 256 cycles, two
 // ABBA blocks). Where threadgroups share cores they run at DRAM's rate and
 // sixteen take longer: 0.10 ms more a step at 8 rows on a 20-core M5 Pro,
-// whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured.
+// whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured. These
+// were measured before 01144ca83 read the chains of more than four rows and
+// the trees eight rows a matrix read; they are not measured again since.
 //
 // A prompt's layer in blocks (its prepare, solve, scan and gate, every state
 // from DRAM) took this much less or more than by tokens, with 32 and with 48

@@ -19,8 +19,8 @@
 // scores its own page and takes its softmax in registers, the lanes' elements
 // of the product as they lie, and leaves the weights in threadgroup memory,
 // from which every simdgroup then adds all the step's pages to its dimensions
-// of the running output: two barriers a step of eight pages, where the decode
-// tile's loop takes three a page.
+// of the running output: two barriers a step, a page a simdgroup, where the
+// decode tile's loop takes three a page.
 //
 // A row's weights are 2^(score - reference), FP16. Its reference sets the
 // largest weight of the split's first step, its value scale's power of two
