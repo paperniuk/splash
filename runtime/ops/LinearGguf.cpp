@@ -951,7 +951,7 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
   for (const QuantizedSegment &s : p.blocks().segments)
     if (s.isFloat())
       addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
-                   ggufFloatTile(w.rows, s.outputSize, s.formatId), ggufFloatRowsFirst(w.rows, s.inputSize));
+                   floatPlan(w.rows, s));
 }
 
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
@@ -981,12 +981,8 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }
 
-FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {
-  return selectFloatTile(calibration_, rows, outputSize, formatId);
-}
-
-bool Linear::ggufFloatRowsFirst(uint32_t rows, uint32_t inputSize) const noexcept {
-  return floatRowsFirst(calibration_.floatTile, rows, inputSize);
+FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept {
+  return selectFloatPlan(calibration_, rows, segment.outputSize, segment.formatId, segment.inputSize);
 }
 
 // GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS pairs of groups of 64 inputs of
@@ -1004,25 +1000,25 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
 
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile, bool rowsFirst) {
-  const FloatProjection projection{&weights, std::move(output), outStride, outOffset, tile};
-  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type, rowsFirst);
+                  FloatOutput type, FloatPlan plan) {
+  const FloatProjection projection{&weights, std::move(output), outStride, outOffset, plan};
+  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type);
 }
 
 // Simdgroup: 8 columns of 32 rows per threadgroup of 8 simdgroups. Neural
 // accelerator: 32 columns of 64 rows per threadgroup of 4 simdgroups, at least
-// 16 rows and K a multiple of 32 (kernels/shared/gguf_float.metal). Every
+// 16 rows and K a multiple of 32 (floatAcceleratorRuns). Every
 // projection is checked before any dispatch is added; a dispatch's slots past
 // its last projection bind that one's buffers again and take no columns.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type, bool rowsFirst) {
+                  uint32_t rows, FloatOutput type) {
   const uint32_t k = projections.empty() ? 0 : projections.front().weights->inputSize;
   if (!rows || !k || k % 8) throw std::invalid_argument("invalid float projection");
   for (const FloatProjection &p : projections) {
     const QuantizedSegment &w = *p.weights;
     const uint32_t n = w.outputSize;
     if (!w.isFloat() || w.inputSize != k || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride ||
-        (p.tile == FloatTile::NeuralAccelerator && (rows < 16 || k % 32)))
+        (p.plan.tile == FloatTile::NeuralAccelerator && !floatAcceleratorRuns(rows, k)))
       throw std::invalid_argument("invalid float projection");
     // The rows of a quantized format write fp32, the MoE router's scores.
     if (w.quantizedRows() && type != FloatOutput::Float32)
@@ -1037,11 +1033,11 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     size_t count = 1;
     while (first + count < projections.size() && count < GGUF_FLOAT_PROJECTIONS &&
            projections[first + count].weights->formatId == lead.weights->formatId &&
-           projections[first + count].tile == lead.tile)
+           projections[first + count].plan == lead.plan)
       ++count;
-    const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
+    const bool accelerator = lead.plan.tile == FloatTile::NeuralAccelerator;
     const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
-    GgufFloatParams params{rows, k, {}, {}, {}, rowsFirst};
+    GgufFloatParams params{rows, k, {}, {}, {}, lead.plan.rowsFirst};
     metal::BufferList bindings{input};
     uint32_t tiles = 0;
     for (uint32_t slot = 0; slot < GGUF_FLOAT_PROJECTIONS; ++slot) {
@@ -1057,7 +1053,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
                   (type == FloatOutput::Float32 ? "f32" : "bf16"),
               std::move(bindings), params,
-              rowsFirst ? metal::DispatchSize{rowTiles, tiles, 1} : metal::DispatchSize{tiles, rowTiles, 1},
+              lead.plan.rowsFirst ? metal::DispatchSize{rowTiles, tiles, 1} : metal::DispatchSize{tiles, rowTiles, 1},
               {accelerator ? 128u : 256u, 1, 1});
     first += count;
   }

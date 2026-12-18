@@ -1449,7 +1449,7 @@ uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::
 // 1,632, since a command's rows pick some of its kernels and its attention's
 // splits. One that ended at 1024 would hold 544, for which a GPU of 16 cores
 // projects the keys of Qwen3.8-Flash-Next's block index on the ALUs, and from 705
-// on the accelerators (ops::selectFloatTile). The two add their products up in
+// on the accelerators (ops::selectFloatPlan). The two add their products up in
 // another order: with either scan, a few bytes of the pooled keys, which the
 // rows past 2,048 tokens pick their blocks by, then differed, and nothing else.
 //

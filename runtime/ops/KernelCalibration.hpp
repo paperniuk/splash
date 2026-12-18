@@ -225,7 +225,7 @@ struct FloatTileCalibration final {
   uint32_t minimumRows;
   uint32_t bf16Halves, f32Halves, quantizedRowsHalves;
   // The bytes of input rows from which either tile's grid lies with its row
-  // tiles on x (floatRowsFirst); kNever never.
+  // tiles on x (selectFloatPlan); kNever never.
   uint32_t rowsFirstFromBytes = kNever;
 };
 

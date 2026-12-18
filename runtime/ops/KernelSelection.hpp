@@ -133,18 +133,19 @@ struct SplitChoice final {
 // simdgroups. Every stack writes the same bits.
 [[nodiscard]] uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
                                         uint32_t k, uint32_t formatId) noexcept;
-// The tile of a float projection of `rows` rows into `outputSize` columns of
-// rows in `formatId` (QuantizedSegment::rows).
-[[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
-                                        uint32_t formatId) noexcept;
-// What of a float projection's tile its rows decide (selectFloatTile): the
+// How a float projection of `rows` rows of `inputSize` inputs into
+// `outputSize` columns of rows in `formatId` (QuantizedSegment::rows) runs:
+// on the accelerator tile where its grid fills the cores (in
+// FloatTileCalibration's half tiles per core) and that tile runs its rows and
+// inputs (floatAcceleratorRuns), else on the simdgroup tile; its grid with
+// its row tiles on x from FloatTileCalibration::rowsFirstFromBytes of input
+// rows.
+[[nodiscard]] FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
+                                        uint32_t formatId, uint32_t inputSize) noexcept;
+// What of a float projection's tile its rows decide (selectFloatPlan): the
 // accelerator tile's 64-row tiles they fill, none where the device has no
 // accelerators (MatmulLanes::Pairs) or they are fewer than its fewest rows.
 [[nodiscard]] uint32_t floatTileRows(const KernelCalibration &calibration, uint32_t rows) noexcept;
-// Whether the grid of a float projection of `rows` rows of `inputSize` inputs,
-// on either tile, lies with its row tiles on x
-// (FloatTileCalibration::rowsFirstFromBytes): the same bits either way.
-[[nodiscard]] bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept;
 
 // The router format a MoE target's plans follow: one plan per step serves
 // every block (QwenTarget.cpp), at the format of most routers' rows, F32 for

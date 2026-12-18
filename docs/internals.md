@@ -870,7 +870,7 @@ engine or the models branches on the GPU:
   measured or unmeasured with the reason.
 - `KernelSelection` (`runtime/ops/KernelSelection.{hpp,cpp}`) holds one rule
   per operator family over that row: `selectProjection` for dense GGUF
-  projections, `selectFloatTile` for float projections and `selectMoe` for MoE
+  projections, `selectFloatPlan` for float projections and `selectMoe` for MoE
   blocks. `Linear` and `ExecutionPlans` hold the device's calibration and plan
   through them.
 
@@ -1074,7 +1074,7 @@ The rules:
    blocks' routers (`ops::moeRouterFormat`). From 2.5 MiB of rows a float
    projection's grid (the router's, GDN alpha/beta's, the QSA indexer's) lies
    with its row tiles on x on an Apple9 GPU of up to ten cores
-   (`ops::floatRowsFirst`): a 10-core M4 takes a grid four threadgroups across
+   (`ops::selectFloatPlan`): a 10-core M4 takes a grid four threadgroups across
    x and then down all of y, so with the column tiles there it read the whole
    step again for each four of them (the 35B's BF16 router at 2,048 rows
    1.91 ms, 0.70 so). Every tile's grouped rows are
@@ -1517,7 +1517,7 @@ of 1024 to 2048 rows on the M5 Max's accelerator tile, where the decode lies on 
 critical path, take -10% to +7% of the F32 values' time.
 A float projection takes the neural accelerator tile on Apple10 from 16 rows and a grid of its
 64 x 32 tiles of 1.5 per core for BF16 values, 2 for F32 values and 3 for a quantized format's rows,
-by the bf16 parts the tile stages a weight as (one, three, three decoded; `selectFloatTile`).
+by the bf16 parts the tile stages a weight as (one, three, three decoded; `selectFloatPlan`).
 Where the two tiles take the same time on a 32-core M5 Max and a 12-core M6
 (`gguf-projection-benchmark float-<format>`, rows in steps of 64): F32 at 2.0-2.67 tiles per core
 for 256 columns of 2048 or 3072 inputs, and 1.75-2.0 (M6) or 2.0 and above (M5 Max) for the 64 and
@@ -1682,7 +1682,7 @@ int8-activation tile takes that tile (`prefill int8`) and its GEMM alone on code
 `float-f32`, and `float-<format>` for a quantized format's native rows (such as `float-af8g64`),
 time the float projection (`ops::addGgufFloat`, widths of any multiple of 8) on both float tiles
 instead, their grids with the column tiles on x and with the row tiles, marking the device's pick
-(`selectFloatTile`, `floatRowsFirst`); `make benchmark-gguf-moe` times one MoE layer at the 35B
+(`selectFloatPlan`); `make benchmark-gguf-moe` times one MoE layer at the 35B
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
 expert passes alone stream its distinct experts at (`'tiles …'`: steps on the staged 8- and 32-row

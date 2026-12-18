@@ -74,7 +74,7 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
 // mix norms run a threadgroup per stream of one row, then of two, and past 64
 // rows a threadgroup a row (HyperConnection::normGroupRows): the first rows of
 // each start a class. Every other kernel a chunk's rows pick today is one of
-// two, of which one row takes one and the most rows the other (selectFloatTile,
+// two, of which one row takes one and the most rows the other (selectFloatPlan,
 // a MoE router's among them, the GDN scan, which runs in blocks from
 // gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
 // MOE_NARROW_ROWS on Apple9, the staged norm, each of the two kernels of a call
@@ -139,7 +139,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // step is narrow (MoePlan::narrow), its passes chained up to the decode tiles'
 // rows and apart past them, on the matrix tile its down threadgroups of several
 // column tiles from the rows that keep the cores busy so (downColumnTiles), and
-// its router's float tile and the way that one's grid lies (floatRowsFirst).
+// its router's float tile and the way that one's grid lies (selectFloatPlan).
 // The kernels of a call of its message gates change once along the rows, both
 // passes' at one (MessageGate::plan), and its hyper-connection mix norms run a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's

@@ -675,7 +675,7 @@ same outputs bit for bit in decode, as it widens BF16 rows to the fp32 values
 F32 rows hold, and so do the message gates of few rows; on Apple10 and Apple11
 BF16 gates of four gated rows a core or more run on the neural accelerators,
 whose sums round otherwise (`ops::MessageGate::plan`). A prefill chunk's tile
-follows its rows' format (`selectFloatTile`: the accelerator tile from 3
+follows its rows' format (`selectFloatPlan`: the accelerator tile from 3
 half-tiles a core for BF16 rows, 4 for F32), so a chunk of a size between the
 two thresholds takes the faster tile, within the noise floor: Inkling-2-Mini's
 Unsloth GGUFs at 449 to 576 rows on 20 cores, Qwen3.6-35B-A3B at 193 to 256. The

@@ -264,14 +264,14 @@ int floatProjection(MetalBackend &backend) {
                                                         "float-output");
             std::memset(output.contents(), 0x7F, output.sizeBytes());
             CommandGraph graph;
-            splash::ops::addGgufFloat(graph, input, w.segment, output, rows, stride, offset, type, tile);
+            splash::ops::addGgufFloat(graph, input, w.segment, output, rows, stride, offset, type, {tile});
             static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
             size_t outside = 0, touched = 0;
-            // The grid with its row tiles on x (floatRowsFirst) writes the same bytes.
+            // The grid with its row tiles on x (FloatPlan::rowsFirst) writes the same bytes.
             MetalBuffer transposed = backend.allocateBuffer(output.sizeBytes(), BufferStorage::Shared, "float-rows-first");
             std::memset(transposed.contents(), 0x7F, transposed.sizeBytes());
             CommandGraph rowsFirst;
-            splash::ops::addGgufFloat(rowsFirst, input, w.segment, transposed, rows, stride, offset, type, tile, true);
+            splash::ops::addGgufFloat(rowsFirst, input, w.segment, transposed, rows, stride, offset, type, {tile, true});
             static_cast<void>(backend.submitCommandAsync(rowsFirst.dispatches()).wait());
             if (std::memcmp(output.contents(), transposed.contents(), output.sizeBytes())) {
               printf("  float %s K=%u N=%u rows=%u: the grid with the rows on x writes other bytes FAIL\n",
@@ -349,7 +349,7 @@ int bfloat16Weights(MetalBackend &backend) {
               MetalBuffer output = backend.allocateBuffer(bytes, BufferStorage::Shared, "float-output");
               std::memset(output.contents(), 0x7F, bytes);
               CommandGraph graph;
-              splash::ops::addGgufFloat(graph, input, weights, output, rows, stride, offset, type, tile);
+              splash::ops::addGgufFloat(graph, input, weights, output, rows, stride, offset, type, {tile});
               static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
               return output;
             };
@@ -417,7 +417,7 @@ int nativeRowWeights(MetalBackend &backend) {
               std::memset(output.contents(), 0x7F, bytes);
               CommandGraph graph;
               splash::ops::addGgufFloat(graph, input, weights, output, count, stride, offset, FloatOutput::Float32,
-                                        tile);
+                                        {tile});
               static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
               return output;
             };
@@ -432,7 +432,7 @@ int nativeRowWeights(MetalBackend &backend) {
           try {
             CommandGraph graph;
             splash::ops::addGgufFloat(graph, bfloatBuffer(backend, activations(uint64_t{16} * K), "float-input"),
-                                      quantized, f32.plane0, 16, N, 0, FloatOutput::BFloat16, tile);
+                                      quantized, f32.plane0, 16, N, 0, FloatOutput::BFloat16, {tile});
           } catch (const std::invalid_argument &) {
             refused = true;
           }
@@ -481,14 +481,14 @@ int nativePairs(MetalBackend &backend) {
           };
           const std::array<MetalBuffer, 4> outputs{destination(kQueryStride), destination(kKeyStride),
                                                    destination(kQueryStride), destination(kKeyStride)};
-          const std::array<FloatProjection, 2> pair{FloatProjection{&query, outputs[0], kQueryStride, 32, tile},
-                                                    FloatProjection{second, outputs[1], kKeyStride, 8, tile}};
+          const std::array<FloatProjection, 2> pair{FloatProjection{&query, outputs[0], kQueryStride, 32, {tile}},
+                                                    FloatProjection{second, outputs[1], kKeyStride, 8, {tile}}};
           CommandGraph together, apart;
           splash::ops::addGgufFloat(together, input, pair, rows, FloatOutput::Float32);
           splash::ops::addGgufFloat(apart, input, query, outputs[2], rows, kQueryStride, 32, FloatOutput::Float32,
-                                    tile);
+                                    {tile});
           splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, FloatOutput::Float32,
-                                    tile);
+                                    {tile});
           const size_t dispatches = together.dispatches().size();
           for (const CommandGraph *graph : {&together, &apart})
             static_cast<void>(backend.submitCommandAsync(graph->dispatches()).wait());
@@ -543,13 +543,13 @@ int floatPairs(MetalBackend &backend) {
             const std::array<MetalBuffer, 4> outputs{destination(kQueryStride), destination(kKeyStride),
                                                      destination(kQueryStride), destination(kKeyStride)};
             const std::array<FloatProjection, 2> pair{
-                FloatProjection{&query.segment, outputs[0], kQueryStride, 32, queryTile},
-                FloatProjection{second, outputs[1], kKeyStride, 8, keyTile}};
+                FloatProjection{&query.segment, outputs[0], kQueryStride, 32, {queryTile}},
+                FloatProjection{second, outputs[1], kKeyStride, 8, {keyTile}}};
             CommandGraph together, apart;
             splash::ops::addGgufFloat(together, input, pair, rows, type);
             splash::ops::addGgufFloat(apart, input, query.segment, outputs[2], rows, kQueryStride, 32, type,
-                                      queryTile);
-            splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, type, keyTile);
+                                      {queryTile});
+            splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, type, {keyTile});
             const size_t dispatches = together.dispatches().size();
             for (const CommandGraph *graph : {&together, &apart})
               static_cast<void>(backend.submitCommandAsync(graph->dispatches()).wait());
@@ -616,7 +616,7 @@ int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
             const Dot d = dot(x.data() + uint64_t{r} * K, gates.row(c - kFloatColumn), K);
             __bf16 value;
             std::memcpy(&value, got + i, 2);
-            const FloatTile tile = linear.ggufFloatTile(rows, floatColumns, QuantizedSegment::kFloat32);
+            const FloatTile tile = linear.floatPlan(rows, QuantizedSegment::floats(floatColumns, K, {})).tile;
             outside += !inside(float(value), d.value, floatBound(d, K, tile));
           }
         }
@@ -1052,7 +1052,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     for (uint32_t e = 0; e < kExperts; ++e) {
       const Dot d = dot(x, m.router.row(e), kHidden);
       score[e] = d.value;
-      bound[e] = floatBound(d, kHidden, plan.configuration().ggufRouterTile);
+      bound[e] = floatBound(d, kHidden, plan.configuration().router.tile);
       key[e] = kShape.selectionBias ? sigmoid(score[e]) + m.bias[e] : score[e];
       keyBound[e] = kShape.selectionBias ? bound[e] / 4 + std::ldexp(1.0, -22) : bound[e];
     }
@@ -1541,7 +1541,7 @@ int moe(MetalBackend &backend) {
       uint32_t compared = 0, acrossKinds = 0;
       for (const uint32_t rows : {kRaggedChunkRows, 33u, 16u}) {
         MoeConfig config{MoeExpertTile::M32};
-        config.ggufRouterTile = router;
+        config.router.tile = router;
         const MoePlan plan = MoE::plan(shape, rows, config);
         const std::string label = formats + " prefill rows=" + std::to_string(rows) +
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
@@ -1843,7 +1843,7 @@ int nativeRouter(MetalBackend &backend) {
     for (const FloatTile tile : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator})
       for (const uint32_t count : {kRaggedChunkRows, 33u, 16u}) {
         MoeConfig config{MoeExpertTile::M32};
-        config.ggufRouterTile = tile;
+        config.router.tile = tile;
         plans.emplace_back("prefill rows=" + std::to_string(count) +
                                (tile == FloatTile::NeuralAccelerator ? " (accelerator router)" : ""),
                            MoE::plan(shape, count, config));

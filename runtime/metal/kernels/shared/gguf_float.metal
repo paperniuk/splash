@@ -176,7 +176,7 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduces fragment f");
 
 // Grid (the projections' output_size / 8 summed, ceil(rows / 32)), or with p.rows_first its transpose
-// (ops::floatRowsFirst), 32 kSplits threads; named by the weights' and the output's types.
+// (ops::selectFloatPlan), 32 kSplits threads; named by the weights' and the output's types.
 #define GGUF_FLOAT_KERNEL(Name, W, T)                                                                          \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
@@ -336,7 +336,7 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
 static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread stages whole runs of one column");
 
 // Grid (the projections' ceil(output_size / 32) summed, ceil(rows / 64)), or with p.rows_first its transpose
-// (ops::floatRowsFirst), 128 threads; rows >= 16, input_size a multiple of 32; named by the weights' and the output's
+// (ops::selectFloatPlan), 128 threads; rows >= 16, input_size a multiple of 32; named by the weights' and the output's
 // types.
 #define GGUF_FLOAT_NA_KERNEL(Name, W, T)                                                                       \
   kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \

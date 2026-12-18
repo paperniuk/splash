@@ -28,29 +28,42 @@ namespace splash::ops {
 // The tile of a float projection (kernels/shared/gguf_float.metal): fp32
 // simdgroup MMA on the weights as stored, or the neural accelerator's bf16
 // matmul on each weight's three bf16 parts, which sum to it exactly. Both
-// round only in fp32 accumulation; selectFloatTile picks one
-// (KernelSelection.cpp).
+// round only in fp32 accumulation.
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
+// Whether the accelerator tile runs `rows` rows of `inputSize` inputs: at
+// least 16 rows, in K steps of 32 inputs (kernels/shared/gguf_float.metal).
+[[nodiscard]] constexpr bool floatAcceleratorRuns(uint32_t rows, uint32_t inputSize) noexcept {
+  return rows >= 16 && inputSize % 32 == 0;
+}
+// How a float projection runs: its tile, and whether its grid lies with its
+// row tiles on x, which writes the same bits either way. A device's is
+// Linear::floatPlan's (selectFloatPlan, KernelSelection.cpp).
+struct FloatPlan final {
+  FloatTile tile = FloatTile::Simdgroup;
+  bool rowsFirst = false;
+  bool operator==(const FloatPlan &) const = default;
+};
 // out[r][outOffset + n] = sum_k input[r][k] W[n][k] for rows r < `rows` of a
-// float segment, into a destination of `outStride` columns (LinearGguf.cpp).
-// `rowsFirst` lays the grid with its row tiles on x (floatRowsFirst).
+// float segment, into a destination of `outStride` columns, as `plan` runs it
+// (LinearGguf.cpp).
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile, bool rowsFirst = false);
+                  FloatOutput type, FloatPlan plan);
 // One of several float projections of an input, each into its own
-// destination on its own tile, as the QSA indexer projects its query and key.
+// destination as its own plan runs it, as the QSA indexer projects its query
+// and key.
 struct FloatProjection final {
   const QuantizedSegment *weights = nullptr;
   metal::MetalBuffer output;
   uint32_t outStride = 0;
   uint32_t outOffset = 0;
-  FloatTile tile = FloatTile::Simdgroup;
+  FloatPlan plan{};
 };
 // The projections of `rows` rows of one input, each dispatch running up to
 // GGUF_FLOAT_PROJECTIONS (metal/abi/Gguf.h) consecutive ones of one value
-// type and tile, so that each one's outputs are those of its own dispatch.
+// type and plan, so that each one's outputs are those of its own dispatch.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type, bool rowsFirst = false);
+                  uint32_t rows, FloatOutput type);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
 // at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
@@ -577,13 +590,9 @@ public:
   // the int8 prefill tile on the shape's formats, its codes and scales of
   // `rows` rows.
   [[nodiscard]] LinearScratchSize scratchSize(ProjectionShape shape, uint32_t rows) const;
-  // The tile of a float projection of `rows` rows into `outputSize` columns
-  // of rows in `formatId` (QuantizedSegment::rows) on this device
-  // (selectFloatTile).
-  [[nodiscard]] FloatTile ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept;
-  // Whether the grid of one of `rows` rows of `inputSize` inputs lies with its
-  // row tiles on x on this device (floatRowsFirst).
-  [[nodiscard]] bool ggufFloatRowsFirst(uint32_t rows, uint32_t inputSize) const noexcept;
+  // How a float projection of `rows` rows of `segment` (QuantizedSegment::isFloat) runs on this device
+  // (selectFloatPlan), asked at the rows it projects by every caller of addGgufFloat.
+  [[nodiscard]] FloatPlan floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept;
   // The plan of `config` for `workload`, whether or not the device's policy
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,

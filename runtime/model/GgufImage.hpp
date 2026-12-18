@@ -320,7 +320,7 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 //   says;
 // - F32 values a float kernel reads, every one a BF16 value (`exactBfloat16`,
 //   PlanOptions::exactlyBfloat16): BF16, lossless at half the bytes, the same
-//   outputs where the tile is unchanged (selectFloatTile takes the neural
+//   outputs where the tile is unchanged (selectFloatPlan takes the neural
 //   accelerator's tile from 3 half tiles a core for BF16 rows against 4 for
 //   F32, so some prefill chunks change tile);
 // - anything else as stored.

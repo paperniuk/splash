@@ -300,12 +300,12 @@ void ggufMoePlans() {
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
       require(plan.tileRows() == tile(lanes * 8) && plan.readsInPlace() == (family != 9 || lanes == 1) &&
-                  plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
+                  plan.configuration().router.tile == FloatTile::Simdgroup,
               "GGUF MoE decode plan left its tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
     }
     // Prefill chunks take the same tiles. The router's float tile follows
-    // selectFloatTile and the router's format (32 assumed cores: the neural
+    // selectFloatPlan and the router's format (32 assumed cores: the neural
     // accelerator from 321 rows of BF16 values, 449 of F32 values and 705 of
     // a quantized format's rows, never on Apple9).
     for (const auto [routerFormat, first] :
@@ -315,7 +315,7 @@ void ggufMoePlans() {
       for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
         const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
-        require(plan.tileRows() == tile(rows) && plan.configuration().ggufRouterTile == router,
+        require(plan.tileRows() == tile(rows) && plan.configuration().router.tile == router,
                 "GGUF MoE prefill plan left its tiles");
         covers(bound, plan.workspace(), 1, kMoeWorkspaceFields);
       }

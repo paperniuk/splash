@@ -593,25 +593,23 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
   return tiles == 4 || pays(law.int8PairStackWeights) ? 2 : 1;
 }
 
-FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
-                          uint32_t formatId) noexcept {
+FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize, uint32_t formatId,
+                          uint32_t inputSize) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;
   const uint64_t tiles = uint64_t{floatTileRows(calibration, rows)} * ((outputSize + 31) / 32);
   // The grid in half tiles per core.
   const uint32_t halves = formatId == GGUF_FMT_BF16                 ? f.bf16Halves
                           : formatId == QuantizedSegment::kFloat32 ? f.f32Halves
                                                                    : f.quantizedRowsHalves;
-  return tiles && 2 * tiles >= uint64_t{halves} * calibration.cores ? FloatTile::NeuralAccelerator
-                                                                    : FloatTile::Simdgroup;
+  const bool accelerator =
+      tiles && 2 * tiles >= uint64_t{halves} * calibration.cores && floatAcceleratorRuns(rows, inputSize);
+  return {accelerator ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup,
+          uint64_t{rows} * inputSize * sizeof(uint16_t) >= f.rowsFirstFromBytes};
 }
 
 uint32_t floatTileRows(const KernelCalibration &calibration, uint32_t rows) noexcept {
   const bool accelerators = calibration.matmulLanes == MatmulLanes::Quads;
   return accelerators && rows >= calibration.floatTile.minimumRows ? (rows + 63) / 64 : 0;
-}
-
-bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept {
-  return uint64_t{rows} * inputSize * sizeof(uint16_t) >= calibration.rowsFirstFromBytes;
 }
 
 uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept {
@@ -658,7 +656,7 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // from 33 rows of the 35B's and 122B's (top 8 of 256), 43 of Flint's (6 of 256)
 // and 52 of Qwen3.8-Flash-Next's (10 of 512); either tile's grouped rows are
 // the step's routes (MoeScratch). The router's float tile follows
-// selectFloatTile by its rows' format.
+// selectFloatPlan by its rows' format.
 //
 // A prefill chunk on the staged passes runs 32-row tiles however many routes
 // its experts average. 64-row ones, which stream an expert's weights once for
@@ -740,8 +738,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
-  config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
-  config.routerRowsFirst = floatRowsFirst(calibration.floatTile, rows, shape.hiddenSize);
+  config.router = selectFloatPlan(calibration, rows, shape.experts, routerFormat, shape.hiddenSize);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // The int8 passes and the matrix tile's: 32-row tiles that read the step's

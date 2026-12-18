@@ -602,6 +602,11 @@ constexpr uint32_t kFloatFormats[] = {QuantizedSegment::kFloat32, GGUF_FMT_BF16,
                                       GGUF_FMT_AF8G64, GGUF_FMT_AF4G64};
 constexpr uint32_t kFloatColumns[] = {8, 64, 96, 128, 256, 320, 512, 1024, 2048, 4096};
 
+// The tile Linear::floatPlan picks for `rows` rows of 4096 inputs into `columns` columns of rows in `format`.
+FloatTile floatTile(const Linear &linear, uint32_t rows, uint32_t columns, uint32_t format) {
+  return linear.floatPlan(rows, QuantizedSegment::rows(format, columns, 4096, {})).tile;
+}
+
 // The float tile of rows x columns of each float format and quantized rows.
 void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
   for (const uint32_t format : kFloatFormats) {
@@ -609,7 +614,7 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
     for (const uint32_t columns : kFloatColumns) {
       std::string line = "columns " + std::to_string(columns) + ":";
       for (uint32_t rows = 1; rows <= 2048; rows += rows < 64 ? 1 : 16)
-        line += linear.ggufFloatTile(rows, columns, format) == FloatTile::NeuralAccelerator ? 'a' : 's';
+        line += floatTile(linear, rows, columns, format) == FloatTile::NeuralAccelerator ? 'a' : 's';
       group.add(line);
     }
   }
@@ -888,7 +893,7 @@ void matrixMoeSteps() {
   }
 }
 
-// A MoE step's router lies its grid with the row tiles on x (floatRowsFirst) from
+// A MoE step's router lies its grid with the row tiles on x (FloatPlan::rowsFirst) from
 // 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores, whatever the
 // router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
 // 427 of 3072. On no other GPU.
@@ -902,7 +907,7 @@ void routerGrids() {
         for (const uint32_t rows : {1U, 64U, first - 1, first, 2048U})
           for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
             if (step == StepKind::Decode && rows > SPLASH_MAXIMUM_STEP_ROWS) continue;
-            test::require(plans.moe(shape, format, rows, step).configuration().routerRowsFirst ==
+            test::require(plans.moe(shape, format, rows, step).configuration().router.rowsFirst ==
                               (measured && rows >= first),
                           std::to_string(family) + "," + std::to_string(cores) + ": the router's grid over " +
                               std::to_string(rows) + " rows of " + std::to_string(inputs) + " inputs lies the wrong way");
@@ -914,8 +919,8 @@ void routerGrids() {
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
-  line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile)
-       << (c.routerRowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes << " narrow " << plan.narrow()
+  line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.router.tile)
+       << (c.router.rowsFirst ? " rows-first" : "") << " int8 " << c.int8Passes << " narrow " << plan.narrow()
        << " chained " << c.chainedPasses << (c.matrixTile ? " matrix" : "")
        << (c.downColumnTiles > 1 ? " down " + std::to_string(c.downColumnTiles) : "") << " tiles "
        << plan.maximumTiles() << " workspace";
@@ -1494,7 +1499,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
   for (const uint32_t format : kFloatFormats)
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), noHistory,
-            [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
+            [&](uint32_t rows, uint32_t) { return floatTile(linear, rows, columns, format); });
   for (const GdnShape &shape : test::familyGdnShapes())
     check("gdn vh" + std::to_string(shape.valueHeads), noHistory,
           [&](uint32_t rows, uint32_t) { return plans.gdnPrefill().inBlocks(shape, rows); });
@@ -1518,7 +1523,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
               },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
-              [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
+              [&](uint32_t rows, uint32_t) { return config(rows).router.tile; }, 0, chunks);
         if (family.hyperConnected())
           check("hyper norm " + f + " " + set.name, noHistory,
                 [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0, chunks);
@@ -1786,7 +1791,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   for (const uint32_t format : kFloatFormats)
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), dense,
-            [&](uint32_t rows) { return linear.ggufFloatTile(rows, columns, format); });
+            [&](uint32_t rows) { return floatTile(linear, rows, columns, format); });
   // A target whose projections take the int8 decode tiles: past the decode
   // tiles' rows each of their row groups starts a class.
   const std::vector<uint32_t> int8 =

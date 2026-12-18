@@ -444,11 +444,10 @@ static_assert(256 / GGUF_TILE_COLUMNS % kMoeDownColumnTiles == 0, "whole threadg
 struct MoeConfig final {
   // A plan's by its routes per expert (selectMoe).
   MoeExpertTile expertTile = MoeExpertTile::M8;
-  // The router's float tile; the execution plans derive it from the device,
-  // the plan's rows and the router's format (selectFloatTile).
-  FloatTile ggufRouterTile = FloatTile::Simdgroup;
-  // The router's grid lies with its row tiles on x (floatRowsFirst).
-  bool routerRowsFirst = false;
+  // How the router's float projection runs; the execution plans derive it
+  // from the device, the plan's rows and the router's format
+  // (selectFloatPlan).
+  FloatPlan router{};
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
@@ -600,7 +599,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile, bool routerRowsFirst);
+                        MoeShape shape, FloatPlan routerPlan);
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

@@ -1645,16 +1645,16 @@ std::vector<std::vector<uint16_t>> referenceGates(MetalBackend &backend, const G
   const MetalBuffer x = upload(backend, c.x), message = upload(backend, messages),
                     concat = scratch(backend, size_t{rows} * 2 * hidden * 2), low = scratch(backend, size_t{rows} * rank * 2),
                     forget = scratch(backend, size_t{rows} * hidden * 4), gain = scratch(backend, size_t{rows} * hidden * 4);
-  const ops::FloatTile tile = ops::FloatTile::Simdgroup;
+  const ops::FloatPlan plan;
   CommandGraph graph;
   std::vector<MetalBuffer> outputs;
   for (uint32_t g = 0; g < c.gates; ++g) {
     outputs.push_back(scratch(backend, size_t{rows} * hidden * 2));
     const MessageGateReferenceParams p{rows, hidden, 3 * hidden, c.column(g) * hidden, 4 * hidden, g * hidden, rank};
     graph.add("message_gate_test_prepare", {x, message, concat}, p, {rows, 1, 1}, {MESSAGE_GATE_REFERENCE_THREADS, 1, 1});
-    ops::addGgufFloat(graph, concat, weights[g].down, low, rows, rank, 0, ops::FloatOutput::BFloat16, tile);
-    const std::array projections{ops::FloatProjection{&weights[g].forget, forget, hidden, 0, tile},
-                                 ops::FloatProjection{&weights[g].gain, gain, hidden, 0, tile}};
+    ops::addGgufFloat(graph, concat, weights[g].down, low, rows, rank, 0, ops::FloatOutput::BFloat16, plan);
+    const std::array projections{ops::FloatProjection{&weights[g].forget, forget, hidden, 0, plan},
+                                 ops::FloatProjection{&weights[g].gain, gain, hidden, 0, plan}};
     ops::addGgufFloat(graph, low, projections, rows, ops::FloatOutput::Float32);
     graph.add("message_gate_test_norm", {x, message, forget, gain, upload(backend, c.norm[g]), outputs.back()}, p,
               {rows, 1, 1}, {MESSAGE_GATE_REFERENCE_THREADS, 1, 1});

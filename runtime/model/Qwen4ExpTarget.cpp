@@ -42,12 +42,11 @@ void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear
     if (segments.size() != 1 || !segments.front().isFloat())
       throw std::invalid_argument("the QSA indexer projections are single float segments");
     return ops::FloatProjection{&segments.front(), std::move(output), weights.outputSize, 0,
-                                linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId)};
+                                linear.floatPlan(rows, segments.front())};
   };
   const std::array<ops::FloatProjection, 2> projections{projection(indexer.query, std::move(query)),
                                                         projection(indexer.key, std::move(key))};
-  ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32,
-                    linear.ggufFloatRowsFirst(rows, indexer.key.inputSize));
+  ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32);
 }
 
 // The QSA indexer's key projection alone when no row attends sparsely: skips
@@ -64,15 +63,14 @@ bool addIndexerKeyProjection(metal::CommandGraph &graph, const ops::Linear &line
   if (segments.size() != 1 || !segments.front().isFloat())
     throw std::invalid_argument("the QSA indexer projections are single float segments");
   const ops::QuantizedSegment &segment = segments.front();
-  const ops::FloatTile tile = linear.ggufFloatTile(rows, indexer.key.outputSize, segment.formatId);
-  const bool rowsFirst = linear.ggufFloatRowsFirst(rows, indexer.key.inputSize);
+  const ops::FloatPlan plan = linear.floatPlan(rows, segment);
   if (!segment.quantizedRows()) {
     ops::addGgufFloat(graph, std::move(input), segment, std::move(bf16Keys), rows, indexer.key.outputSize, 0,
-                      ops::FloatOutput::BFloat16, tile, rowsFirst);
+                      ops::FloatOutput::BFloat16, plan);
     return true;
   }
   ops::addGgufFloat(graph, std::move(input), segment, std::move(fp32Key), rows, indexer.key.outputSize, 0,
-                    ops::FloatOutput::Float32, tile, rowsFirst);
+                    ops::FloatOutput::Float32, plan);
   return false;
 }
 
@@ -345,11 +343,9 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
     return projection.blocks().segments.front();
   };
   ops::addGgufFloat(step.graph, std::move(input), segment(down), step.scratch.low, step.rows, down.outputSize, 0,
-                    ops::FloatOutput::BFloat16, linear.ggufFloatTile(step.rows, down.outputSize, segment(down).formatId),
-                    linear.ggufFloatRowsFirst(step.rows, down.inputSize));
+                    ops::FloatOutput::BFloat16, linear.floatPlan(step.rows, segment(down)));
   ops::addGgufFloat(step.graph, step.scratch.low, segment(up), step.scratch.loopDelta, step.rows, up.outputSize, 0,
-                    ops::FloatOutput::Float32, linear.ggufFloatTile(step.rows, up.outputSize, segment(up).formatId),
-                    linear.ggufFloatRowsFirst(step.rows, up.inputSize));
+                    ops::FloatOutput::Float32, linear.floatPlan(step.rows, segment(up)));
 }
 
 const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }

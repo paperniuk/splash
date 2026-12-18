@@ -607,6 +607,11 @@ uint64_t gateBytes(const LinearPlan &plan) {
 // GGUF projections plan with their segments: the matrix split policy for
 // every projection kind (Apple10), Apple9's register and staged tiles, exact
 // split scratch over the tile's rows, and the prefill tile's whole 32 rows.
+// The tile Linear::floatPlan picks for `rows` rows of 4096 inputs into `columns` columns of rows in `format`.
+FloatTile floatTile(const Linear &linear, uint32_t rows, uint32_t columns, uint32_t format) {
+  return linear.floatPlan(rows, QuantizedSegment::rows(format, columns, 4096, {})).tile;
+}
+
 void ggufPlans() {
   const Linear linear = gpu(10, 16);
   // A block projection without segments would reach the dispatch paths with
@@ -726,15 +731,15 @@ void ggufPlans() {
   constexpr uint32_t kF32 = QuantizedSegment::kFloat32;
   for (const auto [format, first] : {std::pair{uint32_t{GGUF_FMT_BF16}, 129U}, std::pair{kF32, 193U},
                                      std::pair{uint32_t{GGUF_FMT_AF8G64}, 321U}, std::pair{uint32_t{GGUF_FMT_Q4K}, 321U}})
-    require(linear.ggufFloatTile(32, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first - 1, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first, 256, format) == FloatTile::NeuralAccelerator &&
-                linear.ggufFloatTile(2048, 256, format) == FloatTile::NeuralAccelerator &&
-                oneCore.ggufFloatTile(15, 256, format) == FloatTile::Simdgroup &&
-                oneCore.ggufFloatTile(16, 256, format) == FloatTile::NeuralAccelerator,
+    require(floatTile(linear, 32, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first - 1, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(linear, 2048, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(oneCore, 15, 256, format) == FloatTile::Simdgroup &&
+                floatTile(oneCore, 16, 256, format) == FloatTile::NeuralAccelerator,
             std::string("GGUF float tile rule of ") + (format == kF32 ? "f32" : kQuantFormats[format].name) + " rows");
-  require(linear.ggufFloatTile(960, 64, kF32) == FloatTile::Simdgroup &&
-              linear.ggufFloatTile(961, 64, kF32) == FloatTile::NeuralAccelerator,
+  require(floatTile(linear, 960, 64, kF32) == FloatTile::Simdgroup &&
+              floatTile(linear, 961, 64, kF32) == FloatTile::NeuralAccelerator,
           "GGUF float tile rule of F32 alpha/beta");
 
   // Apple9 decodes every GGUF width with the exact register tile, all lanes
@@ -764,7 +769,7 @@ void ggufPlans() {
                                             blockProjection(17408, 5120, 1));
   require(registerGateUp.gateScratchBytes() == gateBytes(registerGateUp),
           "Apple9 GGUF gate/up runs a gate pass into the gate scratch");
-  require(m3.ggufFloatTile(2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
+  require(floatTile(m3, 2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
           "Apple9 float projections take the simdgroup tile");
   // The bound covers the register tile's 32 rows and the staged tile's 64.
   const LinearScratchSize bound = m3.scratchSize(downShape, kMaximumDecodeTileRows);
@@ -1334,15 +1339,15 @@ void ggufCoreLaws() {
           const Linear linear = gpu(family, cores), more = gpu(family, cores + 1);
           bool accelerator = false;
           for (uint32_t rows = 1; rows <= 2048; ++rows) {
-            const bool now = linear.ggufFloatTile(rows, n, format) == FloatTile::NeuralAccelerator;
+            const bool now = floatTile(linear, rows, n, format) == FloatTile::NeuralAccelerator;
             require((!accelerator || now) && (!now || rows >= 16) &&
-                        (more.ggufFloatTile(rows, n, format) == FloatTile::Simdgroup || now) &&
-                        (!now || !w || linear.ggufFloatTile(rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
+                        (floatTile(more, rows, n, format) == FloatTile::Simdgroup || now) &&
+                        (!now || !w || floatTile(linear, rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
                     "GGUF float tile is not monotone in rows, cores and work");
             accelerator = now;
           }
         }
-        require(gpu(9, cores).ggufFloatTile(2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
+        require(floatTile(gpu(9, cores), 2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
       }
 }
 
@@ -2010,7 +2015,7 @@ void blockExtents(metal::MetalBackend &backend) {
   const auto project = [&](metal::CommandGraph &graph, const metal::MetalBuffer &rowsIn,
                            const QuantizedSegment &segment, const metal::MetalBuffer &rowsOut) {
     addGgufFloat(graph, rowsIn, segment, rowsOut, floatRows, outStride, outOffset, FloatOutput::Float32,
-                 FloatTile::Simdgroup);
+                 FloatPlan{});
   };
   requireExtent(backend, weights.plane0, uint64_t{floatColumns} * k * 4, 4, "float projection weight",
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
@@ -2300,7 +2305,7 @@ void registerSplitUnits(metal::MetalBackend &backend) {
 } // namespace
 
 // A projection's float segment lies its grid as the device's rule says
-// (Linear::ggufFloatRowsFirst): the 27B's alpha/beta, 96 columns of 5120
+// (Linear::floatPlan): the 27B's alpha/beta, 96 columns of 5120
 // inputs in a projection of whole tiles, with the row tiles on x from 256 rows
 // (2.5 MiB) on a 10-core Apple9 GPU, with the column tiles there below them and
 // on every other GPU.
@@ -2316,7 +2321,7 @@ void floatSegmentGrids(metal::MetalBackend &backend) {
       metal::CommandGraph graph;
       (void)linear.add(graph, buffers, floats, linear.plan(floats, rows));
       const bool accelerator =
-          linear.ggufFloatTile(rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
+          floatTile(linear, rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
       const uint32_t columnTiles = gates / (accelerator ? 32 : 8),
                      rowTiles = accelerator ? (rows + 63) / 64 : (rows + 31) / 32;
       const bool rowsFirst = family == 9 && cores == 10 && rows >= 256;
