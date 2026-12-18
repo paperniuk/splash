@@ -312,7 +312,7 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const QwenHybri
                                              TargetSource source) {
   return sizeDifference(text, target.family, source,
                         {{"hidden_size", target.hiddenSize},
-                         {"num_hidden_layers", target.layers},
+                         {"num_hidden_layers", target.weightLayerCount()},
                          {"vocab_size", target.vocabularySize},
                          {"max_position_embeddings", target.nativeContextTokens},
                          {"num_attention_heads", target.attentionQueryHeads},
@@ -1346,6 +1346,26 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);
   });
   if (!target) throw unsupportedModel(nearest ? nearest->difference : "text model type " + type);
+  // A LoopRes core (Sabi-Noema-1.5), which the installer's GGUF config states
+  // under loopres, runs its physical layers over the applications the loop
+  // adds.
+  if (auto *qwen = std::get_if<Qwen3_8Layout>(&*target)) {
+    if (NSDictionary *lr = text[@"loopres"]; [lr isKindOfClass:[NSDictionary class]]) {
+      LoopResConfig config;
+      config.numLoops = requireWhole(lr[@"num_loops"], "text config loopres num_loops");
+      config.maxLoops = requireWhole(lr[@"max_loops"], "text config loopres max_loops");
+      config.loopStart = requireWhole(lr[@"loop_start"], "text config loopres loop_start");
+      config.loopEnd = requireWhole(lr[@"loop_end"], "text config loopres loop_end");
+      config.window = requireWhole(lr[@"window"], "text config loopres window");
+      config.queryRank = requireWhole(lr[@"query_rank"], "text config loopres query_rank");
+      config.numHeads = requireWhole(lr[@"num_heads"], "text config loopres num_heads");
+      config.includePrelude = requireNumber(lr[@"include_prelude"], "text config loopres include_prelude").boolValue;
+      config.exitAttn = requireNumber(lr[@"exit_attn"], "text config loopres exit_attn").boolValue;
+      if (requireString(lr, @"granularity", "text config loopres granularity") != "superblock")
+        throw std::invalid_argument("text config loopres granularity must be superblock");
+      *qwen = Qwen3_8Layout(config);
+    }
+  }
   VisionSource visionSource;
   if (visionFormat == "none") visionSource = VisionSource::None;
   else if (visionFormat == "safetensors") visionSource = VisionSource::Safetensors;
