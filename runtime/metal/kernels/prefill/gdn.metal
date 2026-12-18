@@ -14,14 +14,17 @@ constant constexpr uint GdnScanStage = 8;
 // costs three shuffle steps; a simdgroup covers eight rows. A lane's two rows
 // advance together to overlap their reductions and share each key and query
 // it widens: against one row a lane, which takes twice the threads and
-// threadgroup memory, that took 3% less scan time (an M5 Max, the 35B's
-// 8192-token prefill). The q, k, v, decay and beta of GdnScanStage tokens at
-// a time are staged in threadgroup memory while the next stage's are
-// prefetched into registers, so the dependent per-token chain reads only
-// threadgroup memory. A stage's output rows are staged there too, and the
-// first simdgroup stores them, four to a lane, after the stage. The math is
-// the decode recurrence; only the summation order of the dot products differs
-// from its per-lane form.
+// threadgroup memory, that took 3% less scan time over the 35B's 8192-token
+// prefill on an M5 Max, when this scan ran whole prompts. It now scans only
+// the runs that do not go in blocks (GdnPrefillPlan::inBlocks), those shorter
+// than the plan's block rows and those whose rows cannot hold their blocks'
+// solutions, and has not been timed on them. The q, k, v, decay and beta of
+// GdnScanStage tokens at a time are staged in threadgroup memory while the
+// next stage's are prefetched into registers, so the dependent per-token
+// chain reads only threadgroup memory. A stage's output rows are staged there
+// too, and the first simdgroup stores them, four to a lane, after the stage.
+// The math is the decode recurrence; only the summation order of the dot
+// products differs from its per-lane form.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, class State>
 inline void gdn_scan_prefill_phase(
     device const bfloat *q, device const bfloat *k, device const bfloat *v,
