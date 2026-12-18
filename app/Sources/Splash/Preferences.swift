@@ -753,7 +753,7 @@ extension LaunchOption {
             flag: "--decode-gap", title: "Prompt step time",
             help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer where a prompt step’s fixed overhead would take more than an eighth of it. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
-            kind: .choice(standard: "500 ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
+            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
@@ -894,9 +894,11 @@ enum HistorySpacing {
     static let floor = 4096
 }
 
-/// The longest decode gap target `--decode-gap` takes, in milliseconds: the engine's loop-stall
-/// budget, server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds this to.
+/// The decode gap targets `--decode-gap` takes, in milliseconds: `splash serve`'s default,
+/// serve_options.py's DEFAULT_DECODE_GAP_MS, and the longest, the engine's loop-stall budget,
+/// server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds these to.
 enum DecodeGap {
+    static let standard = 500
     static let most = 30_000
 }
 

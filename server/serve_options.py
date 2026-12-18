@@ -410,6 +410,10 @@ def parse_decode_share(value):
     return share
 
 
+# The G --decode-gap takes unless set, in milliseconds: the engine's own
+# (kDefaultDecodeGapMilliseconds), which dev/tests/server/test_serve_options.py
+# holds it to, as the app's tests hold the app's to it.
+DEFAULT_DECODE_GAP_MS = 500
 # The longest G --decode-gap takes, in milliseconds, as the engine takes it:
 # its loop-stall budget, past which the server takes a silent engine for hung,
 # as a client would a stream held silent as long.
@@ -1163,14 +1167,14 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_decode_gap,
-            default=500,
+            default=DEFAULT_DECODE_GAP_MS,
             metavar="MS",
             help="the longest a prompt's prefill runs at once while other "
             f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
             "their wait between tokens stays within about it and one decode "
             "cycle, which it bounds too while that prompt waits; lower keeps "
             "their output smoother, slows that prompt and verifies fewer "
-            "draft rows a cycle beside it (default: 500)",
+            f"draft rows a cycle beside it (default: {DEFAULT_DECODE_GAP_MS})",
         ),
         engine=EngineArgument("--decode-gap"),
     ),
