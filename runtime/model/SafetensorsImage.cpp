@@ -1,6 +1,6 @@
 #include "model/SafetensorsImage.hpp"
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 
 #include "metal/abi/QuantFormat.h"
 #include "model/StateLayout.hpp"

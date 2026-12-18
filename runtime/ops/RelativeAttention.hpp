@@ -164,7 +164,8 @@ public:
 
   // The kernels' bias table (RelativeAttentionBias) of a layer's, F32
   // [distance][state] as its file holds it: its bytes, and its writing, which
-  // returns whether a value needs the second rows.
+  // returns whether a value needs the second rows and refuses one that is not
+  // finite.
   static constexpr uint64_t kBiasTableValues =
       uint64_t{2} * SPLASH_RELATIVE_ATTENTION_TABLE_ROWS * SPLASH_RELATIVE_ATTENTION_STATES;
   static constexpr uint64_t kBiasTableBytes = kBiasTableValues * sizeof(uint16_t);

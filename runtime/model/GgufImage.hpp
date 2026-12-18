@@ -18,7 +18,7 @@
 #include <variant>
 #include <vector>
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"

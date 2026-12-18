@@ -1,7 +1,7 @@
 #include "model/LoraAdapter.hpp"
 
+#include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
-#include "model/Bfloat16.hpp"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightStore.hpp"

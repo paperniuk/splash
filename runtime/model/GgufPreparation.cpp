@@ -1,8 +1,8 @@
 #include "model/GgufPreparation.hpp"
 
+#include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
-#include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
 

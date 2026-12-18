@@ -1,10 +1,11 @@
 #include "ops/RelativeAttention.hpp"
 
+#include "Bfloat16.hpp"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
-#include <bit>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -27,13 +28,6 @@ void requireLayout(kv::Layout layout) {
 
 // A layout's KV path commit kernel.
 std::string commitKernel(kv::Layout layout) { return "relative_attention_" + kernelFormat(layout) + "_commit"; }
-
-// The nearest bf16 value, ties to even.
-uint16_t nearestBfloat16(float value) {
-  const uint32_t bits = std::bit_cast<uint32_t>(value);
-  return static_cast<uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
-}
-float ofBfloat16(uint16_t value) { return std::bit_cast<float>(uint32_t{value} << 16); }
 
 } // namespace
 
@@ -58,11 +52,12 @@ bool RelativeAttention::writeBiasTable(std::span<const float> bias, std::span<ui
   for (uint32_t distance = 0; distance < kExtent; ++distance)
     for (uint32_t state = 0; state < kStates; ++state) {
       const float value = bias[distance * kStates + state];
-      const uint16_t high = nearestBfloat16(value), rest = nearestBfloat16(value - ofBfloat16(high));
+      if (!std::isfinite(value)) throw std::invalid_argument("a relative bias is not finite");
+      const uint16_t high = roundBfloat16(value), rest = roundBfloat16(value - widenBfloat16(high));
       const uint64_t entry = uint64_t{SPLASH_RELATIVE_ATTENTION_TABLE_TOP - distance} * kStates + state;
       table[entry] = high;
       table[uint64_t{SPLASH_RELATIVE_ATTENTION_TABLE_ROWS} * kStates + entry] = rest;
-      low |= ofBfloat16(rest) != 0.0f;
+      low |= widenBfloat16(rest) != 0.0f;
     }
   return low;
 }
