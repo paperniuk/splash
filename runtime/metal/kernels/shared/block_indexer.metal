@@ -534,11 +534,13 @@ inline uint2 indexer_step_run(uint steps, uint group, uint groups) {
 // of the index's blocks below `blocks` in the steps of `run`: a step's keys,
 // staged once, for each of Parts products of Rows rows from `queries` (a
 // tile of more than one part is whole). Unless `Aliased`, the next step's
-// keys go to memory no row's scores read.
+// keys go to memory no row's scores read. An aliased tile has one part: a
+// part's products overwrite the keys the next part's product would read.
 template <uint Rows, uint Parts, bool Aliased, typename Queries>
 inline void indexer_score_steps(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products,
                                 device const SplashKvPage *index_table, uint index_offset, device float *scores,
                                 uint row0, uint rows, uint score_stride, uint2 run, uint blocks, uint tid) {
+  static_assert(!Aliased || Parts == 1, "a part's products overwrite the keys the next part reads");
   for (uint s = run.x; s < run.y; ++s) {
     const uint block0 = s * kScoreBlocks;
     indexer_load_index(tile_k, index_table, index_offset, block0, blocks, tid);
@@ -697,6 +699,10 @@ INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
 // BLOCK_INDEXER_TILE_SLACK blocks past its own).
 constant constexpr uint kSelectBits = 12;
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
+// The most of the first pass's threshold bin's scores the select gathers:
+// as many, in a multiple of 128, as keep its scratch (IndexerSelectScratch)
+// within the 32 KiB of threadgroup memory a threadgroup has; 2,048 would take
+// it to 32,916 bytes.
 constant constexpr uint kCandidates = 1920;
 
 // A pass's threshold over its histogram: the bin of the `wanted`-th highest
@@ -720,6 +726,7 @@ struct IndexerSelectScratch {
   uint simd_counts[kSelectThreads / 32];
   IndexerThreshold threshold;
 };
+static_assert(sizeof(IndexerSelectScratch) <= 32768, "a select's scratch fits a threadgroup's threadgroup memory");
 
 // A pass's threshold over its histogram of `bins` bins, in x.threshold, which
 // holds the bin's count apart from the histogram that the next pass clears.
