@@ -3,7 +3,7 @@
 #include "metal/kernels/common/gdn_primitives.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-constant constexpr uint GdnScanBlock = 8;
+constant constexpr uint GdnScanStage = 8;
 
 // One threadgroup carries SPLASH_GDN_SCAN_STATE_ROWS rows of a value head's
 // 128 x 128 recurrent state through the whole chunk in fp32, token by token:
@@ -15,11 +15,11 @@ constant constexpr uint GdnScanBlock = 8;
 // advance together to overlap their reductions and share each key and query
 // it widens: against one row a lane, which takes twice the threads and
 // threadgroup memory, that took 3% less scan time (an M5 Max, the 35B's
-// 8192-token prefill). Blocks of GdnScanBlock tokens of q, k, v, decay and
-// beta are staged in threadgroup memory while the following block is
+// 8192-token prefill). The q, k, v, decay and beta of GdnScanStage tokens at
+// a time are staged in threadgroup memory while the next stage's are
 // prefetched into registers, so the dependent per-token chain reads only
-// threadgroup memory. A block's output rows are staged there too, and the
-// first simdgroup stores them, four to a lane, after the block. The math is
+// threadgroup memory. A stage's output rows are staged there too, and the
+// first simdgroup stores them, four to a lane, after the stage. The math is
 // the decode recurrence; only the summation order of the dot products differs
 // from its per-lane form.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, class State>
@@ -36,16 +36,16 @@ inline void gdn_scan_prefill_phase(
   constexpr uint RowsPerLane = 2;
   constexpr uint Rows = SPLASH_GDN_SCAN_STATE_ROWS;
   constexpr uint Threads = SPLASH_GDN_SCAN_THREADS;
-  constexpr uint Block = GdnScanBlock;
+  constexpr uint Stage = GdnScanStage;
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   constexpr uint GroupsPerHead = HeadDim / Rows;
   static_assert(Rows == (Threads / 32) * (32 / LanesPerRow) * RowsPerLane,
                 "the simdgroups of a threadgroup cover its state rows");
-  static_assert(Block * HeadDim == Threads * 16,
+  static_assert(Stage * HeadDim == Threads * 16,
                 "every thread stages sixteen keys and sixteen queries");
-  static_assert(Block * Rows == 32 * 4,
-                "the first simdgroup stages the value block and stores the "
-                "output block");
+  static_assert(Stage * Rows == 32 * 4,
+                "the first simdgroup stages a stage's values and stores its "
+                "outputs");
 
   const uint value_head = group / GroupsPerHead;
   const uint key_head = value_head / HeadsPerKey;
@@ -94,7 +94,7 @@ inline void gdn_scan_prefill_phase(
         value_fetch = *reinterpret_cast<device const bfloat4 *>(v + base);
       }
     }
-    if (thread_index < Block && start + thread_index < tokens) {
+    if (thread_index < Stage && start + thread_index < tokens) {
       const uint gate = (start + thread_index) * ValueHeads + value_head;
       decay_fetch = decay[gate];
       beta_fetch = float(beta[gate]);
@@ -110,22 +110,22 @@ inline void gdn_scan_prefill_phase(
       *reinterpret_cast<threadgroup bfloat4 *>(values + thread_index * 4) =
           value_fetch;
     }
-    if (thread_index < Block) {
+    if (thread_index < Stage) {
       gates[thread_index] = decay_fetch;
-      gates[Block + thread_index] = beta_fetch;
+      gates[Stage + thread_index] = beta_fetch;
     }
   };
 
   fetch(0);
   stage();
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint start = 0; start < tokens; start += Block) {
-    const bool more = start + Block < tokens;
+  for (uint start = 0; start < tokens; start += Stage) {
+    const bool more = start + Stage < tokens;
     if (more)
-      fetch(start + Block);
-    const uint count = min(Block, tokens - start);
+      fetch(start + Stage);
+    const uint count = min(Stage, tokens - start);
     for (uint t = 0; t < count; ++t) {
-      const float d = gates[t], b = gates[Block + t];
+      const float d = gates[t], b = gates[Stage + t];
       const threadgroup bfloat4 *key = reinterpret_cast<const threadgroup bfloat4 *>(
           keys + t * HeadDim + column);
       const threadgroup bfloat4 *query =
@@ -207,11 +207,11 @@ inline void gdn_scan_prefill_phase(
       uint thread_index [[thread_index_in_threadgroup]],                      \
       uint lane [[thread_index_in_simdgroup]],                                \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
-    alignas(16) threadgroup bfloat keys[GdnScanBlock * HeadDim];              \
-    alignas(16) threadgroup bfloat queries[GdnScanBlock * HeadDim];           \
-    alignas(16) threadgroup bfloat values[GdnScanBlock * SPLASH_GDN_SCAN_STATE_ROWS]; \
-    alignas(16) threadgroup bfloat outputs[GdnScanBlock * SPLASH_GDN_SCAN_STATE_ROWS]; \
-    threadgroup float gates[2 * GdnScanBlock];                                \
+    alignas(16) threadgroup bfloat keys[GdnScanStage * HeadDim];              \
+    alignas(16) threadgroup bfloat queries[GdnScanStage * HeadDim];           \
+    alignas(16) threadgroup bfloat values[GdnScanStage * SPLASH_GDN_SCAN_STATE_ROWS]; \
+    alignas(16) threadgroup bfloat outputs[GdnScanStage * SPLASH_GDN_SCAN_STATE_ROWS]; \
+    threadgroup float gates[2 * GdnScanStage];                                \
     gdn_scan_prefill_phase<KeyHeads, ValueHeads, HeadDim, State>(             \
         q, k, v, decay, beta, state_in, state_out, output, params.tokens,     \
         keys, queries, values, outputs, gates, group, thread_index, lane,     \
@@ -281,11 +281,11 @@ inline void gdn_prepare_prefill_phase(
   device bfloat *query_row = q + ulong(token) * KeyWidth + query_channel,
                 *key_row = k + ulong(token) * KeyWidth + query_channel;
   if (params.key_blocks) {
-    constexpr uint Rows = SPLASH_GDN_BLOCK_ROWS, Block = 2 * Rows * HeadDim;
-    static_assert(Block * 2 == SPLASH_GDN_KEY_BLOCK_BYTES, "a key head's block of keys and queries");
+    constexpr uint Rows = SPLASH_GDN_BLOCK_ROWS, Elements = 2 * Rows * HeadDim;
+    static_assert(Elements * 2 == SPLASH_GDN_KEY_BLOCK_BYTES, "a key head's block of keys and queries");
     const uint block = token / Rows;
-    device bfloat *rows = block == (params.tokens - 1) / Rows ? q : k + ulong(block) * KeyHeads * Block;
-    key_row = rows + key_head * Block + token % Rows * HeadDim + thread_index;
+    device bfloat *rows = block == (params.tokens - 1) / Rows ? q : k + ulong(block) * KeyHeads * Elements;
+    key_row = rows + key_head * Elements + token % Rows * HeadDim + thread_index;
     query_row = key_row + Rows * HeadDim;
   }
   *query_row = bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);

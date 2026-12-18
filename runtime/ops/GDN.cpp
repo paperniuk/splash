@@ -114,11 +114,15 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
                       recurrentBytes(shape, strides.format));
 }
 
-// The state rows of a threadgroup of the scan in blocks: two simdgroups of 16
-// on the accelerators, four of 8 on the ALUs. There one of 16 takes 2-4% longer
-// over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core M5 Max, and
-// four as long as two within 1.2%.
+// The state rows of a threadgroup of the scan in blocks: two simdgroups of
+// SPLASH_GDN_BLOCK_SCAN_STATE_ROWS (16) on the accelerators, four of
+// SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS (8) on the ALUs. There one of 16 takes
+// 2-4% longer over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core
+// M5 Max, and four as long as two within 1.2%.
 constexpr uint32_t kBlockStateRows = 32;
+static_assert(kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 0 &&
+                  kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS == 0,
+              "a threadgroup of the scan in blocks is whole simdgroups");
 
 // The blocks of a run of `rows` rows scanned in blocks, and where they go: the
 // solutions at the start of the run's hidden rows, then the keys and queries
@@ -237,9 +241,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       const metal::MetalBuffer solutions = backend.view(scratch, 0, blocks.solutionBytes);
       graph.add(solve, {queries, keys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
                 {32 * (shape.valueHeads / shape.keyHeads), 1, 1});
+      const uint32_t simdgroupRows =
+          plan.accelerators ? SPLASH_GDN_BLOCK_SCAN_STATE_ROWS : SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS;
       graph.add(scanBlocks, {queries, keys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / kBlockStateRows, 1, 1},
-                {32 * kBlockStateRows / (plan.accelerators ? 16 : 8), 1, 1});
+                {32 * kBlockStateRows / simdgroupRows, 1, 1});
     } else {
       graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
@@ -267,7 +273,8 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   const uint32_t lanes = static_cast<uint32_t>(buffers.pendingPaths.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes || (simdgroups != 8 && simdgroups != 16))
+      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes ||
+      (simdgroups != SPLASH_GDN_DECODE_SIMDGROUPS && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -320,7 +327,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
 
 uint32_t GDN::decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
                                uint32_t ownCoreSimdgroups) noexcept {
-  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : 8;
+  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : SPLASH_GDN_DECODE_SIMDGROUPS;
 }
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
@@ -347,7 +354,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
                         state.format),
             {std::move(buffers.state), std::move(buffers.fold), std::move(buffers.tape),
              std::move(buffers.retainedRows)},
-            params, {shape.valueHeads, layers, 1});
+            params, {shape.valueHeads, layers, 1}, {32 * SPLASH_GDN_DECODE_SIMDGROUPS, 1, 1});
 }
 
 uint64_t gdnTapeLayerBytes(const GdnShape &shape) noexcept {

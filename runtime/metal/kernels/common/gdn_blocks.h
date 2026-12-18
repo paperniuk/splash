@@ -90,21 +90,23 @@ inline void gdn_solve_block(threadgroup const float4 (&products)[2][kGdnBlockRow
   }
 }
 
-// One simdgroup carries 16 rows of a value head's 128 x 128 state through the
-// chunk, a block at a time, alone: it meets no other at a barrier. The state
-// lives in the destinations of the update's products, which add to it in
-// place, scaled by a power of two a row that keeps it in half's range: the
-// scale follows a bound on the state's growth, |k| being at most one, so no
-// pass looks for its largest value. Small parts' products run first, so that
-// the sums round at full size once a pair. `keys` and `solutions` are the
-// head's first block's, `key_stride` and `solution_stride` a block apart; the
-// last block's keys are at `last_keys`, which a partial one's padding needs.
+// One simdgroup carries SPLASH_GDN_BLOCK_SCAN_STATE_ROWS rows of a value
+// head's 128 x 128 state through the chunk, a block at a time, alone: it
+// meets no other at a barrier. The state lives in the destinations of the
+// update's products, which add to it in place, scaled by a power of two a
+// row that keeps it in half's range: the scale follows a bound on the state's
+// growth, |k| being at most one, so no pass looks for its largest value. Small
+// parts' products run first, so that the sums round at full size once a pair.
+// `keys` and `solutions` are the head's first block's, `key_stride` and
+// `solution_stride` a block apart; the last block's keys are at `last_keys`,
+// which a partial one's padding needs.
 template <uint ValueHeads, class State>
 inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat *last_keys,
                             device GDNBlockSolution *solutions, uint solution_stride, device const bfloat *values,
                             device const State *state_in, device State *state_out, device bfloat *output, uint tokens,
                             uint value_head, uint first_row, ushort lane) {
   constexpr uint HeadDim = 128, ValueWidth = ValueHeads * HeadDim, Block = kGdnBlockRows;
+  static_assert(SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 16, "a simdgroup's state rows are matmul2d(16, 32, 16)'s rows");
   static_assert(Block == 16, "a block's rows are the inputs of matmul2d(16, 32, 16)");
   const ushort2 at = gdn_block_place(lane);
   matmul2d<kGdnOuter, execution_simdgroup> outer;

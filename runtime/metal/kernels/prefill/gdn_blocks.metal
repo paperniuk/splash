@@ -70,7 +70,8 @@ GDN_SOLVE_ENTRY(prefill_gdn_solve_vh32, 16, 32)
 GDN_SOLVE_ENTRY(prefill_gdn_solve_vh64, 16, 64)
 #undef GDN_SOLVE_ENTRY
 
-// Grid: the value heads' 16-row groups, over any simdgroups a threadgroup.
+// Grid: the value heads' groups of SPLASH_GDN_BLOCK_SCAN_STATE_ROWS rows,
+// over any simdgroups a threadgroup.
 #define GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, State)                                                  \
   kernel void Name(device bfloat *last_keys [[buffer(0)]], device bfloat *keys [[buffer(1)]],                      \
                    device const bfloat *v [[buffer(2)]], device GDNBlockSolution *solutions [[buffer(3)]],         \
@@ -78,12 +79,14 @@ GDN_SOLVE_ENTRY(prefill_gdn_solve_vh64, 16, 64)
                    device bfloat *output [[buffer(6)]], constant GDNPrefillParams &params [[buffer(7)]],           \
                    uint group [[threadgroup_position_in_grid]], ushort simd_group [[simdgroup_index_in_threadgroup]], \
                    ushort simdgroups [[simdgroups_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {  \
-    constexpr uint Block = SPLASH_GDN_KEY_BLOCK_BYTES / 2;                                                         \
-    const uint index = group * simdgroups + simd_group, value_head = index / 8;                                    \
+    constexpr uint Elements = SPLASH_GDN_KEY_BLOCK_BYTES / 2, Rows = SPLASH_GDN_BLOCK_SCAN_STATE_ROWS;             \
+    constexpr uint HeadGroups = 128 / Rows;                                                                        \
+    const uint index = group * simdgroups + simd_group, value_head = index / HeadGroups;                           \
     const uint key_head = value_head / (ValueHeads / KeyHeads);                                                    \
-    gdn_scan_blocks<ValueHeads, State>(keys + key_head * Block, KeyHeads * Block, last_keys + key_head * Block,    \
-                                       solutions + value_head, ValueHeads, v, state_in, state_out, output,         \
-                                       params.tokens, value_head, index % 8 * 16, lane);                           \
+    gdn_scan_blocks<ValueHeads, State>(keys + key_head * Elements, KeyHeads * Elements,                            \
+                                       last_keys + key_head * Elements, solutions + value_head, ValueHeads, v,     \
+                                       state_in, state_out, output, params.tokens, value_head,                     \
+                                       index % HeadGroups * Rows, lane);                                           \
   }
 #define GDN_SCAN_BLOCKS_ENTRY(Name, KeyHeads, ValueHeads)                                                          \
   GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, float)                                                        \
