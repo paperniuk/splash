@@ -855,6 +855,7 @@ private:
     requireWholeBlocks(module, format, columns);
     TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
                       ggufRowBytes(kQuantFormats[format], columns), {}, codes.file, {&codes, scales, biases}};
+    result.safetensors.scalesFloat16 = affine && scales->dtype == "F16";
     // A projection's nvfp4 global scale, which converters that keep NVIDIA's
     // codes write: MLX's global_scale (over 6 * 448) or ModelOpt's
     // weight_scale_2, its native rows' g (experts take theirs as their expert

@@ -96,6 +96,10 @@ struct SafetensorsSource {
   const SourceTensor *zeros = nullptr, *groups = nullptr;
   IntegerLayout layout = IntegerLayout::Rows;
   uint64_t group = 0;
+  // An MLX affine tensor whose scales and biases are F16, not BF16: its
+  // reader rounds them to bf16 (readSafetensorsRows), and its rows take no
+  // stored planes, which hold them as stored (storedPlanes).
+  bool scalesFloat16 = false;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.

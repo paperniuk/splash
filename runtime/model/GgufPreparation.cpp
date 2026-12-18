@@ -182,7 +182,7 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
                  uint8_t *to, SourceRead read) {
   const QuantFormat &format = nativeFormat(rows);
   const uint32_t id = gguf_format_of(rows.type);
-  const bool affine = quant_affine_format(id), float16 = affine && rows.safetensors.scales->dtype == "F16";
+  const bool affine = quant_affine_format(id), float16 = rows.safetensors.scalesFloat16;
   const uint64_t block = format.block_bytes, groups = rows.rowBytes / block;
   const auto [codes, scaleBytes] = storedBlock(id, format);
   if (column % block || span % block)
@@ -1070,7 +1070,7 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   const gguf::TensorRows &rows = repack.sources.front();
   const uint32_t id = gguf_format_of(rows.type);
   if (rowReader(rows) != RowReader::Safetensors ||
-      !((quant_affine_format(id) && rows.safetensors.scales->dtype == "BF16") || id == GGUF_FMT_MXFP4 ||
+      !((quant_affine_format(id) && !rows.safetensors.scalesFloat16) || id == GGUF_FMT_MXFP4 ||
         id == GGUF_FMT_MXFP8) ||
       rows.order.from != UINT64_MAX ||
       rows.windows != 1 || rows.rows != repack.rows ||
