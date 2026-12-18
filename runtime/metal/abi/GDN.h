@@ -18,6 +18,16 @@
 // kernels are constants of their compiled variant and the grids give the
 // tasks; the state cells' strides come from the host.
 
+// The head layouts the GDN kernels are compiled for, as X(suffix, key heads,
+// value heads), every head of 128 dimensions. The kernels that read no packed
+// rows (the scans, the solves and the fold) are compiled for each layout under
+// its suffix, those that read them for each shape, which adds the rows' width
+// (ops/GDN.cpp kCompiledGdn).
+#define SPLASH_GDN_HEAD_LAYOUTS(X) \
+  X(, 16, 48)                      \
+  X(_vh32, 16, 32)                 \
+  X(_vh64, 16, 64)
+
 // The prefill prepare, solve and scan kernels. key_blocks: the prepare writes
 // the chunk's keys and queries in blocks (SPLASH_GDN_KEY_BLOCK_BYTES): its key
 // binding holds every block of the chunk but the last, and its query binding

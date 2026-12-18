@@ -55,19 +55,19 @@ inline void gdn_solve_blocks(device bfloat *blocks, device bfloat *last_block, d
   const uint head = group.x * HeadsPerKey + simd_group, gate = first * ValueHeads + head;
   gdn_solve_block(products, decay + gate, beta + gate, ValueHeads, live, solutions[group.y * ValueHeads + head], lane);
 }
-#define GDN_SOLVE_ENTRY(Name, KeyHeads, ValueHeads)                                                                \
-  kernel void Name(device bfloat *last_block [[buffer(0)]], device bfloat *blocks [[buffer(1)]],                   \
-                   device const float *decay [[buffer(2)]], device const bfloat *beta [[buffer(3)]],               \
-                   device GDNBlockSolution *solutions [[buffer(4)]], constant GDNPrefillParams &params [[buffer(5)]], \
-                   uint2 group [[threadgroup_position_in_grid]], ushort simd_group [[simdgroup_index_in_threadgroup]], \
-                   ushort lane [[thread_index_in_simdgroup]]) {                                                    \
+// Each head layout's solve (SPLASH_GDN_HEAD_LAYOUTS).
+#define GDN_SOLVE_ENTRY(Suffix, KeyHeads, ValueHeads)                                                              \
+  kernel void prefill_gdn_solve##Suffix(                                                                           \
+      device bfloat *last_block [[buffer(0)]], device bfloat *blocks [[buffer(1)]],                                \
+      device const float *decay [[buffer(2)]], device const bfloat *beta [[buffer(3)]],                            \
+      device GDNBlockSolution *solutions [[buffer(4)]], constant GDNPrefillParams &params [[buffer(5)]],           \
+      uint2 group [[threadgroup_position_in_grid]], ushort simd_group [[simdgroup_index_in_threadgroup]],          \
+      ushort lane [[thread_index_in_simdgroup]]) {                                                                 \
     threadgroup float4 products[2][kGdnBlockRows][kGdnBlockRows / 4];                                              \
     gdn_solve_blocks<KeyHeads, ValueHeads>(blocks, last_block, decay, beta, solutions, params.tokens, products,    \
                                            group, simd_group, lane);                                               \
   }
-GDN_SOLVE_ENTRY(prefill_gdn_solve, 16, 48)
-GDN_SOLVE_ENTRY(prefill_gdn_solve_vh32, 16, 32)
-GDN_SOLVE_ENTRY(prefill_gdn_solve_vh64, 16, 64)
+SPLASH_GDN_HEAD_LAYOUTS(GDN_SOLVE_ENTRY)
 #undef GDN_SOLVE_ENTRY
 
 // Grid: the value heads' groups of SPLASH_GDN_BLOCK_SCAN_STATE_ROWS rows,
@@ -88,11 +88,11 @@ GDN_SOLVE_ENTRY(prefill_gdn_solve_vh64, 16, 64)
                                        state_in, state_out, output, params.tokens, value_head,                     \
                                        index % HeadGroups * Rows, lane);                                           \
   }
-#define GDN_SCAN_BLOCKS_ENTRY(Name, KeyHeads, ValueHeads)                                                          \
-  GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, float)                                                        \
-  GDN_SCAN_BLOCKS_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, bfloat)
-GDN_SCAN_BLOCKS_ENTRY(prefill_gdn_scan_blocks, 16, 48)
-GDN_SCAN_BLOCKS_ENTRY(prefill_gdn_scan_blocks_vh32, 16, 32)
-GDN_SCAN_BLOCKS_ENTRY(prefill_gdn_scan_blocks_vh64, 16, 64)
+// Each head layout's scan (SPLASH_GDN_HEAD_LAYOUTS) over an fp32 state and,
+// as ..._bf16_state, a bf16 one.
+#define GDN_SCAN_BLOCKS_ENTRY(Suffix, KeyHeads, ValueHeads)                                                        \
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks##Suffix, KeyHeads, ValueHeads, float)                             \
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks##Suffix##_bf16_state, KeyHeads, ValueHeads, bfloat)
+SPLASH_GDN_HEAD_LAYOUTS(GDN_SCAN_BLOCKS_ENTRY)
 #undef GDN_SCAN_BLOCKS_ENTRY
 #undef GDN_SCAN_BLOCKS_KERNEL

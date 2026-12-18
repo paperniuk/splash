@@ -217,15 +217,15 @@ inline void gdn_scan_prefill_phase(
         keys, queries, values, outputs, gates, group, thread_index, lane,     \
         simd_group);                                                          \
   }
-// Each geometry's scan over an fp32 state and, as Name_bf16_state, a bf16 one.
-#define GDN_SCAN_PREFILL_ENTRY(Name, KeyHeads, ValueHeads, HeadDim)            \
-  GDN_SCAN_PREFILL_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, float)          \
-  GDN_SCAN_PREFILL_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim,    \
-                          bfloat)
+// Each head layout's scan (SPLASH_GDN_HEAD_LAYOUTS) over an fp32 state and,
+// as ..._bf16_state, a bf16 one.
+#define GDN_SCAN_PREFILL_ENTRY(Suffix, KeyHeads, ValueHeads)                   \
+  GDN_SCAN_PREFILL_KERNEL(prefill_gdn_scan##Suffix, KeyHeads, ValueHeads, 128, \
+                          float)                                              \
+  GDN_SCAN_PREFILL_KERNEL(prefill_gdn_scan##Suffix##_bf16_state, KeyHeads,     \
+                          ValueHeads, 128, bfloat)
 
-GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan, 16, 48, 128)
-GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh32, 16, 32, 128)
-GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh64, 16, 64, 128)
+SPLASH_GDN_HEAD_LAYOUTS(GDN_SCAN_PREFILL_ENTRY)
 #undef GDN_SCAN_PREFILL_ENTRY
 #undef GDN_SCAN_PREFILL_KERNEL
 

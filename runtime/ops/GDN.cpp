@@ -32,12 +32,12 @@ static_assert(SPLASH_TARGET_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH
               "the _r16 kernels hold every row of a block");
 
 // The compiled GDN shapes (kernels/prefill/gdn.metal, kernels/decode/gdn.metal),
-// of either gate, and their kernels' name suffix. The scan reads no packed
-// rows, so shapes of one head layout share its kernel (scanSuffix). The
-// kernels that read the norm take the norm types the shape's families store
-// (normKernel): F32 and bf16, or F32 alone for Qwen3.8-Flash-Next's, whose
-// norms load as F32 from its GGUFs and its MLX images
-// (model/SafetensorsImage.hpp float32Norms).
+// of either gate, and their kernels' name suffix. The scans and the fold read
+// no packed rows, so shapes of one head layout share their kernels
+// (scanSuffix, the layout's). The kernels that read the norm take the norm
+// types the shape's families store (normKernel): F32 and bf16, or F32 alone
+// for Qwen3.8-Flash-Next's, whose norms load as F32 from its GGUFs and its MLX
+// images (model/SafetensorsImage.hpp float32Norms).
 struct CompiledGdn final {
   GdnShape shape;
   std::string_view suffix;
@@ -50,6 +50,18 @@ constexpr std::array kCompiledGdn{
     CompiledGdn{{16, 48, 128, 10240, 16512}, "_p16512", ""},
     CompiledGdn{{16, 64, 128, 12288, 20736}, "_vh64", "_vh64"},
 };
+
+// Whether a shape's head layout is one the kernels are compiled for
+// (SPLASH_GDN_HEAD_LAYOUTS), under its scanSuffix.
+constexpr bool layoutCompiled(const CompiledGdn &compiled) {
+#define GDN_LAYOUT(Suffix, KeyHeads, ValueHeads)                                      \
+  if (compiled.shape.keyHeads == KeyHeads && compiled.shape.valueHeads == ValueHeads) \
+    return compiled.scanSuffix == #Suffix;
+  SPLASH_GDN_HEAD_LAYOUTS(GDN_LAYOUT)
+#undef GDN_LAYOUT
+  return false;
+}
+static_assert(std::ranges::all_of(kCompiledGdn, layoutCompiled), "every compiled shape's head layout is compiled");
 
 [[nodiscard]] const CompiledGdn &compiledGdn(const GdnShape &shape) {
   if (!shape.valid())
