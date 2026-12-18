@@ -146,9 +146,8 @@ def _head_tokens(messages, tools, tokens, openings):
     end = len(tokens)
     for ids in openings:
         index = -1
-        # Its first token found by index, the rest checked there: on an M5
-        # Max a 15,000-token head takes 0.11 ms, where comparing at every
-        # token takes 1.1 ms.
+        # Its first token found by index, which scans in C, and the rest
+        # compared only there, not at every token.
         while True:
             try:
                 index = tokens.index(ids[0], index + 1, end)

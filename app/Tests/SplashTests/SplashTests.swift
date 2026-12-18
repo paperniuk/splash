@@ -511,7 +511,7 @@ struct ServeSettingsTests {
         #expect(ServeSettings.concurrencyLimits(memory: 24) == [1, 2, 8, 16])
         #expect(ServeSettings.concurrencyLimits(memory: 36) == [1, 2, 8, 16])
         #expect(ServeSettings.concurrencyLimits(memory: 48) == [1, 2, 8, 16, 32, 64])
-        // Any count up to the engine's 64 may be typed, as counts the menu offered before were.
+        // Any count up to the engine's 64 may be typed, the menu's or another.
         let option = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
         #expect(["3", "7", "12", "64"].allSatisfy(option.accepts))
         #expect(!["0", "65", "many"].contains(where: option.accepts))
