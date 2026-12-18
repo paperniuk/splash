@@ -89,10 +89,10 @@ static_assert(kLaneRows == kv::kAttentionTileRows);
 // sparse kernels).
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
 
-// The parts of a layout's tiles, each with places of its own in a dense
+// The parts of a dense layout's tiles, each with places of its own in a dense
 // dispatch's list of splits.
-uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
-  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
+uint32_t denseTileParts(uint32_t queryHeads, kv::Layout layout) {
+  return SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
 }
 
 // A sequence of `rows` rows after `history` tokens, staged in whole KV
@@ -349,7 +349,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
                   (sparse ? groups.x == layout.kvHeads * SPLASH_SPARSE_PARTS * splits && groups.y == tiles &&
                                 groups.z == 1
                           : groups.x == layout.kvHeads &&
-                                groups.y == tiles * tileParts(queryHeads, layout) * splits && groups.z == 1) &&
+                                groups.y == tiles * denseTileParts(queryHeads, layout) * splits && groups.z == 1) &&
                   reduceGroups.x == layout.kvHeads && reduceGroups.y == 8 * queryHeads / layout.kvHeads &&
                   reduceGroups.z == tiles,
               "a plan's split/reduce geometry disagrees");
@@ -580,10 +580,10 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
           require(step.dispatches().size() == 1 && dispatch.sequences == lanes && dispatch.tiles == lanes * tiles &&
                       dispatch.slots == std::min(lanes * tiles * alone, most(lanes, cores)) &&
                       listed.slots == dispatch.slots && groups.x == layout.kvHeads &&
-                      groups.y == dispatch.slots * tileParts(queryHeads, layout) && groups.z == 1,
+                      groups.y == dispatch.slots * denseTileParts(queryHeads, layout) && groups.z == 1,
                   "a decode step's lanes do not share one dispatch of a step's splits");
           require(listed.lanes == lanes && listed.lane_cap == rows && listed.kv_heads == layout.kvHeads &&
-                      listed.parts == tileParts(queryHeads, layout) && listed.tile.cores == cores &&
+                      listed.parts == denseTileParts(queryHeads, layout) && listed.tile.cores == cores &&
                       listed.tile.resident == 3 * cores,
                   "the device picks a step's splits for another tile, or another device's cores");
           for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -597,7 +597,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
   if (sparse) return;
   // A step's most splits: one lane's, and one for every other, or eight
   // threadgroups a core where those are more, within a dispatch's.
-  const uint32_t groups = layout.kvHeads * tileParts(queryHeads, layout);
+  const uint32_t groups = layout.kvHeads * denseTileParts(queryHeads, layout);
   require(most(1, 10) == 128 && most(1, 80) == 128 && most(2, 10) == 129 && most(64, 10) == 191 &&
               most(64, kCores) == 191 && most(4, 40) == (groups == 2 ? 163 : 131) &&
               most(64, 80) == (groups == 2 ? 256 : 223) && most(2, 80) == (groups == 2 ? 256 : 161),
@@ -1366,7 +1366,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
         SplashAttentionSplits splits;
         require(dispatch.bytes[1].sizeBytes == sizeof(splits), "a dense dispatch binds no list of splits");
         std::memcpy(&splits, dispatch.bytes[1].data, sizeof(splits));
-        const uint32_t parts = tileParts(data.queryHeads, data.layout);
+        const uint32_t parts = denseTileParts(data.queryHeads, data.layout);
         uint32_t places = 0;
         for (uint32_t split = 0; split < run.splits; ++split)
           for (uint32_t part = 0; part < run.tiles * parts; ++part) {

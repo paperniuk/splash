@@ -30,9 +30,10 @@ constexpr uint32_t kStepThreadgroupsPerCore = 8;
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
 
 // The parts a dense tile of a layout's GQA group runs in, each a threadgroup
-// of the split (SPLASH_ATTENTION_TILE_PARTS); a sparse tile is one.
-uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
-  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
+// of the split (SPLASH_ATTENTION_TILE_PARTS). A sparse plan's tiles run in
+// SPLASH_SPARSE_PARTS, planned apart.
+uint32_t denseTileParts(uint32_t queryHeads, kv::Layout layout) {
+  return SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
 }
 
 // The tile splits a dense plan's dispatch takes of a workspace's: as many as it
@@ -308,7 +309,7 @@ metal::DispatchSize AttentionPlan::chunkReduceGroups(const Sequence &sequence) c
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
   if (chunk) return {uint64_t{layout.kvHeads} * chunkPlaces(dispatch).places, 1, 1};
   if (sparse) return {uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * dispatch.splits, dispatch.tiles, 1};
-  return {layout.kvHeads, uint64_t{dispatch.slots} * tileParts(queryHeads, layout), 1};
+  return {layout.kvHeads, uint64_t{dispatch.slots} * denseTileParts(queryHeads, layout), 1};
 }
 
 metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const noexcept {
@@ -457,7 +458,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
         .rows = 0,
         .slots = 0,
         .kv_heads = layout.kvHeads,
-        .parts = tileParts(queryHeads, layout),
+        .parts = denseTileParts(queryHeads, layout),
         .pages = {},
         .most_splits = {}};
     for (uint32_t lane = 0; lane < plan.sequenceCount_; ++lane) {
@@ -514,7 +515,7 @@ void PagedAttention::group(AttentionPlan &plan) {
 uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores) {
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid attention sequences");
   if (selectsBlocks(layout)) return std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits;
-  const uint32_t splitGroups = layout.kvHeads * tileParts(queryHeads, layout);
+  const uint32_t splitGroups = layout.kvHeads * denseTileParts(queryHeads, layout);
   const uint32_t fill = (kStepThreadgroupsPerCore * cores + splitGroups - 1) / splitGroups;
   return std::min({lanes * kv::kAttentionMaximumSplits, std::max(kv::kAttentionMaximumSplits, fill) + lanes - 1,
                    SPLASH_ATTENTION_DISPATCH_SPLITS});
@@ -721,7 +722,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
                                                      : listSplits(params, plan.layout.kvHeads,
-                                                                  tileParts(plan.queryHeads, plan.layout));
+                                                                  denseTileParts(plan.queryHeads, plan.layout));
     graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
