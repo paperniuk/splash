@@ -38,7 +38,7 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "prefill_unit_target_ms": 500,
+            "prefill_unit_causes": {},
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -1066,9 +1066,9 @@ class CheckTests(unittest.TestCase):
         # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
         # four count whole and twenty as that many; the one sent after its
         # first token counts not at all, nor does any on a server older than
-        # 1.9.0, which reports no prefill unit target and holds long prompts
-        # to no share. Its own 9,000 give later arrivals the two minutes at
-        # four lanes.
+        # 1.9.0, which reports no prefill units by what sized them and holds
+        # long prompts to no share. Its own 9,000 give later arrivals the two
+        # minutes at four lanes.
         def requests(shorter):
             return [
                 {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
@@ -1098,7 +1098,7 @@ class CheckTests(unittest.TestCase):
 
         older = samples()
         for sample in older:
-            del sample["status"]["scheduler"]["prefill_unit_target_ms"]
+            del sample["status"]["scheduler"]["prefill_unit_causes"]
         for name, shorter, observed, counted in (
             ("four", 4, samples(), 4000),
             ("twenty", 20, samples(), 9000 / 0.35 - 9000),

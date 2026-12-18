@@ -697,12 +697,13 @@ def store_churn(run: Run) -> dict:
 def long_prompt_share(status: dict) -> float:
     """The share of prefill time overdue long prompts lead on the server of a
     /status document: LONG_PROMPT_SHARE on a server from 1.9.0 on, which
-    reports its prefill unit target (scheduler.prefill_unit_target_ms). A run
-    on an older server is judged at a share of 1, as if long prompts were not
-    held to one, and as if later arrivals took from a waiting request what
-    they may now (first_token_waits): one whose server let them take more can
-    read as starved."""
-    if value(status, "scheduler.prefill_unit_target_ms") is None:
+    reports its prefill units by what sized them
+    (scheduler.prefill_unit_causes). A run on an older server is judged at a
+    share of 1, as if long prompts were not held to one, and as if later
+    arrivals took from a waiting request what they may now
+    (first_token_waits): one whose server let them take more can read as
+    starved."""
+    if value(status, "scheduler.prefill_unit_causes") is None:
         return 1
     return LONG_PROMPT_SHARE
 
