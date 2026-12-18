@@ -97,6 +97,10 @@ constexpr uint32_t kHidden = 5120, kSegment = 2560, kIntermediate = 6144, kLayer
 // The most the split's output may differ from the GPU's alone, as the RMS of their difference relative to the GPU's:
 // int8 leaves about 1%.
 constexpr double kMaximumError = 0.05;
+// The most the GPU alone's rows of one chunk may lie from the same rows of another, as a relative RMS: 2^-8, about a
+// bf16 rounding of every output. Two orders of one sum lie far closer (a 1,024-row command in two steps 3.3e-5 from
+// one step on a 20-core M5 Pro), and rows computed wrong near 1.
+constexpr double kChunkRounding = 0x1p-8;
 // What a kernel must leave as it was.
 constexpr uint8_t kUntouched = 0x5A;
 constexpr uint16_t kUntouchedHalf = 0x5A5A;
@@ -694,13 +698,19 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
     split->setRows(kBothRows);
   }
   // verify() checks every function, and both weight sets, against the leading rows of a full chunk on the GPU
-  // alone, which computes every row alike whatever the chunk's rows.
+  // alone, which computes every row within its bf16 rounding of what any other chunk computes for it. Not bit for
+  // bit: a projection's tile goes by its command's rows and the grid (171cf7242), and on a 32-core M5 Max the GGUF
+  // model's gate and up of 512 rows take another tile than those of 2048, which sums in another order.
   const Forward full = forward(backend, linear, model, nullptr, chunk, AneFfn::kMaximumRows);
-  for (const uint32_t rows : {AneFfn::kMinimumRows, 700u})
-    if (const Forward fewer = forward(backend, linear, model, nullptr, chunk, rows);
-        !std::equal(fewer.bits.begin(), fewer.bits.end(), full.bits.begin()))
-      fail(model.name + ": the GPU computed the rows of a chunk of " + std::to_string(rows) +
-           " rows other than a full chunk's");
+  for (const uint32_t rows : {AneFfn::kMinimumRows, 700u}) {
+    const Forward fewer = forward(backend, linear, model, nullptr, chunk, rows);
+    const auto [error, finite] = difference(full, fewer);
+    std::cout << "  " << model.name << ", " << rows << " rows on the GPU alone: " << 100.0 * error
+              << "% RMS from a full chunk's\n";
+    if (!finite || !(error <= kChunkRounding))
+      fail(model.name + ": the GPU computed the rows of a chunk of " + std::to_string(rows) + " rows " +
+           std::to_string(100.0 * error) + "% RMS from a full chunk's");
+  }
   const auto started = AwakeClock::now();
   const double error = split->verify(model.layers, chunk.ffn, chunk.hidden);
   std::cout << "  " << model.name << ": verified in " << millisecondsSince(started) << " ms, " << 100.0 * error
