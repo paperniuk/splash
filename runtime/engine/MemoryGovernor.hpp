@@ -269,16 +269,16 @@ public:
   // and another claim falls short unless an immediate exchange covers it.
   [[nodiscard]] FreeResult free(ClaimId claim, const Need &need, const StartExchange *exchange = nullptr);
   // Whether the cache that frees at once pays for the start's projection and
-  // `bytes` (Fits): a start wholly from the pool makes no reservation, so
-  // under pressure this counts what its prompt will require before the lane
-  // is admitted. Where the cache would pay only once written, it starts
-  // those writes (MemoryLedger::writeAhead) and takes nothing (Writing): the
-  // start retries as they land. Short otherwise, and where the exchange is
-  // not the cache's to pay: critical pressure, no measure of the host, or a
-  // deficit, which the host's pass meets first.
-  enum class ExchangeFit : uint8_t { Fits, Writing, Short };
-  [[nodiscard]] ExchangeFit exchangeFit(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes = 0,
-                                        ClaimId claim = {});
+  // `bytes`: a start wholly from the pool makes no reservation, so under
+  // pressure this counts what its prompt will require before the lane is
+  // admitted. Where the cache would pay only once written, it starts those
+  // writes (MemoryLedger::writeAhead) and takes nothing: the start is short
+  // meanwhile, counted in the host's deficit as any refused start, and
+  // retries as they land. Never where the exchange is not the cache's to
+  // pay: critical pressure, no measure of the host, or a deficit, which the
+  // host's pass meets first.
+  [[nodiscard]] bool exchangeFits(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes = 0,
+                                  ClaimId claim = {});
   // What free() would find for such a claim, up to `enough`, taking nothing
   // and leaving the chains `kept` (VictimQuery::kept).
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;

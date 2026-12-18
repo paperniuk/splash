@@ -399,9 +399,9 @@ public:
   [[nodiscard]] virtual std::array<uint32_t, kv::kPageForms> movesInto(const VictimQuery &) const { return {}; }
   // Starts the writes of the units of the source that `query`'s claim, which
   // waits for none, would take once they are written, the oldest first, as
-  // far as VictimQuery::lackingBytes, and takes nothing. True while such a
-  // write is on its way. A source that writes nothing has none.
-  virtual bool writeAhead(const VictimQuery &) { return false; }
+  // far as VictimQuery::lackingBytes, and takes nothing. A source that
+  // writes nothing has none.
+  virtual void writeAhead(const VictimQuery &) {}
 };
 
 // What transfers free when they land (Cache::returning). Landing: in flight
@@ -601,9 +601,8 @@ public:
                                    MemoryPressure pressure, const RestoredChains *kept = nullptr) const;
   // The sources write what the claim lacks `lackingBytes` of and could take
   // only once written (VictimSource::writeAhead): a start's exchange, which
-  // takes nothing until the cache that frees at once pays for it whole. True
-  // while a write is on its way.
-  bool writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes, MemoryPressure pressure);
+  // takes nothing until the cache that frees at once pays for it whole.
+  void writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes, MemoryPressure pressure);
   // An allocation of the claim was granted, of KV pages (`kv`) or of its
   // other memory: what it lacks next of that logs afresh (free), and a wait
   // for it a line of the claim's logged since logs that it ended, which no

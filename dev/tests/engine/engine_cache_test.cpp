@@ -10044,11 +10044,11 @@ void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
     // meanwhile; as the copy lands its page pays, and the next turn still
     // finds the whole prefix.
     const uint32_t demotions = tier.demotions;
-    require(ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning) &&
-                tier.demotions == demotions + 1 && cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix,
+    ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning);
+    require(tier.demotions == demotions + 1 && cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix,
             "the chain an exchange lacked was not written, or went before its copy landed");
-    require(!ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning) || tier.demotions == demotions + 1,
-            "a second exchange wrote more than the first lacked");
+    ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning);
+    require(tier.demotions == demotions + 1, "a second exchange wrote more than the first lacked");
     tier.complete();
     require(cache.pollTransfers(), "the chain's copy did not land");
     const ClaimId again = ledger.open(spec);

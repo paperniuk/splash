@@ -111,18 +111,13 @@ public:
     landing.clear();
   }
 
-  // What each call asked written (VictimQuery::lackingBytes), and whether
-  // the source has units to write.
-  bool writeAhead(const VictimQuery &query) override {
-    wroteAhead.push_back(query.lackingBytes);
-    return writesAhead;
-  }
+  // What each call asked written (VictimQuery::lackingBytes).
+  void writeAhead(const VictimQuery &query) override { wroteAhead.push_back(query.lackingBytes); }
 
   std::vector<Victim> units;
   std::vector<uint64_t> taken;
   std::vector<Victim> landing;
   std::vector<uint64_t> wroteAhead;
-  bool writesAhead = false;
   uint64_t unsizedBytes = 0;
   bool landsIntoExtents = false;
   // What the take allocates as it frees, as a release refills the Index runway.
@@ -1524,12 +1519,12 @@ void testAStartExchangePaysForOneRetryBesideTheLanes() {
 }
 
 // An exchange the cache that frees at once cannot pay takes nothing of it. What would pay once written is
-// written, the start waits for those writes, and the exchange is paid whole once they have landed.
+// written; the start is short meanwhile, as any refused start, and the exchange is paid whole once the writes
+// have landed.
 void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
   Fixture f(host(2 * kGiB, MemoryPressure::Warning), 160);
   TestSource cache("cache", &f.memory);
   cache.units = {unit(1, 96), unit(2, 64, true)};
-  cache.writesAhead = true;
   f.memory.hold("cache", 160);
   f.ledger().addSource(cache);
   const ClaimId start = f.ledger().open(request(2, RequestPriority::Normal, ClaimClass::Start));
@@ -1540,9 +1535,9 @@ void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
     require(admit(64).failure == metal::AllocationFailure::HostPressure, "the host did not refuse the lane");
     const Need need = f.governor->need(start, Need{.unheldStateBuffer = true});
     const FreeResult waiting = f.governor->free(start, need, &exchange);
-    require(waiting.outcome == FreeOutcome::Pending && cache.taken.empty() &&
+    require(waiting.outcome == FreeOutcome::Short && cache.taken.empty() &&
                 cache.wroteAhead == std::vector<uint64_t>{64} && !admit(64),
-            "an exchange short of its cache did not wait for the writes of what it lacked, or spent the cache");
+            "an exchange short of its cache did not have what it lacked written, or spent the cache");
     // The write has landed: the unit frees at once, and the exchange takes
     // the start's share, the lanes' projected growth left in the cache.
     cache.units[1].write = cache.units[1].later = false;

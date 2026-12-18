@@ -2725,9 +2725,9 @@ void Cache::demoteChainsAbove(const Walk &walk, size_t firstWrite, const std::fu
   }
 }
 
-bool Cache::writeAhead(const VictimQuery &query) {
+void Cache::writeAhead(const VictimQuery &query) {
   if (!tier_ || !takesCacheWrites())
-    return false;
+    return;
   Walk walk = walkFor(query);
   walk.timing = ReclaimTiming::CanWait;
   const auto landing = [&] {
@@ -2752,7 +2752,6 @@ bool Cache::writeAhead(const VictimQuery &query) {
     }
     leaf = kv_.leafCandidate(leaves, block);
   }
-  return writes(WriteClass::Reclaim) != 0;
 }
 
 std::optional<Cache::IdleReply> Cache::idleAlternative(uint64_t prompt, uint64_t reply) const {

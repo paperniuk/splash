@@ -2059,6 +2059,14 @@ void startsBesideConversationsBetweenTurns(bool persistent) {
   static_cast<void>(h.governor->evaluate());
   h.runUntilIdle();
   require(!h.events.failedCount && found(), "a request failed, or a conversation lost its prefix after the warning");
+  // Alone under the warning a request is in service, not a start beside a
+  // lane: it exchanges nothing and passes the host.
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  h.engine.submit(waitRequest(5, 60, 5, 8));
+  h.runUntilIdle();
+  require(!h.events.failedCount && h.events.outputs.at(5).size() == 8 && found(),
+          "a request alone under the warning did not run, or cost a conversation its prefix");
 }
 
 void testAnExchangeWritesTheKvOfConversationsBetweenTurns() { startsBesideConversationsBetweenTurns(false); }

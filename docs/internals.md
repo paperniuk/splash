@@ -2912,10 +2912,11 @@ can fund the retry, within the engine's limit.
 The exchange takes only cache that leaves at no loss: a copied page or
 state, a dead leaf, a reply's opportunistic state. It is all or nothing:
 short of the whole payment it takes none of it. Cache that would pay once
-written is written first (`MemoryGovernor::exchangeFit`,
+written is written first (`MemoryGovernor::exchangeFits`,
 `Cache::writeAhead`): the uncopied leaves a state restores through, the
 oldest first, each with the chain above it that leaves with it, as far as
-the exchange lacks. The start waits for those writes and retries as they
+the exchange lacks. The start is short meanwhile, as any refused start:
+counted in the host's deficit, holding nothing, and retried as the writes
 land, when their pages and the copied pages above them free at once. A leaf
 the tier cannot write goes as for any claim. Until 1.9.0 the exchange
 dropped such leaves instead, with the states that restore through them:

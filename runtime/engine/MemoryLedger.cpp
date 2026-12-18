@@ -903,14 +903,12 @@ uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64
   return std::min(enough, saturatingSubtract(saturatingAdd(room, taken), held));
 }
 
-bool MemoryLedger::writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes,
+void MemoryLedger::writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes,
                               MemoryPressure pressure) {
   VictimQuery query = claimQuery(spec, need, pressure, nullptr);
   query.lackingBytes = lackingBytes;
-  bool writing = false;
   for (VictimSource *source : sources_)
-    writing = source->writeAhead(query) || writing;
-  return writing;
+    source->writeAhead(query);
 }
 
 // Each pass first takes from every pool what it holds above its cap. Then

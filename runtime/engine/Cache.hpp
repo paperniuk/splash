@@ -1003,14 +1003,15 @@ public:
   [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &query,
                                                    const engine::Victim *after) const override;
   FreeResult take(const VictimQuery &query, const engine::Victim &victim) override;
-  // The leaves the claim's walk would take once written (the uncopied ones
-  // a state restores through, none of a chain the walk keeps), the oldest
-  // first, each with the chain above it that leaves with it, until the
-  // pages on their way hold VictimQuery::lackingBytes or the tier takes no
-  // more. They leave as their copies land (pollTransfers), and the pages
-  // above them, copied, free at once then. A leaf the tier cannot write
-  // goes as for any claim (reclaimKvLeaf).
-  bool writeAhead(const VictimQuery &query) override;
+  // Starts the demotions of the leaves the claim's walk would take once
+  // written (the uncopied ones a state restores through, none of a chain
+  // the walk keeps), the oldest first, each with the chain above it that
+  // leaves with it, until the pages on their way hold
+  // VictimQuery::lackingBytes or the tier takes no more. They leave as
+  // their copies land (pollTransfers), and the pages above them, copied,
+  // free at once then. A leaf the tier cannot write goes as for any claim
+  // (reclaimKvLeaf).
+  void writeAhead(const VictimQuery &query) override;
   // What the transfers in flight and the copies Spill requests owe free as
   // they land. Landing: demotions whose pages free as they land
   // (freesOnLanding), by the form of their pages, and under --kv-spill
