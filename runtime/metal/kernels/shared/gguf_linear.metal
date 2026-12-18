@@ -424,7 +424,11 @@ inline void gguf_prefill_mix_rows(device bfloat *input, device uchar *w0, device
   gguf_staged_group_steps<F, Rows, Cols, KS, 32, kMixColumns>(input, w0, w1, meta, input_size, column0, stage, tl, lane, 0,
                                                               input_size / KS, 0, true, acc, hidden);
   threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(stage);
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  // Past the products, of the stages the gates take, a threadgroup barrier before the lanes go on, as the prompt
+  // attention's steps (splash_attention_chunk_split): both simdgroups of a tile mix, in its one format and row group.
+  // Qwen4-35B-A3B's prompt chunks run this tile twice a layer on Apple10, where macOS 26.5's driver got those steps
+  // wrong. The barrier past the gates stays a simdgroup's: its own lanes alone read them.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   gguf_elements(acc, [&](uint row, uint column, float v) { gates[row * Cols + column] = bfloat(v); });
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = lane; i < rows * kMixColumns; i += 32) {
