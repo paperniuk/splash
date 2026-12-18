@@ -23,6 +23,9 @@ template <ushort Rows, class Acc, class Store>
 inline void gguf_store_sums(thread Acc &acc, uint splits, uint split, device coherent(device) float *partials,
                             device atomic_uint *counter, uint stride, uint column0, uint thread_index,
                             threadgroup uint *arrival, Store store) {
+  // Past the tile's products, of its threadgroup's stages, a barrier before the lanes go on, as the prompt attention's
+  // steps (splash_attention_chunk_split). Every simdgroup of a tile stores its sums.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (splits == 1) { gguf_elements(acc, store); return; }
   const auto at = [&](uint s, uint row, uint column) { return (ulong(s) * Rows + row) * stride + column0 + column; };
   gguf_elements(acc, [&](uint row, uint column, float v) { partials[at(split, row, column)] = v; });
@@ -41,6 +44,8 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
                                uint column0, uint lane, threadgroup uint *arrival, device bfloat *output) {
   const auto value = [](float g, float u) { return bfloat(float(bfloat(u)) * splash_silu(float(bfloat(g)))); };
   const auto out = [&](uint row, uint column) { return ulong(row) * stride + column0 + column; };
+  // As gguf_store_sums': past the products a barrier, before the lanes go on.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (splits == 1) {
 #pragma unroll
     for (ushort i = 0; i < gate.get_capacity(); ++i) {
@@ -724,6 +729,9 @@ kernel void gguf_decode_int8_gate_up(device char *input [[buffer(0)]], device uc
       op.run(a, g0, gate);
       op.run(a, u0, up);
     }
+    // Past the products a barrier, before the lanes go on, as the prompt attention's steps
+    // (splash_attention_chunk_split): the threadgroup is this simdgroup alone.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (step % F::MetaGroups == F::MetaGroups - 1) {
       const uint blocks = p.input_size / GGUF_ROTATION_BLOCK, block = step * GGUF_STAGED_STEP / GGUF_ROTATION_BLOCK;
       gguf_int8_fold(gate, gateSums, d[0], scales, blocks, block);
