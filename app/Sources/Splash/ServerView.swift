@@ -140,7 +140,7 @@ private struct ServerSections: View {
             } header: {
                 if !available.isEmpty { SectionTitle(text: "Available to Download") }
             } footer: {
-                if suggestions.isEmpty, let minimum = state.catalog.minimumMemory {
+                if !state.catalog.suggestsForThisMac, let minimum = state.catalog.minimumMemory {
                     Text("The models Splash suggests need at least \(minimum) GB of memory, and this Mac has \(Catalog.memory) GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac.")
                 }
                 if first { otherModels }
