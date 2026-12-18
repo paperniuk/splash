@@ -97,11 +97,11 @@ inline void gdn_solve_block(threadgroup const float4 (&products)[2][kGdnBlockRow
 // row that keeps it in half's range: the scale follows a bound on the state's
 // growth, |k| being at most one, so no pass looks for its largest value. Small
 // parts' products run first, so that the sums round at full size once a pair.
-// `keys` and `solutions` are the head's first block's, `key_stride` and
-// `solution_stride` a block apart; the last block's keys are at `last_keys`,
-// which a partial one's padding needs.
+// `blocks` and `solutions` are the head's first block's, `block_stride` and
+// `solution_stride` a block apart; the last block is at `last_block`, which a
+// partial one's padding needs.
 template <uint ValueHeads, class State>
-inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat *last_keys,
+inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfloat *last_block,
                             device GDNBlockSolution *solutions, uint solution_stride, device const bfloat *values,
                             device const State *state_in, device State *state_out, device bfloat *output, uint tokens,
                             uint value_head, uint first_row, ushort lane) {
@@ -128,7 +128,7 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
   auto residual_low = outer.template get_left_input_cooperative_tensor<half, half, float>();
   auto update_high = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
   auto update_low = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
-  using Columns = decltype(columns(keys, 0));
+  using Columns = decltype(columns(blocks, 0));
   // A cooperative tensor is no array element: the state's columns 32g on are tensor g of four.
 #define GDN_STATE update.template get_destination_cooperative_tensor<decltype(update_high), Columns, float>()
   auto s0 = GDN_STATE, s1 = GDN_STATE, s2 = GDN_STATE, s3 = GDN_STATE;
@@ -164,8 +164,8 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
   }
   const uint last = tokens - 1;
   float carry = 0.0f;
-  for (uint first = 0; first < tokens; first += Block, keys += key_stride, solutions += solution_stride) {
-    device bfloat *block = first + Block >= tokens ? last_keys : keys;
+  for (uint first = 0; first < tokens; first += Block, blocks += block_stride, solutions += solution_stride) {
+    device bfloat *block = first + Block >= tokens ? last_block : blocks;
     // [M | O] = S [K Q]'
     auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(steps(block, 0)), float>();
     each([&](ushort g, thread auto &s) __attribute__((always_inline)) {
