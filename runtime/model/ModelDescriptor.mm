@@ -1105,7 +1105,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // layers (a draft numbered by another count, such as Inkling 2's weight
   // layers beside its 48 applications, would read other rows).
   if (stated(draft, @"num_target_layers"))
-    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.layers}});
+    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.weightLayerCount()}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
                "silu", "checkpoint", "draft config hidden_act");
   NSDictionary *rope =
@@ -1123,7 +1123,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   NSDictionary *flash =
       requireObject(draft, @"dflash_config", "draft config dflash_config");
   if (stated(flash, @"num_target_layers"))
-    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.layers}});
+    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.weightLayerCount()}});
   requireStatedBooleans(flash, "draft config dflash_config", {{"attention_sink_bias", false}});
   // Its attention as the kernels run it, where a config names it: grouped
   // query heads (attention_mode gqa), scores scaled by the head width alone
@@ -1193,8 +1193,12 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   NSArray *ids = requireArray(flash, @"target_layer_ids", "draft config target_layer_ids");
   std::vector<uint32_t> targetLayers;
   for (id value : ids) {
-    targetLayers.push_back(
-        requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size())));
+    uint32_t layer = requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size()));
+    // A LoopRes target's draft names physical weight layers; it reads the
+    // rows of their last application.
+    if (target.loopRes.enabled() && layer < target.weightLayerCount())
+      layer = target.applicationOfWeightLayer(layer);
+    targetLayers.push_back(layer);
     if (targetLayers.back() >= target.draftReadableLayers())
       throw std::invalid_argument(target.draftReadsNextMix
                                       ? "draft config target_layer_ids names the target's last layer or past it, "
@@ -1359,8 +1363,8 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       config.window = requireWhole(lr[@"window"], "text config loopres window");
       config.queryRank = requireWhole(lr[@"query_rank"], "text config loopres query_rank");
       config.numHeads = requireWhole(lr[@"num_heads"], "text config loopres num_heads");
-      config.includePrelude = requireNumber(lr[@"include_prelude"], "text config loopres include_prelude").boolValue;
-      config.exitAttn = requireNumber(lr[@"exit_attn"], "text config loopres exit_attn").boolValue;
+      config.includePrelude = requireBoolean(lr, @"include_prelude", "text config loopres include_prelude");
+      config.exitAttn = requireBoolean(lr, @"exit_attn", "text config loopres exit_attn");
       if (requireString(lr, @"granularity", "text config loopres granularity") != "superblock")
         throw std::invalid_argument("text config loopres granularity must be superblock");
       *qwen = Qwen3_8Layout(config);

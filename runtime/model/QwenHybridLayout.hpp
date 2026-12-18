@@ -256,6 +256,16 @@ struct QwenTargetDimensions {
     }
     return loopRes.loopEnd + (application - loopRes.loopEnd - extra);
   }
+  // The last application a physical weight layer `layer` runs: the layer's
+  // output a draft reads.
+  [[nodiscard]] constexpr uint32_t applicationOfWeightLayer(uint32_t layer) const noexcept {
+    if (!loopRes.enabled()) return layer;
+    if (layer < loopRes.loopStart) return layer;
+    const uint32_t extra = loopRes.extraLayers();
+    if (layer < loopRes.loopEnd)
+      return loopRes.loopEnd + (loopRes.numLoops - 2) * loopRes.coreLayers() + (layer - loopRes.loopStart);
+    return layer + extra;
+  }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }

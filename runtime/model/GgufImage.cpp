@@ -768,11 +768,11 @@ struct HybridGguf final {
     const uint64_t relSlots = 1 + uint64_t{lr.maxLoops} * superblocks;
     b.floatNorm("loopres.norm_key.weight", hidden);
     b.floatNorm("loopres.norm_query.weight", hidden);
-    b.floatTensor("loopres.k_loop.weight", keyIds, hidden);
-    b.floatTensor("loopres.rel_bias.weight", sites * lr.numHeads, relSlots);
-    b.floatTensor("loopres.w_pseudo.weight", sites * lr.passSlots(), hidden);
-    b.floatTensor("loopres.a_q.weight", lr.queryRank * sites, hidden);
-    b.floatTensor("loopres.b_q.weight", hidden * sites, lr.queryRank);
+    b.floatValues("loopres.k_loop.weight", keyIds * hidden);
+    b.floatValues("loopres.rel_bias.weight", sites * lr.numHeads * relSlots);
+    b.floatValues("loopres.w_pseudo.weight", sites * lr.passSlots() * hidden);
+    b.floatValues("loopres.a_q.weight", lr.queryRank * sites * hidden);
+    b.floatValues("loopres.b_q.weight", hidden * sites * lr.queryRank);
     images.push_back(b.finish());
   }
 };

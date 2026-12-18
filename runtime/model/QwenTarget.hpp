@@ -357,6 +357,9 @@ struct QwenTargetPrefillBuffers final {
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;
+  // LoopRes bank rows (Sabi-Noema-1.5): slots of `maxRows` rows of hiddenSize
+  // bf16 values, the prelude anchor then every pass's superblock ends.
+  metal::MetalBuffer loopResBank;
   ops::MoeScratch moe;
 
   // The dense FFN's buffers among these.
