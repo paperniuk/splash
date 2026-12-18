@@ -233,6 +233,16 @@ public:
             gap) {}
 };
 
+// The longest a prompt's contended unit takes: a tenth past its time, or for
+// one of its first three, which a cost line of few commands or none cuts, past
+// the time that a unit cut before any command ran, Scheduler::kUnmeasuredRows
+// rows, takes where the unit starts, where that is longer.
+double unitBound(const Sim &sim, const BatchPlan &plan, uint32_t units, double time) {
+  const model::PrefillLane unmeasured{.position = plan.items[0].promptOffset, .rows = Scheduler::kUnmeasuredRows};
+  return Scheduler::kWholeRest *
+         (units <= 3 ? std::max(time, sim.work.times({&unmeasured, 1}, 0, 1).wallMilliseconds) : time);
+}
+
 uint32_t rowsOf(const BatchPlan &plan) {
   uint32_t rows = 0;
   for (const BatchItem &item : plan.items)
@@ -987,7 +997,8 @@ void testContendedCutsApproachG() {
       // A long prompt's units of G alike hide the fixed part from the line its
       // last chunk is cut by.
       const double time = waits ? unitTime(*profile, share) : left > kChunk ? kGap : target;
-      require(units <= 3 || rows == left || (within(time) && (!waits || within(target))),
+      require(wall <= unitBound(sim, plan, units, time) &&
+                  (units <= 3 || rows == left || (within(time) && (!waits || within(target)))),
               of + "unit " + std::to_string(units) + " of " + std::to_string(rows) + " rows took " +
                   std::to_string(wall) + " ms, cut to " + std::to_string(target));
     }
@@ -1096,7 +1107,7 @@ void testA48GUnitsStayWithinG() {
     }
     units += plan.kind == WorkKind::Prefill;
     if (plan.kind == WorkKind::Prefill)
-      require(units <= 3 || (wall <= Scheduler::kWholeRest * kGap && rowsOf(plan) < 517),
+      require(wall <= unitBound(sim, plan, units, kGap) && (units <= 3 || rowsOf(plan) < 517),
               "unit " + std::to_string(units) + " of " + std::to_string(rowsOf(plan)) + " rows took " +
                   std::to_string(wall) + " ms");
   }
@@ -1164,8 +1175,8 @@ void testADeepPromptsUnitsTakeAboutG() {
     if (plan.kind != WorkKind::Prefill || plan.items[0].requestId != 2)
       continue;
     ++units;
-    require(units <= 3 || left <= 2 * plan.items[0].tokenCount ||
-                (wall >= 0.8 * kGap && wall <= Scheduler::kWholeRest * kGap),
+    require(wall <= unitBound(sim, plan, units, kGap) &&
+                (units <= 3 || left <= 2 * plan.items[0].tokenCount || wall >= 0.8 * kGap),
             "the prompt's unit " + std::to_string(units) + " of " + std::to_string(rowsOf(plan)) + " rows took " +
                 std::to_string(wall) + " ms");
   }
