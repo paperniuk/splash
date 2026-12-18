@@ -303,8 +303,8 @@ template <class F> struct StagedColumn {
 // A gate/up pair's decode tile in one simdgroup: the gate's and the up's same GGUF_STAGED_COLUMNS columns over steps
 // [step_begin, step_end) of K from step_first, wrapping (gguf_staged_walk). Each step dequantizes both tensors
 // into their stages (one each), meets at a barrier, loads both tensors' next payloads, runs both matmuls on the step's
-// input and meets again before the stages are rewritten. Each tensor sums its steps in the order of its own decode
-// tile, so gate and up hold the bits of the gate and up passes over the same steps.
+// input and meets again, at a threadgroup barrier, before the stages are rewritten. Each tensor sums its steps in the
+// order of its own decode tile, so gate and up hold the bits of the gate and up passes over the same steps.
 template <class F, ushort Rows, class Acc>
 inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, device uchar *gw1, device uchar *gmeta,
                                    device uchar *uw0, device uchar *uw1, device uchar *umeta, uint input_size,
@@ -329,7 +329,10 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
     auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
     operation.run(a_slice, bg, gate);
     operation.run(a_slice, bu, up);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Past the products, of the stages, a threadgroup barrier before the lanes go on, as the prompt attention's steps
+    // (splash_attention_chunk_split) and the int8 pair's (gguf_decode_int8_gate_up): the threadgroup is this
+    // simdgroup alone.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   gguf_staged_walk(step_begin, step_end, step_first, run_step);
 }
