@@ -84,12 +84,7 @@ kernel void moe_expert_int8_gate_up(device const char *codes [[buffer(0)]], devi
   const MoeTileDescriptor tile = tiles[t];
   const ushort up = simd_group / GGUF_PREFILL_INT8_SIMDGROUPS, half_tile = simd_group % GGUF_PREFILL_INT8_SIMDGROUPS;
   const MoeGgufSegment s =
-      up ? moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.up_routed_format,
-                                    p.up_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1,
-                                    usmeta)
-         : moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.gate_routed_format,
-                                    p.gate_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1,
-                                    gsmeta);
+      moe_gate_up_segment<Shared>(up, tile.expert, p, slots, chunks, gsw0, gsw1, gsmeta, usw0, usw1, usmeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, up);
   moe_int8_sums<F>(codes, scales, p.input_rows,
                    [&](uint row) { return grouped_routes[tile.first_row + row] / p.routes_per_row; }, tile.rows,

@@ -97,6 +97,22 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
 }
 
+// The gate's (projection 0) or, where `up`, the up's (1) weights of `expert` in a gate/up pass (metal/abi/MoE.h
+// MoeGgufGateUpParams), as moe_gguf_segment reaches them.
+template <uint Shared>
+inline MoeGgufSegment moe_gate_up_segment(bool up, uint expert, constant MoeGgufGateUpParams &p,
+                                          device const uint *slots, constant ulong *chunks, device uchar *gsw0,
+                                          device uchar *gsw1, device uchar *gsmeta, device uchar *usw0,
+                                          device uchar *usw1, device uchar *usmeta) {
+  if (up)
+    return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.up_routed_format,
+                                    p.up_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1,
+                                    usmeta);
+  return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.gate_routed_format,
+                                  p.gate_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1,
+                                  gsmeta);
+}
+
 // The scale an expert pass multiplies the fp32 sums of projection `projection` (0 gate, 1 up, 2 down) by, before it
 // rounds them: routed expert e's, at e of the projection's row of `scales` (ops::BlockMoeWeights::expertScales, F32
 // [3][experts]); 1 for a shared slice (ids `experts` on).
