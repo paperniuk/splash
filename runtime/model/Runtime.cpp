@@ -4959,10 +4959,12 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   entry.lookup.append({&anchor, 1});
 }
 
-void Runtime::beginWarmupLanes(ModelRequest request, std::span<ModelBatchItem> prompts) {
-  const auto width = static_cast<uint32_t>(prompts.size());
+void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items) {
+  const auto width = static_cast<uint32_t>(items.size());
+  // The prompts, and the items that read them, live as long as each other.
   std::vector<uint32_t> tokens(width);
   std::iota(tokens.begin(), tokens.end(), 0U);
+  std::vector<ModelBatchItem> prompts(items.begin(), items.end());
   BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
   for (uint32_t lane = 0; lane < width; ++lane) {
     request.id = prompts[lane].requestId;
