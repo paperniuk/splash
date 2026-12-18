@@ -646,20 +646,17 @@ struct TimedHarness final {
 };
 
 // The 27B's 64K prompt beside two decoders: each unit takes at most a tenth
-// past a unit's time, or for one of its first three, which a cost line of few
-// commands cuts, past the time that a unit cut before any command ran,
+// past G, or for one of its first three, which a cost line of few commands
+// cuts, past the time that a unit cut before any command ran,
 // Scheduler::kUnmeasuredRows rows, takes where it starts, where that is
 // longer; a decoder's gap holds one unit and a decode command, so no more than
 // those bounds; and the prompt slows by what its units pay of the profile's
-// 132 ms a command (kDense27B). Beside a longer prompt that waits, and in its
-// last chunk, a unit's time is eight times those, which pay that part an
-// eighth of it, and it prefills 13% slower than alone; with none waiting it is
-// G until then, and it prefills a third slower.
-constexpr double kLongPromptSlowdown = 1.15, kLoneLongPromptSlowdown = 1.4;
+// 132 ms a command (kDense27B): it prefills a third slower than alone.
+constexpr double kLongPromptSlowdown = 1.4;
 void testLongPromptBesideTwoDecoders() {
   const test::TimingProfile &profile = test::kDense27B;
   // The prompt's prefill time, its decode share taken out.
-  const auto prefillOf = [&](bool decoders, bool waits) {
+  const auto prefillOf = [&](bool decoders) {
     TimedHarness served(profile);
     if (decoders) {
       served.submit(1, prompt(1, 1024), 60'000);
@@ -668,12 +665,8 @@ void testLongPromptBesideTwoDecoders() {
     }
     const size_t first = served.harness.commands().size();
     served.submit(3, prompt(3, 65'536), kTokensPerCommand);
-    if (waits)
-      served.submit(4, prompt(4, 70'000), kTokensPerCommand);
     served.harness.runUntil([&] { return served.ttft(3).has_value(); }, "the long prompt did not prefill");
     const double gap = served.harness.engine.snapshot().scheduler.decodeGapTargetMilliseconds;
-    const double longer = std::max(gap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) /
-                                            engine::SchedulerConfig{}.prefillFixedShare);
     const test::TimedWork priced(profile);
     double decode = 0.0, longest = 0.0;
     uint32_t units = 0, left = 65'536;
@@ -685,11 +678,10 @@ void testLongPromptBesideTwoDecoders() {
       }
       longest = std::max(longest, command.wallMilliseconds);
       ++units;
-      const double unit = waits || left <= model::ExecutionLimits::prefillTokenBudget ? longer : gap;
       const model::PrefillLane unmeasured{.position = 65'536 - left, .rows = engine::Scheduler::kUnmeasuredRows};
       const double most =
           engine::Scheduler::kWholeRest *
-          (units <= 3 ? std::max(unit, priced.times({&unmeasured, 1}, 0, 1).wallMilliseconds) : unit);
+          (units <= 3 ? std::max(gap, priced.times({&unmeasured, 1}, 0, 1).wallMilliseconds) : gap);
       left -= command.rows.front();
       require(!decoders || command.wallMilliseconds <= most,
               "unit " + std::to_string(units) + " of the long prompt took " +
@@ -702,15 +694,12 @@ void testLongPromptBesideTwoDecoders() {
                     " ms, held more than its longest unit, " + std::to_string(longest) + " ms, and a decode command");
     return *served.ttft(3) - decode;
   };
-  const double alone = prefillOf(false, false);
-  for (const auto &[waits, slowdown] : {std::pair{true, kLongPromptSlowdown}, {false, kLoneLongPromptSlowdown}}) {
-    const double opposed = prefillOf(true, waits);
-    const std::string beside = waits ? " beside two decoders and a waiting prompt" : " beside two decoders";
-    require(opposed <= slowdown * alone, "the long prompt's prefill" + beside + " took " + std::to_string(opposed) +
-                                             " ms of its own against " + std::to_string(alone) + " ms alone");
-    note("the 27B's 64K prompt prefilled in " + std::to_string(opposed) + " ms of its own" + beside + ", " +
-         std::to_string(alone) + " ms alone");
-  }
+  const double alone = prefillOf(false), opposed = prefillOf(true);
+  require(opposed <= kLongPromptSlowdown * alone, "the long prompt's prefill beside two decoders took " +
+                                                       std::to_string(opposed) + " ms of its own against " +
+                                                       std::to_string(alone) + " ms alone");
+  note("the 27B's 64K prompt prefilled in " + std::to_string(opposed) + " ms of its own beside two decoders, " +
+       std::to_string(alone) + " ms alone");
 }
 
 // --- The serving benchmark's load scenario -------------------------------------------------------------------

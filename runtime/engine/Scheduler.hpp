@@ -44,24 +44,17 @@ struct SchedulerConfig final {
   // --decode-gap, G: the longest a prefill unit (a command, or one pass of
   // it) may take while requests of equal or higher priority decode, as its
   // commands' measured cost puts it; a unit takes longer only where one layer
-  // of a group does, its fixed part would take more than prefillFixedShare
-  // of G (Scheduler::unitMilliseconds), a cut at its floor does, with the
-  // Neural Engine FFN split at least its least rows, or a rest runs whole:
-  // within a tenth past the unit's time, or with the split below its least
-  // rows (Scheduler::cutRows). While a prefill of the decoding lanes' own
-  // priority waits, G bounds their decode cycle too, by its step's predicted
-  // cost (BatchPlan::cycleBoundMilliseconds), where the runtime's step tables
+  // of a group does, a cut at its floor does, with the Neural Engine FFN
+  // split at least its least rows, or a rest runs whole: within a tenth past
+  // G, or with the split below its least rows (Scheduler::cutRows). While a
+  // prefill of the decoding lanes' own priority waits, G bounds their decode
+  // cycle too, by its step's predicted cost
+  // (BatchPlan::cycleBoundMilliseconds), where the runtime's step tables
   // price its rows (StepCosts::choose): not the cycles of a target whose
   // experts stream, which its cost line sizes, of --verify-rows all, of a lane
   // count no table prices, or a forced step's (warmup's, a measurement's or a
   // test's). Finite and positive.
   double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
-  // The most of a contended prefill unit's time, above none and at most all,
-  // its commands' fixed part may take: where it would take more of G, the
-  // unit takes the time it takes this share of, a long prompt's only while
-  // another request waits to prefill. No option sets it: every start keeps
-  // it, and only tests vary it.
-  double prefillFixedShare = 0.125;
   // The most of prefill time, above none and at most all of it, that overdue
   // long prompts may take leading lanes that would lead them otherwise,
   // however many wait. No option sets it: every start keeps it, and only
@@ -153,10 +146,8 @@ struct SchedulerSnapshot final {
   uint64_t decodeBatches = 0;
   std::array<uint64_t, model::ExecutionLimits::maximumBatchWidth>
       decodeBatchesByWidth{};
-  // The decode gap target contended prefill work is sized by (G), and the
-  // time contended prefill units are cut to now, a long prompt's while others
-  // wait (Scheduler::unitMilliseconds).
-  double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0;
+  // The decode gap target contended prefill work is sized by (G).
+  double decodeGapTargetMilliseconds = 0.0;
   // The wall time of each prefill unit, a command or one pass of it, that ran
   // while a lane of its priority or a higher one decoded: what the target
   // bounds, its quantiles within a millisecond (model::FineLatencyHistogram).
@@ -234,12 +225,10 @@ private:
 // and attention pairs takes of G, every pass before any command was measured.
 // Any other command runs whole: a chunk, or while a lane of its priority or a
 // higher one decodes (contended), the leader's rows its commands' cost line
-// puts within G at its depth, or, unless it is a long prompt not promoted and
-// no other request waits to prefill, within the longer time its fixed part
-// takes the fixed share of (SchedulerConfig::prefillFixedShare), with the
-// Neural Engine FFN split never fewer than its least rows, or the rest of its
-// prompt (cutRows). A promoted lane leads or joins with at most a chunk while a
-// request of a higher own priority waits to prefill (bounded).
+// puts within G at its depth, with the Neural Engine FFN split never fewer
+// than its least rows, or the rest of its prompt (cutRows). A promoted lane
+// leads or joins with at most a chunk while a request of a higher own priority
+// waits to prefill (bounded).
 // A lane joins with the rows that spare it a command of its own where the
 // command's rows, those its chunks end with empty included, its time where it
 // is contended, lanes past a chunk, Index-page lanes and attention pairs
@@ -271,10 +260,9 @@ public:
   static constexpr uint32_t kMinimumPrefillRows = 64;
   // The rows G holds before any command was measured (lineOf).
   static constexpr uint32_t kUnmeasuredRows = 512;
-  // A contended rest the line puts within a tenth past a unit's time runs
-  // whole: in two halves its prompt's first token would wait out a decode
-  // command and the first half's debt more, and the second half another
-  // fixed part.
+  // A contended rest the line puts within a tenth past G runs whole: in two
+  // halves its prompt's first token would wait out a decode command and the
+  // first half's debt more, and the second half another fixed part.
   static constexpr double kWholeRest = 1.1;
 
   // `limits`: what one prefill command of the model may hold.
@@ -476,15 +464,15 @@ private:
   // The time later arrivals' turns take from the lane's request before it is
   // overdue: for each other lane of a full batch, of at most kOvertakeLanes
   // lanes, what the rest of its own prompt takes to prefill, in all at most
-  // kMostOvertakenMilliseconds, or where longer a unit of G, whatever time
-  // contended units are cut to (unitMilliseconds), and the decode it owes. So
-  // a prompt waits for later ones by its own length. Counted in units of G
-  // alone, an agent's turn led after some two commands of the 48 GB M5 Pro's
-  // 27B, 1.7 s each at the median, and a 16K prompt took its share of prefill
-  // from its first seconds on, though its first token waits for its last
-  // command and an early one brings it no sooner. A promoted request waits out
-  // the units alone: its promotion buys one command and starts the wait over,
-  // so that by its own length a long prompt would wait two minutes for each.
+  // kMostOvertakenMilliseconds, or where longer a unit of G and the decode it
+  // owes. So a prompt waits for later ones by its own length. Counted in
+  // units of G alone, an agent's turn led after some two commands of the 48
+  // GB M5 Pro's 27B, then 1.7 s each at the median, and a 16K prompt took its
+  // share of prefill from its first seconds on, though its first token waits
+  // for its last command and an early one brings it no sooner. A promoted
+  // request waits out the units alone: its promotion buys one command and
+  // starts the wait over, so that by its own length a long prompt would wait
+  // two minutes for each.
   [[nodiscard]] double overdueAfter(const Lane &lane) const;
   // The time the line puts on the rest of the lane's prompt in commands of its
   // own: the groups' line where it runs in them, once a group ran.
@@ -526,24 +514,14 @@ private:
   // `milliseconds` for a lane at `lane`'s position, its rows aside; none
   // where no tile fits.
   [[nodiscard]] uint32_t rowsWithin(model::PrefillLane lane, double milliseconds, uint32_t most) const;
-  // The time a contended unit is cut to, but G for a long prompt's while no
-  // other request waits and it is not promoted (planPrefill): G, or where its
-  // line's fixed part would take more than the fixed share of G, the time it
-  // takes that share of, so that the part a prompt pays with each unit stays a
-  // bounded share of its prefill.
-  [[nodiscard]] double unitMilliseconds() const;
-  // Whether another request, of any priority, waits to prefill, with a lane or
-  // for one.
-  [[nodiscard]] bool othersWait(const Request &leader) const;
   // A contended unit's rows for `leader`, of at most `most` (its own rows,
   // which the pair bound may halve), and what sized them: the rest of its
-  // prompt where the line puts that within a tenth past the unit's `time`
-  // (unitMilliseconds), two even halves of it in turn where two units hold
-  // it and each holds the Neural Engine split's least rows, else a unit, the
-  // most whole tiles the line puts within that time at its depth, never
-  // fewer than the floor, or the rest where that unit would leave fewer than
-  // the split's least rows of it.
-  [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most, double time) const;
+  // prompt where the line puts that within a tenth past G, two even halves of
+  // it in turn where two units hold it and each holds the Neural Engine
+  // split's least rows, else a unit, the most whole tiles the line puts
+  // within G at its depth, never fewer than the floor, or the rest where that
+  // unit would leave fewer than the split's least rows of it.
+  [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without, that did not end and that no command between its passes holds,
   // whose next pass is their next work.

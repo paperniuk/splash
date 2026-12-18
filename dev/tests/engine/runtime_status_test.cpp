@@ -177,12 +177,10 @@ StatusInputs representativeStatus() {
   engine.resources.window =
       engine::KvWindowSnapshot{.windowPages = 16, .pinnedBlocks = 4, .windowUnits = 6, .upgrades = 1, .refusedStates = 2};
   engine.spill = {.spill = 1, .resident = 2, .converted = 1, .bounded = 1};
-  // Prefill ran six units, three of them beside decoders, which it cut to
-  // eight times its commands' fixed part of 132 ms; a command ran in passes
-  // and a superseding plan abandoned it between them; one plan was prepared
-  // again.
+  // Prefill ran six units, three of them beside decoders; a command ran in
+  // passes and a superseding plan abandoned it between them; one plan was
+  // prepared again.
   engine.scheduler.decodeGapTargetMilliseconds = 500.0;
-  engine.scheduler.unitTargetMilliseconds = 1056.0;
   // Four decode gaps past the bound: three a prefill unit caused, priced at
   // 1.2 s and taking 1.5 s, and one a claim's wait caused.
   engine.decodeGapCauses.gaps[static_cast<size_t>(engine::GapCause::PrefillUnit)] = 3;
