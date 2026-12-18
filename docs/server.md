@@ -1501,10 +1501,11 @@ or why long requests keep their KV in memory.
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
 Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
-`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model,
-its 11.5 GB PLE table, vision projector and draft included. Other variants have
-different sizes. Downloads use the Hugging Face cache, and `brew upgrade splash`
-keeps the installed models. Splash keeps no other copy of the weights on disk.
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model
+from 24 GB, its 11.5 GB PLE table, vision projector and draft included. Other
+variants have different sizes. Downloads use the Hugging Face cache, and
+`brew upgrade splash` keeps the installed models. Splash keeps no other copy of
+the weights on disk.
 Agents keep their sessions in their own homes
 ([files Splash writes](#files-splash-writes)).
 
