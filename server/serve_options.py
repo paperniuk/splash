@@ -417,36 +417,6 @@ def parse_decode_gap(value):
     return milliseconds
 
 
-def parse_decode_cycle_bound(value):
-    """--decode-cycle-bound in milliseconds, as --decode-gap takes them, or
-    math.inf for off."""
-    if value.strip().lower() == "off":
-        return math.inf
-    try:
-        return parse_decode_gap(value)
-    except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError(
-            f"must be off or whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
-        ) from None
-
-
-def decode_cycle_bound_text(milliseconds):
-    """--decode-cycle-bound as the server's and the engine's command lines
-    spell it."""
-    return "off" if math.isinf(milliseconds) else str(milliseconds)
-
-
-def parse_share(value):
-    """A share of a time, above 0 and at most 1."""
-    try:
-        share = float(value)
-    except ValueError:
-        share = math.nan
-    if not 0 < share <= 1:
-        raise argparse.ArgumentTypeError("must be a number above 0, at most 1")
-    return share
-
-
 def parse_gpu_share(value):
     try:
         percent = int(value)
@@ -1187,56 +1157,11 @@ SERVE_OPTIONS = (
             help="the longest a prompt's prefill runs at once while other "
             f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
             "their wait between tokens stays within about it and one decode "
-            "cycle; lower keeps their output smoother and slows that prompt "
-            "(default: 500)",
+            "cycle, which it bounds too while that prompt waits; lower keeps "
+            "their output smoother, slows that prompt and verifies fewer "
+            "draft rows a cycle beside it (default: 500)",
         ),
         engine=EngineArgument("--decode-gap"),
-    ),
-    ServeOption(
-        "--decode-cycle-bound",
-        "requests",
-        dict(
-            type=parse_decode_cycle_bound,
-            default=None,
-            metavar="MS",
-            help="the longest a decode cycle may take, as its measured cost "
-            "predicts it, while another request's prompt waits to prefill, in "
-            f"milliseconds from 1 to {MAX_DECODE_GAP_MS}, or off: such a cycle "
-            "verifies fewer draft rows to stay within it; lower keeps the wait "
-            "between tokens and the prompt's share of the time and takes fewer "
-            "tokens a cycle (default: the --decode-gap value)",
-        ),
-        text=decode_cycle_bound_text,
-        engine=EngineArgument("--decode-cycle-bound", text=decode_cycle_bound_text),
-    ),
-    ServeOption(
-        "--prefill-fixed-share",
-        "requests",
-        dict(
-            type=parse_share,
-            default=0.125,
-            metavar="SHARE",
-            help="the most of a prompt's prefill unit's time beside other "
-            "requests' decode that its commands' fixed part may take, above 0 "
-            "and at most 1: where that part would take more of --decode-gap, "
-            "units grow to keep it to this share, a long prompt's only while "
-            "another prompt waits; lower prefills such prompts faster and lets "
-            "their units hold other requests' output longer (default: 0.125)",
-        ),
-        engine=EngineArgument("--prefill-fixed-share"),
-    ),
-    ServeOption(
-        "--long-prompt-share",
-        "requests",
-        dict(
-            type=parse_share,
-            default=0.35,
-            metavar="SHARE",
-            help="the share of prefill time, above 0 and at most 1, that long "
-            "prompts kept waiting by shorter ones lead ahead of them; higher "
-            "answers long prompts sooner and short ones later (default: 0.35)",
-        ),
-        engine=EngineArgument("--long-prompt-share"),
     ),
     ServeOption(
         "--gpu-share",

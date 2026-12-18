@@ -737,10 +737,9 @@ ms at the default share of 0.5 and G of 500 ms), and a cycle longer than that
 clears the debt and keeps nothing over: an unbounded 1 s cycle after each
 G-long unit leaves prefill a third of the time where its share gives it two
 thirds, and one bounded at G, its cost as predicted, about a half or more;
-after a shorter unit it can keep less. The bound is a knob of its own,
-`--decode-cycle-bound`, G's value unless it is given and apart from G, which
-sizes prefill's units, so that either moves without the other; `off` takes
-it away. With no such prefill waiting a cycle takes the rows its costs
+after a shorter unit it can keep less. The bound is G, so a smaller
+`--decode-gap` shortens the cycles beside a prompt as well as its units.
+With no such prefill waiting a cycle takes the rows its costs
 choose. Beside one, the bound binds at any lanes where a cycle's predicted
 cost passes it, at one to eight lanes too on a long history or a slower Mac;
 `--verify-rows all`'s cycles, those of a lane count no table prices, and
@@ -3949,7 +3948,7 @@ overdue as long commands did, so its share of prefill followed the units' sizes,
 scenario and 54% of the M6's. A long prompt, one a command of its own leaves
 short of its end, is overdue only while the units overdue long prompts lead
 ahead of lanes that would lead them otherwise stay within the long-prompt share
-of prefill time, 35% unless `--long-prompt-share` sets it
+of prefill time, 35%
 (`EngineConfig::longPromptShare`): every prefill command adds that share of the
 time it took to a credit, whether or not that time prices later commands, as a
 command whose completion ran the Neural Engine's FFN again does not, and one
@@ -3996,7 +3995,7 @@ Engine split, whose FFN runs on the GPU alone, and those from them have
 lines of their own, each priced by the other's until it has a command;
 before any command was timed a row costs G over 512 rows, 1.8.2's floor.
 A unit's time is G, or where the line's fixed part would take more than the
-fixed share of G, an eighth unless `--prefill-fixed-share` sets it
+fixed share of G, an eighth
 (`EngineConfig::prefillFixedShare`), the time that part takes that share of
 (`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
 of its units takes about that share of its prefill. A long prompt takes the
@@ -4045,10 +4044,10 @@ a prompt leads holds fewer of its rows than the split takes but its last and
 one that ends at the state a waiting request starts from or at a state
 boundary whose capture was refused. Its units so pass G, and by more where its
 commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
-chunks from 514-543 rows over its starts, which the default share makes units
+chunks from 514-543 rows over its starts, which the fixed share makes units
 of some 2.5 s. Under the load scenario's 16 clients the cut units there took
-1.76 s at the median and 2.7 s at most and held about 1,350 rows. At
-`--prefill-fixed-share 1` they keep to the floor, 510 rows and 0.83 s, for 10%
+1.76 s at the median and 2.7 s at most and held about 1,350 rows. At a share
+of 1 they kept to the floor, 510 rows and 0.83 s, for 10%
 fewer tokens a second, a median first token 24% later and a p99 of the gaps
 between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
 Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
@@ -4065,7 +4064,7 @@ leaves the FFN to the GPU alone and the cuts within the unit's time.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
-`--decode-cycle-bound` holds ([kernels](#kernels)), unless a unit passes G as
+the cycle bound holds within G too ([kernels](#kernels)), unless a unit passes G as
 above or the gap has another of the causes `metrics.decode_gap_causes` counts.
 A smaller G keeps those gaps shorter and prefills the prompt slower: its units
 pay their commands' fixed part, or its passes their turnaround, more often.
@@ -4152,7 +4151,7 @@ decode time, `--decode-share` times its own, before the next one runs. Under a b
 of both, decode so takes about share / (1 + share) of the GPU's time, a third at the
 default 0.5, and a long prompt takes 1 + share times as long. A cycle longer than the
 time a unit owes it clears the debt and keeps nothing over, so with many lanes, or on a
-slower Mac, decode takes more, up to about half where cycles reach the bound's default,
+slower Mac, decode takes more, up to about half where cycles reach their bound,
 G. The share divides the time while both have work and caps no throughput: under
 closed-loop load, where each client
 sends its next request once the last is answered, the tokens a second follow from the

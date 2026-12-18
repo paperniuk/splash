@@ -288,21 +288,6 @@ OPTIONS = {
         {"1": 1, "250": 250, "30000": 30000},
         ("0", "-250", "250ms", "37.5", "30001", "1e300", "1e-300", "5e-324", ""),
     ),
-    "--decode-cycle-bound": values(
-        "--decode-cycle-bound",
-        {"1": 1, "300": 300, "30000": 30000, "off": math.inf},
-        ("0", "-300", "300ms", "37.5", "30001", "1e300", "inf", "none", ""),
-    ),
-    "--prefill-fixed-share": values(
-        "--prefill-fixed-share",
-        {"0.25": 0.25, "1": 1.0, "0.01": 0.01},
-        ("0", "-0.125", "1.5", "inf", "nan", "eighth", ""),
-    ),
-    "--long-prompt-share": values(
-        "--long-prompt-share",
-        {"0.5": 0.5, "1": 1.0, "0.05": 0.05},
-        ("0", "-0.35", "2", "inf", "nan", "third", ""),
-    ),
     "--gpu-share": values(
         "--gpu-share",
         {"50": 50, "75": 75, "100": 100, "60": 60},

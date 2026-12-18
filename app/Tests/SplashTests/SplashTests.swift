@@ -318,7 +318,7 @@ struct ServeSettingsTests {
     }
 
     /// The app takes the decode gaps `splash serve` takes: whole milliseconds up to the server's
-    /// SUPERVISION.loop_stall_ms, and for the decode cycle's bound off too.
+    /// SUPERVISION.loop_stall_ms.
     @Test func theAppTakesTheDecodeGapsSplashServeTakes() throws {
         let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
         let source = try String(contentsOf: protocolSource, encoding: .utf8)
@@ -327,9 +327,6 @@ struct ServeSettingsTests {
         let option = try #require(LaunchOption.all.first { $0.flag == "--decode-gap" })
         #expect(["1", "250", "30000"].allSatisfy(option.accepts))
         #expect(["0", "-250", "30001", "37.5", "1e300", "1e-300", "5e-324", "250ms", ""].allSatisfy { !option.accepts($0) })
-        let bound = try #require(LaunchOption.all.first { $0.flag == "--decode-cycle-bound" })
-        #expect(["1", "300", "30000", "off"].allSatisfy(bound.accepts))
-        #expect(["0", "-300", "30001", "37.5", "1e300", "300ms", "none", ""].allSatisfy { !bound.accepts($0) })
     }
 
     @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {

@@ -755,27 +755,10 @@ extension LaunchOption {
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
             flag: "--decode-gap", title: "Prompt step time",
-            help: "How long each step of a new prompt takes while other answers generate. Their output pauses for about one such step and a generation step, longer where “Prompt step overhead share” lets steps grow. Lower keeps output smoother and slows long prompts.",
+            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer where a prompt step’s fixed overhead would take more than an eighth of it. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
             kind: .choice(standard: "500 ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
-        LaunchOption(
-            flag: "--decode-cycle-bound", title: "Longest generation step",
-            help: "How long a generation step may take, by its measured cost, while a new prompt waits. Lower keeps the pauses beside it short and the prompt moving, and generates fewer tokens a step. By default it is the prompt step time.",
-            section: .requests,
-            kind: .choice(standard: "Same as Prompt Step", choices: [("off", "Unbounded")],
-                          custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
-                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
-        LaunchOption(
-            flag: "--prefill-fixed-share", title: "Prompt step overhead share",
-            help: "The most of each step of a new prompt that its fixed overhead may take while other answers generate. Where it would take more, the steps grow, a long prompt's only while other prompts wait. Lower processes such prompts faster and pauses other answers longer.",
-            section: .requests,
-            kind: .choice(standard: "0.125", choices: [], custom: Value(prompt: "0.25", message: "A number above 0, at most 1.", parse: share))),
-        LaunchOption(
-            flag: "--long-prompt-share", title: "Long prompt share",
-            help: "The share of prompt processing time long prompts that have waited take ahead of shorter ones. Higher answers long prompts sooner and short ones later.",
-            section: .requests,
-            kind: .choice(standard: "0.35", choices: [], custom: Value(prompt: "0.5", message: "A number above 0, at most 1.", parse: share))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
@@ -819,9 +802,6 @@ extension LaunchOption {
         }
         return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
     }
-
-    /// A share typed in, above 0 and at most 1.
-    private static let share: @Sendable (String) -> String? = { Double($0).flatMap { $0 > 0 && $0 <= 1 ? String($0) : nil } }
 
     /// A whole number typed in, from 1 to `most`.
     private static func whole(upTo most: Int = .max) -> @Sendable (String) -> String? {
