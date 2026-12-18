@@ -823,6 +823,29 @@ layer (`ops::PagedAttention::addPathCommit`, reading acceptance's
 block indexer reads the same layout and keeps each row to its path
 ([Sparse attention](#sparse-attention)).
 
+### Shader validation
+
+The Metal tests run under shader validation (`MTL_SHADER_VALIDATION=1`), which
+checks every access against its buffer in kernels it compiles instrumented. On
+macOS 27 it also loses values a lane holds in registers or its own arrays: sums
+stored as zero, a load through a parameter's address that a closure held read as
+zero, a whole row group computed wrong, on the 12-core M6 even alone on the GPU,
+and never in a run without it ([kernel tests](#code-and-api-boundaries) compare
+bits without it). Kernels take shapes that keep them right under it, each noted
+where it is with its symptom, machine and cost: sums moved into threadgroup
+memory before their device stores (`gguf_prefill_rows`), fewer values held in a
+lane (the GDN decode fold of a cached state), helpers kept out of line (the MoE
+passes' column tiles, `moe_column_sums`, and staged gate/up tiles), parameters
+captured by value (`gguf_decode_int8`), group offsets taken past the first row
+group (`gguf_decode`), staged K partitions that start on an even step
+(`stagedTakesSplits`), a dispatch a format on Apple9's prefill tile, Q8_0's d
+loaded at the int8 tile's fold (2-11% of the 35B's projections' time) and
+IQ1_M's scales parsed by each lane. A validated failure is first run alone and
+without validation: one that shows only under validation changes no arithmetic,
+and plain runs judge the numbers. A shape goes once a macOS release passes the
+validated suite without it on Apple9, Apple10 and Apple11, where its cost is
+measured again.
+
 ### Kernel selection
 
 Three pieces choose every kernel configuration, and nothing else in the
