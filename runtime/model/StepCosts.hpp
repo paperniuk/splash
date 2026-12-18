@@ -170,14 +170,20 @@ public:
   // The steps that measure a measured width's points, but the derived ones, in
   // the points' order.
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
-  // The KV pages of a lane of a measurement of `steps`
-  // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
-  // its prompt's token, the rows each step writes and keeps of it at the
-  // most, its lane cap's, and a verify block more.
-  static uint32_t lanePages(std::span<const ops::StepRows> steps);
-  // Throws where the measurement of a measured width, its lanes laid from
-  // page `first`, runs past the `runway` pages it is measured on.
-  void requireRunway(uint32_t first, uint32_t runway) const;
+  // The steps of a measured width's level check (Runtime::warmupDecodeBatch):
+  // its largest step, kReplays times.
+  [[nodiscard]] std::vector<ops::StepRows> levelSteps(uint32_t lanes) const;
+  // The KV blocks, of SPLASH_TARGET_KV_BLOCK_TOKENS tokens, of a lane of a
+  // measurement of `steps` (Runtime::measureDecodeSteps) or of a level
+  // check's (levelSteps): its prompt's token, the rows each step writes and
+  // keeps of it at the most, its lane cap's, and a verify block more.
+  static uint32_t laneBlocks(std::span<const ops::StepRows> steps);
+  // Throws where the measurement or the level check of a measured width, its
+  // lanes laid from block `firstBlock`, runs past the `runwayBlocks` blocks
+  // it runs on. A level check's lane takes at most three blocks, its prompt's
+  // token and four verify blocks' rows, and a runway gives each lane 16
+  // (ExecutionLimits::runwayPages), so only a measurement can run past it.
+  void requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const;
   // A lane count's points' costs from its steps' replays: `replays[r][s]`
   // the wall milliseconds of replay r of step s (steps).
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);

@@ -1262,10 +1262,11 @@ void invalidSteps() {
   rejects([&] { StepCosts costs(kLanes, kClasses, kLanes, false); }, "hold nothing past its lanes' anchors",
           "a table of the anchors alone was made");
   // The startup runway of a runtime's lanes holds each lane count's
-  // measurement from page 5 (ExecutionLimits::runwayPages): four lanes' 64
-  // pages hold four lanes of 14 points, a MoE target's most today, eight
-  // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
-  // row makes runs past eight lanes' and is refused.
+  // measurement from block 5 (ExecutionLimits::runwayPages, of single-page
+  // blocks here): four lanes' 64 blocks hold four lanes of 14 points, a MoE
+  // target's most today, eight lanes' 128 eight lanes of 14 at 128 rows a
+  // step; a table of a class every row makes runs past eight lanes' and is
+  // refused.
   static_assert(ExecutionLimits::runwayPages(32, 1, 1) == 64 && ExecutionLimits::runwayPages(32, 4, 1) == 64 &&
                 ExecutionLimits::runwayPages(32, 8, 1) == 128 && ExecutionLimits::runwayPages(128, 5, 1) == 128);
   std::vector<uint32_t> everyRow;

@@ -142,16 +142,22 @@ std::vector<ops::StepRows> StepCosts::steps(uint32_t lanes) const {
   return steps;
 }
 
-uint32_t StepCosts::lanePages(std::span<const ops::StepRows> steps) {
+std::vector<ops::StepRows> StepCosts::levelSteps(uint32_t lanes) const {
+  return std::vector(kReplays, steps(lanes).back());
+}
+
+uint32_t StepCosts::laneBlocks(std::span<const ops::StepRows> steps) {
   uint32_t rows = 1 + kWideCap;
   for (const ops::StepRows &step : steps) rows += step.laneCap;
   return (rows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS;
 }
 
-void StepCosts::requireRunway(uint32_t first, uint32_t runway) const {
-  for (const Table &each : tables_)
-    if (first + each.lanes * lanePages(steps(each.lanes)) > runway)
-      throw std::logic_error("a lane count's step costs take more pages than the startup runway");
+void StepCosts::requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const {
+  for (const Table &each : tables_) {
+    const uint32_t blocks = std::max(laneBlocks(steps(each.lanes)), laneBlocks(levelSteps(each.lanes)));
+    if (firstBlock + each.lanes * blocks > runwayBlocks)
+      throw std::logic_error("a lane count's step costs take more blocks than the startup runway");
+  }
 }
 
 namespace {

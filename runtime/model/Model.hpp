@@ -741,21 +741,27 @@ struct ExecutionLimits final {
   // width's preparation runs its lane (Runtime::prepareDecodeBatch). Warmups
   // run one at a time, each ending its requests before the next begins, so
   // they share the runway's blocks; StepCosts::requireRunway checks that
-  // each measured width's lanes fit the runway from this block.
+  // each measured width's lanes fit the runway from this block. Nothing
+  // needs the five blocks before it: while these run nothing else holds
+  // them (the prefill warmup, which begins at block 0, has ended), so a
+  // lower block would serve as well and only leave the lanes more of the
+  // runway. It stays at 5, where decode warmup has always begun, so that a
+  // start lays its lanes, and checks its tables against the runway, as
+  // every start before it did.
   static constexpr uint32_t decodeWarmupBlock = 5;
   // The startup runway of a runtime of `lanes` lanes in extents of
-  // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
-  // pages a lane past the default's four. A start measures each measured
-  // width's decode steps on it from decodeWarmupBlock, a lane taking
-  // StepCosts::lanePages of the rows its table's steps write of it, a lane
-  // cap's each: a table of 14 points takes at most 8 pages, so four lanes
-  // take at most 37 of the 64 pages and eight 69 of 128. 16 pages a lane
-  // hold tables of up to 28 points at the wide cap and more at the narrow
-  // one (StepCosts::requireRunway refuses more), and keep eight lanes'
-  // runway to 128 pages: one extent where extents are 128 pages or more.
-  // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
-  // block b takes the runway's pages from b x blockPages, its base page and
-  // then its window unit's.
+  // `extentPages` pages, in blocks of `blockPages` pages
+  // (kv::Layout::blockPages): the whole extents that hold warmupKvPages
+  // blocks, and 16 blocks a lane past the default's four. A start measures
+  // each measured width's decode steps on it from decodeWarmupBlock, a lane
+  // taking StepCosts::laneBlocks of the rows its table's steps write of it,
+  // a lane cap's each: a table of 14 points takes at most 8 blocks, so four
+  // lanes take at most 37 of the 64 blocks and eight 69 of 128. 16 blocks a
+  // lane hold tables of up to 28 points at the wide cap and more at the
+  // narrow one (StepCosts::requireRunway refuses more), and keep eight
+  // lanes' runway of single-page blocks to 128 pages: one extent where
+  // extents are 128 pages or more. Warmup's block b takes the runway's pages
+  // from b x blockPages, its base page and then its window unit's.
   [[nodiscard]] static constexpr uint32_t runwayPages(uint32_t extentPages, uint32_t lanes,
                                                       uint32_t blockPages) noexcept {
     const uint32_t pages =

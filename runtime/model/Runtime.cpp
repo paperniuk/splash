@@ -918,8 +918,9 @@ struct Runtime::Impl {
       } else {
         stepCosts.emplace(geometry.target.lanes, pricedClasses, mostStepRows,
                           geometry.target.ffnKind == QwenFfnKind::SparseMoe, operators.betweenRowClasses(trellis));
-        // Each measured width's measurement fits the startup runway from its
-        // decode warmup block (Runtime::measureDecodeSteps,
+        // Each measured width's measurement and level check fit the startup
+        // runway's blocks from the decode warmup block
+        // (Runtime::measureDecodeSteps, warmupDecodeBatch,
         // ExecutionLimits::runwayPages).
         stepCosts->requireRunway(ExecutionLimits::decodeWarmupBlock,
                                  ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
@@ -4892,12 +4893,12 @@ struct WarmupPages final {
 };
 
 // The pages of a decode warmup's or a step measurement's lane `lane`, its
-// `lanePages` blocks after the lanes' before it from the decode warmup block
+// `laneBlocks` blocks after the lanes' before it from the decode warmup block
 // (ExecutionLimits::decodeWarmupBlock).
-WarmupPages decodeLanePages(uint32_t lane, uint32_t lanePages, uint32_t blockPages) {
+WarmupPages decodeLanePages(uint32_t lane, uint32_t laneBlocks, uint32_t blockPages) {
   WarmupPages pages;
-  for (uint32_t block = 0; block < lanePages; ++block)
-    pages.add(ExecutionLimits::decodeWarmupBlock + lane * lanePages + block, blockPages);
+  for (uint32_t block = 0; block < laneBlocks; ++block)
+    pages.add(ExecutionLimits::decodeWarmupBlock + lane * laneBlocks + block, blockPages);
   return pages;
 }
 
@@ -5072,11 +5073,11 @@ void Runtime::measureDecodeSteps(uint32_t width) {
   constexpr uint64_t firstId = warmupId(WarmupRequests::DecodeSteps);
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
-  const uint32_t lanePages = StepCosts::lanePages(steps);
+  const uint32_t laneBlocks = StepCosts::laneBlocks(steps);
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::vector<WarmupPages> pages(width);
   for (uint32_t lane = 0; lane < width; ++lane) {
-    pages[lane] = decodeLanePages(lane, lanePages, impl_->kvPages.layout().blockPages());
+    pages[lane] = decodeLanePages(lane, laneBlocks, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
   }
   std::vector<std::vector<double>> replays(StepCosts::kReplays, std::vector<double>(steps.size()));
@@ -5134,13 +5135,14 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // tables stale, measures every width it warms and replaces the kept set,
   // remembered tables included (below). Its first decode warmup checks the
   // level of the tables it recalled: kReplays steps of its lane count's
-  // largest after the warmup's own cycle, in its lanes (StepCosts::kStale),
-  // which ignore the stop tokens as the measurement's lanes do, so that no
-  // replay follows a lane's end.
+  // largest after the warmup's own cycle (StepCosts::levelSteps), in its
+  // lanes (StepCosts::kStale), which ignore the stop tokens as the
+  // measurement's lanes do, so that no replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages =
-      checking ? StepCosts::lanePages(std::vector(StepCosts::kReplays, impl_->stepCosts->steps(width).back())) : 1;
+  const std::vector<ops::StepRows> checkSteps =
+      checking ? impl_->stepCosts->levelSteps(width) : std::vector<ops::StepRows>{};
+  const uint32_t laneBlocks = checking ? StepCosts::laneBlocks(checkSteps) : 1;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::vector<WarmupPages> pages(width);
@@ -5148,7 +5150,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   try {
     std::vector<ModelBatchItem> prompts;
     for (uint32_t lane = 0; lane < width; ++lane) {
-      pages[lane] = decodeLanePages(lane, lanePages, impl_->kvPages.layout().blockPages());
+      pages[lane] = decodeLanePages(lane, laneBlocks, impl_->kvPages.layout().blockPages());
       requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
       prompts.push_back(warmupItem(firstId + lane, 0, 1, pages[lane]));
     }
@@ -5224,10 +5226,10 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       impl_->prepareDecodeSteps(entries, after);
     }
     if (checking) {
-      const ops::StepRows step = impl_->stepCosts->steps(width).back();
+      const ops::StepRows step = checkSteps.front();
       impl_->forcedStep = Impl::ForcedStep{step.rows, step.laneCap};
       std::vector<double> replays;
-      for (uint32_t replay = 0; replay < StepCosts::kReplays; ++replay) {
+      for (size_t replay = 0; replay < checkSteps.size(); ++replay) {
         for (uint32_t lane = 0; lane < width; ++lane) items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
         const auto started = AwakeClock::now();
         const std::vector<ModelStepResult> checked = decode(plan, items);
