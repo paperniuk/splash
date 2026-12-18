@@ -2672,12 +2672,11 @@ class LoadScenarioTests(unittest.TestCase):
             {r["client"]: r["role"] for r in requests},
             dict(enumerate(clients.load_roles(5))),
         )
-        # The clients' first requests went out over the ramp, in turn.
-        firsts = [
-            min(r["start"] for r in requests if r["client"] == c) for c in range(5)
-        ]
-        self.assertEqual(firsts, sorted(firsts))
-        self.assertGreaterEqual(firsts[4], 0.4 - 0.05)
+        # The clients' first requests went out over the ramp: client c's not
+        # before c x 0.1 s into the run (its records' times are to 0.01 s).
+        for c in range(5):
+            first = min(r["start"] for r in requests if r["client"] == c)
+            self.assertGreaterEqual(first, c * 0.1 - 0.01)
         # Their sessions are numbered for N = 5, apart from other levels'.
         level = 5 * clients.LOAD_LEVEL_SESSIONS
         self.assertEqual(

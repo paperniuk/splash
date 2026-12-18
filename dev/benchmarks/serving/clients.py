@@ -2327,7 +2327,8 @@ def run_load(
     clients, each with the traffic of its role by its index in `mix`
     (LOAD_MIXES), sending one request at a time until `minutes` have passed
     and finishing the one it has in flight. Their first requests go
-    LOAD_RAMP_SECONDS / n apart; after each answer a client waits `gap`
+    LOAD_RAMP_SECONDS / n apart, client i's i of those into the run, not
+    before; after each answer a client waits `gap`
     seconds on average, exponentially distributed, or what a refusal's
     Retry-After asks if that is longer, within the load window. An agent
     client runs agent sessions of `turns` turns, each adding the model's
@@ -2418,7 +2419,8 @@ def run_load(
         numbers = itertools.count(n * LOAD_LEVEL_SESSIONS + index, n)
         session = sessions[roles[index]](next(numbers))
         request = next(session)
-        time.sleep(index * LOAD_RAMP_SECONDS / n)
+        first = recorder.start + index * LOAD_RAMP_SECONDS / n
+        time.sleep(max(0.0, first - time.time()))
         while time.time() < end:
             cut = (
                 rng.randrange(LOAD_CUT_CHUNKS)
