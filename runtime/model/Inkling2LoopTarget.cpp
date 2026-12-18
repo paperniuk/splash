@@ -57,6 +57,13 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
   // Its draft's captures and rows are those its producer trained it on: the
   // rows passed into its applications and its normed token rows.
   requireDraftRows(true, true);
+  // The messages that gate an application's inputs mix the pass before's
+  // block states and then its output, the last of the previous planes: the
+  // two states the gates' kernels take (MESSAGE_GATE_MESSAGE_STATES).
+  static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
+  for (uint32_t application = 0; application < schedule_.applications(); ++application)
+    if (schedule_.gated(application) && schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
+      throw std::invalid_argument("Inkling-2-Mini's messages are of two states of the pass before");
   // A loop layer's calls of message gates (kInkling2LoopGateCalls), its q, k
   // and v gates and its FFN gate, take the gates' kernels (ops::MessageGate),
   // checked here rather than by a step's first call.
@@ -269,10 +276,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
                                       .queries = queries};
   if (schedule_.gated(application)) {
     // The messages mix the pass before's block states and then its output, the
-    // last of the previous planes.
-    static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
-    if (schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
-      throw std::logic_error("Inkling-2-Mini's messages are of two states of the pass before");
+    // last of the previous planes (checked at construction).
     const ops::BlockResidualMessages messages{
         .states = s.previous, .planeRows = s.planeRows, .queries = layer.messages->queries};
     ops::BlockResidualMix::addMix(step.graph, states, layer.mixerQueries, s.mixed, s.gateRows, shape, step.rows,
