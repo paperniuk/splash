@@ -147,14 +147,6 @@ struct ServeSettingsTests {
         #expect(ane.serveArguments(model: "a/b").last == "--recalibrate-ane")
         ane["--disable-ane"] = "true"
         #expect(ane.serveArguments(model: "a/b") == ServeSettings(values: ["--disable-ane": "true"]).serveArguments(model: "a/b"))
-        // A total below the requests run at once, which `splash serve` raises to them, as 1.8.2 kept at
-        // four lanes, leaves Auto: at least as many as the default's four or those set.
-        let queue = LaunchOption.all.first { $0.flag == "--queue-size" }
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4"])) == true)
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "3"])) == false)
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"])) == false)
-        #expect(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"]).serveArguments(model: "a/b")
-            == ServeSettings(values: ["--max-concurrent-requests": "8"]).serveArguments(model: "a/b"))
     }
 
     /// An option the others leave no effect says what it lacks.

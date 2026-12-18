@@ -730,12 +730,8 @@ extension LaunchOption {
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
             kind: .choice(standard: "Auto", choices: [],
-                          custom: Value(prompt: "64", message: "A whole number, at least Max concurrent requests. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
-                                        parse: whole())),
-            requires: [Requirement("Raise it to at least Max concurrent requests.") { settings in
-                guard let queue = settings["--queue-size"].flatMap(Int.init) else { return true }
-                return queue >= settings["--max-concurrent-requests"].flatMap(Int.init) ?? ServeSettings.defaultConcurrentRequests
-            }]),
+                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole()))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
