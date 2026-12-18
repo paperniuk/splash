@@ -549,7 +549,13 @@ kernel void moe_combine_convolution(
   const auto at = [&](int t) -> bfloat {
     return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };
-  // The convolution's taps are static (p.heads 0): it reads no dynamic tap.
-  short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
-                           int(tree[packed].depth), combined[row][position.x]);
+  const uint path = tree[packed].ancestors;
+  const int depth = int(tree[packed].depth);
+  const auto back = [&](int k) { return at(short_convolution_back(path, depth, k)); };
+  const bfloat own = combined[row][position.x];
+  // The convolution's taps are static (p.heads 0): no dynamic tap.
+  const float y = short_convolution_y(ShortConvolutionTaps<float>(taps, c), float4(0.0f), own, back(1), back(2),
+                                      back(3), p.divisor);
+  const ulong i = ulong(packed) * p.channels + c;
+  output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
 }

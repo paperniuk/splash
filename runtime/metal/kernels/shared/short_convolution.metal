@@ -59,7 +59,7 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
                                                             : state + ulong(kStateRows + t) * p.state_stride);
   };
   if (!p.captures_only) {
-    const ShortConvolutionTaps weights(taps, c);
+    const ShortConvolutionTaps<float4> weights(taps, c);
     // Every channel of a dynamic head shares the row's taps of the head.
     device const bfloat *dynamic = dynamic_taps + (p.heads ? c / (p.channels / p.heads) : 0u) * SHORT_CONVOLUTION_TAPS;
     bfloat4 back1 = 0.0bf, back2 = 0.0bf, back3 = 0.0bf;
@@ -74,17 +74,14 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
       if (p.tree) {
         const uint path = tree[packed].ancestors;
         const int depth = int(tree[packed].depth);
-        const auto along = [&](int k) __attribute__((always_inline)) {
-          return at(depth >= k ? int(splash_path_row(path, uint(depth - k))) : depth - k);
-        };
-        back1 = along(1);
-        back2 = along(2);
-        back3 = along(3);
+        back1 = at(short_convolution_back(path, depth, 1));
+        back2 = at(short_convolution_back(path, depth, 2));
+        back3 = at(short_convolution_back(path, depth, 3));
       }
       const float4 row_taps =
           p.heads ? float4(*reinterpret_cast<device const bfloat4 *>(dynamic + ulong(packed) * p.dynamic_stride))
                   : float4(0.0f);
-      const float4 y = short_convolution_quad(weights, row_taps, own, back1, back2, back3, p.divisor);
+      const float4 y = short_convolution_y(weights, row_taps, own, back1, back2, back3, p.divisor);
       const ulong i = ulong(packed) * p.channels + c;
       const float4 before =
           p.residual ? float4(*reinterpret_cast<device const vec<Residual, 4> *>(residual + i)) : float4(0.0f);
