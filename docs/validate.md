@@ -533,9 +533,9 @@ measured on any Mac). A request the client gets no whole answer to is
 unanswered, the server's failure: one the server keeps streaming past that
 time, though its keepalives hold the connection open, or one whose connection
 fails or closes before the stream's `data: [DONE]`. It ends `serve1`, `warm`,
-`agent` and `edit`, ends `ttft` as one of its warm-ups and fails its round
-otherwise; in `churn` its client records it, with its chunk times and why, and
-stops.
+`agent`, `edit` and `drift`, ends `ttft` as one of its warm-ups and fails its
+round otherwise; in `churn` its client records it, with its chunk times and
+why, and stops.
 
 `load` measures what users of a server see under concurrent mixed traffic.
 A session goes on from a whole answer; a request its client gave up on, or
@@ -775,9 +775,11 @@ or one allow the comparison to omit that request's decode time.
 A run measured nothing and is to be repeated when it did not end with `DONE`
 for a reason other than the server's; served a build other than `--build`;
 with `--streamed`, did not start with its routed experts streamed; as a
-`churn` or `serve1` run, lacks an output token count as above; or, as an
-`agent` or `edit` run, made no request or has an answer that lacks its prompt
-length or a cached token count of at most that length. Only a
+`churn` or `serve1` run, lacks an output token count as above; as an
+`agent`, `edit` or `drift` run, made no request or has an answer that lacks
+its prompt length or a cached token count of at most that length; or, as a
+`drift` run, made no comparison or one whose fresh prefill found tokens
+cached. Only a
 timed comparison needs a quiet machine: `compare` also fails a run that saw a
 `serious` or `critical` thermal sample, found the GPU still busy after its wait
 for idle (`--gpu-idle-percent`), on the M5 Pro was touched within a 10 s
