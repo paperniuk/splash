@@ -40,6 +40,11 @@ inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 // host's does, it finds by retrying this often: at most a tenth of a second
 // later, without spinning the loop on attempts.
 inline constexpr double kResourceRetryBackoffMilliseconds = 100.0;
+// How long an idle engine keeps its lanes' pooled state buffers before it
+// trims the pool as the start does (Engine::collectLandings): as long as a
+// published point waits to be copied (WriteBehind::kDelayMilliseconds), past
+// which the cache takes its conversation as paused.
+inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
 // The output a request's KV is projected to hold at admission, at most: the
 // tokens it may still generate, clipped to this many. A request that
 // outgrows it converts to Spill when memory refuses its growth
@@ -335,8 +340,7 @@ public:
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
   // up to date, and the others from a probe of this pass alone. Idle for
-  // WriteBehind::kDelayMilliseconds, past which the cache takes a
-  // conversation as paused, it trims the state pool as the start does.
+  // kIdleTrimMilliseconds, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request

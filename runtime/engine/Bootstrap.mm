@@ -566,8 +566,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
             modelPointer->actualRuntimeMemory());
         // Keep what the first request starts from: one lane's state buffers
         // and one empty KV extent. No cache data is evicted.
-        while (modelPointer->releaseIdleBuffer(true)) {
-        }
+        static_cast<void>(modelPointer->releaseIdleBuffers(true));
         static_cast<void>(resourcesPointer->cache().releaseEmptyExtents(true));
         // The last check of the host's reserve before Ready weighs what the
         // engine serves with, not the lanes the optional warmups left idle.

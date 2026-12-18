@@ -1182,6 +1182,14 @@ public:
   // buffer a call, so a denied allocation that retries between calls frees
   // only what it needs. The model's other idle memory goes through pools().
   [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
+  // Releases every pooled state buffer releaseIdleBuffer(keepLane) gives, a
+  // call each until it gives none, and returns their bytes.
+  [[nodiscard]] uint64_t releaseIdleBuffers(bool keepLane) noexcept {
+    uint64_t bytes = 0;
+    while (const uint64_t buffer = releaseIdleBuffer(keepLane))
+      bytes += buffer;
+    return bytes;
+  }
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
   // The scratch its steps compute in, which holds nothing between requests:

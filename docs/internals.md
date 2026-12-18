@@ -4697,7 +4697,7 @@ not and in use too, so that a start after a crash takes them back, makes room
 for it only from what is worth less than a copy of what memory holds: window
 parts no point needs, copies no state needs, history and then the point only
 the SSD holds that no request has used for six hours
-(`WriteBehind::kIdleMilliseconds`), never a copy of what memory holds nor a
+(`RecencyTimeline::kIdleMilliseconds`), never a copy of what memory holds nor a
 point used since (`nextDiskReplacement`'s `ahead`). A point that finds no such
 room is refused and asks again at its next stride; had it taken a resident
 conversation's point, that conversation's next stride would have copied its
@@ -4708,7 +4708,8 @@ takes to return. The six hours tell a conversation that ended from one that
 comes back: on a quota full of ended ones a point would else be refused for as
 long as the process runs, and a restart would take back those and not the ones
 in use. Write-behind notes the recency order's value each minute, by the awake
-clock, and names the one of six hours ago (`Cache::idleSince`), so an age is
+clock, and names the one of six hours ago (`RecencyTimeline`,
+`Cache::idleSince`), so an age is
 never overstated; what a restart takes back was last used at a time nothing
 records and is idle until a request uses it, so a quota that was full turns
 over from the start. A demotion keeps an idle point until the copies of what

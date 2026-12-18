@@ -1277,12 +1277,6 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     throw std::logic_error("the engine's victims taken while a command is in flight");
   // The buffers one lane starts from stay unless the claim takes them first,
   // or takes them as the unit of their own.
-  const auto releaseIdle = [&](bool keepLane) {
-    uint64_t bytes = 0;
-    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane))
-      bytes += buffer;
-    return bytes;
-  };
   const bool keepLaneStart = query.rights.laneStart != TakeRights::LaneStart::First;
   switch (victim.kind) {
   case VictimKind::Memory:
@@ -1371,10 +1365,10 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     // (settleEndedBetweenPasses).
     static_cast<void>(engine.passCommand_.yield(true));
     return {.outcome = FreeOutcome::Met,
-            .nowBytes = releaseIdle(keepLaneStart),
+            .nowBytes = engine.model_.releaseIdleBuffers(keepLaneStart),
             .stateBuffers = victim.stateBuffers};
   case VictimKind::LaneStart:
-    if (const uint64_t bytes = releaseIdle(false))
+    if (const uint64_t bytes = engine.model_.releaseIdleBuffers(false))
       return {FreeOutcome::Met, bytes};
     return {};
   }
@@ -1437,9 +1431,8 @@ void Engine::collectLandings(double now) {
       static_cast<void>(cache_.writeThrough());
   }
   spillLanded(true);
-  if (idle() && now - idleSinceMilliseconds_ >= WriteBehind::kDelayMilliseconds)
-    while (model_.releaseIdleBuffer(true)) {
-    }
+  if (idle() && now - idleSinceMilliseconds_ >= kIdleTrimMilliseconds)
+    static_cast<void>(model_.releaseIdleBuffers(true));
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.

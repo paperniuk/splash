@@ -4249,8 +4249,9 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // until one finds room again: the conversations in memory keep older
   // points a restart takes back, or none.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
-    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for six "
-            "hours; new restore points of the conversations in memory are not written until it has room, and a crash "
+    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for ",
+            RecencyTimeline::kIdleMilliseconds / 3'600'000.0,
+            " hours; new restore points of the conversations in memory are not written until it has room, and a crash "
             "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
     return false;
