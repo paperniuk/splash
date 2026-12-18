@@ -2,6 +2,9 @@
 
 // Checks that throw a message naming what failed.
 
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -10,6 +13,59 @@ namespace splash::test {
 
 inline void require(bool value, std::string_view message) {
   if (!value) throw std::runtime_error(std::string(message));
+}
+
+// Whether `error` is shader validation failing to compile a pipeline that
+// compiles without it. On Apple7/8 under macOS 27.3 (Xcode 27.2), validation's
+// instrumented compile cannot fold the constants of MPP's software matmul2d
+// ("expression could not be resolved to a constant at device compile time"):
+// 1,923 of 1.8.2-m1's 6,101 kernels build only without validation on an M1
+// Pro, while an M3 Ultra builds all of them with it. Such a pipeline cannot be
+// validated there, so its case is skipped; any other failure is not.
+inline bool unvalidatable(const std::exception &error) {
+  const char *validation = std::getenv("MTL_SHADER_VALIDATION");
+  return validation && std::string_view(validation) != "0" &&
+         std::string_view(error.what()).find("could not be resolved to a constant at device compile time") !=
+             std::string_view::npos;
+}
+
+// Notes a case `what` that shader validation stopped (unvalidatable): its
+// pipeline is named on stdout the first time, and at exit how many cases each
+// such pipeline skipped.
+inline void noteUnvalidatable(std::string_view what, const std::exception &error) {
+  static std::map<std::string, int> skipped;
+  if (skipped.empty())
+    std::atexit([] {
+      std::printf("shader validation could not compile %zu pipeline(s); cases skipped:", skipped.size());
+      for (const auto &[pipeline, cases] : skipped) std::printf(" %s x%d", pipeline.c_str(), cases);
+      std::printf("\n");
+    });
+  const std::string_view message(error.what());
+  constexpr std::string_view kNamed = "Metal pipeline ";
+  const size_t at = message.find(kNamed);
+  const std::string pipeline =
+      at == std::string_view::npos
+          ? std::string(what)
+          : std::string(message.substr(at + kNamed.size(), message.find(':', at) - at - kNamed.size()));
+  if (skipped[pipeline]++ == 0) {
+    std::printf("SKIP %.*s: shader validation cannot compile %s here; its cases are skipped\n", int(what.size()),
+                what.data(), pipeline.c_str());
+    std::fflush(stdout);
+  }
+}
+
+// Runs one case of a Metal test, skipping it where shader validation cannot
+// compile a pipeline it needs (unvalidatable, noteUnvalidatable); the test's
+// other cases still run, validated. Whether the case ran.
+template <class F> bool unlessUnvalidatable(std::string_view what, F run) {
+  try {
+    run();
+    return true;
+  } catch (const std::exception &error) {
+    if (!unvalidatable(error)) throw;
+    noteUnvalidatable(what, error);
+    return false;
+  }
 }
 
 // How many times slower this build runs than the tests' own (-O2, no

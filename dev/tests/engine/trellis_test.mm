@@ -188,7 +188,7 @@ void decodes(const Vector &v) {
 // tile is the specification's (the FITQ checksum of the reference's values). A `loaded` tensor's planes come through
 // the checkpoint's loader (Matrix); returns the words of them that were compared.
 template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
-uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool loaded = false) {
+uint64_t denseOnce(MetalBackend &backend, const Vector &v, uint32_t count, bool loaded) {
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On,
                            count > ops::kMaximumDecodeTileRows ? ops::StepKind::Prefill : ops::StepKind::Decode);
   constexpr uint32_t stride = n;
@@ -309,6 +309,16 @@ void refusesShapes(MetalBackend &backend) {
 
 // As in GDN, put two trellis projections and a short FP32 alpha/beta
 // segment into one padded destination. Exercise the production planner.
+// dense's case, skipped where shader validation cannot compile its tile (test::unlessUnvalidatable).
+template <uint32_t n, uint32_t k = 192, uint32_t rotation = 64>
+uint64_t dense(MetalBackend &backend, const Vector &v, uint32_t count, bool loaded = false) {
+  uint64_t words = 0;
+  test::unlessUnvalidatable("T" + std::to_string(v.code) + " " + std::to_string(n) + "x" + std::to_string(k) + " R" +
+                                std::to_string(count),
+                            [&] { words = denseOnce<n, k, rotation>(backend, v, count, loaded); });
+  return words;
+}
+
 void mixed(MetalBackend &backend) {
   constexpr uint32_t k = 128, n = 128, tail = 16, stride = 320, rows = 513;
   Matrix a(backend, TrellisT4, k, n, k), b(backend, TrellisT6, k, n, k, 0x78563412);
@@ -409,7 +419,7 @@ int main(int argc, char **argv) {
       for (uint32_t rows : {24u, 25u, 49u, 64u, 65u, 127u, 128u, 129u}) dense<128>(backend, kTiles[6], rows);
       dense<128, 2048, 2048>(backend, kTiles[6], 17);
       dense<128, 2048, 2048>(backend, kTiles[6], 129);
-      mixed(backend);
+      test::unlessUnvalidatable("mixed", [&] { mixed(backend); });
       std::cout << "trellis: seven codes, " << reordered << " words through the loader and dense epilogues PASS\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis: FAIL: " << e.what() << '\n';

@@ -269,8 +269,10 @@ int main(int argc, char **argv) {
       double worst = 0;
       const auto run = [&](const std::vector<const Matrix *> &parts, uint32_t rows, const ops::LinearConfig *forced,
                            ops::FloatOutput destination, bool residual, const std::string &label) {
-        worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
-        ++cases;
+        if (test::unlessUnvalidatable(label, [&] {
+              worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
+            }))
+          ++cases;
       };
       const uint32_t codes[] = {TrellisT2, TrellisT2p5, TrellisT3, TrellisT3p5, TrellisT4, TrellisT5, TrellisT6};
       const struct { uint32_t k, n; } shapes[] = {{512, 256}, {2048, 384}, {4096, 256}};

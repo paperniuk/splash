@@ -79,6 +79,7 @@
 #include "GgufFormatReference.hpp"
 #include "MoeExtents.hpp"
 #include "MoeFixture.hpp"
+#include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "ops/LaneRows.hpp"
@@ -1647,107 +1648,110 @@ int moe(MetalBackend &backend) {
         for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
-    const Model m = makeModel(backend, shape, formatSet);
-    std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
-    const std::string formats = formatNames(m);
-    const int before = failures;
-    Stats stats;
-    MoeRun widest;
-    uint32_t compared = 0, acrossKinds = 0;
-    // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
-    // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
-    // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run (columnRuns).
-    const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
-    if (kShape.selectionBias && columnCase) failures += columnRuns(backend, b, m, formats, products, stats);
-    // The rows of a run that differ from the widest dispatch's where their routes ran the same tile kinds.
-    const auto compareTo = [&](const MoeRun &run, const MoeRun &widest, const std::string &label) {
-      const RowComparison c =
-          compareRows(run, widest, uint32_t(std::min(run.output.size(), widest.output.size()) / kHidden));
-      compared += c.compared;
-      acrossKinds += c.acrossKinds;
-      if (c.differ) {
-        printf("  %s: %u rows differ from the widest dispatch FAIL\n", label.c_str(), c.differ);
-        ++failures;
+    // A format set whose passes shader validation cannot compile is skipped (splash::test::unlessUnvalidatable).
+    splash::test::unlessUnvalidatable("format set " + std::to_string(&formatSet - models.data()), [&] {
+      const Model m = makeModel(backend, shape, formatSet);
+      std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
+      const std::string formats = formatNames(m);
+      const int before = failures;
+      Stats stats;
+      MoeRun widest;
+      uint32_t compared = 0, acrossKinds = 0;
+      // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
+      // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
+      // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run (columnRuns).
+      const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
+      if (kShape.selectionBias && columnCase) failures += columnRuns(backend, b, m, formats, products, stats);
+      // The rows of a run that differ from the widest dispatch's where their routes ran the same tile kinds.
+      const auto compareTo = [&](const MoeRun &run, const MoeRun &widest, const std::string &label) {
+        const RowComparison c =
+            compareRows(run, widest, uint32_t(std::min(run.output.size(), widest.output.size()) / kHidden));
+        compared += c.compared;
+        acrossKinds += c.acrossKinds;
+        if (c.differ) {
+          printf("  %s: %u rows differ from the widest dispatch FAIL\n", label.c_str(), c.differ);
+          ++failures;
+        }
+      };
+      const auto compareWidest = [&](const MoeRun &run, const std::string &label) { compareTo(run, widest, label); };
+      // A decode plan's chained passes (MoeConfig::chainedPasses): its output bitwise that of its passes apart, with
+      // down threadgroups that poll for their tile's gate/up tiles and with ones that do not, which hand most down tiles
+      // to the tile's last gate/up threadgroup.
+      uint32_t chainedRuns = 0;
+      const auto compareChained = [&](uint32_t rows, MoeConfig config, const MoeRun &apart, const std::string &label) {
+        // Apple7/8 chain no passes (selectMoe).
+        if (mmaTiles(backend)) return;
+        config.chainedPasses = true;
+        const MoePlan plan = MoE::plan(shape, rows, config);
+        for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
+          const std::string chained = label + " chained, " + std::to_string(polls) + " polls";
+          failures += compareRepeat(apart, runPlan(backend, m, b, plan, products, stats, chained, false, polls), chained);
+          ++chainedRuns;
+        }
+      };
+      for (uint32_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH; lanes >= 1; --lanes) {
+        const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, moeConfig(backend, MoeExpertTile::M8));
+        const std::string label = formats + " staged decode B" + std::to_string(lanes);
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        if (lanes <= 4 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH)
+          compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}, run, label);
+        // A row's result depends on its own routes and the tile kinds they
+        // run only, not on the rows it is batched with (the tile rows of one
+        // expert are independent).
+        if (widest.output.empty()) {
+          Stats repeat;
+          failures += compareRepeat(run, runPlan(backend, m, b, plan, products, repeat, label + " repeat"), label);
+          widest = run;
+        } else {
+          compareWidest(run, label);
+        }
       }
-    };
-    const auto compareWidest = [&](const MoeRun &run, const std::string &label) { compareTo(run, widest, label); };
-    // A decode plan's chained passes (MoeConfig::chainedPasses): its output bitwise that of its passes apart, with
-    // down threadgroups that poll for their tile's gate/up tiles and with ones that do not, which hand most down tiles
-    // to the tile's last gate/up threadgroup.
-    uint32_t chainedRuns = 0;
-    const auto compareChained = [&](uint32_t rows, MoeConfig config, const MoeRun &apart, const std::string &label) {
-      // Apple7/8 chain no passes (selectMoe).
-      if (mmaTiles(backend)) return;
-      config.chainedPasses = true;
-      const MoePlan plan = MoE::plan(shape, rows, config);
-      for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
-        const std::string chained = label + " chained, " + std::to_string(polls) + " polls";
-        failures += compareRepeat(apart, runPlan(backend, m, b, plan, products, stats, chained, false, polls), chained);
-        ++chainedRuns;
+      // Prefill chunks on the same 8-row tiles.
+      for (const uint32_t chunk : {kMaximumRows, 27u, 9u, 8u}) {
+        const MoePlan plan = MoE::plan(shape, chunk, moeConfig(backend, MoeExpertTile::M8));
+        const std::string label = formats + " staged prefill rows=" + std::to_string(chunk);
+        compareWidest(runPlan(backend, m, b, plan, products, stats, label), label);
       }
-    };
-    for (uint32_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH; lanes >= 1; --lanes) {
-      const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, moeConfig(backend, MoeExpertTile::M8));
-      const std::string label = formats + " staged decode B" + std::to_string(lanes);
-      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      if (lanes <= 4 || lanes == SPLASH_MAXIMUM_BATCH_WIDTH)
-        compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}, run, label);
-      // A row's result depends on its own routes and the tile kinds they
-      // run only, not on the rows it is batched with (the tile rows of one
-      // expert are independent).
-      if (widest.output.empty()) {
-        Stats repeat;
-        failures += compareRepeat(run, runPlan(backend, m, b, plan, products, repeat, label + " repeat"), label);
-        widest = run;
-      } else {
-        compareWidest(run, label);
+      // Decode steps in two K partitions (MoeConfig::gateUpPartitions, downPartitions), which sum a row's products in another order than
+      // one partition: each pass inside its fp64 interval and bitwise the passes apart in two partitions (runPlan), and
+      // a row's output bitwise at every lane count, against the widest step in two partitions.
+      MoeRun widestSplit;
+      for (uint32_t lanes = 4; stagedSplitFits && lanes >= 1; --lanes) {
+        MoeConfig split{MoeExpertTile::M8};
+        split.gateUpPartitions = split.downPartitions = 2;
+        const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, split);
+        const std::string label = formats + " staged decode B" + std::to_string(lanes) + " in two K partitions";
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, split, run, label);
+        if (widestSplit.output.empty())
+          widestSplit = run;
+        else
+          compareTo(run, widestSplit, label);
       }
-    }
-    // Prefill chunks on the same 8-row tiles.
-    for (const uint32_t chunk : {kMaximumRows, 27u, 9u, 8u}) {
-      const MoePlan plan = MoE::plan(shape, chunk, moeConfig(backend, MoeExpertTile::M8));
-      const std::string label = formats + " staged prefill rows=" + std::to_string(chunk);
-      compareWidest(runPlan(backend, m, b, plan, products, stats, label), label);
-    }
-    // Decode steps in two K partitions (MoeConfig::gateUpPartitions, downPartitions), which sum a row's products in another order than
-    // one partition: each pass inside its fp64 interval and bitwise the passes apart in two partitions (runPlan), and
-    // a row's output bitwise at every lane count, against the widest step in two partitions.
-    MoeRun widestSplit;
-    for (uint32_t lanes = 4; stagedSplitFits && lanes >= 1; --lanes) {
-      MoeConfig split{MoeExpertTile::M8};
-      split.gateUpPartitions = split.downPartitions = 2;
-      const MoePlan plan = MoE::plan(shape, lanes * SPLASH_DRAFT_QUERY_ROWS, split);
-      const std::string label = formats + " staged decode B" + std::to_string(lanes) + " in two K partitions";
-      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      compareChained(lanes * SPLASH_DRAFT_QUERY_ROWS, split, run, label);
-      if (widestSplit.output.empty())
-        widestSplit = run;
-      else
-        compareTo(run, widestSplit, label);
-    }
-    // Steps of 16 and 12 rows on 16-row tiles (selectMoe's decode tile past 8 rows): each pass inside its fp64
-    // interval and bitwise the passes apart (runPlan, gguf_moe_test_m16_*), a row bitwise where its routes ran the
-    // same tile kinds as in the widest step.
-    MoeRun widest16;
-    for (const uint32_t rows : {16u, 12u}) {
-      const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M16});
-      const std::string label = formats + " decode rows=" + std::to_string(rows) + " on 16-row tiles";
-      const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
-      compareChained(rows, MoeConfig{MoeExpertTile::M16}, run, label);
-      if (widest16.output.empty())
-        widest16 = run;
-      else
-        compareTo(run, widest16, label);
-    }
-    printf("%-20s staged   decode B1-%u (%s12 and 16 rows on 16-row tiles, %u chained "
-           "runs), prefill 263/27/9/8: gate/up %.2f%% and down "
-           "%.2f%% of outputs differ from "
-           "bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile kinds %s\n",
-           formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, stagedSplitFits ? "B1-4 also in two K partitions, " : "",
-           chainedRuns, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
-           100.0 * stats.downFlips / stats.outputs,
-           stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
-    prefill32(m, products, formats);
+      // Steps of 16 and 12 rows on 16-row tiles (selectMoe's decode tile past 8 rows): each pass inside its fp64
+      // interval and bitwise the passes apart (runPlan, gguf_moe_test_m16_*), a row bitwise where its routes ran the
+      // same tile kinds as in the widest step.
+      MoeRun widest16;
+      for (const uint32_t rows : {16u, 12u}) {
+        const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M16});
+        const std::string label = formats + " decode rows=" + std::to_string(rows) + " on 16-row tiles";
+        const MoeRun run = runPlan(backend, m, b, plan, products, stats, label);
+        compareChained(rows, MoeConfig{MoeExpertTile::M16}, run, label);
+        if (widest16.output.empty())
+          widest16 = run;
+        else
+          compareTo(run, widest16, label);
+      }
+      printf("%-20s staged   decode B1-%u (%s12 and 16 rows on 16-row tiles, %u chained "
+             "runs), prefill 263/27/9/8: gate/up %.2f%% and down "
+             "%.2f%% of outputs differ from "
+             "bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile kinds %s\n",
+             formats.c_str(), SPLASH_MAXIMUM_BATCH_WIDTH, stagedSplitFits ? "B1-4 also in two K partitions, " : "",
+             chainedRuns, 100.0 * stats.gateUpFlips / (stats.outputs / 2),
+             100.0 * stats.downFlips / stats.outputs,
+             stats.gateUpWorst, stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
+      prefill32(m, products, formats);
+    });
   }
   // A down projection of the formats whose superblocks span 256 of its inputs, Q4_K and Q6_K: Qwen's
   // expert formats, spanning more than one of them. Rows of 512 inputs hold two, and a GGUF stores no such
@@ -2487,7 +2491,10 @@ int main(int argc, const char *argv[]) {
     }
     try {
       MetalBackend backend(argv[1]);
-      if (chained || argc == 2) partialExpertInput(backend);
+      // Skipped where shader validation cannot compile the partial-input test kernel, as on Apple7/8
+      // (splash::test::unlessUnvalidatable).
+      if (chained || argc == 2)
+        splash::test::unlessUnvalidatable("partial expert input", [&] { partialExpertInput(backend); });
       if (chained) return chainedStress(backend, std::atoi(argv[3])) ? 1 : 0;
       if (stress) {
         const int iterations = std::atoi(argv[3]);

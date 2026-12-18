@@ -1079,75 +1079,80 @@ int runScratchLayout(metal::MetalBackend &backend) {
 // The comparisons within bounds.
 int runComparisons(Loaded &loaded) {
   int failures = runScratchLayout(loaded.backend);
-  const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
-  const std::vector<uint32_t> &ids = loaded.ids;
-  const uint32_t hidden = layout.hiddenSize, applications = layout.layers, tokens = layout.tokens();
-  const std::array<uint32_t, 1> whole{kPromptRows};
-  const model::Inkling2LoopSchedule schedule = layout.schedule();
-  std::optional<Run> wholeRun;
-  // The ids 1 to the applications: the rows passed into each application, the
-  // output of the application before it; the last, the final norm's.
-  require(applications % kCaptured == 0, "the fixture's ids are not whole runs of a draft's");
-  for (uint32_t first = 1; first + kCaptured - 1 <= applications; first += kCaptured) {
-    model::LoadedModel model = loaded.capturing(first);
-    Harness harness(loaded.backend, model);
-    const Run run = harness.run(ids, whole, 1);
-    for (uint32_t slot = 0; slot < kCaptured; ++slot) {
-      const uint32_t id = first + slot, application = id == applications ? id : writer(schedule, id);
-      const double error =
-          relativeError(run, slot, loaded.expected.rows(application, applications, hidden), hidden);
-      const double bound = id == applications ? kFinalNormBound : kOutputBounds[application];
-      const bool within = error <= bound;
-      if (id == applications)
-        std::printf("%sid %2u, the final norm's rows: mean|d|/mean|ref| %.5f (bound %.4f)\n", within ? "" : "FAIL: ",
-                    id, error, bound);
-      else
-        std::printf("%sid %2u, application %2u's output: mean|d|/mean|ref| %.5f (bound %.4f)\n",
-                    within ? "" : "FAIL: ", id, application, error, bound);
-      failures += !within;
+  // The target's runs, skipped where shader validation cannot compile their pipelines
+  // (splash::test::unlessUnvalidatable).
+  splash::test::unlessUnvalidatable("the target's comparisons", [&] {
+    const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
+    const std::vector<uint32_t> &ids = loaded.ids;
+    const uint32_t hidden = layout.hiddenSize, applications = layout.layers, tokens = layout.tokens();
+    const std::array<uint32_t, 1> whole{kPromptRows};
+    const model::Inkling2LoopSchedule schedule = layout.schedule();
+    std::optional<Run> wholeRun;
+    // The ids 1 to the applications: the rows passed into each application, the
+    // output of the application before it; the last, the final norm's.
+    require(applications % kCaptured == 0, "the fixture's ids are not whole runs of a draft's");
+    for (uint32_t first = 1; first + kCaptured - 1 <= applications; first += kCaptured) {
+      model::LoadedModel model = loaded.capturing(first);
+      Harness harness(loaded.backend, model);
+      const Run run = harness.run(ids, whole, 1);
+      for (uint32_t slot = 0; slot < kCaptured; ++slot) {
+        const uint32_t id = first + slot, application = id == applications ? id : writer(schedule, id);
+        const double error =
+            relativeError(run, slot, loaded.expected.rows(application, applications, hidden), hidden);
+        const double bound = id == applications ? kFinalNormBound : kOutputBounds[application];
+        const bool within = error <= bound;
+        if (id == applications)
+          std::printf("%sid %2u, the final norm's rows: mean|d|/mean|ref| %.5f (bound %.4f)\n", within ? "" : "FAIL: ",
+                      id, error, bound);
+        else
+          std::printf("%sid %2u, application %2u's output: mean|d|/mean|ref| %.5f (bound %.4f)\n",
+                      within ? "" : "FAIL: ", id, application, error, bound);
+        failures += !within;
+      }
+      if (first == 1) wholeRun = run;
     }
-    if (first == 1) wholeRun = run;
-  }
-  const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
-  const double kl = klDivergence(loaded.expected.logits, wholeLogits);
-  std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
-  failures += kl > kLogitsBound;
-  // The prompt in two commands: the second's rows read the convolutions'
-  // state and the K/V the first left.
-  Harness harness(loaded.backend, loaded.model);
-  const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
-  const Run two = harness.run(ids, split, 1);
-  const double splitKl = klDivergence(wholeLogits, std::span(two.logits).first(tokens));
-  std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
-              kLogitsBound);
-  failures += splitKl > kLogitsBound;
-  // Several lanes at once: a prefill command of four sequences, then a
-  // decode step of the four. Under validation they run, within their
-  // buffers; the uninstrumented run compares them.
-  const std::vector<std::array<std::vector<float>, 2>> lanes = harness.runLanes(lanePrompts(ids));
-  bool finite = true;
-  for (const std::array<std::vector<float>, 2> &lane : lanes)
-    for (const std::vector<float> &logits : lane)
-      for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
-  std::printf("%sfour lanes: a prefill of four sequences and a decode step of the four ran\n", finite ? "" : "FAIL: ");
-  failures += !finite;
-  // The same with streamed experts: the prompt's chunk reads every block's
-  // experts ahead of its next application's, and the lanes' decode step
-  // predicts that block's routes with its selection bias.
-  Harness streamed(loaded.backend, loaded.streamed);
-  const Run streamedRun = streamed.run(ids, whole, 1);
-  const double streamedKl = klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
-  std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
-              streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
-  failures += streamedKl > kLogitsBound;
-  finite = true;
-  for (const std::array<std::vector<float>, 2> &lane : streamed.runLanes(lanePrompts(ids)))
-    for (const std::vector<float> &logits : lane)
-      for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
-  std::printf("%sstreamed experts, four lanes: a prefill of four sequences and a decode step of the four ran\n",
-              finite ? "" : "FAIL: ");
-  failures += !finite;
-  return failures + runDraftRows(loaded) + runCycleRows(loaded);
+    const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
+    const double kl = klDivergence(loaded.expected.logits, wholeLogits);
+    std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
+    failures += kl > kLogitsBound;
+    // The prompt in two commands: the second's rows read the convolutions'
+    // state and the K/V the first left.
+    Harness harness(loaded.backend, loaded.model);
+    const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
+    const Run two = harness.run(ids, split, 1);
+    const double splitKl = klDivergence(wholeLogits, std::span(two.logits).first(tokens));
+    std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
+                kLogitsBound);
+    failures += splitKl > kLogitsBound;
+    // Several lanes at once: a prefill command of four sequences, then a
+    // decode step of the four. Under validation they run, within their
+    // buffers; the uninstrumented run compares them.
+    const std::vector<std::array<std::vector<float>, 2>> lanes = harness.runLanes(lanePrompts(ids));
+    bool finite = true;
+    for (const std::array<std::vector<float>, 2> &lane : lanes)
+      for (const std::vector<float> &logits : lane)
+        for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
+    std::printf("%sfour lanes: a prefill of four sequences and a decode step of the four ran\n", finite ? "" : "FAIL: ");
+    failures += !finite;
+    // The same with streamed experts: the prompt's chunk reads every block's
+    // experts ahead of its next application's, and the lanes' decode step
+    // predicts that block's routes with its selection bias.
+    Harness streamed(loaded.backend, loaded.streamed);
+    const Run streamedRun = streamed.run(ids, whole, 1);
+    const double streamedKl = klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
+    std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
+                streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
+    failures += streamedKl > kLogitsBound;
+    finite = true;
+    for (const std::array<std::vector<float>, 2> &lane : streamed.runLanes(lanePrompts(ids)))
+      for (const std::vector<float> &logits : lane)
+        for (uint32_t token = 0; token < tokens; ++token) finite = finite && std::isfinite(logits[token]);
+    std::printf("%sstreamed experts, four lanes: a prefill of four sequences and a decode step of the four ran\n",
+                finite ? "" : "FAIL: ");
+    failures += !finite;
+      failures += runDraftRows(loaded) + runCycleRows(loaded);
+  });
+  return failures;
 }
 
 // What an uninstrumented run holds: the runs that compute the same bits, and

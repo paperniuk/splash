@@ -1280,41 +1280,46 @@ int main(int argc, char **argv) {
     const std::array<uint32_t, 6> splitCounts{1, 3, kSplits, 7, 8, DraftAttention::maximumSplits(tile)};
     planGeometry(tile, splitCounts);
     const std::array<uint32_t, kLanes> boundaries{63, 64, 65, 127, 128, 129, 2047, 2049};
-    const auto boundaryOutput = runCase(backend, boundaryPlan, boundaries);
-    if (argc == 3) {
-      MetalBackend upstream(argv[2]);
-      require(boundaryOutput == runCase(upstream, boundaryPlan, boundaries),
-              "draft attention output bits differ from upstream at a tile boundary");
-      std::cout << "draft attention tile boundaries match upstream bitwise\n";
-    }
-    for (const auto shape : kShapes) {
-      hostLengths(backend, shape, tile, splitCounts);
-      bufferExtents(backend, shape, plans);
-      for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
-        surroundingPhases(backend, shape, lanes);
-      contextWriters(backend, shape);
-      packedContextCommit(backend, shape);
-      contextWindow(backend, shape.hiddenSize);
-      contextWindowCapturedInside(backend, shape.hiddenSize);
-      contextWindowCommit(backend, shape.hiddenSize);
-      for (const uint32_t splits : splitCounts) {
-        const auto run = [&](uint32_t lanes, const std::array<uint32_t, kLanes> &lengths) {
-          runCase(backend, DraftAttention::plan(shape, lanes, splits, tile), lengths);
-        };
-        run(1, {0, 0, 0, 0});
-        run(2, {2048, 2047, 0, 0});
-        run(3, {2100, 4094, 6143, 0});
-        run(4, {262137, 4094, 500, 6143});
-        run(4, {512, 513, 1024, 1536});
-        run(4, {2046, 2049, 4095, 4096});
-        run(2, {8191, 262144, 0, 0});
-        run(kLanes, {262137, 4094, 500, 6143, 512, 2049, 0, 8191});
-        aheadCase(backend, 1, shape, {0}, {1}, splits, tile);
-        aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits, tile);
-        aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits, tile);
-        aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
-                  splits, tile);
+    // A case whose pipeline shader validation cannot compile is skipped (splash::test::unlessUnvalidatable).
+    splash::test::unlessUnvalidatable("tile boundaries", [&] {
+      const auto boundaryOutput = runCase(backend, boundaryPlan, boundaries);
+      if (argc == 3) {
+        MetalBackend upstream(argv[2]);
+        require(boundaryOutput == runCase(upstream, boundaryPlan, boundaries),
+                "draft attention output bits differ from upstream at a tile boundary");
+        std::cout << "draft attention tile boundaries match upstream bitwise\n";
       }
+    });
+    for (const auto shape : kShapes) {
+    splash::test::unlessUnvalidatable("hidden size " + std::to_string(shape.hiddenSize), [&] {
+        hostLengths(backend, shape, tile, splitCounts);
+        bufferExtents(backend, shape, plans);
+        for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+          surroundingPhases(backend, shape, lanes);
+        contextWriters(backend, shape);
+        packedContextCommit(backend, shape);
+        contextWindow(backend, shape.hiddenSize);
+        contextWindowCapturedInside(backend, shape.hiddenSize);
+        contextWindowCommit(backend, shape.hiddenSize);
+        for (const uint32_t splits : splitCounts) {
+          const auto run = [&](uint32_t lanes, const std::array<uint32_t, kLanes> &lengths) {
+            runCase(backend, DraftAttention::plan(shape, lanes, splits, tile), lengths);
+          };
+          run(1, {0, 0, 0, 0});
+          run(2, {2048, 2047, 0, 0});
+          run(3, {2100, 4094, 6143, 0});
+          run(4, {262137, 4094, 500, 6143});
+          run(4, {512, 513, 1024, 1536});
+          run(4, {2046, 2049, 4095, 4096});
+          run(2, {8191, 262144, 0, 0});
+          run(kLanes, {262137, 4094, 500, 6143, 512, 2049, 0, 8191});
+          aheadCase(backend, 1, shape, {0}, {1}, splits, tile);
+          aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits, tile);
+          aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits, tile);
+          aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
+                    splits, tile);
+        }
+    });
     }
     std::cout << "draft_attention_metal_test: PASS\n";
     return 0;

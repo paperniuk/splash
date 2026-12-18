@@ -549,25 +549,29 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "usage: inkling-vision-metal METALLIB");
       MetalBackend backend(argv[1]);
+      // A check whose pipeline shader validation cannot compile is skipped
+      // (splash::test::unlessUnvalidatable).
       // Whole grids, and images padded right, bottom or both.
       for (const ops::ImageGrid grid : {ops::ImageGrid{2, 2}, ops::ImageGrid{4, 6}, ops::ImageGrid{10, 2},
                                         ops::ImageGrid{2, 2, 33, 37}, ops::ImageGrid{4, 6, 61, 120},
                                         ops::ImageGrid{10, 2, 200, 21}, ops::ImageGrid{2, 2, 1, 1}})
-        checkPatchify(backend, grid);
+        splash::test::unlessUnvalidatable("patchify", [&] { checkPatchify(backend, grid); });
       // Smaller than the table (downsampled), larger (upsampled), its size
       // and thin.
       for (const ops::ImageGrid grid :
            {ops::ImageGrid{6, 10}, ops::ImageGrid{36, 40}, ops::ImageGrid{32, 32}, ops::ImageGrid{2, 64}})
-        checkPositions(backend, grid);
-      for (const uint32_t tokens : {5U, 127U, 129U, 261U}) checkQkvPrepare(backend, tokens);
-      for (const uint32_t rows : {4U, 36U}) checkPatchRows(backend, rows);
-      checkEncoderExtents(backend);
+        splash::test::unlessUnvalidatable("positions", [&] { checkPositions(backend, grid); });
+      for (const uint32_t tokens : {5U, 127U, 129U, 261U})
+        splash::test::unlessUnvalidatable("qkv prepare", [&] { checkQkvPrepare(backend, tokens); });
+      for (const uint32_t rows : {4U, 36U})
+        splash::test::unlessUnvalidatable("patch rows", [&] { checkPatchRows(backend, rows); });
+      splash::test::unlessUnvalidatable("encoder extents", [&] { checkEncoderExtents(backend); });
       {
         const ops::VisionWeights q8 = randomTower(backend, true, 3), bf16 = randomTower(backend, false, 3);
         for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})
-          checkQ8Tower(backend, q8, bf16, grid, 1e-2);
+          splash::test::unlessUnvalidatable("q8 tower", [&] { checkQ8Tower(backend, q8, bf16, grid, 1e-2); });
       }
-      checkPreparedQ8Tower(backend);
+      splash::test::unlessUnvalidatable("prepared q8 tower", [&] { checkPreparedQ8Tower(backend); });
       std::cout << "inkling_vision_metal_test: PASS\n";
       return 0;
     } catch (const std::exception &error) {
