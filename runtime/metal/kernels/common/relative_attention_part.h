@@ -20,8 +20,9 @@
 // them, adds the distance biases, takes the softmax in registers, the lanes'
 // elements of the product as they lie, and leaves the weights in threadgroup
 // memory, from which every simdgroup then adds all the step's pages to its
-// dimensions of the running output: two barriers a step, where a loop that
-// cooperates on every page takes three a page.
+// dimensions of the running output: three barriers a step (four where it
+// raises a reference), where a loop that cooperates on every page takes three
+// a page.
 //
 // A page's biases are a product too: the rows' relative states by the bias
 // table's rows of the distances from the page's tokens to the rows, which
@@ -291,8 +292,14 @@ RELATIVE_INLINE inline void relative_attention_pages(
       auto keys = key_tokens(tensors.keys);
       qk.run(query_rows, keys, scores);
     }
-    // The step before's weights are read: this one's biases and weights may
-    // take their place. Nothing is before the first.
+    // The language needs no barrier here: the barrier after the step before's
+    // value product orders its reads of the weights before these writes. It
+    // stays for macOS 26.5's driver, which miscomputed a step whose products
+    // read threadgroup memory (the queries and states above) and whose lanes
+    // then wrote other threadgroup memory (`own`) with no barrier between
+    // (16aba88ae): do not remove it without that driver's stress. The first
+    // step of a General part, after the staging's barrier, runs without it,
+    // as that stress found safe.
     if (!General || !opening) threadgroup_barrier(mem_flags::mem_threadgroup);
     // Run j of the lane's scores of its row r, biased, in powers of two.
     Few score[OwnRows * Runs];
