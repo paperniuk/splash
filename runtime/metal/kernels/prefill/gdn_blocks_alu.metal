@@ -140,9 +140,9 @@ inline void gdn_scan_blocks_alu(device const bfloat *q, device const bfloat *k, 
     }
     // S = A S + U K, A with what it rounds off (GDNBlockSolution). The
     // updates are summed first, so that the state rounds once a block.
-    const float end = solutions->decay[kGdnBlockRows - 1], rest = solutions->decay_rest + carry * end,
-                decayed = end + rest;
-    carry = decayed > 0.0f ? (rest - (decayed - end)) / decayed : 0.0f;
+    const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
+    const float decayed = block_decay.decay;
+    carry = block_decay.carry;
     device const bfloat *low = row(k, at.fm) + at.fn, *high = row(k, 8 + at.fm) + at.fn;
 #pragma clang loop unroll(full)
     for (uint step = 0; step < Steps; ++step) {

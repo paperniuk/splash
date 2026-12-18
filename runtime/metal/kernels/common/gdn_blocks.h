@@ -239,8 +239,9 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
       }
     }
     // S = A S + U K
-    const float end = solutions->decay[Block - 1], rest = solutions->decay_rest + carry * end, decayed = end + rest;
-    carry = decayed > 0.0f ? (rest - (decayed - end)) / decayed : 0.0f;
+    const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
+    const float decayed = block_decay.decay;
+    carry = block_decay.carry;
     const float2 grown = gdn_row_sum(float2(dot(abs(updates[0]), 1.0f), dot(abs(updates[1]), 1.0f)));
     // Half holds twice what the scale lets the bound reach, which covers the
     // hundredth a key's norm may pass one by and every rounding.
