@@ -22,6 +22,10 @@ inline float relative_attention_clip(float squares, float clip) {
 // magnitude of each.
 struct RelativeAttentionStored {
   static constexpr constant uint HeadDim = 128, Blocks = HeadDim / 32;
+  // A whole INT8 page's value codes as a prompt chunk's store stages them, in
+  // StagedBytes: a dimension's StagedStride apart, padded so that the rows of a
+  // simdgroup's dimensions start in other banks.
+  static constexpr constant uint StagedStride = SplashKvPageTokens + 4, StagedBytes = HeadDim * StagedStride;
   bfloat key[Blocks], value[Blocks];
   float2 largest;
 };
@@ -99,17 +103,17 @@ __attribute__((always_inline)) inline void relative_attention_store_head(device 
 // of the rows, of `keys` and `values` at its sequence's packed rows (KvHeads x
 // 128 a row each), through its sequence's page table, before any part reads
 // them. An INT8 threadgroup whose 32 rows fill one page whole stages the
-// page's value codes in `staged`, to store each dimension's 32 as two 16-byte
-// words.
+// page's value codes in `staged` (RelativeAttentionStored::StagedBytes), to
+// store each dimension's 32 as two 16-byte words.
 template <uint KvHeads, typename CacheElement>
 inline void relative_attention_store_phase(device const bfloat *keys, device const bfloat *values,
                                            device const SplashKvPage *page_table, device const SplashLaneRows *layout,
                                            constant SplashAttentionParams &params, threadgroup int8_t *staged,
                                            uint3 group, uint thread_index, uint lane, uint simd_group) {
   constexpr uint D = RelativeAttentionStored::HeadDim, N = SplashKvPageTokens, RowsPerSimdgroup = N / 8;
-  // A dimension's staged codes, padded so that the rows of a simdgroup's
-  // dimensions start in other banks.
-  constexpr uint Stride = N + 4;
+  constexpr uint Stride = RelativeAttentionStored::StagedStride;
+  static_assert(Stride % 4 == 0 && (D - 1) * Stride + N <= RelativeAttentionStored::StagedBytes,
+                "a dimension's staged codes start at a word, and every one lies in the staged bytes");
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, group.z);
   const uint head = group.x, base = group.y * N;

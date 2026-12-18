@@ -9,7 +9,9 @@
 // Inkling-2-Mini's: 24 query heads over 8 KV heads of 128 dimensions.
 
 // Bindings: the convolved K and V rows, the command's layout, the parameters
-// and its page tables (splash_attention_page_table).
+// and its page tables (splash_attention_page_table). StagedCodes: the bytes
+// an INT8 page's codes stage in (RelativeAttentionStored::StagedBytes), a word
+// where BF16 pages stage none.
 #define RELATIVE_ATTENTION_STORE(Name, CacheElement, StagedCodes)                                              \
   kernel void Name(device const bfloat *keys [[buffer(0)]], device const bfloat *values [[buffer(1)]],        \
                    device const SplashLaneRows *layout [[buffer(2)]],                                         \
@@ -22,7 +24,7 @@
         keys, values, splash_attention_page_table(page_tables, params, group.z), layout, params, staged, group, \
         thread_index, lane, simd_group);                                                                      \
   }
-RELATIVE_ATTENTION_STORE(relative_attention_q8_store, int8_t, SplashRelativeHeadDim * (SplashKvPageTokens + 4))
+RELATIVE_ATTENTION_STORE(relative_attention_q8_store, int8_t, RelativeAttentionStored::StagedBytes)
 RELATIVE_ATTENTION_STORE(relative_attention_bf16_store, bfloat, 4)
 #undef RELATIVE_ATTENTION_STORE
 
