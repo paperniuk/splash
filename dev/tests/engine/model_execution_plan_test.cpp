@@ -526,7 +526,7 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
               bytes += uint64_t{plans.decodeLinear().headStorageRows(lanes * model::kDraftProposalTokens, shape)} *
                        columns * sizeof(float);
             }
-        require(bytes && bytes <= share * model::decodeTensorLanes(model::DecodeTensor::Logits, lanes),
+        require(bytes && bytes <= share * model::decodeTensorShares(model::DecodeTensor::Logits, lanes),
                 "the decode arena does not hold a draft step's logits of " + std::to_string(lanes) + " lanes");
       }
     }
@@ -590,7 +590,7 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
       const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
       const uint32_t held = model::decodeTargetRows(geometry, plans).rows;
       // Up to four lanes its own, but three lanes' 48, which the prefill tile stores in whole 32.
-      require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
+      require(held == model::decodeTensorShares(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
                   (lanes > 4 || held == (lanes == 3 ? 64 : rows)),
               "a decode step of " + std::to_string(lanes) +
                   " lanes holds other rows than its step's (ExecutionLimits::stepRows)");
