@@ -694,14 +694,16 @@ Besides:
   within the 128 levels the server reads where a request carries them deepest,
   as a `tool_use` block's `input` in a Messages history, five levels into the
   body;
-- a call the model opens in its reasoning, before the `</think>`, is a call
-  where one may follow, and the text after it is reasoning again up to that
-  `</think>`, to the output's end where the model writes none: Chat sends it in
-  `reasoning_content`, Responses in a `reasoning` item and Messages in a
+- where a family's format lets a call open inside the reasoning block, as
+  Qwen's does, a call the model opens there, before the block's `</think>`, is
+  a call where one may follow, and the block's own `</think>` ends the
+  reasoning, not the call: the text after the call is reasoning again up to
+  that `</think>`, to the output's end where the model writes none. Chat sends
+  it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
   `thinking` block after the call's. An opening there that names no function
-  ends the reasoning, and its text and what follows are content. A model that
-  opens its reasoning itself, as Flint does, closes it before a call, so there
-  a call's opening is reasoning.
+  ends the reasoning, and its text and what follows are content. In a format
+  that does not, Flint's and Inkling 2's, a call's opening inside the
+  reasoning block is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
 and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
