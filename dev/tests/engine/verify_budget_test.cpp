@@ -449,19 +449,35 @@ void betweenPoints() {
     for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
     const std::string label = std::to_string(e.lanes) + (e.rising ? " lanes, rising: " : " lanes: ");
     require(rows == e.rows, label + "a start measures other steps");
-    // A cost of a line in the rows, apart for the wide cap and a class's first rows: every derived point lies on it.
+    // A cost that bends in the rows, apart for the wide cap and a class's first rows, so that the line between two
+    // points of a kind meets it at those two alone: a derived point costs the line between the measured points of
+    // its kind with the most rows below its own and the fewest above, which no other two give.
     const auto cost = [](const StepCosts::Point &p) {
-      return 7.0 + 1.5 * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) + (p.opens ? 5.0 : 0.0);
+      return 7.0 + 1.5 * p.last + 0.01 * p.last * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) +
+             (p.opens ? 5.0 : 0.0);
     };
     std::vector<double> replay;
     for (const StepCosts::Point &point : costs.points(e.lanes))
       if (!point.derived) replay.push_back(cost(point));
     costs.measure(e.lanes, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
     require(costs.measured(e.lanes) && replay.size() == rows.size(), label + "a derived point has no cost");
-    for (const StepCosts::Point &point : costs.points(e.lanes))
-      require(std::abs(costs.points(e.lanes).back().milliseconds - cost(costs.points(e.lanes).back())) < 1e-9 &&
-                  std::abs(point.milliseconds - cost(point)) < 1e-9,
+    const std::span<const StepCosts::Point> points = costs.points(e.lanes);
+    for (const StepCosts::Point &point : points) {
+      double expected = cost(point);
+      if (point.derived) {
+        const StepCosts::Point *below = nullptr, *above = nullptr;
+        for (const StepCosts::Point &other : points)
+          if (!other.derived && other.alike(point)) {
+            if (other.last < point.last && (!below || other.last > below->last)) below = &other;
+            if (other.last > point.last && (!above || other.last < above->last)) above = &other;
+          }
+        require(below && above, label + std::to_string(point.last) + " rows derived without points about them");
+        expected = cost(*below) + (cost(*above) - cost(*below)) * (double(point.last) - below->last) /
+                                      (above->last - below->last);
+      }
+      require(std::abs(point.milliseconds - expected) < 1e-9,
               label + std::to_string(point.last) + " rows cost other than the line between the points about them");
+    }
     // A start that recalls the table takes every point's cost back, the derived ones' too.
     StepCosts recalled(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     recalled.recall(e.lanes, costs.text(e.lanes));
