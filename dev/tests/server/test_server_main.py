@@ -115,7 +115,7 @@ class ServerMainTests(unittest.TestCase):
         runtime.kill.assert_called_once_with()
         command = ["splash", "serve-native", "model", "auto", "auto"]
         runtime_type.assert_called_once_with(
-            command, relaunch_command=mock.ANY, pending_limit=1
+            command, relaunch_command=mock.ANY, pending_limit=args.queue_size
         )
         # Every relaunch asks for the context the first engine served.
         relaunch_command = runtime_type.call_args.kwargs["relaunch_command"]

@@ -1035,7 +1035,9 @@ def main_args(**overrides):
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
+            # The fewest the start admits beside the default lanes: a size below
+            # them is raised, with a warning (serve_options.queue_size).
+            "queue_size": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],

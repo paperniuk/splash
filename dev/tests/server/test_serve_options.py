@@ -326,11 +326,12 @@ OPTIONS = {
         {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
         ("-1", "16", "1m", "inf", "nan", "soon"),
     ),
-    # At least the default's four lanes: fewer could never all be running.
+    # Fewer than the lanes parse, and the start raises them to the lanes
+    # (serve_options.queue_size).
     "--queue-size": values(
         "--queue-size",
-        {"auto": None, "AUTO": None, "64": 64, "4": 4},
-        ("0", "-1", "3", "1.5", "many"),
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
+        ("0", "-1", "1.5", "many"),
     ),
     "--max-concurrent-requests": values(
         "--max-concurrent-requests",
@@ -442,7 +443,7 @@ class ServeOptionsTests(unittest.TestCase):
 
     def test_queue_size_follows_the_lanes(self):
         # Auto admits twice the lanes, at least 32; a size set stays, and one
-        # below the lanes is refused, by both parsers.
+        # below the lanes is raised to them, by both parsers.
         for parse, required in PARSERS:
             for arguments, size in (
                 ([], 32),
@@ -455,19 +456,17 @@ class ServeOptionsTests(unittest.TestCase):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     args = parse([*required, *arguments])
                     self.assertEqual(serve_options.queue_size(args), size)
-            with self.subTest(parser=parse.__module__, refused="below the lanes"):
-                self.assertIn(
-                    "--queue-size 32 admits fewer requests than "
-                    "--max-concurrent-requests 64 runs",
-                    self.refuse(
-                        parse,
-                        [
-                            *required,
-                            "--max-concurrent-requests=64",
-                            "--queue-size=32",
-                        ],
-                    ),
+            with self.subTest(parser=parse.__module__, raised="below the lanes"):
+                args = parse(
+                    [*required, "--max-concurrent-requests=64", "--queue-size=32"]
                 )
+                self.assertTrue(serve_options.queue_size_raised(args))
+                self.assertEqual(serve_options.queue_size(args), 64)
+            with self.subTest(parser=parse.__module__, raised="at the lanes"):
+                args = parse(
+                    [*required, "--max-concurrent-requests=64", "--queue-size=64"]
+                )
+                self.assertFalse(serve_options.queue_size_raised(args))
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(

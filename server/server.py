@@ -1542,6 +1542,13 @@ def main():
                 "that can reach this server use it",
                 error=True,
             )
+        if serve_options.queue_size_raised(args):
+            print_status(
+                f"Warning · --queue-size {args.queue_size} admits fewer requests "
+                f"than --max-concurrent-requests {args.max_concurrent_requests} "
+                f"runs; it admits {serve_options.queue_size(args)}",
+                error=True,
+            )
         thinking_codec = ThinkingCodec(load_thinking_key())
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
