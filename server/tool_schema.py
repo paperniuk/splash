@@ -9,6 +9,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from jsonschema import validators
@@ -66,6 +67,18 @@ MAX_SCHEMA_DEPTH = 64
 MAX_FRAMED_SCHEMA_BYTES = 16 * 1024 * 1024
 
 
+class ResponsesTool(NamedTuple):
+    """How a Responses request names a tool the model sees, which sees a
+    namespaced one by an alias of its namespace and name."""
+
+    # Its namespace, None at the top level, and its name there.
+    namespace: str | None
+    name: str
+    # Whether it is custom: the model writes its input as the one string
+    # argument of the function it sees.
+    custom: bool
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolPolicy:
     """How a request's tool calls are generated and read."""
@@ -81,7 +94,9 @@ class ToolPolicy:
     # choice, with parallel_tool_calls false, beside a strict tool, and under
     # tool_choice none, whose grammar lets no call start.
     constrained: bool
-    namespaces: dict = field(default_factory=dict)
+    # A Responses request's tools by the name the model sees each by: how
+    # the request names it (ResponsesTool). Empty for another API's.
+    responses_tools: dict[str, ResponsesTool] = field(default_factory=dict)
     # The name of every tool the request declares, whatever its choice lets
     # a call name, under which the output's calls of one are returned
     # (declared_name). None for those of schemas.
@@ -1463,7 +1478,9 @@ def _check_tool_schema(name, schema):
         ) from error
 
 
-def normalize_tools(tools, tool_choice, parallel, namespaces=None, declarations=()):
+def normalize_tools(
+    tools, tool_choice, parallel, responses_tools=None, declarations=()
+):
     """The tools of a request, its top-level `tools` then those of each list
     its system messages declare, `declarations`, in order, and its
     ToolPolicy. A list names a tool once; a later list's tool replaces the
@@ -1545,7 +1562,7 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, declarations=
             parallel=parallel,
             strict=frozenset(),
             constrained=True,
-            namespaces=namespaces or {},
+            responses_tools=responses_tools or {},
             declared=frozenset(schemas),
         )
     declared = frozenset(schemas)
@@ -1580,7 +1597,7 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, declarations=
         parallel=parallel,
         strict=strict,
         constrained=choice != "auto" or not parallel or bool(strict),
-        namespaces=namespaces or {},
+        responses_tools=responses_tools or {},
         declared=declared,
     )
     return offered, policy

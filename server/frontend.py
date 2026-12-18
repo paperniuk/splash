@@ -671,7 +671,7 @@ class Frontend:
             self.preparation_active -= 1
         self.preparation_slots.release()
 
-    def _prepare_prompt(self, body, tool_namespaces, *, deadline, without_slot):
+    def _prepare_prompt(self, body, responses_tools, *, deadline, without_slot):
         self.check_model(body)
         # Every API's effort enters here; everything after reads it as the
         # effort it names (named_effort), as the default and the server's
@@ -736,7 +736,7 @@ class Frontend:
             body.get("tools"),
             body.get("tool_choice"),
             body.get("parallel_tool_calls", True),
-            tool_namespaces,
+            responses_tools,
             declarations=declared,
         )
         head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
@@ -939,12 +939,13 @@ class Frontend:
         flags=wire.RequestFlag(0),
         output_field=None,
         stop_field="stop",
-        tool_namespaces=None,
+        responses_tools=None,
     ):
         """The generation job of a Chat body, prepared while the caller holds
         a preparation slot (preparation(), which yields `without_slot`), with
-        the request's own flags (request_fields.generation). tool_namespaces
-        names each tool the model sees as the request names it."""
+        the request's own flags (request_fields.generation). responses_tools
+        names each tool the model sees as a Responses request names it
+        (ToolPolicy.responses_tools)."""
         # Fields checked without the prompt fail before it is prepared, which
         # can render documents and build validators.
         options = self._generation_options(body, stop_field)
@@ -961,7 +962,7 @@ class Frontend:
                 400, "n, logprobs and top_logprobs are not currently supported"
             )
         prompt = self._prepare_prompt(
-            body, tool_namespaces, deadline=deadline, without_slot=without_slot
+            body, responses_tools, deadline=deadline, without_slot=without_slot
         )
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (
