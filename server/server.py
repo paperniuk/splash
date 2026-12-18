@@ -1233,6 +1233,16 @@ class FrontendServer(HTTPServer):
             return unix_socket.PREFIX + self.server_address
         return self.server_address[0]
 
+    @property
+    def local_only(self):
+        """Whether only this Mac reaches it, once bound: on a UNIX socket, or
+        on a loopback address, as its bind resolved --host, so that a name
+        such as localhost that resolves there listens there alone."""
+        return (
+            self.address_family == socket.AF_UNIX
+            or ipaddress.ip_address(self.server_address[0]).is_loopback
+        )
+
     def server_bind(self):
         if self.address_family != socket.AF_UNIX:
             return super().server_bind()
@@ -1532,13 +1542,7 @@ def main():
                 "page open in a browser that reaches this server use it",
                 error=True,
             )
-        # The address --host resolves to, as the bind resolved it, decides: a
-        # name such as localhost that resolves to loopback listens there alone.
-        if (
-            args.api_key is None
-            and unix_socket.path(args.host) is None
-            and not ipaddress.ip_address(socket.gethostbyname(args.host)).is_loopback
-        ):
+        if args.api_key is None and not server.local_only:
             print_status(
                 f"Warning · --host {args.host} without --api-key lets any device "
                 "that can reach this server use it",
