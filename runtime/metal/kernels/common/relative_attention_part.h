@@ -114,7 +114,7 @@ struct RelativeAttentionPart {
 };
 // What a lane keeps of each of the rows it scores: the first key its window
 // sees, its position, and in a tree its path.
-struct RelativeAttentionPlace {
+struct RelativeAttentionRowPlace {
   uint first;
   uint position;
   uint ancestors;
@@ -174,7 +174,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   const ushort x = at.x, y = at.y, band = sg % Bands, slot = sg / Bands;
   const auto scored_row = [&](ushort r) RELATIVE_INLINE { return ushort(y + 8 * (band * OwnRows + r)); };
   const uint least = part.least();
-  RelativeAttentionPlace place[OwnRows];
+  RelativeAttentionRowPlace place[OwnRows];
 #pragma unroll
   for (ushort r = 0; r < OwnRows; ++r) {
     const uint row = part.row(scored_row(r));
@@ -469,10 +469,11 @@ RELATIVE_INLINE inline void relative_attention_pages(
   finish(running, sums, reference);
 }
 
-// A sequence's rows of the projection, whose gates and sinks its output takes,
-// and of the out-projection's input, from its first packed row `packed`; and
-// with writes_table that input's Table16 and its sums.
-struct RelativeAttentionRows {
+// Where a part's finish writes: a sequence's rows of the out-projection's
+// input, from its first packed row `packed`, and with writes_table that
+// input's Table16 and its sums; and its rows of the projection, whose gates
+// and sinks its output takes.
+struct RelativeAttentionOutput {
   device const bfloat *projection;
   device bfloat *hidden;
   device bfloat *table;
@@ -492,7 +493,7 @@ template <ushort M, ushort Pages, class Lanes, class Running, class Scratch>
 RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, thread const float *sums,
                                                       thread const float *references, RelativeAttentionPart part,
                                                       uint kv_head, RelativeAttentionSplits splits,
-                                                      RelativeAttentionRows rows, threadgroup Scratch &scratch,
+                                                      RelativeAttentionOutput output, threadgroup Scratch &scratch,
                                                       ushort lane, ushort sg) {
   using Row = RelativeAttentionRow;
   constexpr ushort D = SplashRelativeHeadDim, HeldRows = M / 8;
@@ -547,9 +548,10 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
   // Each row's splits' references and sums, one after another, which all the
   // threads load at once, where a thread a row waited on each of its splits in
   // turn; then each split's weight in its reference's place, and the rows'
-  // denominators.
+  // denominators in their score scales'.
   threadgroup float *weights = reinterpret_cast<threadgroup float *>(scratch.weights),
-                    *split_sums = reinterpret_cast<threadgroup float *>(scratch.queries);
+                    *split_sums = reinterpret_cast<threadgroup float *>(scratch.queries),
+                    *denominators = scratch.scales;
   static_assert(sizeof(scratch.weights) >= M * SPLASH_RELATIVE_ATTENTION_SPLITS * sizeof(float) &&
                     sizeof(scratch.queries) >= M * SPLASH_RELATIVE_ATTENTION_SPLITS * sizeof(float),
                 "the rows' splits lie in memory the steps are done with");
@@ -568,7 +570,8 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
   if (thread_index < part.active) {
     const uint fused = part.first + thread_index, row = fused / SplashRelativeGroup;
     const uint head = kv_head * SplashRelativeGroup + fused % SplashRelativeGroup;
-    const float sink = float(rows.projection[(rows.packed + row) * Row::Stride + Row::SinkOffset + head]) * SplashLog2E;
+    const float sink =
+        float(output.projection[(output.packed + row) * Row::Stride + Row::SinkOffset + head]) * SplashLog2E;
     threadgroup float *own = weights + thread_index * splits.count;
     float reference = sink;
     for (uint of = 0; of < splits.count; ++of) reference = max(reference, own[of]);
@@ -577,7 +580,7 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
       own[of] = fast::exp2(own[of] - reference);
       denominator += own[of] * split_sums[thread_index * splits.count + of];
     }
-    scratch.scales[thread_index] = denominator + fast::exp2(sink - reference);
+    denominators[thread_index] = denominator + fast::exp2(sink - reference);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   Few numerators[HeldRows * Runs];
@@ -599,36 +602,36 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
     const uint row = y + 8u * r;
     if (row >= part.active) continue;
     const uint fused = part.first + row;
-    const ulong packed = rows.packed + fused / SplashRelativeGroup;
+    const ulong packed = output.packed + fused / SplashRelativeGroup;
     const uint head = kv_head * SplashRelativeGroup + fused % SplashRelativeGroup;
-    const float denominator = scratch.scales[row];
+    const float denominator = denominators[row];
 #pragma unroll
     for (ushort j = 0; j < Runs; ++j) {
       const uint column = head * D + sg * 32 + x + Stride * j;
       const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
-          rows.projection + packed * Row::Stride + Row::GateOffset + column);
+          output.projection + packed * Row::Stride + Row::GateOffset + column);
       const Few quotient = denominator > 0.0f ? numerators[r * Runs + j] / denominator : Few(0.0f);
       vec<bfloat, Run> value;
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
         value[i] = bfloat(float(bfloat(quotient[i])) * splash_sigmoid(float(gates[i])));
-      *reinterpret_cast<device vec<bfloat, Run> *>(rows.hidden + packed * Width + column) = value;
+      *reinterpret_cast<device vec<bfloat, Run> *>(output.hidden + packed * Width + column) = value;
     }
   }
-  if (rows.writes_table) {
+  if (output.writes_table) {
     // The rows this threadgroup wrote, read back past a device barrier, into
     // the out-projection's table, a simdgroup a row, a span of 64 of its
     // dimensions at a time, two a lane.
     threadgroup_barrier(mem_flags::mem_device);
     for (uint row = sg; row < part.active; row += SplashRelativeSimdgroups) {
       const uint fused = part.first + row;
-      const ulong packed = rows.packed + fused / SplashRelativeGroup;
+      const ulong packed = output.packed + fused / SplashRelativeGroup;
       const uint first = (kv_head * SplashRelativeGroup + fused % SplashRelativeGroup) * D;
-      device const bfloat *written = rows.hidden + packed * Width + first;
+      device const bfloat *written = output.hidden + packed * Width + first;
 #pragma unroll
       for (uint span = 0; span < D / 64; ++span)
-        gguf_sg::Table16::write(rows.table + packed / 8 * Width * 8,
-                                rows.sums + packed / 8 * gguf_sg::Table16::sums_per_tile(Width), Width,
+        gguf_sg::Table16::write(output.table + packed / 8 * Width * 8,
+                                output.sums + packed / 8 * gguf_sg::Table16::sums_per_tile(Width), Width,
                                 first / 64 + span, packed % 8, lane, written[64 * span + 2 * lane],
                                 written[64 * span + 2 * lane + 1]);
     }
