@@ -42,11 +42,10 @@
 //   entry (kernels/common/quant_entries.h) and so sums a group's products in
 //   another order, whose outputs are held to fp64 and to each other, and their
 //   decoded values bitwise to the chunks'. Concentrated and skewed router loads on
-//   the staged 32-row tiles of one format, at ragged row counts. A
-//   decode step that routes its lanes' rows alone, no row of no lane, whether
-//   its rows of no lane follow the lanes' or lie around them, every lane's row
-//   bitwise the all-rows step's, on the matrix tile too where a step of its rows
-//   runs it.
+//   the staged 32-row tiles of one format, at ragged row counts. A decode step
+//   that routes its lanes' rows alone, no row of no lane, the rows of no lane
+//   after the lanes', every lane's row bitwise the all-rows step's, on the
+//   matrix tile too where a step of its rows runs it.
 // - The router and the shared expert's slices are the build's
 //   (ops::kCompiledMoeRoutings): softmax weights and one gated shared slice by
 //   default; gguf-moe-sigmoid builds Flint's, sigmoid weights over the sum of
