@@ -64,10 +64,10 @@ struct SplitChoice final {
                                     uint32_t cores, Passes passes = Passes::Two) noexcept;
 
 // Whether the oQh tiles stage their decoded weights in threadgroup memory
-// (trellis_strip_sums Staged): on a family without the matrix tile, whose
+// (trellis_strip_sums Staged): on a family whose lanes are pairs, whose
 // matmul2d operand holds no runs of four inputs (Apple9's, inputs 8 apart).
 [[nodiscard]] inline bool trellisStaged(const KernelCalibration &calibration) noexcept {
-  return !calibration.projection.matrixSplits;
+  return calibration.matmulLanes == MatmulLanes::Pairs;
 }
 
 // The most rows `step`'s plans of units the matrix tile does not take run on
@@ -76,9 +76,9 @@ struct SplitChoice final {
 // plan may run the int8 prefill tile, whatever its unit.
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether a bf16 plan of `rows` rows of `matrix` runs the prefill tile rather
-// than the matrix tile, on a device whose row has that one
-// (ProjectionCalibration::matrixSplits), a decode step's or a prompt chunk's
-// alike (MatrixLaw): never in one row group of the matrix tile.
+// than the matrix tile, on a device that runs that one (MatmulLanes::Quads), a
+// decode step's or a prompt chunk's alike (MatrixLaw): never in one row group
+// of the matrix tile.
 [[nodiscard]] bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMatrix matrix,
                                 const UnitFormats &unit) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
@@ -139,8 +139,8 @@ struct SplitChoice final {
                                         uint32_t formatId) noexcept;
 // What of a float projection's tile its rows decide (selectFloatTile): the
 // accelerator tile's 64-row tiles they fill, none where the device has no
-// accelerator or they are fewer than its fewest rows.
-[[nodiscard]] uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept;
+// accelerators (MatmulLanes::Pairs) or they are fewer than its fewest rows.
+[[nodiscard]] uint32_t floatTileRows(const KernelCalibration &calibration, uint32_t rows) noexcept;
 // Whether the grid of a float projection of `rows` rows of `inputSize` inputs,
 // on either tile, lies with its row tiles on x
 // (FloatTileCalibration::rowsFirstFromBytes): the same bits either way.

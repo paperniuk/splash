@@ -1499,7 +1499,7 @@ void sharedOutputScatter(MetalBackend &backend) {
 
 // Whether the device's plans run the matrix tile (MoeConfig::matrixTile).
 bool matrixTile(const MetalBackend &backend) {
-  return splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
+  return splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes == splash::ops::MatmulLanes::Quads;
 }
 // The passes of 32-row tiles the device's plans run: the staged ones, and on
 // the matrix tile where the family has it, in down threadgroups of one column

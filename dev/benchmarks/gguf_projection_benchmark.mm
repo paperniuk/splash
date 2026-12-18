@@ -421,7 +421,7 @@ int main(int argc, char **argv) {
         // The matrix tile, on a family whose calibration plans it (Linear refuses it elsewhere), at every K split
         // that keeps a group per simdgroup (a gate/up as its two passes).
         for (uint32_t splits = 1; !pairGate && splits <= LinearConfig::kMaximumSplits &&
-                                  linear.calibration().projection.matrixSplits &&
+                                  linear.calibration().matmulLanes == MatmulLanes::Quads &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};

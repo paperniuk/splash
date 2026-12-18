@@ -18,7 +18,7 @@
 // - steps of 8 to 512 rows on staged 8- and 32-row expert tiles (MoeExpertTile, selectMoe's choice), routed at random
 //   or, per lane of 16 rows, from a pool of three times top-k, with the rows each routed expert takes on average;
 // - prefill chunks of 64 to 2048 rows routed at random on staged 32- and 64-row expert tiles and, on a GPU whose family
-//   has it, on the matrix tile (MoeCalibration::matrixTile), whether or not the plan takes it for the formats, with
+//   has it, on the matrix tile (MatmulLanes::Quads), whether or not the plan takes it for the formats, with
 //   down threadgroups of one column tile and of several (MoeConfig::downColumnTiles), each timed twice, in that order
 //   and back, with the chunk's routes per expert and the plan's tile (no 64-row tiles for Flint, whose routing has no
 //   64-row passes).
@@ -283,7 +283,8 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       }
     // A routing of one shared slice alone has 64-row passes (MoePlan; not Flint's), and Apple9 no matrix tile.
     const bool sixtyFourRows = shape.sharedSlices == 1,
-               matrixTile = splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
+               matrixTile = splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes ==
+                            splash::ops::MatmulLanes::Quads;
     printf("  rows | routes per expert | M32 ms%s%s | plan's tile\n", sixtyFourRows ? " | M64 ms | M64/M32" : "",
            matrixTile ? " | matrix ms | matrix/M32 | matrix, wide down ms | /M32" : "");
     for (const uint32_t rows : {64u, 128u, 256u, 512u, 768u, 1024u, 1536u, 2048u}) {

@@ -23,7 +23,7 @@
 // some GGUFs keep the gates, to F32 (FloatTensor sections,
 // model/GgufImage.hpp), and its target checks a layer's at load. BF16 gates of
 // four gated rows a core or more run on the neural accelerators where the GPU
-// has them (Apple10, Apple11; MessageGateCalibration::matrixFromRows), all
+// has them (MatmulLanes::Quads; MessageGateCalibration::matrixFromRows), all
 // others on the simdgroup matrix kernels, which give BF16 rows the outputs of
 // the same values in F32. The gates' reference path, a gate's normalization,
 // its projections through the float tile and its norm, which rounds at the same

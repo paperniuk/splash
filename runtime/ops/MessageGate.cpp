@@ -67,7 +67,8 @@ MessageGatePlan MessageGate::plan(const KernelCalibration &calibration, uint32_t
                                   uint32_t rows) noexcept {
   const MessageGateCalibration &law = calibration.messageGate;
   const uint64_t cores = std::max(calibration.cores, 1u), gated = uint64_t{gates} * rows;
-  MessageGatePlan plan{.matrix = formatId == GGUF_FMT_BF16 && gated >= law.matrixFromRows * cores};
+  MessageGatePlan plan{.matrix = formatId == GGUF_FMT_BF16 && calibration.matmulLanes == MatmulLanes::Quads &&
+                                 gated >= law.matrixFromRows * cores};
   const uint64_t workers = law.workersPerCore * cores, downTiles = uint64_t{gates} * tiles(rows, kTileRows);
   plan.splits = static_cast<uint32_t>(std::clamp<uint64_t>((workers + downTiles - 1) / downTiles, 1,
                                                            rows > kSlicedRows ? kWideSplits : law.mostSplits));

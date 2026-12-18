@@ -198,7 +198,9 @@ StepPlan prefillStep(const MoeShape &shape, uint32_t rows) {
 // with down threadgroups of `downColumnTiles` column tiles; any other step as
 // it is.
 StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPlan &step, uint8_t downColumnTiles) {
-  if (step.lanes || !splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile) return step;
+  if (step.lanes ||
+      splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes != splash::ops::MatmulLanes::Quads)
+    return step;
   return {MoE::plan(m.shape, step.plan.rows(),
                     {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = true,
                      .downColumnTiles = downColumnTiles})};

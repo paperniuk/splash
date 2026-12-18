@@ -135,18 +135,18 @@ void floatOutputPlans() {
   }
 }
 
-// The matrix tile is a family's whose calibration plans it (ProjectionCalibration::matrixSplits, Apple10's and
-// Apple11's): Apple9's kernels of it write values outside their bounds (gguf-projection on a 10-core M4). No plan of
-// a family without the law holds it, at any core count, rows, shape, epilogue or step, and the families with the law
-// do plan it; ggufProjectionMatrix checks that a Linear without the law refuses one handed to it.
+// The matrix tile is a family's whose matmul lanes are quads (MatmulLanes, Apple10's and Apple11's): Apple9's
+// kernels of it write values outside their bounds (gguf-projection on a 10-core M4). No plan of a family of other
+// lanes holds it, at any core count, rows, shape, epilogue or step, and the families of quads do plan it;
+// ggufProjectionMatrix checks that a Linear of other lanes refuses one handed to it.
 void matrixTileFamilies() {
   uint32_t planned = 0, plans = 0;
   for (const uint32_t family : {9U, 10U, 11U})
     for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U, 128U})
       for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
         const Linear linear = gpu(family, cores, step);
-        const bool law = linear.calibration().projection.matrixSplits.has_value();
-        if (family == 9 && law) broke("Apple9's calibration plans the matrix tile", family, cores, {});
+        const bool quads = linear.calibration().matmulLanes == MatmulLanes::Quads;
+        if (family == 9 && quads) broke("Apple9's calibration plans the matrix tile", family, cores, {});
         for (const auto &[n, k] : {std::pair{256U, 2048U}, {512U, 2048U}, {5120U, 2048U}, {5120U, 17408U}, {16640U, 5120U}}) {
           const Projection p = blockProjection(n, k, 1);
           for (uint32_t rows = 1; rows <= 2 * kMaximumStagedRows; ++rows)
@@ -162,7 +162,7 @@ void matrixTileFamilies() {
               }
               ++plans;
               if (tile != LinearTile::GgufMatrix) continue;
-              if (!law) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
+              if (!quads) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
               ++planned;
             }
         }
@@ -323,8 +323,8 @@ void matrixAndPrefillLaw() {
     }
   // All of a matrix plan's row groups walk side by side up to half the cores' count, in blocks of four past them, and on
   // Apple11 in blocks of two where the last of them runs one fragment of 8192 inputs or more.
-  const MatrixLaw apple10 = *gpu(10, 32).calibration().projection.matrixSplits,
-                  apple11 = *gpu(11, 12).calibration().projection.matrixSplits;
+  const MatrixLaw apple10 = gpu(10, 32).calibration().projection.matrixSplits,
+                  apple11 = gpu(11, 12).calibration().projection.matrixSplits;
   for (const auto &[law, rows, k, cores, walk] :
        {std::tuple{&apple10, 512U, 5120U, 32U, 0U}, {&apple10, 513U, 5120U, 32U, 4U}, {&apple10, 80U, 17408U, 32U, 0U},
         {&apple11, 192U, 5120U, 12U, 0U}, {&apple11, 193U, 17408U, 12U, 4U}, {&apple11, 80U, 8192U, 12U, 2U},
@@ -1662,7 +1662,8 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   // encoded (matrixTileFamilies: its own selection never makes one).
   {
     const Linear apple9 = gpu(9, 10);
-    require(plan.configuration().tile == LinearTile::GgufMatrix && !apple9.calibration().projection.matrixSplits,
+    require(plan.configuration().tile == LinearTile::GgufMatrix &&
+                apple9.calibration().matmulLanes != MatmulLanes::Quads,
             "the refusal's plan is not a matrix plan handed to a family without the law");
     metal::CommandGraph graph;
     rejects([&] { (void)apple9.add(graph, buffers, matching, plan); },

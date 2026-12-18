@@ -370,7 +370,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
       selectMoe(calibration, Int8Activations::On, step, block.shape, block.weights.router.formatId, rows);
-  require(config.trellisStaged == !calibration.projection.matrixSplits,
+  require(config.trellisStaged == (calibration.matmulLanes == MatmulLanes::Pairs),
           "a trellis block stages its weights where the device has no matrix tile");
   if (staged) config.trellisStaged = true;
   if (staged) config.trellisWide = false;
@@ -616,7 +616,7 @@ int main(int argc, char **argv) {
           std::tuple{&small, 256u, false}, std::tuple{&small, 420u, false}, std::tuple{&wide, 1u, false}, std::tuple{&wide, 7u, false},
           std::tuple{&wide, 48u, true}, std::tuple{&wide, 200u, false}})
       for (const uint32_t rows : check(backend, *block, rows, verified)) ++fragments[(rows + 15) / 16];
-    if (KernelCalibration::of(backend.capabilities()).projection.matrixSplits) {
+    if (KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads) {
       for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
         for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
       require(fragments[1] && fragments[2] && fragments[3] && fragments[4],

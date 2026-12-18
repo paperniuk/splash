@@ -197,7 +197,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
     const std::tuple key{tile, tileRows,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
-                         floatTileRows(calibration().floatTile, rows), config,
+                         floatTileRows(calibration(), rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
                          kernels.messageGates ? gateKernels(rows) : GateKernels{},
                          kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};
@@ -244,9 +244,8 @@ uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lan
 }
 
 GdnPrefillPlan ExecutionPlans::gdnPrefill() const {
-  const GdnKernelCalibration &gdn = calibration().gdn;
-  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, gdn.prefillBlockRowsPerCore * calibration().cores),
-          gdn.prefillAccelerators};
+  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, calibration().gdn.prefillBlockRowsPerCore * calibration().cores),
+          calibration().matmulLanes == MatmulLanes::Quads};
 }
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {

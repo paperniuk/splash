@@ -149,7 +149,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   }
   const auto kernel = [&](bool int8Queries) {
     return "relative_attention_" + (int8Queries ? std::string("q8q") : kernelFormat(layout)) +
-           (calibration.relativePairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
+           (calibration.matmulLanes == MatmulLanes::Pairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
            (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
   };
   plan.pipeline_ = kernel(reads >= int8FromPages);

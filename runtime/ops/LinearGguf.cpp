@@ -883,16 +883,16 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
 // its groups of one fragment in grid.z, each streaming the weights.
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, const Projection *gate) const {
-  // The matrix tile is a family's whose calibration gives it splits (ProjectionCalibration::matrixSplits). Its
-  // kernels write values outside their bounds on Apple9 (gguf-projection on a 10-core M4), so a family without the
-  // law runs no plan of it, whether its selection made the plan (it never does) or a caller handed it one.
-  if (!calibration_.projection.matrixSplits)
+  // The matrix tile is written for the quads layout (MatmulLanes). Its kernels write values outside their bounds on
+  // Apple9 (gguf-projection on a 10-core M4), so a family of other lanes runs no plan of it, whether its selection
+  // made the plan (it never does) or a caller handed it one.
+  if (calibration_.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("the matrix block tile is not this GPU family's: its calibration plans none");
   const LinearWorkload w = plan.workload();
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const MatrixRowGroups groups = matrixRowGroups(w.rows);
-  const uint32_t walk = matrixWalkGroups(*calibration_.projection.matrixSplits, w.rows, w.matrix.inputSize, calibration_.cores);
+  const uint32_t walk = matrixWalkGroups(calibration_.projection.matrixSplits, w.rows, w.matrix.inputSize, calibration_.cores);
   const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(groups.rows);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,

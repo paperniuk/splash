@@ -189,13 +189,14 @@ public:
   // prompt chunk's, or a decode step's lanes of one lane cap, at most a verify
   // block's rows. Each takes the splits whose modeled time is least on the
   // device that they all share (AttentionPlanning.hpp chunkSplits, of the
-  // calibration's relativePart). INT8 pages are scored with INT8 queries where
-  // a split of the longest reads at least the device's int8QueriesFromPages
-  // pages. A chunk whose parts fill the device four times reads a history of
-  // two passes' pages or more in passes, one split a part (chunkRuns; the
-  // calibration's chunkPassBytes of a KV head's keys and values each): every
-  // part reads a pass's pages before any the next's, so that the caches hold
-  // them for all. `splits` forces every sequence's, in one pass.
+  // calibration's relativePart), in the kernels of the row's matmul lanes. INT8
+  // pages are scored with INT8 queries where a split of the longest reads at
+  // least the device's int8QueriesFromPages pages. A chunk whose parts fill the
+  // device four times reads a history of two passes' pages or more in passes,
+  // one split a part (chunkRuns; the calibration's chunkPassBytes of a KV
+  // head's keys and values each): every part reads a pass's pages before any
+  // the next's, so that the caches hold them for all. `splits` forces every
+  // sequence's, in one pass.
   [[nodiscard]] static RelativeAttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences,
                                                   kv::Layout layout, const AttentionCalibration &calibration,
                                                   Int8Activations int8Activations, AttentionWorkspace capacity,

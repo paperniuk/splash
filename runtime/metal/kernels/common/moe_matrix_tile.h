@@ -9,7 +9,7 @@
 // layouts (kernels/common/gguf_matrix_tile.h). An expert's rows lie apart, so the lanes load them too: lane (x, y) =
 // matrix_coord holds inputs x .. x + 3 of a step in rows y and y + 8 of a fragment and takes them from each row where
 // it lies, with no gather before the pass. For Apple10 and Apple11 alone: Apple9's left operand lies otherwise, and its
-// plans take no matrix pass (ops::MoeCalibration::matrixTile).
+// plans take no matrix pass (ops::MatmulLanes).
 constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * kMatrixFragmentRows;
 typedef float MoeMatrixSums[kMoeMatrixFragments][16];
 

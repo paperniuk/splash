@@ -133,11 +133,11 @@ void section(const std::string &what) {
   sectionFailures = 0;
 }
 
-// Whether this device's family plans the matrix tile (ProjectionCalibration::matrixSplits: Apple10's row, which
-// Apple11 takes). A family whose plans never take it runs none of its cases: on an Apple9 GPU (M4) the kernel's
-// outputs lie outside their fp64 bounds (q4k, K 2048, one lane: -11.8125 where the bound is [12.0625, 12.5]), so it
-// must gain a law there only with these cases passing.
-bool matrixRuns(const Linear &linear) { return linear.calibration().projection.matrixSplits.has_value(); }
+// Whether this device's family plans the matrix tile (MatmulLanes::Quads: Apple10's and Apple11's). A family whose
+// plans never take it runs none of its cases: on an Apple9 GPU (M4) the kernel's outputs lie outside their fp64
+// bounds (q4k, K 2048, one lane: -11.8125 where the bound is [12.0625, 12.5]), so it must have quads there only with
+// these cases passing.
+bool matrixRuns(const Linear &linear) { return linear.calibration().matmulLanes == MatmulLanes::Quads; }
 // Whether this device's family walks the staged tile's K spread (ProjectionCalibration::spreadFromCores: Apple10's
 // and Apple11's rows). A family whose plans never walk it runs none of the walk's decode, fused and one-pass cases:
 // on an Apple9 GPU (10-core M4) under shader validation, zp4g32's 64-row residual tile summed one bf16 step off on
@@ -686,7 +686,7 @@ void matrixWalk(MetalBackend &backend, const Linear &linear, uint32_t N, uint32_
   constexpr uint32_t kPlanRows = kMaximumDecodeTileRows;
   const uint32_t most = (*std::ranges::max_element(counts) + kPlanRows - 1) / kPlanRows * kPlanRows;
   for (const uint32_t rows : counts)
-    if (matrixWalkGroups(*linear.calibration().projection.matrixSplits, rows, K, linear.calibration().cores) != block)
+    if (matrixWalkGroups(linear.calibration().projection.matrixSplits, rows, K, linear.calibration().cores) != block)
       fail("the law walks " + std::to_string(rows) + " rows of K " + std::to_string(K) + " in other blocks than " +
            std::to_string(block));
   const auto walked = [&](const std::vector<const Tensor *> &parts, LinearEpilogue epilogue, const std::string &what) {

@@ -1709,7 +1709,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   // those store (stagedRowGroups), and the prefill tile after them. The classes
   // up to them stay as they are.
   std::vector<uint32_t> wide = staged;
-  const bool accelerator = plans.calibration().floatTile.neuralAccelerator,
+  const bool accelerator = plans.calibration().matmulLanes == MatmulLanes::Quads,
              fine = plans.calibration().projection.fineStagedRows;
   for (uint32_t rows = kMaximumStagedRows + 1; rows <= most; ++rows)
     if (rows % 128 == 1 || (accelerator && rows % 64 == 1) || (fine && rows == kMaximumFineStagedRows + 1) ||

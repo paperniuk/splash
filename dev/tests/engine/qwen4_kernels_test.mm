@@ -527,7 +527,7 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
 void hyperLowTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(19);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
-  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  const bool matrixRuns = linear.calibration().matmulLanes == ops::MatmulLanes::Quads;
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   const auto zeroed = [&](uint64_t bytes) {
     MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
@@ -674,7 +674,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(23);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   const ops::Linear prefill(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Prefill);
-  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  const bool matrixRuns = linear.calibration().matmulLanes == ops::MatmulLanes::Quads;
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
   constexpr std::array<uint32_t, 7> kStepRows{129, 144, 160, 192, 200, 333, SPLASH_MAXIMUM_STEP_ROWS};

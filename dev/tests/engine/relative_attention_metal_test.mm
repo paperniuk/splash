@@ -841,7 +841,8 @@ void checkPlans(const metal::MetalBackend &backend) {
                                             (history + rows + kPageTokens - 1) / kPageTokens);
   };
   const std::array prompt{chunk(5000, 300)}, few{chunk(5000, 3)};
-  const std::string pairs = device.relativePairs ? "_pairs" : "";
+  const bool quads = device.matmulLanes == ops::MatmulLanes::Quads;
+  const std::string pairs = quads ? "" : "_pairs";
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     const kv::Layout layout = layoutOf(format);
     const std::string name(kv::formatFacts(format)->kernelPrefix);
@@ -933,10 +934,10 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: relative-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
     checkPlans(backend);
-    const bool int8 = backend.capabilities().gpuClass() != GpuClass::Apple9;
+    const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
-      // No Apple9 GPU scores INT8 queries.
+      // INT8 queries run in the quads layout alone (no Apple9 GPU scores them).
       if (int8Queries && !int8) continue;
       // Sliding layers: prompt chunks from position 0 and after cached
       // prefixes on either side of the window (its start's page entries of

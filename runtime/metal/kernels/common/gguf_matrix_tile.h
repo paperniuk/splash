@@ -23,8 +23,8 @@ constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
 // y + 8r, column x + 16h + i. So in a 32-input group, chunk x / 4 of each of the lane's four columns holds its elements
 // of both steps: pairs 0, 1 the first step's, pairs 2, 3 the second's. On an M4 a lane's elements come in runs of two
 // (lane_map, kernels/common/sgmatrix.h) and these sums are wrong; no Apple9 GPU runs them: ops::Linear::addGgufMatrix
-// refuses a plan of the tile on a family without a MatrixLaw, and ops::selectMoe plans its passes by
-// MoeCalibration::matrixTile.
+// refuses a plan of the tile on a family whose matmul lanes are not quads, and ops::selectMoe plans its passes by
+// them (ops::MatmulLanes).
 inline ushort2 matrix_coord(ushort lane) {
   return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 }
