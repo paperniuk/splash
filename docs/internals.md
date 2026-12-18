@@ -106,7 +106,9 @@ another keeps for each file it still links unchanged in path, size and
 modification time, so only a new or changed file is read for it, before the
 installation lock is taken. A file's change time is not recorded: it also
 moves when only the file's attributes change (an extended attribute, a
-permission, another link).
+permission, another link). An earlier release's record, which holds it, is
+read without it, so the same files keep the assembly that release built, and
+its directory.
 
 Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix

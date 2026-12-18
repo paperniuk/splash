@@ -2383,8 +2383,10 @@ class UpstreamTest(unittest.TestCase):
         pinned = selection(self.root, revision="a" * 40)
         build = assembly.build
 
-        def renamed(models_root, record, files):
-            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+        def renamed(models_root, record, files, **options):
+            return build(
+                models_root, record | {"family": "Qwen3.7-27B"}, files, **options
+            )
 
         with mock.patch.object(assembly, "build", renamed):
             self.prepare(pinned)

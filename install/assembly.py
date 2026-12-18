@@ -46,6 +46,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from . import families, gguf, hub, models
@@ -74,14 +75,23 @@ RECORD_KEYS = {
 # the app offers Thinking's choices; an assembly made before 1.7.4 does not.
 OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
 FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
-# An assembly an earlier release built also records each file's change time,
-# which its record is read without (_read).
+# An earlier release also recorded each file's change time, which its
+# records are read without (current_file_record).
 FORMER_FILE_KEYS = {"ctime_ns"}
 
 
-def build(models_root: Path, record, files) -> Path:
+def build(models_root: Path, record, files, current=None) -> Path:
     """The assembly of record, whose files map each assembly path to its
-    source file: an existing one if it verifies, else built again."""
+    source file: current, the assembly a selection link names, where it
+    verifies and records the same, as one an earlier release built of the
+    same files does (_read), so that the same files keep their directory and
+    model.json, which the persistent cache's namespace digests; else an
+    existing one if it verifies, else built again."""
+    if current is not None:
+        kept = current.resolve()
+        with suppress(models.ModelError, OSError):
+            if verify(kept) == record:
+                return kept
     encoded = models.json_bytes(record)
 
     def write(stage):
@@ -207,15 +217,21 @@ def verify_files(assembly, files, *, full=False, previous=None):
 
 def _read(assembly):
     """The record in the assembly at assembly, each file's as this release
-    records it (FORMER_FILE_KEYS left out); None unless it has the shape
-    build writes."""
+    records it (current_file_record); None unless it has the shape build
+    writes."""
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         return None
-    for entry in record["files"].values():
-        for key in FORMER_FILE_KEYS:
-            entry.pop(key, None)
+    record["files"] = {
+        name: current_file_record(entry) for name, entry in record["files"].items()
+    }
     return record
+
+
+def current_file_record(entry):
+    """A file's record as this release writes it: one an earlier release
+    wrote without what this one no longer records (FORMER_FILE_KEYS)."""
+    return {key: value for key, value in entry.items() if key not in FORMER_FILE_KEYS}
 
 
 def _well_formed(record):
