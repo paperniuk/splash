@@ -1352,10 +1352,10 @@ void ggufCoreLaws() {
 }
 
 // What a staged decode dispatch's pipeline stores of its sums
-// (GGUF_DECODE_EPILOGUE); plain for a dispatch without that constant.
+// (GGUF_CONSTANT_DECODE_EPILOGUE); plain for a dispatch without that constant.
 uint32_t decodeEpilogue(const metal::ComputeDispatch &dispatch) {
-  return dispatch.constants.size() > GGUF_DECODE_EPILOGUE ? dispatch.constants[GGUF_DECODE_EPILOGUE]
-                                                          : GGUF_DECODE_PLAIN;
+  return dispatch.constants.size() > GGUF_CONSTANT_DECODE_EPILOGUE ? dispatch.constants[GGUF_CONSTANT_DECODE_EPILOGUE]
+                                                                   : GGUF_DECODE_PLAIN;
 }
 
 metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {

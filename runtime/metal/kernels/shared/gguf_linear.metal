@@ -140,7 +140,7 @@ inline void gguf_prefill_group(bool whole, device bfloat *input, device uchar *w
 // Gate/up runs as a gate pass into the gate scratch and an up pass whose epilogue applies silu(gate) to the bf16 up
 // value, as the Apple9 register kernels do. Each column tile walks its partition from the step staged_first_step
 // gives it (kernels/common/gguf_staged_tile.h): in lockstep, or spread when p.spread is set.
-constant uint kDecodeEpilogue [[function_constant(GGUF_DECODE_EPILOGUE)]];
+constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
 template <class F, ushort Rows>
 inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
                              device coherent(device) float *partials, device atomic_uint *counters, device bfloat *aux,
@@ -639,10 +639,10 @@ kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 
     output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
   });
 }
-// The int8 fused tile's row groups (ops::int8RowGroups), function constant 3, which the host sets on every dispatch: a
-// pipeline of one group takes no group offsets (on a 20-core M5 Pro they took the tile 6.50 ms of a Ternary-Bonsai
-// 16-row cycle against 1.7.0's 6.11).
-constant uint kInt8RowGroups [[function_constant(3)]];
+// The int8 fused tile's row groups (ops::int8RowGroups), function constant GGUF_CONSTANT_INT8_ROW_GROUPS, which the
+// host sets on every dispatch: a pipeline of one group takes no group offsets (on a 20-core M5 Pro they took the tile
+// 6.50 ms of a Ternary-Bonsai 16-row cycle against 1.7.0's 6.11).
+constant uint kInt8RowGroups [[function_constant(GGUF_CONSTANT_INT8_ROW_GROUPS)]];
 // A fused projection's segments in one dispatch, as gguf_decode_fused_m<rows> runs them, each of the kernel's format:
 // the threadgroup's tile picks its segment, whose tiles walk as its projection alone would.
 template <class F, ushort Rows>

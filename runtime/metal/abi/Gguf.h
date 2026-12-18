@@ -27,14 +27,28 @@
 #define GGUF_STAGED_COLUMNS 32u
 #define GGUF_STAGED_STEP 32u
 #define GGUF_STAGED_THREADS (GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS * 32u)
-// What a staged or register decode dispatch of one tensor stores of its sums,
-// function constant GGUF_DECODE_EPILOGUE of its pipeline
-// (gguf_decode_<format>_m<rows>, gguf_decode_sg_<format>_l<lanes>): bf16 of the
-// sum, of the sum plus the residual, or of its bf16 value times silu of the
-// gate, or the sum itself in fp32 rows (the logits). The function holds all
-// four, which a function each would repeat the tile for: 29 KB a format and
-// height of the staged tile, 12 KB a format and lane count of the register tile.
-#define GGUF_DECODE_EPILOGUE 4
+// The uint function constants of the GGUF projection pipelines, by index, which
+// the host sets by these names (metal::CommandGraph::specialize):
+// - GGUF_CONSTANT_FORMAT0-2: the formats a pipeline decodes of its dispatch's
+//   segments (kernels/common/gguf_segments.h fused_formats), or the oQh codes
+//   (metal/abi/Trellis.h) of a trellis one (trellis_codes): each once,
+//   ascending, the last repeated past them;
+// - GGUF_CONSTANT_INT8_ROW_GROUPS: the row groups of an int8 rotation's rows
+//   and of the int8 fused tile's (ops::int8RowGroups);
+// - GGUF_CONSTANT_DECODE_EPILOGUE: what a decode dispatch of one tensor stores
+//   of its sums, one of GGUF_DECODE_* below.
+#define GGUF_CONSTANT_FORMAT0 0
+#define GGUF_CONSTANT_FORMAT1 1
+#define GGUF_CONSTANT_FORMAT2 2
+#define GGUF_CONSTANT_INT8_ROW_GROUPS 3
+#define GGUF_CONSTANT_DECODE_EPILOGUE 4
+// What a staged or register decode dispatch of one tensor stores of its sums
+// (GGUF_CONSTANT_DECODE_EPILOGUE of its pipeline: gguf_decode_<format>_m<rows>,
+// gguf_decode_sg_<format>_l<lanes>): bf16 of the sum, of the sum plus the
+// residual, or of its bf16 value times silu of the gate, or the sum itself in
+// fp32 rows (the logits). The function holds all four, which a function each
+// would repeat the tile for: 29 KB a format and height of the staged tile,
+// 12 KB a format and lane count of the register tile.
 #define GGUF_DECODE_PLAIN 0u
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u

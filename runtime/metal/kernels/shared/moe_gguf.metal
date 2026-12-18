@@ -6,16 +6,17 @@
 #include "metal/kernels/common/softcapped_swiglu.h"
 #include "metal/kernels/common/split_reduce.h"
 
-// An expert pass decodes its tensors' formats alone, function constants 0 and 1 for the down pass (routed, shared) and
-// 0-3 for the gate/up pass, and the chained passes 0-3 and 4-5 (ops/MoE.cpp: each pass's once in ascending order, the
-// last repeated past them): the GPU compiler builds the loops of every format a pipeline decodes, for each of its
-// live-row matmuls, and a cold 32-row down pipeline took 68 s to build with all 44 on the M5 Max, 0.25 s with one.
+// An expert pass decodes its tensors' formats alone (metal/abi/MoE.h MOE_CONSTANT_*): the down pass's routed and
+// shared ones in MOE_CONSTANT_FORMAT0-1, the gate/up pass's in 0-3, and the chained passes' gate/up ones in 0-3 and
+// down ones in MOE_CONSTANT_DOWN_FORMAT0-1 (ops/MoE.cpp: each pass's once in ascending order, the last repeated past
+// them): the GPU compiler builds the loops of every format a pipeline decodes, for each of its live-row matmuls, and a
+// cold 32-row down pipeline took 68 s to build with all 44 on the M5 Max, 0.25 s with one.
 // moe_formats<Count> runs body(F()) with the format type of `format`, one body per distinct format; an id the pipeline
 // does not decode decodes as its first, so every id runs one body.
-constant uint kMoeFormat0 [[function_constant(0)]];
-constant uint kMoeFormat1 [[function_constant(1)]];
-constant uint kMoeFormat2 [[function_constant(2)]];
-constant uint kMoeFormat3 [[function_constant(3)]];
+constant uint kMoeFormat0 [[function_constant(MOE_CONSTANT_FORMAT0)]];
+constant uint kMoeFormat1 [[function_constant(MOE_CONSTANT_FORMAT1)]];
+constant uint kMoeFormat2 [[function_constant(MOE_CONSTANT_FORMAT2)]];
+constant uint kMoeFormat3 [[function_constant(MOE_CONSTANT_FORMAT3)]];
 template <uint Count> struct moe_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if constexpr (Count > 3)
@@ -27,10 +28,9 @@ template <uint Count> struct moe_formats {
   }
 };
 
-// The chained passes' down formats, function constants 4 and 5 (moe_expert_gguf_chained; its gate/up formats are 0-3),
-// as moe_formats<2> switches to the down pass's.
-constant uint kMoeDownFormat0 [[function_constant(4)]];
-constant uint kMoeDownFormat1 [[function_constant(5)]];
+// The chained passes' down formats (moe_expert_gguf_chained), as moe_formats<2> switches to the down pass's.
+constant uint kMoeDownFormat0 [[function_constant(MOE_CONSTANT_DOWN_FORMAT0)]];
+constant uint kMoeDownFormat1 [[function_constant(MOE_CONSTANT_DOWN_FORMAT1)]];
 struct moe_chained_down_formats {
   template <class Body> void operator()(uint format, Body body) const {
     if (kMoeDownFormat1 != kMoeDownFormat0 && format == kMoeDownFormat1)
@@ -39,17 +39,18 @@ struct moe_chained_down_formats {
   }
 };
 
-// Function constant 6, which production never defines, so that kMoeColumnTiles folds to true and an expert's only
-// tile of at most GGUF_COLUMN_ROWS live rows runs the column tile. The instrumented backend defines it true
+// MOE_CONSTANT_STAGED_ONLY, which production never defines, so that kMoeColumnTiles folds to true and an expert's
+// only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile. The instrumented backend defines it true
 // (metal/BackendInstrumentation.hpp: stageExpertTiles): every tile then runs the staged tile, whose 8-, 16-, 32- and
 // 64-row matmuls give a row the same bits (gguf-moe), so that a route's output depends on its own row alone, not on how
 // many rows its step routes to its expert (moe_expert_slab.h).
-constant bool kMoeStagedOnly [[function_constant(6)]];
+constant bool kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
 constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
 
-// Whether a threadgroup of the matrix tile's down pass runs one column tile: that pass's function constant 2, after its
-// two formats, is the column tiles one runs (ops::MoeConfig::downColumnTiles).
-constant bool kMoeOneDownColumnTile = kMoeFormat2 == 1;
+// Whether a threadgroup of the matrix tile's down pass runs one column tile of the column tiles one runs
+// (ops::MoeConfig::downColumnTiles).
+constant uint kMoeDownColumnTiles [[function_constant(MOE_CONSTANT_DOWN_COLUMN_TILES)]];
+constant bool kMoeOneDownColumnTile = kMoeDownColumnTiles == 1;
 
 // The down pass of the MoE experts (ops/MoE.cpp; kernels/shared/moe.metal groups the rows): projection 2 of the
 // tiles' experts over the intermediate, the routed ones in the chunks of the table at the index after the parameters
@@ -464,21 +465,21 @@ template [[host_name("moe_expert_gguf_matrix_gate_up_s0_softcap4_25")]] kernel M
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 0, SoftcappedSwiglu<4, 25>>;
 
-// The gate/up and down passes of a decode step in one dispatch (ops::MoeConfig::chainedPasses, ops/MoE.cpp): the
-// down threadgroups start beside the gate/up pass's last ones, where the passes apart leave cores idle through the
-// gate/up pass's tail and pay a dependent dispatch. Threadgroup i of the grid of the live tiles' G + D threadgroups
-// each (MoeTileCount::chained_grid), G = intermediate / 32 and D = hidden / 64 column tiles a tile, runs gate/up
-// column tile i % G of tile i / G below G * tiles, as moe_expert_gguf_gate_up runs it, and from there down column
-// tile j % D of tile j / D, j = i - G * tiles, as moe_expert_gguf_down does, in the formats of function constants
-// 0-3 (gate/up) and 4-5 (down): every intermediate and output is the bits of the passes apart. A tile's down
+// The gate/up and down passes of a decode step in one dispatch (ops::MoeConfig::chainedPasses, ops/MoE.cpp): the down
+// threadgroups start beside the gate/up pass's last ones, where the passes apart leave cores idle through the gate/up
+// pass's tail and pay a dependent dispatch. Threadgroup i of the grid of the live tiles' G + D threadgroups each
+// (MoeTileCount::chained_grid), G = intermediate / 32 and D = hidden / 64 column tiles a tile, runs gate/up column tile
+// i % G of tile i / G below G * tiles, as moe_expert_gguf_gate_up runs it, and from there down column tile j % D of
+// tile j / D, j = i - G * tiles, as moe_expert_gguf_down does, in the formats of MOE_CONSTANT_FORMAT0-3 (gate/up) and
+// MOE_CONSTANT_DOWN_FORMAT0-1 (down): every intermediate and output is the bits of the passes apart. A tile's down
 // threadgroups wait for its gate/up ones through the tile's counters, which the grouping zeroes (MoeTileCount): each
 // gate/up threadgroup arrives at the tile's count, split_arrive_last's fences around it, and the last marks each down
 // column tile's word ready. A down threadgroup loads its word, at most p.polls times (MOE_CHAINED_POLLS), and runs its
 // tile once it is ready; if it never is, the threadgroup marks it given up and returns, and the last arrival, which
-// finds that mark where it marks the word ready, runs the tile itself. Of the two exchanges the second sees the
-// first's mark, so every down tile runs once, after its tile's gate/up tiles, and no threadgroup waits on another but
-// for its bounded loads. The fences order the handoff. The intermediate also needs
-// device coherence on both sides: a fence alone does not make ordinary device stores visible to another group.
+// finds that mark where it marks the word ready, runs the tile itself. Of the two exchanges the second sees the first's
+// mark, so every down tile runs once, after its tile's gate/up tiles, and no threadgroup waits on another but for its
+// bounded loads. The fences order the handoff. The intermediate also needs device coherence on both sides: a fence
+// alone does not make ordinary device stores visible to another group.
 // The down pass loads its own live rows through that pointer, including the staged matmul's left operand.
 // A Matrix pass runs the matrix tile's two passes instead (moe_matrix_gate_up_tile, moe_matrix_down_tiles), one down
 // column tile a threadgroup, their scale stages and then the parked gate in `stage`.

@@ -76,15 +76,12 @@ char epilogueSuffix(LinearEpilogue epilogue) noexcept {
                                                 : 'g';
 }
 // Specializes the last dispatch's pipeline, a staged or register decode tile of one tensor, to what it stores of its
-// sums (GGUF_DECODE_EPILOGUE) for the epilogue of that suffix. Constants 0-3 are the fused pipelines' (specializeFormats,
-// the int8 tile's row groups).
-static_assert(GGUF_DECODE_EPILOGUE == 4);
+// sums (GGUF_CONSTANT_DECODE_EPILOGUE) for the epilogue of that suffix.
 void specializeEpilogue(metal::CommandGraph &graph, char suffix, FloatOutput destination) {
-  graph.specialize(std::array<uint32_t, 5>{0, 0, 0, 0,
-                                           destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
-                                           : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
-                                           : suffix == 'g'                     ? GGUF_DECODE_UP_WITH_GATE
-                                                                               : GGUF_DECODE_PLAIN});
+  graph.specialize({{GGUF_CONSTANT_DECODE_EPILOGUE, destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32
+                                                    : suffix == 'r'                     ? GGUF_DECODE_RESIDUAL
+                                                    : suffix == 'g'                     ? GGUF_DECODE_UP_WITH_GATE
+                                                                                        : GGUF_DECODE_PLAIN}});
 }
 const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue epilogue) noexcept {
   if (epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix) return b.residual;
@@ -128,17 +125,26 @@ GgufDecodeFusedParams decodeFusedSegments(const LinearPlan &plan, std::span<cons
                        plan, order, bindings);
 }
 
-// Specializes the last dispatch's pipeline to the formats of `segments` (its
-// function constants 0-2, kernels/common/gguf_segments.h fused_formats): each
-// once, ascending, the last repeated to three, so the dispatches of one format
-// set share a pipeline, which builds and holds registers for those alone.
-void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments) {
+// Specializes the last dispatch's pipeline to the formats of its segments, or
+// an oQh pipeline to their codes (function constants GGUF_CONSTANT_FORMAT0-2,
+// kernels/common/gguf_segments.h fused_formats, trellis_codes): each once,
+// ascending, the last repeated to three, so the dispatches of one format set
+// share a pipeline, which builds and holds registers for those alone.
+void specializeFormats(metal::CommandGraph &graph, std::span<const uint32_t> ids) {
+  if (ids.empty() || ids.size() > kFusedSegments)
+    throw std::invalid_argument("a pipeline decodes one to three formats");
   std::array<uint32_t, kFusedSegments> formats{};
-  for (size_t i = 0; i < segments.size(); ++i) formats[i] = segments[i]->formatId;
-  std::sort(formats.begin(), formats.begin() + segments.size());
-  const auto distinct = std::unique(formats.begin(), formats.begin() + segments.size());
+  const auto last = std::copy(ids.begin(), ids.end(), formats.begin());
+  std::sort(formats.begin(), last);
+  const auto distinct = std::unique(formats.begin(), last);
   std::fill(distinct, formats.end(), distinct[-1]);
-  graph.specialize(formats);
+  graph.specialize({{GGUF_CONSTANT_FORMAT0, formats[0]}, {GGUF_CONSTANT_FORMAT1, formats[1]},
+                    {GGUF_CONSTANT_FORMAT2, formats[2]}});
+}
+void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments) {
+  metal::InlineVector<uint32_t, kFusedSegments> formats;
+  for (const QuantizedSegment *s : segments) formats.push_back(s->formatId);
+  specializeFormats(graph, formats);
 }
 
 // A fused projection's segments in tile order: those with the most bytes per
@@ -461,7 +467,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
       requireBytes(b.scratch.rotated, gguf_rotation_int8_bytes(k, rows), "projection int8 rows");
       graph.add("gguf_rotate_int8", {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationInt8Params{k, groups.rows},
                 {k / GGUF_ROTATION_BLOCK, std::min(w.rows, groups.rows), groups.groups}, {GGUF_ROTATION_THREADS, 1, 1});
-      graph.specialize(std::array<uint32_t, 1>{groups.groups});
+      graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups.groups}});
       addGgufStaged(graph, rotated, plain, plan, gate);
       return;
     }
@@ -530,10 +536,10 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
       // The int8 tiles take segments of one format, each format a kernel of its own, specialized to the dispatch's
-      // row groups (function constant 3; 0-2 are the bf16 fused pipelines' formats).
+      // row groups.
       graph.add(std::string("gguf_decode_int8_") + segments.front().name() + "_fused_m" + std::to_string(height),
                 std::move(bindings), params, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize(std::array<uint32_t, 4>{0, 0, 0, groups});
+      graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups}});
       return;
     }
     graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
@@ -808,12 +814,12 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   }
 }
 
-// An oQh projection over the rotated rows: one dispatch of its segments, as a fused GGUF projection's
-// (fusedSegments), the most words per tile first so they do not form the tail, each threadgroup one output block of
-// TRELLIS_OUTPUT_BLOCK columns, the codes function constants (specialized as specializeFormats does formats). On the
-// matrix tile (gguf_matrix_trellis_*, linear_gguf_matrix.metal, named by trellisKernelRows) a threadgroup takes the
-// plan's rows of one K partition, which, split, meet in the partials and a counter per output block; on the prefill
-// tile (gguf_prefill_trellis_*, gguf_prefill_trellis.metal) a tile of TRELLIS_PREFILL_ROWS rows.
+// An oQh projection over the rotated rows: one dispatch of its segments, as a fused GGUF projection's (fusedSegments),
+// the most words per tile first so they do not form the tail, each threadgroup one output block of TRELLIS_OUTPUT_BLOCK
+// columns, the codes function constants (specializeFormats). On the matrix tile (gguf_matrix_trellis_*,
+// linear_gguf_matrix.metal, named by trellisKernelRows) a threadgroup takes the plan's rows of one K partition, which,
+// split, meet in the partials and a counter per output block; on the prefill tile (gguf_prefill_trellis_*,
+// gguf_prefill_trellis.metal) a tile of TRELLIS_PREFILL_ROWS rows.
 static_assert(TRELLIS_PREFILL_SIMDGROUPS * 32 == TRELLIS_OUTPUT_BLOCK, "the oQh prefill tile's simdgroups hold two strips");
 void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                         const LinearPlan &plan) const {
@@ -843,7 +849,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
                            static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
                            static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
   metal::BufferList bindings{b.input};
-  std::array<uint32_t, kFusedSegments> codes{};
+  metal::InlineVector<uint32_t, kFusedSegments> codes;
   uint32_t columns = 0;
   for (size_t i = 0; i < kFusedSegments; ++i) {
     const QuantizedSegment &s = *order[std::min(i, order.size() - 1)];
@@ -854,8 +860,8 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
       params.code[i] = s.trellisCode;
       params.offset[i] = s.columnOffset;
       columns += s.outputSize;
+      codes.push_back(s.trellisCode);
     }
-    codes[i] = s.trellisCode;
     bindings.insert(bindings.end(), {s.plane0, s.plane1, s.meta});
   }
   bindings.insert(bindings.end(), {b.output, residual ? b.residual : b.input});
@@ -868,10 +874,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
     graph.add(kernel, std::move(bindings), params, {columns / TRELLIS_OUTPUT_BLOCK, splits, 1},
               {trellis_tile_threads(staged), 1, 1});
   }
-  std::sort(codes.begin(), codes.begin() + order.size());
-  const auto distinct = std::unique(codes.begin(), codes.begin() + order.size());
-  std::fill(distinct, codes.end(), distinct[-1]);
-  graph.specialize(codes);
+  specializeFormats(graph, codes);
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the

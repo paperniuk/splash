@@ -308,7 +308,7 @@ inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code
 // expert's scale, into the tile's rows of `output` in bf16, as the GGUF passes round them: [grouped row][gate, then
 // up], which the down pass's rotation reads, or the down's outputs, which the combine reads. Grid (the tensors' output
 // blocks, tiles), the pass's grid of live tiles; moe_trellis_threads(TileRows, Staged) threads, or on the strips of 32
-// columns (Wide) MOE_TRELLIS_WIDE_THREADS; the codes function constants 0-2.
+// columns (Wide) MOE_TRELLIS_WIDE_THREADS; the codes function constants GGUF_CONSTANT_FORMAT0-2.
 // The gate and up in threadgroups of their own, as the down's: side by side in one threadgroup, each over all of K,
 // they took 9% more time on the passes of a decode cycle than in two K parts each (35B oQ3h, 16-core M5 Pro).
 template <ushort TileRows, bool Staged, bool Wide>

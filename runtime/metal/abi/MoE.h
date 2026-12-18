@@ -204,6 +204,31 @@ static_assert(sizeof(MoeGatherParams) == 8,
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
 
+// The function constants of the GGUF expert passes
+// (kernels/shared/moe_gguf.metal), by index, which ops/MoE.cpp sets by these
+// names (metal::CommandGraph::specialize):
+// - MOE_CONSTANT_FORMAT0-3: the formats a pass decodes, the gate/up pass's
+//   four of its gate and up tensors, the down pass's two in 0-1, each once,
+//   ascending, the last repeated past them;
+// - MOE_CONSTANT_DOWN_FORMAT0-1: the chained passes' down formats, beside
+//   their gate/up ones in 0-3;
+// - MOE_CONSTANT_DOWN_COLUMN_TILES: the column tiles a threadgroup of the
+//   matrix tile's down pass runs (ops::MoeConfig::downColumnTiles);
+// - MOE_CONSTANT_STAGED_ONLY, a bool, which production never sets and the
+//   instrumented backend sets by its name (metal/BackendInstrumentation.hpp
+//   stageExpertTiles): past the uint ones, since the host sets every index
+//   below the highest it names as a uint.
+// The oQh passes (kernels/shared/trellis_moe.metal) take their codes as the
+// projections' (metal/abi/Gguf.h GGUF_CONSTANT_FORMAT0-2).
+#define MOE_CONSTANT_FORMAT0 0
+#define MOE_CONSTANT_FORMAT1 1
+#define MOE_CONSTANT_FORMAT2 2
+#define MOE_CONSTANT_FORMAT3 3
+#define MOE_CONSTANT_DOWN_FORMAT0 4
+#define MOE_CONSTANT_DOWN_FORMAT1 5
+#define MOE_CONSTANT_DOWN_COLUMN_TILES 6
+#define MOE_CONSTANT_STAGED_ONLY 7
+
 // A GGUF expert pass of one projection (the down pass,
 // moe_expert_gguf_m<rows>_down; kernels/common/moe_gguf_expert_tile.h):
 // routed expert e's planes start at row local * output_size of the

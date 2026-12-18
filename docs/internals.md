@@ -1548,7 +1548,7 @@ tile's `gguf_matrix_<e>_<m16|m32|w32>` and the prefill tile's `gguf_prefill_<for
 shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
 `gguf_decode_<format>_m<rows>` and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
-(`GGUF_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
+(`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as
 `moe_expert_gguf_m<rows>_gate_up`, with their down pass `moe_expert_gguf_m<rows>_down`, and on the
 matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused`,

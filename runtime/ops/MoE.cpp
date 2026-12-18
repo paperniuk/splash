@@ -144,9 +144,10 @@ std::string routingKernel(std::string name, MoeShape shape, std::string_view Com
   return name;
 }
 
-// The formats an expert pass decodes, its pipeline's function constants:
-// each once in ascending order, the last repeated past them, so passes of one
-// format set share a pipeline (moe_gguf.metal, moe_formats).
+// The formats an expert pass decodes, its pipeline's function constants
+// (metal/abi/MoE.h MOE_CONSTANT_*): each once in ascending order, the last
+// repeated past them, so passes of one format set share a pipeline
+// (moe_gguf.metal, moe_formats).
 template <size_t Count>
 std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   std::sort(formats.begin(), formats.end());
@@ -211,14 +212,10 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
-  const uint32_t downColumnTiles = plan.configuration().downColumnTiles;
   // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
   // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
   // down pass's.
   if (group.chained && range == MOE_TILES_ALL) {
-    std::array<uint32_t, 6> formats{};
-    std::copy(gateUpFormats.begin(), gateUpFormats.end(), formats.begin());
-    std::copy(downFormats.begin(), downFormats.end(), formats.begin() + 4);
     graph.add(kernel + (mixed ? "_chained_mixed" : "_chained") + slices + activation,
               {plan.readsInPlace() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
                gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
@@ -229,7 +226,9 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
               {(group.gate_up_columns + group.down_columns) * tiles, 1, 1},
               metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
               {GGUF_STAGED_THREADS, 1, 1});
-    graph.specialize(formats);
+    graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
+                      {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]},
+                      {MOE_CONSTANT_DOWN_FORMAT0, downFormats[0]}, {MOE_CONSTANT_DOWN_FORMAT1, downFormats[1]}});
     graph.addresses(weights.chunks.planes());
     return;
   }
@@ -239,7 +238,8 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
              up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
              scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes},
             gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS, 1, 1});
-  graph.specialize(gateUpFormats);
+  graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
+                    {MOE_CONSTANT_FORMAT2, gateUpFormats[2]}, {MOE_CONSTANT_FORMAT3, gateUpFormats[3]}});
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel + "_down" + slices,
@@ -247,8 +247,10 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS, 1, 1});
   // The matrix tile's pass also takes the column tiles a threadgroup runs.
-  if (plan.configuration().matrixTile) graph.specialize(std::array{downFormats[0], downFormats[1], downColumnTiles});
-  else graph.specialize(downFormats);
+  if (plan.configuration().matrixTile)
+    graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]},
+                      {MOE_CONSTANT_DOWN_COLUMN_TILES, plan.configuration().downColumnTiles}});
+  else graph.specialize({{MOE_CONSTANT_FORMAT0, downFormats[0]}, {MOE_CONSTANT_FORMAT1, downFormats[1]}});
   graph.addresses(weights.chunks.planes());
 }
 
@@ -359,8 +361,8 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
               {k / block, tiles, tileRows}, {trellis_rotation_threads(block), 1, 1});
     graph.addresses(weights.chunks.planes());
   };
-  // A pass of `p` (and `second`, the up beside the gate): its codes, function constants 0-2, each once in ascending
-  // order, the last repeated past them.
+  // A pass of `p` (and `second`, the up beside the gate): its codes, function constants GGUF_CONSTANT_FORMAT0-2
+  // (passFormats).
   const bool staged = plan.configuration().trellisStaged;
   const bool wide = plan.configuration().trellisWide;
   const std::string kernel =
@@ -377,9 +379,10 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                                    sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {wide ? MOE_TRELLIS_WIDE_THREADS : moe_trellis_threads(tileRows, staged), 1, 1});
-    const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
-                   high = std::max(p.routed.trellisCode, p.shared.trellisCode);
-    graph.specialize(std::array<uint32_t, 3>{low, high, high});
+    const std::array<uint32_t, 3> codes =
+        passFormats<3>({p.routed.trellisCode, p.shared.trellisCode, p.shared.trellisCode});
+    graph.specialize(
+        {{GGUF_CONSTANT_FORMAT0, codes[0]}, {GGUF_CONSTANT_FORMAT1, codes[1]}, {GGUF_CONSTANT_FORMAT2, codes[2]}});
     graph.addresses(weights.chunks.planes());
   };
   rotate(buffers.input, weights.gate, 0, MOE_TRELLIS_GATHER);
