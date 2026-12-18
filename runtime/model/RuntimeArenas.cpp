@@ -101,7 +101,7 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
                    .lanes = target.lanes,
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
                    .moe = {},
-                   .stepSplits = target.lanes > 1 && target.kvLayout.reads == kv::Reads::EveryPage &&
+                   .stepSplits = ops::decodeStepSplits(target.lanes, target.kvLayout.reads) &&
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
                                             geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
@@ -381,7 +381,8 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
   const uint32_t draftLanes = draftArenaLanes(geometry, operators);
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const auto tensor = static_cast<DecodeTensor>(index);
-    const uint32_t shares = decodeTensorLanes(tensor, draftRowTensor(tensor) ? draftLanes : geometry.target.lanes);
+    const uint32_t shares =
+        decodeTensorLanes(tensor, decodeTensorArenaLanes(tensor, geometry.target.lanes, draftLanes));
     bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[index], shares, "decode tensor")), "decode arena");
   }
   return bytes;

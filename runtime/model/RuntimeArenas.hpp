@@ -854,6 +854,13 @@ constexpr uint32_t decodeTensorCount =
     return false;
   }
 }
+// The lanes decode tensor `tensor` holds in an arena of `lanes` lanes whose
+// draft row tensors hold `draftLanes` (draftArenaLanes): a draft row
+// tensor's those, any other's the arena's.
+[[nodiscard]] constexpr uint32_t decodeTensorArenaLanes(DecodeTensor tensor, uint32_t lanes,
+                                                        uint32_t draftLanes) noexcept {
+  return draftRowTensor(tensor) ? draftLanes : lanes;
+}
 // The lanes' shares a decode tensor's slice of `lanes` lanes holds: a row
 // tensor's the storage rows of a step of that many lanes (stepStorageRows)
 // in shares of kDecodeRows, and each lane's of the others.
@@ -973,10 +980,9 @@ public:
 
   // The lanes the arena holds (QwenTargetGeometry::lanes).
   [[nodiscard]] uint32_t lanes() const noexcept { return geometry_.target.lanes; }
-  // The lanes `tensor` holds, its slices' most: a draft row tensor's the
-  // draft's storage (draftArenaLanes), any other's the arena's.
+  // The lanes `tensor` holds, its slices' most (decodeTensorArenaLanes).
   [[nodiscard]] uint32_t lanes(DecodeTensor tensor) const noexcept {
-    return draftRowTensor(tensor) ? draftLanes_ : lanes();
+    return decodeTensorArenaLanes(tensor, lanes(), draftLanes_);
   }
 
   // Share `lane` of `tensor`.

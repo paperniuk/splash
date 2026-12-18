@@ -208,6 +208,13 @@ struct AttentionOutputRows final {
   LinearInput input = LinearInput::Plain;
 };
 
+// Whether a decode step of `lanes` lanes whose KV is read as `reads` leaves
+// its splits to the device (AttentionPlan::stepSplits), which lists them in
+// AttentionRows::splits: the dense reads of more than one lane.
+[[nodiscard]] constexpr bool decodeStepSplits(uint32_t lanes, kv::Reads reads) noexcept {
+  return lanes > 1 && reads == kv::Reads::EveryPage;
+}
+
 // The attention of a command's sequences (at most a batch's) for one layer
 // variant, planned once a step: each sequence's history splits and the tiles
 // of it that run, the plan's kernels, and the dispatches of a split and a
