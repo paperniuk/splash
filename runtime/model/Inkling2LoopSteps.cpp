@@ -22,7 +22,7 @@ static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
 
 uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
-  return decode ? stepStorageRows(g.stepRows()) : kChunkRows;
+  return decode ? g.stepStorageRows() : kChunkRows;
 }
 
 // Places a prefill chunk's or a decode step's scratch tensors. Persistent
@@ -153,7 +153,7 @@ Inkling2LoopScratch Inkling2LoopSteps::prefillScratch(uint32_t index) const {
 }
 
 Inkling2LoopScratch Inkling2LoopSteps::verifyScratch() const {
-  const uint32_t rows = stepStorageRows(geometry_.stepRows());
+  const uint32_t rows = geometry_.stepStorageRows();
   Inkling2LoopScratch scratch{.planeRows = rows};
   for (const Placed &tensor : decodeTensors_)
     scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);

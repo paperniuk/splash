@@ -157,7 +157,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
       // position.
-      step.scratch = steps_.verifyScratch(stepStorageRows(geometry_.stepRows()));
+      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows());
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       std::vector<metal::MetalBuffer> indexTables;
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {

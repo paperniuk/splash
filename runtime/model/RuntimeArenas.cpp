@@ -96,9 +96,9 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
   const QwenTargetGeometry &target = geometry.target;
   // The attention of a step of its lanes, and the MoE plan of every step of
   // up to its most rows.
-  TargetRows shape{.rows = stepStorageRows(target.stepRows()),
+  TargetRows shape{.rows = target.stepStorageRows(),
                    .chunks = 1,
-                   .chunkRows = stepStorageRows(target.stepRows()),
+                   .chunkRows = target.stepStorageRows(),
                    .lanes = target.lanes,
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
                    .moe = {},

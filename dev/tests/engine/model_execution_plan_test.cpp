@@ -297,7 +297,7 @@ void checkGateUpLayers() {
                     scratch.partials >= required.partials && scratch.counters >= required.counters &&
                     scratch.loraRows >= required.loraRows && scratch.loraDown >= required.loraDown &&
                     model::DecodeArena::gateScratchBytes(geometry, plans) >= plan.gateScratchBytes() &&
-                    model::stepStorageRows(geometry.target.stepRows()) >= plan.storageRows(),
+                    geometry.target.stepStorageRows() >= plan.storageRows(),
                 "the decode arena cannot hold the mixed gate/up plan");
       }
       if (updated) updated->lora = {};

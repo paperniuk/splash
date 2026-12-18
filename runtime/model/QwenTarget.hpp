@@ -131,8 +131,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
   // it reserves none and selects in one pass.
   bool shardedSelection = true;
-  // The most rows of its decode steps (ExecutionLimits::stepRows).
+  // The most rows of its decode steps (ExecutionLimits::stepRows), and the
+  // rows every tensor their plans store rows in holds (model::stepStorageRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  [[nodiscard]] constexpr uint32_t stepStorageRows() const noexcept { return model::stepStorageRows(stepRows()); }
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
