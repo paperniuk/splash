@@ -371,21 +371,12 @@ def parse_queue_size(value):
 
 def queue_size(args):
     """The requests admitted at once: --queue-size, raised to
-    --max-concurrent-requests where it is set below them (queue_size_raised),
-    or for auto twice --max-concurrent-requests, at least
-    DEFAULT_QUEUE_SIZE."""
+    --max-concurrent-requests where it is set below them, as lanes the queue
+    could not fill would never all run, or for auto twice
+    --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
     if args.queue_size is not None:
         return max(args.queue_size, args.max_concurrent_requests)
     return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
-
-
-def queue_size_raised(args):
-    """Whether --queue-size is set below --max-concurrent-requests, which
-    1.8.2 started with and the start raises with a warning rather than
-    refuses: lanes the queue could not fill would never all run."""
-    return (
-        args.queue_size is not None and args.queue_size < args.max_concurrent_requests
-    )
 
 
 def parse_concurrent_requests(value):

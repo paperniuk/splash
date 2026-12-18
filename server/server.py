@@ -1506,6 +1506,8 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        # The requests the server and the engine admit at once.
+        admitted = serve_options.queue_size(args)
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.
@@ -1513,7 +1515,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=serve_options.queue_size(args),
+            request_capacity=admitted,
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1542,11 +1544,11 @@ def main():
                 "that can reach this server use it",
                 error=True,
             )
-        if serve_options.queue_size_raised(args):
+        if args.queue_size is not None and args.queue_size != admitted:
             print_status(
                 f"Warning · --queue-size {args.queue_size} admits fewer requests "
                 f"than --max-concurrent-requests {args.max_concurrent_requests} "
-                f"runs; it admits {serve_options.queue_size(args)}",
+                f"runs; it admits {admitted}",
                 error=True,
             )
         thinking_codec = ThinkingCodec(load_thinking_key())
@@ -1612,7 +1614,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
-            pending_limit=serve_options.queue_size(args),
+            pending_limit=admitted,
         )
         runtime.on_warming = warming
         runtime.start()

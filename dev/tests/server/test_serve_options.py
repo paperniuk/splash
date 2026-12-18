@@ -451,22 +451,12 @@ class ServeOptionsTests(unittest.TestCase):
                 (["--max-concurrent-requests=64"], 128),
                 (["--max-concurrent-requests=64", "--queue-size=auto"], 128),
                 (["--max-concurrent-requests=64", "--queue-size=64"], 64),
+                (["--max-concurrent-requests=64", "--queue-size=32"], 64),
                 (["--queue-size=8"], 8),
             ):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     args = parse([*required, *arguments])
                     self.assertEqual(serve_options.queue_size(args), size)
-            with self.subTest(parser=parse.__module__, raised="below the lanes"):
-                args = parse(
-                    [*required, "--max-concurrent-requests=64", "--queue-size=32"]
-                )
-                self.assertTrue(serve_options.queue_size_raised(args))
-                self.assertEqual(serve_options.queue_size(args), 64)
-            with self.subTest(parser=parse.__module__, raised="at the lanes"):
-                args = parse(
-                    [*required, "--max-concurrent-requests=64", "--queue-size=64"]
-                )
-                self.assertFalse(serve_options.queue_size_raised(args))
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(
