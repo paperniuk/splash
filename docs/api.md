@@ -540,12 +540,7 @@ memory that runs short writes it to the SSD cache as any, so the next turn
 resumes after the reply under memory pressure too, and so is the state of each
 later such turn. A reply that ends within that shared page, a short tool call,
 keeps the opportunistic state: its next turn computes under 32 tokens again
-where memory ran short. The state before the generation prompt is opportunistic
-too where it lies under 2,048 tokens past the system prompt and tools and its
-request resumed from no state past them, as a conversation's first turn does: a
-one-off request costs the cache nothing beyond its system prompt and tools, and
-where memory ran short the conversation's second turn resumes after them,
-prefilling under 2,048 tokens more.
+where memory ran short.
 
 Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,

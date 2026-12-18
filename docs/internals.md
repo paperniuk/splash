@@ -2833,8 +2833,8 @@ take is skipped, not a stop:
    back, not at the idle release. The period has no option of its own: a
    shorter one would give back the buffers of conversations the cache takes as
    going on, a longer one keep them for conversations it takes as paused.
-2. Cached units that free memory now (copied, dead or needing no write, an
-   opportunistic state among them), in the cache's one order
+2. Cached units that free memory now (copied, dead or needing no write, a
+   reply's opportunistic state among them), in the cache's one order
    (`Cache::walkFor`).
 3. Caches the model rebuilds on use: the vision encoder's scratch, images'
    encoded rows, idle history staging, the SSD cache's state staging while
@@ -2962,11 +2962,11 @@ takes (8.5 s for Qwen3.8-27B at Q8_0): while it holds no request, each control
 pass is the host's pass for the whole cache, certain reuse too
 (`MemoryGovernor::setReleased`), repeated as its writes land, so an idle engine
 gives back its cache as well as its weights. Every state a reclaim takes
-from RAM, but an opportunistic state, a reply's or a replay point's no request
-kept (below), is written to the SSD cache first while the tier takes the write,
-with the KV it restores through, so a resume point or a queued chain that goes
-keeps its SSD copy: its turn starts with a restore read rather than a prefill.
-With no SSD cache it is dropped and prefilled again.
+from RAM, but a reply's opportunistic state
+(below), is written to the SSD cache first while the tier takes the write, with
+the KV it restores through, so a resume point or a queued chain that goes keeps
+its SSD copy: its turn starts with a restore read rather than a prefill. With
+no SSD cache it is dropped and prefilled again.
 
 The engine's own optional work (the Index runway's refill with no Spill lane in
 service) takes no unit at all: its rights are the
@@ -3220,9 +3220,8 @@ units that free now past an uncopied one before it waits for that unit's
 write, which stays at the head for copies ahead of need to make.
 
 Reclaim writes every state it evicts to the SSD cache, checkpoints and points
-a conversation went on from too, but an opportunistic state, a reply's or a
-replay point's no request kept, which it drops, and the SSD cache keeps them by
-its own LRU.
+a conversation went on from too, but a reply's opportunistic state, which it
+drops, and the SSD cache keeps them by its own LRU.
 A state's write copies it into the one staging buffer, so while no other write
 holds that buffer its RAM frees at once, and with it the blocks of its chain
 that already have a copy; a claim that cannot wait takes it too. What frees
@@ -3455,23 +3454,6 @@ token resumes instead.
 Until the request ends, suspended or not, that replay point is in use, and so is
 the KV it restores through. When the last request using it ends, the point
 becomes the newest ordinary state; the older points on its chain keep their age.
-
-A point none of its requests keeps (`Engine::Request::keepsReplayPoint`) rests
-an opportunistic checkpoint instead, as a reply's state does (below): a claim
-takes it first and never writes it, and it is no resume point. A request keeps
-its point when its start resumed from a state past its head, as a later turn
-or the same prompt again does; when the point is the head's own state, which
-new conversations start from; or when the point lies
-`WriteBehind::kMinimumTokens` or more past the head, where recomputing it costs
-more than writing it. A one-shot that resumed at its head or before, its point
-under 2,048 tokens past it, so leaves no more than the head's state, and a
-conversation's first turn, which looks like such a one-shot until its second
-turn comes, costs that turn, once its point went, a prefill of under 2,048
-tokens from the head to the point. Kept ordinary, the points of distinct
-one-shots filled a 48 GiB limit's cache with 741 states, 14.44 GiB, none in use
-(#1219), ahead of idle conversations, and a reclaim with an SSD cache wrote each
-there.
-
 The cache gives up in one order, written once (`Cache::phaseAfter`), which the
 walk and its count both read:
 

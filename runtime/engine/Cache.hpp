@@ -894,7 +894,7 @@ public:
                                         bool checkpoint, std::optional<uint64_t> lane = std::nullopt);
   // The request holding the handle is unfinished and its conversation
   // resumes from the state at this block: see StateCache::useState.
-  [[nodiscard]] StateUse useState(uint64_t kvBlock, bool keep) { return states_.useState(kvBlock, keep); }
+  [[nodiscard]] StateUse useState(uint64_t kvBlock) { return states_.useState(kvBlock); }
   // A state at this block is in use, published or yet to be: its writes
   // pass the disk tier's write budget.
   [[nodiscard]] bool stateInUse(uint64_t kvBlock) const noexcept { return states_.inUse(kvBlock); }
