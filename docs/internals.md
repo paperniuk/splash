@@ -1701,9 +1701,9 @@ dispatch lists (`ops::AttentionPlan`), each sequence's split count as kernel sel
 gives it, or, of a decode step's several dense lanes, the one the device lists for it. A decode
 step's workspace holds the most splits its lanes take together (`ops::PagedAttention::stepSlots`): a
 dense step's as many as one lane's, or as fill eight threadgroups a core where that is more, and one
-for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse layout's eight lanes' most
-(`ops::kAttentionLanes`), which a step of any lanes fits in one dispatch, as its lanes fill at most
-four threadgroups a core together.
+for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse step's as many as fill four
+threadgroups a core, which its lanes share, or one for each tile of its lanes' two where those are
+more, 4.2 MB at four lanes of Qwen4-35B-A3B on 32 cores and 16.9 MB at 64.
 Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's

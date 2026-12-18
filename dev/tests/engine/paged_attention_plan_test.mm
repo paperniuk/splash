@@ -483,7 +483,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   // sparse one's take their own, here on a device of unknown cores the most.
   const uint32_t stepSlots =
       sparse ? SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits
-             : ops::PagedAttention::stepSlots(queryHeads, layout, SPLASH_MAXIMUM_BATCH_WIDTH, kCores);
+             : ops::PagedAttention::stepSlots(queryHeads, layout, SPLASH_MAXIMUM_BATCH_WIDTH, kApple10On32Cores);
   const ops::AttentionCalibration row = sparse ? kApple10Row : kApple10On32Cores;
   std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
   for (uint32_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = sequenceOf(1'000'000 - lane, kLaneRows);
@@ -532,18 +532,18 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 // (checkListedSplits): the plan gives it each lane's pages and the splits it
 // takes alone, the most it takes, in one dispatch of at most stepSlots tile
 // splits, the tile's costs and the device's cores. One lane alone keeps its
-// own, as a sparse step's lanes do. The step scores the queries its lanes' own
-// splits would, INT8 or not.
+// own, as a sparse step's lanes do on a device of unknown cores, by whose row
+// these plan them. The step scores the queries its lanes' own splits would,
+// INT8 or not.
 void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
+  const auto rowOn = [&](uint32_t cores) { return test::onCores(kTileRow, sparse ? 0 : cores); };
   const auto plan = [&](std::span<const kv::ChunkedPrefillParams> lanes, ops::StepKind step, uint32_t cores = kCores,
                         uint32_t slots = SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits) {
-    ops::AttentionCalibration row = kTileRow;
-    if (!sparse) row.cores = cores;
-    return planOf(lanes, step, queryHeads, layout, kInt8, slots, row);
+    return planOf(lanes, step, queryHeads, layout, kInt8, slots, rowOn(cores));
   };
   const auto most = [&](uint32_t lanes, uint32_t cores) {
-    return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, cores);
+    return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, rowOn(cores));
   };
   for (const uint32_t rows : {1U, kLaneRows, kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
     for (const uint32_t history : {0U, 2048U, 7161U, 65'536U, 1'000'000U}) {
@@ -562,7 +562,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
                   "a decode step's lanes plan other splits than alone");
           // A step's workspace (stepSlots) holds its lanes in one dispatch,
           // one lane of a long history beside lanes of none too; a sparse
-          // step's as far as kAttentionLanes.
+          // step's on a device of unknown cores as far as kAttentionLanes.
           std::vector<kv::ChunkedPrefillParams> steep(lanes, sequenceOf(0, rows));
           steep.back() = one[0];
           if (!sparse || lanes <= ops::kAttentionLanes)
@@ -590,9 +590,24 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
         }
     }
   for (const uint32_t lanes : {0U, SPLASH_MAXIMUM_BATCH_WIDTH + 1})
-    rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kCores); },
+    rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kApple10On32Cores); },
             "invalid attention sequences", "a workspace of no lanes or more than a batch was sized");
-  if (sparse) return;
+  if (sparse) {
+    // A sparse step's most splits on a device of known cores: those that fill
+    // four threadgroups a core, two of them a split of a tile's parts for each
+    // of the two KV heads, or one a tile of every lane's two where those are
+    // more, and no lane's more than a tile takes; on one of unknown cores,
+    // eight lanes' most.
+    const auto on = [&](uint32_t lanes, uint32_t cores) {
+      return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, test::onCores(kTileRow, cores));
+    };
+    require(layout.kvHeads == 2 && on(1, 1) == 2 && on(1, 10) == 10 && on(5, 10) == 10 && on(6, 10) == 12 &&
+                on(64, 10) == 128 && on(4, kCores) == 32 && on(16, kCores) == 32 && on(17, kCores) == 34 &&
+                on(64, kCores) == 128 && on(4, 40) == 40 && on(1, 80) == 80 && on(64, 80) == 128 &&
+                on(1, 256) == 128 && on(2, 256) == 256 && on(1, 0) == 128 && on(8, 0) == 1024 && on(64, 0) == 1024,
+            "a sparse decode step's most splits are another count");
+    return;
+  }
   // A step's most splits: one lane's, and one for every other, or eight
   // threadgroups a core where those are more, within a dispatch's.
   const uint32_t groups = layout.kvHeads * denseTileParts(queryHeads, layout);

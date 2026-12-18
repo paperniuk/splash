@@ -269,7 +269,7 @@ AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHead
 AttentionWorkspace ExecutionPlans::stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout,
                                                           uint32_t lanes) const {
   return PagedAttention::workspace(
-      PagedAttention::stepSlots(queryHeads, layout, lanes, calibration().attention.cores), queryHeads, layout);
+      PagedAttention::stepSlots(queryHeads, layout, lanes, calibration().attention), queryHeads, layout);
 }
 
 // The draft workspace is linear in the lanes at a lane's splits, which never
