@@ -856,6 +856,36 @@ class CheckTests(unittest.TestCase):
         self.assertFalse([f for f in result["failures"] if f.startswith("G9")])
         self.assertIn("G9: the longest wait for memory 45000 ms", result["notes"])
 
+    def test_the_estimates_scheduler_is_the_engines(self):
+        # first_token_waits models the engine's scheduler: a long prompt is
+        # one of more uncached tokens than a prefill chunk
+        # (runtime/metal/abi/ExecutionGeometry.h), and the overdue rule's lanes
+        # and most time and the default shares are Scheduler.hpp's.
+        root = Path(__file__).resolve().parents[3]
+        geometry = (root / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        scheduler = (root / "runtime/engine/Scheduler.hpp").read_text()
+
+        def value(pattern, source):
+            (found,) = re.findall(pattern, source)
+            return float(found.replace("'", ""))
+
+        self.assertEqual(
+            (
+                value(r"#define SPLASH_PREFILL_TOKEN_BUDGET (\d+)u", geometry),
+                value(r"kOvertakeLanes = (\d+);", scheduler),
+                value(r"kMostOvertakenMilliseconds = ([\d']+\.\d+);", scheduler) / 1000,
+                value(r"double decodeShare = ([\d.]+);", scheduler),
+                value(r"double longPromptShare = ([\d.]+);", scheduler),
+            ),
+            (
+                check.CHUNK_TOKENS,
+                check.OVERTAKE_LANES,
+                check.MOST_OVERTAKEN_S,
+                check.DECODE_SHARE,
+                check.LONG_PROMPT_SHARE,
+            ),
+        )
+
     def test_a_clients_own_last_request_is_not_in_flight(self):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at

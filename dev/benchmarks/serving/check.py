@@ -113,7 +113,9 @@ STORE_HORIZON_S = 60
 # Where none are sent, as between a churn run's cold rounds, the long work
 # has the whole rate. A server from 1.9.0 on holds long prompts to
 # LONG_PROMPT_SHARE (the engine's SchedulerConfig::longPromptShare), which
-# /status does not report.
+# /status does not report. CHUNK_TOKENS is the engine's prefill chunk
+# (SPLASH_PREFILL_TOKEN_BUDGET), and the serving benchmark's tests hold each
+# of these to the engine's source.
 CHUNK_TOKENS = 2048
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
