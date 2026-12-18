@@ -645,14 +645,14 @@ struct TimedHarness final {
   std::map<uint64_t, double> submitted;
 };
 
-// The 27B's 64K prompt beside two decoders: each unit takes at most a tenth
-// past G, or for one of its first three, which a cost line of few commands
-// cuts, past the time that a unit cut before any command ran,
-// Scheduler::kUnmeasuredRows rows, takes where it starts, where that is
-// longer; a decoder's gap holds one unit and a decode command, so no more than
-// those bounds; and the prompt slows by what its units pay of the profile's
-// 132 ms a command (kDense27B): it prefills a third slower than alone.
-constexpr double kLongPromptSlowdown = 1.4;
+// The 27B's 64K prompt beside two decoders: G holds some 120 of its rows
+// (kDense27B: 132 ms a command, 2.97 ms a row), so every unit holds the
+// floor's 512 (Scheduler::kFloorRows) and takes at most a tenth past what
+// those take where it starts, 1.66 s at the prompt's start and 2.64 s at its
+// end; a decoder's gap holds one unit and a decode command, so no more than
+// those bounds; and the prompt slows by what its 128 units pay of the
+// profile's 132 ms a command: it prefills a twentieth slower than alone.
+constexpr double kLongPromptSlowdown = 1.06;
 void testLongPromptBesideTwoDecoders() {
   const test::TimingProfile &profile = test::kDense27B;
   // The prompt's prefill time, its decode share taken out.
@@ -678,14 +678,14 @@ void testLongPromptBesideTwoDecoders() {
       }
       longest = std::max(longest, command.wallMilliseconds);
       ++units;
-      const model::PrefillLane unmeasured{.position = 65'536 - left, .rows = engine::Scheduler::kUnmeasuredRows};
+      const model::PrefillLane floor{.position = 65'536 - left, .rows = engine::Scheduler::kFloorRows};
       const double most =
-          engine::Scheduler::kWholeRest *
-          (units <= 3 ? std::max(gap, priced.times({&unmeasured, 1}, 0, 1).wallMilliseconds) : gap);
+          engine::Scheduler::kWholeRest * std::max(gap, priced.times({&floor, 1}, 0, 1).wallMilliseconds);
       left -= command.rows.front();
-      require(!decoders || command.wallMilliseconds <= most,
-              "unit " + std::to_string(units) + " of the long prompt took " +
-                  std::to_string(command.wallMilliseconds) + " ms, more than " + std::to_string(most));
+      require(!decoders || (command.rows.front() == engine::Scheduler::kFloorRows && command.wallMilliseconds <= most),
+              "unit " + std::to_string(units) + " of the long prompt, of " + std::to_string(command.rows.front()) +
+                  " rows, took " + std::to_string(command.wallMilliseconds) + " ms, more than " +
+                  std::to_string(most));
     }
     if (decoders)
       for (const uint64_t decoder : {1u, 2u})

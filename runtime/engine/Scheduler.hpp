@@ -44,12 +44,12 @@ struct SchedulerConfig final {
   // --decode-gap, G: the longest a prefill unit (a command, or one pass of
   // it) may take while requests of equal or higher priority decode, as its
   // commands' measured cost puts it; a unit takes longer only where one layer
-  // of a group does, a cut at its floor does, with the Neural Engine FFN
-  // split at least its least rows, or a rest runs whole: within a tenth past
-  // G, or with the split below its least rows (Scheduler::cutRows). While a
-  // prefill of the decoding lanes' own priority waits, G bounds their decode
-  // cycle too, by its step's predicted cost
-  // (BatchPlan::cycleBoundMilliseconds), where the runtime's step tables
+  // of a group does, a cut at its floor does (Scheduler::kFloorRows, or the
+  // Neural Engine FFN split's least rows where more), or a rest runs whole:
+  // within a tenth past the unit's time, or with the split below its least
+  // rows (Scheduler::cutRows). While a prefill of the decoding lanes' own
+  // priority waits, G bounds their decode cycle too, by its step's predicted
+  // cost (BatchPlan::cycleBoundMilliseconds), where the runtime's step tables
   // price its rows (StepCosts::choose): not the cycles of a target whose
   // experts stream, which its cost line sizes, of --verify-rows all, of a lane
   // count no table prices, or a forced step's (warmup's, a measurement's or a
@@ -225,10 +225,10 @@ private:
 // and attention pairs takes of G, every pass before any command was measured.
 // Any other command runs whole: a chunk, or while a lane of its priority or a
 // higher one decodes (contended), the leader's rows its commands' cost line
-// puts within G at its depth, with the Neural Engine FFN split never fewer
-// than its least rows, or the rest of its prompt (cutRows). A promoted lane
-// leads or joins with at most a chunk while a request of a higher own priority
-// waits to prefill (bounded).
+// puts within G at its depth, never fewer than kFloorRows or the Neural
+// Engine FFN split's least rows where more, or the rest of its prompt
+// (cutRows). A promoted lane leads or joins with at most a chunk while a
+// request of a higher own priority waits to prefill (bounded).
 // A lane joins with the rows that spare it a command of its own where the
 // command's rows, those its chunks end with empty included, its time where it
 // is contended, lanes past a chunk, Index-page lanes and attention pairs
@@ -255,14 +255,20 @@ public:
   // where only commands of a few rows have run, whose time a row says nothing
   // of a chunk's.
   static constexpr double kMostOvertakenMilliseconds = 120'000.0;
-  // The fewest rows the pair bound halves a lane's command to, and a
-  // contended unit's floor (cutRows).
+  // The fewest rows the pair bound halves a lane's command to.
   static constexpr uint32_t kMinimumPrefillRows = 64;
-  // The rows G holds before any command was measured (lineOf).
-  static constexpr uint32_t kUnmeasuredRows = 512;
-  // A contended rest the line puts within a tenth past G runs whole: in two
-  // halves its prompt's first token would wait out a decode command and the
-  // first half's debt more, and the second half another fixed part.
+  // A contended unit's floor, the fewest rows a cut leaves it, where the
+  // Neural Engine split's least rows are not more (cutRows): 1.8.2's. A unit
+  // pays its command's fixed part whatever its rows: cut to the 120 rows G
+  // holds on the M6's dense 27B with its split off (132 ms a command, 2.97 ms
+  // a row), a 64K prompt beside two decoders prefilled 35% slower than alone,
+  // and at the floor 4.8% (engine-sim). Before any command was measured G is
+  // taken to hold as many rows (lineOf): the first unit is one at the floor.
+  static constexpr uint32_t kFloorRows = 512;
+  // A contended rest the line puts within a tenth past a unit's time, G or
+  // what the floor's rows take where that is more, runs whole: in two halves
+  // its prompt's first token would wait out a decode command and the first
+  // half's debt more, and the second half another fixed part.
   static constexpr double kWholeRest = 1.1;
 
   // `limits`: what one prefill command of the model may hold.
@@ -506,7 +512,7 @@ private:
   // The line that prices a command of `rows` rows: its commands' below the
   // least rows of the model's faster path (CommandLimits::minimumUnitRows),
   // whose FFN runs on the GPU alone, or from them; the other's while it has
-  // none; before any command, G over kUnmeasuredRows a row.
+  // none; before any command, G over kFloorRows a row.
   [[nodiscard]] PrefillCost::Line lineOf(uint64_t rows) const;
   // The time the line puts on a command of `lanes`.
   [[nodiscard]] double predicted(std::span<const model::PrefillLane> lanes) const;
@@ -515,12 +521,14 @@ private:
   // where no tile fits.
   [[nodiscard]] uint32_t rowsWithin(model::PrefillLane lane, double milliseconds, uint32_t most) const;
   // A contended unit's rows for `leader`, of at most `most` (its own rows,
-  // which the pair bound may halve), and what sized them: the rest of its
-  // prompt where the line puts that within a tenth past G, two even halves of
-  // it in turn where two units hold it and each holds the Neural Engine
-  // split's least rows, else a unit, the most whole tiles the line puts
-  // within G at its depth, never fewer than the floor, or the rest where that
-  // unit would leave fewer than the split's least rows of it.
+  // which the pair bound may halve), and what sized them. A unit holds the
+  // most whole tiles the line puts within G at its depth, never fewer than
+  // the floor: kFloorRows, or the Neural Engine split's least rows where
+  // more. The rest of its prompt runs whole where the line puts it within a
+  // tenth past the unit's time, G or what the floor's rows take there; in
+  // two even halves in turn where two units within G hold it and neither
+  // half holds fewer rows than the floor or the split takes; and with the
+  // unit where that would leave fewer than the split's least rows of it.
   [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without, that did not end and that no command between its passes holds,
