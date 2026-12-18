@@ -50,6 +50,7 @@ template <uint HeadDim> struct SplashChunkScratch {
   float scales[SplashChunkRows];
   float reduced[Simdgroups * SplashChunkRows];
   atomic_uint raised[1];
+  static_assert(SplashChunkRows <= 32, "a word holds the raised bit of each of a part's rows");
 };
 
 // What the chunk's tiles share from here to splash_chunk_write_rows is inlined
@@ -57,9 +58,10 @@ template <uint HeadDim> struct SplashChunkScratch {
 // address.
 
 // The word of `raised` and the place in it of the bit of one of a part's M
-// rows; and every word set to `value`, by a thread each.
-template <ushort M> constexpr ushort splash_chunk_raised_word(ushort row) { return M > 32 ? row / 32 : 0; }
-template <ushort M> constexpr ushort splash_chunk_raised_place(ushort row) { return M > 32 ? row % 32 : row; }
+// rows, in the row's own type, which leaves a caller's arithmetic as it was;
+// and every word set to `value`, by a thread each.
+template <ushort M, class Row> constexpr Row splash_chunk_raised_word(Row row) { return M > 32 ? row / 32 : 0; }
+template <ushort M, class Row> constexpr Row splash_chunk_raised_place(Row row) { return M > 32 ? row % 32 : row; }
 template <ushort M, class Scratch>
 __attribute__((always_inline)) inline void splash_chunk_set_raised(threadgroup Scratch &scratch, uint value,
                                                                    ushort thread_index) {
@@ -497,7 +499,8 @@ inline void splash_attention_chunk_split(
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
           if (added[r] * largest_scale[General ? r : 0] >= SplashChunkMostWeight)
-            atomic_fetch_or_explicit(&scratch.raised[0], 1u << (y + 8 * r), memory_order_relaxed);
+            atomic_fetch_or_explicit(&scratch.raised[splash_chunk_raised_word<M>(y + 8 * r)],
+                                     1u << splash_chunk_raised_place<M>(y + 8 * r), memory_order_relaxed);
     }
     splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);
