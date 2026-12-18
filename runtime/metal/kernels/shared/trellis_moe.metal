@@ -140,9 +140,18 @@ template [[host_name("moe_trellis_rotate_b4096")]] kernel void moe_trellis_rotat
 // trellis_tile_parts(Staged) K parts, as the dense tile's. Its memory: the sums of one fragment's rows,
 // [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights, which the lanes store
 // as half4.
-template <bool Staged> struct TrellisPassShared {
-  float sums[kMatrixFragmentRows][trellis_tile_parts(Staged) * TRELLIS_OUTPUT_BLOCK];
-  alignas(half4) half stage[Staged ? TRELLIS_TILE_STRIPS : 1][Staged ? 16 * 64 : 1];
+template <bool Staged> struct TrellisPassShared;
+template <> struct TrellisPassShared<false> {
+  float sums[kMatrixFragmentRows][trellis_moe_parts(false, false) * TRELLIS_OUTPUT_BLOCK];
+  alignas(half4) half stage[1][1];
+};
+// Staged: each simdgroup's stage, of up to two K parts (trellis_moe_parts), and over it the sums, which the fold
+// writes past a threadgroup barrier after every simdgroup's last matmul (32 KB, an Apple7 threadgroup's whole memory).
+template <> struct TrellisPassShared<true> {
+  union {
+    alignas(half4) half stage[TRELLIS_TILE_STRIPS * trellis_moe_parts(true, true)][16 * 64];
+    float sums[kMatrixFragmentRows][trellis_moe_parts(true, true) * TRELLIS_OUTPUT_BLOCK];
+  };
 };
 static_assert(alignof(TrellisPassShared<true>) % alignof(half4) == 0 &&
                   __builtin_offsetof(TrellisPassShared<true>, stage) % alignof(half4) == 0,
@@ -156,11 +165,9 @@ template <ushort Fragments, bool Staged, class StripOf, class Finish>
 inline void trellis_matrix_pass(device const bfloat *x, uint input_size, uint code, uint live, uint local0,
                                 StripOf strip_of, uint sg, uint lane, threadgroup TrellisPassShared<Staged> &shared,
                                 Finish finish) {
-  constexpr uint Parts = trellis_tile_parts(Staged), Simdgroups = trellis_tile_threads(Staged) / 32;
+  const uint Parts = trellis_moe_parts(Staged, kTrellisSimdgroupMma != 0), Simdgroups = Parts * TRELLIS_TILE_STRIPS;
   const uint strip = sg % TRELLIS_TILE_STRIPS, part = sg / TRELLIS_TILE_STRIPS;
-  trellis_strip_sums<Fragments, Staged, false>(
-      x, x, input_size, strip_of((local0 + strip * 16) / 16), code, part, input_size / 64, Parts, ushort(lane),
-      shared.stage[Staged ? strip : 0], [&](ushort fi, auto elements) __attribute__((always_inline)) {
+  const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint first = uint(fi) * kMatrixFragmentRows,
                    rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -174,7 +181,16 @@ inline void trellis_matrix_pass(device const bfloat *x, uint input_size, uint co
             for (uint q = 0; q < Parts; ++q) total += shared.sums[r][q * TRELLIS_OUTPUT_BLOCK + j * 32 + lane];
             return total;
           });
-      });
+      };
+  device const uint *strip_tiles = strip_of((local0 + strip * 16) / 16);
+  // Up to 8 rows on Apple7/8's staged tile: the native 8 x 8 matrices (trellis_strip_sums8) in place of matmul2d.
+  if constexpr (Staged && Fragments == 1) {
+    if (kTrellisSimdgroupMma && live <= 8)
+      return trellis_strip_sums8<false>(x, x, input_size, strip_tiles, code, part, input_size / 64, Parts,
+                                        ushort(lane), live, shared.stage[sg], fold);
+  }
+  trellis_strip_sums<Fragments, Staged, false>(x, x, input_size, strip_tiles, code, part, input_size / 64, Parts,
+                                               ushort(lane), shared.stage[Staged ? sg : 0], fold);
 }
 
 // A pass's tile of `live` rows on the matrix sums of the fragments that hold them (at most TileRows / 16), whatever
@@ -209,7 +225,7 @@ inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code
 // and up side by side in one threadgroup, each over all of K, took 9% more time on the passes of a decode cycle
 // (35B oQ3h, 16-core M5 Pro).
 template <ushort TileRows, bool Staged>
-kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+[[max_total_threads_per_threadgroup(512)]] kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                              device const uint *tile_count [[buffer(2)]], device const uint *slots [[buffer(3)]],
                              device const float *expert_scales [[buffer(4)]],
                              device const uchar *tiles0 [[buffer(5)]], device const uchar *signs0 [[buffer(6)]],

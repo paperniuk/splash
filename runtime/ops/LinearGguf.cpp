@@ -910,7 +910,13 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   std::sort(codes.begin(), codes.begin() + order.size());
   const auto distinct = std::unique(codes.begin(), codes.begin() + order.size());
   std::fill(distinct, codes.end(), distinct[-1]);
-  graph.specialize(codes);
+  static_assert(TRELLIS_SIMDGROUP_MMA_CONSTANT == kFusedSegments, "the codes take constants 0-2");
+  if (prefill) return graph.specialize(codes);
+  // The matrix tile's: the codes, then whether Apple7/8's staged tiles run their native 8 x 8 path.
+  std::array<uint32_t, kFusedSegments + 1> constants{};
+  std::copy(codes.begin(), codes.end(), constants.begin());
+  constants[kFusedSegments] = calibration_.simdgroupMma ? 1u : 0u;
+  graph.specialize(constants);
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the

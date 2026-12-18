@@ -484,10 +484,17 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
   const ProjectionCalibration &p = calibration.projection;
   const auto [n, k] = w.matrix;
   if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
-  return {.tile = LinearTile::GgufMatrix,
-          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
+  uint32_t splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
                               n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
-                              calibration.memoryBytesPerSecond)};
+                              calibration.memoryBytesPerSecond);
+  // Apple7/8's staged tile (simdgroupMma) runs one simdgroup a strip over its partition: up to four times the law's
+  // partitions, while each keeps a 64-input unit for each of trellis_tile_parts(false) simdgroups (as LinearPlan
+  // checks), took 10% off a decode step (35B oQ3h, 64-core M1 Ultra).
+  if (trellisStaged(calibration) && calibration.simdgroupMma)
+    for (uint32_t f = 4; f > 1 && k / (2 * splits) >= 64 * trellis_tile_parts(false) && (k / 32) % (2 * splits) == 0;
+         f /= 2)
+      splits *= 2;
+  return {.tile = LinearTile::GgufMatrix, .splits = splits};
 }
 
 // The plan of the shape's flags; where the register tile may run (it runs a
@@ -732,6 +739,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // of up to 16 rows as one tile.
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
+    config.trellisSimdgroupMma = calibration.simdgroupMma;
     config.narrowRows = 0;
     config.int8Passes = false;
     config.chainedPasses = false;

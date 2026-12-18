@@ -460,6 +460,9 @@ struct MoeConfig final {
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
+  // Apple7/8 (KernelCalibration::simdgroupMma): the passes' two K parts on the staged tile and their native 8 x 8
+  // path (TRELLIS_SIMDGROUP_MMA_CONSTANT).
+  bool trellisSimdgroupMma = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
