@@ -27,6 +27,11 @@ def write_jsonl(path: Path, records) -> None:
     path.write_text("".join(json.dumps(record) + "\n" for record in records))
 
 
+# Real churn runs' answered requests (their tag, start, t, ttft, prompt and
+# cached), one file a run.
+CHURN_TRACES = Path(__file__).resolve().parents[1] / "fixtures" / "serving"
+
+
 def status(t, rows=0, tokens=0, **fields):
     document = {
         "scheduler": {
@@ -855,34 +860,28 @@ class CheckTests(unittest.TestCase):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
         # 90.04 s; the work ahead of it is still only its own uncached tokens,
-        # 9,000 at the run's long-prompt share, 0.35 by default, a half where
-        # the server reports that and all of it where it reports no share, and
-        # what later arrivals may take from it. At the run's rate its own 1,000
-        # take 18 s, which its server's lanes less one, seven at most, make
-        # 54 s at four lanes and past the two minutes at eight and at 64, as
-        # 9,000 are at four; its own 20 take less than a unit of G and the half
-        # of it that owes decode, 2.25 s at four lanes, 5.25 s at eight and at
-        # 64, and 1.2 s, three times their own 0.4, at a G of 250 ms.
+        # with no shorter prompt sent while it waited, and what later arrivals
+        # may take from it. At the run's rate its own 1,000 take 18 s, which
+        # its server's lanes less one, seven at most, make 54 s at four lanes
+        # and past the two minutes at eight and at 64, as 9,000 are at four;
+        # its own 20 take less than a unit of G and the half of it that owes
+        # decode, 2.25 s at four lanes, 5.25 s at eight and at 64, and 1.2 s,
+        # three times their own 0.4, at a G of 250 ms.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
                 for t in range(0, 181, 60)
             ]
 
-        unreported = samples(4)
-        for sample in unreported:
-            del sample["status"]["scheduler"]["long_prompt_share"]
         short = samples(4, scheduler__decode_gap_target_ms=250)
-        for name, observed, tokens, share, overtake in (
-            ("long", samples(4), 9000, 0.35, 120),
-            ("half", samples(4, scheduler__long_prompt_share=0.5), 9000, 0.5, 120),
-            ("unreported", unreported, 9000, 1, 120),
-            ("turn", samples(4), 1000, 1, 54),
-            ("turn eight", samples(8), 1000, 1, 120),
-            ("cached", samples(4), 20, 1, 2.25),
-            ("cached eight", samples(8), 20, 1, 5.25),
-            ("cached sixty-four", samples(64), 20, 1, 5.25),
-            ("cached short", short, 20, 1, 3 * 20 / (9020 / 180.0)),
+        for name, observed, tokens, overtake in (
+            ("long", samples(4), 9000, 120),
+            ("turn", samples(4), 1000, 54),
+            ("turn eight", samples(8), 1000, 120),
+            ("cached", samples(4), 20, 2.25),
+            ("cached eight", samples(8), 20, 5.25),
+            ("cached sixty-four", samples(64), 20, 5.25),
+            ("cached short", short, 20, 3 * 20 / (9020 / 180.0)),
         ):
             with self.subTest(name):
                 run = churn_run(
@@ -913,7 +912,7 @@ class CheckTests(unittest.TestCase):
                     for record, seconds in check.first_token_waits(run)
                 )
                 rate = (9000 + tokens) / 180.0
-                self.assertAlmostEqual(waits["w0-r2"], tokens / share / rate + overtake)
+                self.assertAlmostEqual(waits["w0-r2"], tokens / rate + overtake)
 
     def test_a_starved_first_token_fails(self):
         # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
@@ -922,12 +921,12 @@ class CheckTests(unittest.TestCase):
         # whose first 17,000 the cache holds. The run prefilled 192,000
         # tokens in 900 s, 213 a second, or with the cache hit 190,000, 211 a
         # second. The work ahead of w2's second request is the 18,000 in
-        # flight and its own 3,000, long prompts all, at the long-prompt
-        # share of 0.35, and what later arrivals may take, three times its own
-        # 14 s, 323 s, or with its own 1,000 the 19,000 at the full rate and
-        # three times its own 4.7 s, 104 s: a first token after 621 s, 1.92
-        # times 323 s, is slow, after 676 s, 2.09 times, starved, as 225 s is
-        # for the cache hit, 2.16 times 104 s.
+        # flight and its own 3,000, with no shorter prompt sent while it
+        # waits, and what later arrivals may take, three times its own 14 s,
+        # 141 s, or with its own 1,000 the 19,000 and three times its own
+        # 4.7 s, 104 s: a first token after 209 s, 1.49 times 141 s, is slow,
+        # after 212 s, 1.51 times, starved, as 160 s is for the cache hit,
+        # 1.54 times 104 s.
         def requests(ttft, prompt, cached):
             return [
                 {
@@ -960,9 +959,9 @@ class CheckTests(unittest.TestCase):
             ]
 
         for name, ttft, prompt, cached, ratio, seconds in (
-            ("slow", 621.0, 3000, 0, 1.92, 323),
-            ("starved", 676.0, 3000, 0, 2.09, 323),
-            ("cache hit", 225.0, 18000, 17000, 2.16, 104),
+            ("slow", 209.0, 3000, 0, 1.49, 141),
+            ("starved", 212.0, 3000, 0, 1.51, 141),
+            ("cache hit", 160.0, 18000, 17000, 1.54, 104),
         ):
             with self.subTest(name):
                 run = churn_run(
@@ -985,9 +984,103 @@ class CheckTests(unittest.TestCase):
                     []
                     if name == "slow"
                     else [
-                        f"first token: w2-r2 waited {ttft:g} s, past 2 x {seconds} s, "
+                        f"first token: w2-r2 waited {ttft:g} s, past 1.5 x {seconds} s, "
                         "the prefill time of the work ahead of it at the run's rate"
                     ],
+                )
+
+    def test_shorter_prompts_lead_a_long_one_within_the_share(self):
+        # w0 sends a cold 9,000-token prompt at 0 s and another at 90 s,
+        # whose first token comes 60 s later. w1 sends 1,000-token prompts,
+        # each answered within half a second: four or twenty while w0's
+        # second waits, and one more after its first token. The shorter ones
+        # may take the prefill time the long-prompt share of 0.35 leaves
+        # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
+        # four count whole and twenty as that many; the one sent after its
+        # first token counts not at all, nor does any where the server holds
+        # long prompts to no share. Its own 9,000 give later arrivals the two
+        # minutes at four lanes.
+        def requests(shorter):
+            return [
+                {"tag": "w0-r1", "start": 0.0, "t": 90.0, "ttft": 15.0, "prompt": 9000},
+                {
+                    "tag": "w0-r2",
+                    "start": 90.0,
+                    "t": 200.0,
+                    "ttft": 60.0,
+                    "prompt": 9000,
+                },
+            ] + [
+                {
+                    "tag": f"w1-r{r}",
+                    "start": 90.0 + r,
+                    "t": 90.5 + r,
+                    "ttft": 0.1,
+                    "prompt": 1000,
+                }
+                for r in (*range(1, shorter + 1), 70)
+            ]
+
+        def samples(**fields):
+            return [
+                status(t, memory_plan__budget__maximum_batch_width=4, **fields)
+                for t in range(0, 181, 60)
+            ]
+
+        unshared = samples()
+        for sample in unshared:
+            del sample["status"]["scheduler"]["long_prompt_share"]
+        for name, shorter, observed, counted in (
+            ("four", 4, samples(), 4000),
+            ("twenty", 20, samples(), 9000 / 0.35 - 9000),
+            ("no share", 20, unshared, 0),
+        ):
+            with self.subTest(name):
+                run = churn_run(self.directory, name, requests(shorter), observed)
+                waits = dict(
+                    (record["tag"], seconds)
+                    for record, seconds in check.first_token_waits(run)
+                )
+                rate = (18000 + 1000 * (shorter + 1)) / 200.0
+                self.assertAlmostEqual(waits["w0-r2"], (9000 + counted) / rate + 120)
+
+    def test_a_real_freeze_starves_and_a_real_run_does_not(self):
+        # Two churn runs on the Studio at 18G, judged as on a 1.9.0 server of
+        # four lanes (CHURN_TRACES). On the tree of an 11-18 freeze, the last
+        # of three cold 105K resends sent together at 2,036.8 s waited
+        # 1,056 s for its first token, 1.83 times the 576 s of the work ahead
+        # of it, which dividing all long work by the share had made 1,421 s,
+        # 0.74 times. In 1.7.9's release check none waited more than 0.89
+        # times its own.
+        for name, longest, starved in (
+            (
+                "churn-freeze",
+                "1.83 x",
+                "w2-resend16 waited 1055.54 s, past 1.5 x 576 s",
+            ),
+            ("churn-studio", "0.89 x", None),
+        ):
+            with self.subTest(name):
+                done = [
+                    json.loads(line)
+                    for line in (CHURN_TRACES / f"{name}.jsonl")
+                    .read_text()
+                    .splitlines()
+                ]
+                samples = [status(0, memory_plan__budget__maximum_batch_width=4)]
+                result = check.check_run(churn_run(self.directory, name, done, samples))
+                (note,) = [n for n in result["notes"] if n.startswith("first token")]
+                self.assertTrue(
+                    note.startswith(f"first token: the longest wait {longest} "), note
+                )
+                self.assertEqual(
+                    [f for f in result["failures"] if f.startswith("first token")],
+                    [
+                        f"first token: {starved}, the prefill time of the work ahead "
+                        "of it at the run's rate"
+                    ]
+                    if starved
+                    else [],
                 )
 
     def test_a_store_that_oscillates_fails(self):
