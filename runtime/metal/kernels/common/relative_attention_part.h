@@ -38,8 +38,10 @@
 // reference from the step's largest and rescales what it holds. So a row's
 // bits follow its own scores, whatever rows share its part.
 
-constant constexpr ushort SplashRelativeGroup = 3, SplashRelativeKvHeads = 8, SplashRelativeHeadDim = 128;
-constant constexpr ushort SplashRelativeQueryHeads = SplashRelativeGroup * SplashRelativeKvHeads;
+constant constexpr ushort SplashRelativeGroup = SPLASH_RELATIVE_ATTENTION_GROUP;
+constant constexpr ushort SplashRelativeKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
+constant constexpr ushort SplashRelativeHeadDim = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
+constant constexpr ushort SplashRelativeQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
 // A part's simdgroups, 32 of a head's dimensions each.
 constant constexpr ushort SplashRelativeSimdgroups = SplashRelativeHeadDim / 32;
 // The distances a page's product takes, and those of the last of its tokens
@@ -57,18 +59,14 @@ static_assert(SPLASH_RELATIVE_ATTENTION_TABLE_PAD >= SplashRelativeSpan,
 #define RELATIVE_INLINE __attribute__((always_inline))
 
 // A projection row of relative attention, a row each of the command's packed
-// rows (ops::RelativeAttentionRows): every query head's queries, then their
-// output gates, their relative states and their sinks, each a block. The
-// projection writing them has whole tiles of GGUF_TILE_COLUMNS outputs
-// (ops::Linear), so its rows are Stride apart, the blocks' Width rounded up
-// to a tile; the columns past Width are padding, which nothing reads.
+// rows (ops::RelativeAttentionRows), its blocks where
+// metal/abi/RelativeAttention.h lays them out, its rows Stride apart.
 struct RelativeAttentionRow {
   static constexpr constant uint States = SPLASH_RELATIVE_ATTENTION_STATES;
-  static constexpr constant uint GateOffset = SplashRelativeQueryHeads * SplashRelativeHeadDim;
-  static constexpr constant uint StateOffset = 2 * GateOffset;
-  static constexpr constant uint SinkOffset = StateOffset + SplashRelativeQueryHeads * States;
-  static constexpr constant uint Width = SinkOffset + SplashRelativeQueryHeads;
-  static constexpr constant uint Stride = (Width + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS;
+  static constexpr constant uint GateOffset = SPLASH_RELATIVE_ATTENTION_GATE_OFFSET;
+  static constexpr constant uint StateOffset = SPLASH_RELATIVE_ATTENTION_STATE_OFFSET;
+  static constexpr constant uint SinkOffset = SPLASH_RELATIVE_ATTENTION_SINK_OFFSET;
+  static constexpr constant uint Stride = SPLASH_RELATIVE_ATTENTION_PROJECTION_STRIDE;
 };
 
 // A form a part runs in: products of Rows fused rows, its own and what rows
@@ -556,7 +554,7 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
                     sizeof(scratch.queries) >= M * SPLASH_RELATIVE_ATTENTION_SPLITS * sizeof(float),
                 "the rows' splits lie in memory the steps are done with");
   if (split) {
-    for (uint i = thread_index; i < part.active * splits.count; i += D) {
+    for (uint i = thread_index; i < part.active * splits.count; i += SplashRelativeSimdgroups * 32) {
       const float2 of = *reinterpret_cast<device const coherent(device) float2 *>(
           statistic(i % splits.count, i / splits.count));
       weights[i] = of.x;

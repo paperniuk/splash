@@ -1,7 +1,6 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
-#include "metal/abi/Gguf.h"
 #include "metal/abi/RelativeAttention.h"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -146,20 +145,16 @@ private:
 
 class RelativeAttention final {
 public:
-  static constexpr uint32_t kQueryHeads = 24;
-  static constexpr uint32_t kKvHeads = 8;
-  static constexpr uint32_t kHeadDimension = 128;
+  static constexpr uint32_t kQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
+  static constexpr uint32_t kKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
+  static constexpr uint32_t kHeadDimension = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
   // A sliding layer's 1024 keys: the 1023 before a row and its own
   // (kv::Layout::windowTokens).
   static constexpr uint32_t kWindowTokens = 1023;
-  static constexpr uint64_t kProjectionWidth =
-      uint64_t{kQueryHeads} * (2 * kHeadDimension + SPLASH_RELATIVE_ATTENTION_STATES + 1);
-  // The projection's rows are whole tiles of GGUF_TILE_COLUMNS outputs
-  // (ops::Linear): its columns past kProjectionWidth are padding, which no
-  // kernel reads (kernels/common/relative_attention_part.h
-  // RelativeAttentionRow::Stride).
-  static constexpr uint64_t kProjectionStride =
-      (kProjectionWidth + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS;
+  // A projection row's columns, and the stride of its rows, whole tiles of the
+  // projection's (metal/abi/RelativeAttention.h).
+  static constexpr uint64_t kProjectionWidth = SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH;
+  static constexpr uint64_t kProjectionStride = SPLASH_RELATIVE_ATTENTION_PROJECTION_STRIDE;
   // The most threadgroups of a dispatch, whose parameters name the sequence of
   // every kKvHeads of them, and its counters (RelativeAttentionWorkspace), one
   // each.

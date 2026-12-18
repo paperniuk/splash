@@ -21,7 +21,7 @@ inline float relative_attention_clip(float squares, float clip) {
 // 32 at a time, block after block; and, for INT8 pages, the row's largest
 // magnitude of each.
 struct RelativeAttentionStored {
-  static constexpr constant uint HeadDim = 128, Blocks = HeadDim / 32;
+  static constexpr constant uint HeadDim = SPLASH_RELATIVE_ATTENTION_HEAD_DIM, Blocks = HeadDim / 32;
   // A whole INT8 page's value codes as a prompt chunk's store stages them, in
   // StagedBytes: a dimension's StagedStride apart, padded so that the rows of a
   // simdgroup's dimensions start in other banks.

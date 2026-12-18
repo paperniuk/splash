@@ -175,8 +175,8 @@ RELATIVE_ATTENTION_FORMATS(_lanes_w1023, true, 1023)
 #undef RELATIVE_ATTENTION
 
 // The path commit (kernels/common/kv_path_commit.h) of the pages relative
-// attention stores: 8 KV heads of 128 dimensions, values dimension-major
+// attention stores: its KV heads, values dimension-major
 // (ops::RelativeAttention::addPathCommit).
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, 8, 128, int8_t, false)
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, 8, 128, bfloat, false)
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, int8_t, false)
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, bfloat, false)
 #undef PAGED_ATTENTION_PATH_COMMIT

@@ -16,9 +16,6 @@ namespace splash::ops {
 namespace {
 
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES;
-static_assert(RelativeAttention::kQueryHeads ==
-                  SPLASH_RELATIVE_ATTENTION_GROUP * RelativeAttention::kKvHeads,
-              "a KV head's fused rows are its group's query heads'");
 static_assert(SPLASH_RELATIVE_ATTENTION_PARTS(kNarrowLaneRows) == 1, "a lane of the narrow cap's rows is one part");
 // The grid's threads: a simdgroup per 32 of a head's dimensions.
 constexpr metal::DispatchSize kPartThreads{RelativeAttention::kHeadDimension, 1, 1};
