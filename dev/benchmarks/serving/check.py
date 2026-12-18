@@ -139,7 +139,7 @@ THERMAL_HOT = ("serious", "critical")
 CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
 # Conversation: a growing turn's request (clients.GROWING_TURNS) finds at
 # least this share cached of the tokens its prompt shares with its
-# conversation's previous one (clients.Turns' `shared`), of the whole KV pages
+# conversation's previous one (shared_tokens), of the whole KV pages
 # they fill, which are what the cache holds: a drift run's first prompt of 143
 # tokens leaves the next turn 128. Of 583 such requests in five runs on two
 # Macs the least found 0.994 of the prompt; a request that lost it finds 0. A
@@ -763,30 +763,61 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     return waits
 
 
-def growing_turns(run: Run) -> dict[int, dict]:
-    """Each growing turn after a conversation's first, by its index: its
-    requests, each with its conversation's previous prompt (`previous`), the
-    tokens the turn's requests hold past what they share with those
-    (`new`), which they prefill, and its last first token's milliseconds
-    (`ttft_ms`). The run check requires complete usage, and the shared
-    tokens, before evaluating these turns (unjudged)."""
-    previous: dict[int, int] = {}
-    turns: dict[int, dict] = {}
+def growing_requests(run: Run):
+    """Each growing turn's request (clients.GROWING_TURNS), in the run's
+    order, with its conversation's previous one, None for its first."""
+    previous: dict[int, dict] = {}
     for record in run.events:
         if (
-            record.get("kind") != "request"
-            or record["turn_kind"] not in clients.GROWING_TURNS
+            record.get("kind") == "request"
+            and record["turn_kind"] in clients.GROWING_TURNS
         ):
-            continue
-        before = previous.get(record["conv"])
-        previous[record["conv"]] = record["prompt"]
+            yield record, previous.get(record["conv"])
+            previous[record["conv"]] = record
+
+
+def shared_tokens(record: dict, before: dict) -> int | None:
+    """The tokens a growing request's prompt shares with that of `before`,
+    its conversation's previous one, as the server counts them. The client
+    counts the tokens /tokenize reads in both prompts (clients.Turns'
+    `shared`): the server's, as long as the server counted each prompt as
+    the client did. The counts part once a reply's text spells a tag of the
+    tokenizer, as that of a model that opens a second think block does: sent
+    back, the tag is text a client sent, which the server encodes as its
+    characters and /tokenize reads as the one token (docs/api.md), in that
+    prompt and every later one of its conversation. Of two prompts whose
+    counts so part, the later shares the whole earlier one, as the server
+    counted it, where it holds every token the client read of it and is no
+    shorter to the server: the most the two can share, so that a turn judged
+    by it never passes on less. Where it does not, how many of the tags the
+    two share is unknown: None."""
+    if all(each["tokenized"] == each["prompt"] for each in (record, before)):
+        return record["shared"]
+    if record["shared"] == before["tokenized"] and before["prompt"] <= record["prompt"]:
+        return before["prompt"]
+    return None
+
+
+def growing_turns(run: Run) -> dict[int, dict]:
+    """Each growing turn after a conversation's first, by its index: its
+    requests, each with its conversation's previous prompt (`previous`) and
+    the tokens it shares with that one as the server counts them (`shared`:
+    shared_tokens), the tokens the turn's requests hold past those (`new`),
+    which they prefill, and its last first token's milliseconds (`ttft_ms`).
+    The run check requires complete usage, and the shared tokens, before
+    evaluating these turns (unjudged)."""
+    turns: dict[int, dict] = {}
+    for record, before in growing_requests(run):
         if before is None:
             continue
+        shared = shared_tokens(record, before)
         turn = turns.setdefault(
             record["turn"], {"requests": [], "new": 0, "ttft_ms": 0}
         )
-        turn["requests"].append({**record, "previous": before})
-        turn["new"] += record["prompt"] - record["shared"]
+        turn["requests"].append(
+            {**record, "shared": shared, "previous": before["prompt"]}
+        )
+        turn["new"] += record["prompt"] - shared
         turn["ttft_ms"] = max(turn["ttft_ms"], record["ttft_ms"])
     return turns
 
@@ -797,8 +828,14 @@ def unjudged(run: Run) -> list[str]:
     most that length; a growing turn's request lacks its prompt's tokens or,
     after its conversation's first, how many of them it shares with the
     previous one's (clients.Turns), as a run recorded before those does; or
-    the client tokenized its prompt to another count than the server's,
-    which leaves those shared tokens unknown (clients.prompt_tokens)."""
+    the client tokenized a prompt to another count than the server's
+    (clients.prompt_tokens) where no tag that a reply spelled accounts for
+    it, or where it leaves the tokens two prompts share unknown
+    (shared_tokens): to more tokens than the server's, which counts such a
+    tag as more; in a conversation's first prompt, which holds no reply; or
+    in one of two consecutive prompts of which the later does not hold all
+    of the earlier. Of each conversation the first such prompt is named:
+    what its later ones share follows from it."""
     requests = [e for e in run.events if e.get("kind") == "request"]
     if not requests or any(
         type(e.get("prompt")) is not int
@@ -808,14 +845,10 @@ def unjudged(run: Run) -> list[str]:
         for e in requests
     ):
         return ["conversation: missing or inconsistent prompt usage"]
-    reasons, seen = [], set()
-    for e in requests:
-        if e["turn_kind"] not in clients.GROWING_TURNS:
-            continue
-        first = e["conv"] not in seen
-        seen.add(e["conv"])
+    reasons, named = [], set()
+    for e, before in growing_requests(run):
         shared = e.get("shared")
-        if first:
+        if before is None:
             known = shared is None
         else:
             known = type(shared) is int and 0 <= shared <= e["prompt"]
@@ -824,11 +857,26 @@ def unjudged(run: Run) -> list[str]:
                 "conversation: growing requests without the tokens their prompts "
                 "share with their previous ones"
             ]
-        if e["tokenized"] != e["prompt"]:
+        if e["conv"] in named:
+            continue
+        prompt = f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt"
+        apart = before is not None and shared_tokens(e, before) is None
+        if e["tokenized"] > e["prompt"] or (
+            e["tokenized"] < e["prompt"] and (before is None or apart)
+        ):
             reasons.append(
-                f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt "
-                f"tokenized to {e['tokenized']} tokens, not the server's {e['prompt']}"
+                f"{prompt} tokenized to {e['tokenized']} tokens, not the server's "
+                f"{e['prompt']}"
             )
+        elif apart:
+            reasons.append(
+                f"{prompt} does not hold all of its previous one, which tokenized "
+                f"to {before['tokenized']} tokens, not the server's "
+                f"{before['prompt']}: the tokens they share are unknown"
+            )
+        else:
+            continue
+        named.add(e["conv"])
     return reasons
 
 

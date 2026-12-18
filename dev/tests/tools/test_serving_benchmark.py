@@ -2544,6 +2544,115 @@ class ConversationScenarioTests(unittest.TestCase):
             ),
         )
 
+    def test_a_tag_a_reply_spelled_counts_as_the_server_counted_it(self):
+        """Conversation 0 of a 64-conversation agent run of Qwen4 on a Mac
+        Studio. Its first reply spelled a tag, which the server, reading it
+        as the text a client sent, counted as 2 tokens more than the client
+        in every later prompt. Each of those prompts holds every token the
+        client read of the one before and shares all of that one, as the
+        server counted it: turn 2 the 5,808 tokens of turn 1's prompt, of
+        which the client read 5,806. The run is judged, and a turn that lost
+        those tokens fails. What no such tag accounts for is not judged: a
+        prompt the client tokenized to more tokens than the server's, a
+        conversation's first prompt whose counts differ, and a prompt that
+        does not hold all of its previous one where either's counts
+        differ."""
+        directory = Path(self.directory)
+        turns = (
+            (3025, 3025, None, 2976),
+            (5808, 5806, 3025, 3008),
+            (8985, 8983, 5806, 5792),
+            (11935, 11933, 8983, 8960),
+        )
+
+        def run(label, changes=None):
+            records = [
+                {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": "first" if turn == 0 else "loop",
+                    "conv": 0,
+                    "prompt": prompt,
+                    "tokenized": tokenized,
+                    "shared": shared,
+                    "cached": cached,
+                    "ttft_ms": 1000,
+                    **(changes or {}).get(turn, {}),
+                }
+                for turn, (prompt, tokenized, shared, cached) in enumerate(turns)
+            ]
+            write_jsonl(directory / f"{label}.events.jsonl", records)
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.out").write_text("DONE\n")
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            return check.Run(directory, label)
+
+        judged = check.growing_turns(run("judged"))
+        self.assertEqual(
+            [
+                (turn["requests"][0]["shared"], turn["new"])
+                for _, turn in sorted(judged.items())
+            ],
+            [(3025, 2783), (5808, 3177), (8985, 2950)],
+        )
+        prompt = "conversation: turn {}, conversation 0's prompt"
+        unknown = [
+            f"{prompt.format(3)} does not hold all of its previous one, which "
+            "tokenized to 8983 tokens, not the server's 8985: the tokens they "
+            "share are unknown"
+        ]
+        for label, changes, invalid, failures in (
+            ("spelled", None, [], []),
+            (
+                "lost",
+                {2: {"cached": 2976}},
+                [],
+                [
+                    "conversation: turn 2, conversation 0 found 2976 of the 5808 "
+                    "tokens its prompt shares with its previous one of 5808 "
+                    "cached, under 90%"
+                ],
+            ),
+            (
+                "more",
+                {3: {"tokenized": 11936}},
+                [
+                    f"{prompt.format(3)} tokenized to 11936 tokens, not the "
+                    "server's 11935"
+                ],
+                [],
+            ),
+            (
+                "first",
+                {0: {"tokenized": 3023}},
+                [f"{prompt.format(0)} tokenized to 3023 tokens, not the server's 3025"],
+                [],
+            ),
+            (
+                "apart",
+                {1: {"shared": 1298}},
+                [f"{prompt.format(1)} tokenized to 5806 tokens, not the server's 5808"],
+                [],
+            ),
+            ("dropped", {3: {"tokenized": 11935, "shared": 1298}}, unknown, []),
+            (
+                "shorter",
+                {3: {"prompt": 8984, "tokenized": 8984, "cached": 8960}},
+                unknown,
+                [],
+            ),
+        ):
+            with self.subTest(label):
+                result = check.check_run(run(label, changes))
+                self.assertEqual(
+                    (result["invalid"], result["failures"]), (invalid, failures)
+                )
+
     def test_the_check_notes_what_a_run_measured(self):
         fake = FakeCachingServer(requests=6, late=2)
         self.run_scenario(clients.run_agent, fake, "a", conversations=2, turns=3)

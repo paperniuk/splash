@@ -1319,8 +1319,11 @@ def prompt_tokens(port: int, body: str) -> list[int]:
     """A chat request's prompt as the server prefills it: the text its chat
     template renders (/apply-template), tokenized (/tokenize). The server
     encodes a message's text that spells an added token as plain text, which
-    /tokenize reads as the added token: Turns records the count beside the
-    request's own, and check.py takes a run where the two differ as
+    /tokenize reads as the added token: a reply that spells one takes more
+    tokens in the server's prompt than here once it is sent back. Turns
+    records the count beside the request's own, and check.py counts the
+    tokens two prompts share as the server does where the two counts show
+    how (check.shared_tokens), and takes a run where they do not as
     invalid."""
     text = get_json(port, "/apply-template", method="POST", body=body)["prompt"]
     tokenize = json.dumps({"content": text})
@@ -1393,8 +1396,8 @@ class Turns:
         without a token, raises RequestFailed; one whose stream failed
         raises what failed it."""
         index = len(self.turns)
-        # A growing turn's prompts as the server tokenizes them, asked for
-        # before the requests go out together, which delays none of them.
+        # A growing turn's prompts as /tokenize reads them, asked for before
+        # the requests go out together, which delays none of them.
         prompts = [
             prompt_tokens(self.port, body) if kind in GROWING_TURNS else None
             for _, body in requests
