@@ -6,6 +6,11 @@
 
 namespace splash {
 
+// The most times a cost sample counts what its line prices it at, or the
+// samples' mean where larger (DecayedSums::counted), and a decode cycle's
+// stall what its step tables predict (model::StepCosts::observeContext).
+inline constexpr double kMostOverPrice = 2.0;
+
 // The sums of a cost's latest samples that its line fits by least squares,
 // each sample weighing kDecay times the next (about the last 33), as what a
 // sample costs follows the work served: a decode cycle's by its rows
@@ -20,7 +25,6 @@ template <size_t Terms> class DecayedSums final {
 public:
   static constexpr double kDecay = 0.97;
   static constexpr double kPriorSamples = 5.0;
-  static constexpr double kMostOverPrice = 2.0;
 
   // What a sample of `cost` counts as where its line prices it at `price`
   // and the samples' mean cost is `mean`.

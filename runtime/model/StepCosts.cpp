@@ -356,11 +356,12 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
   double passes = 0.0;
   for (size_t lane = 0; lane < step.lanes; ++lane)
     passes += passesOf(std::max(laneRows[lane], 1U)) * double(contexts[lane]) / 1000.0;
-  // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
-  // counted one: dropped, every cycle at a history whose passes the table
-  // lacks would read as a stall from a k of none, which would never learn.
+  // A stall counts at kMostOverPrice times the cycle's predicted cost, as
+  // 1.6.2's line counted one: dropped, every cycle at a history whose passes
+  // the table lacks would read as a stall from a k of none, which would never
+  // learn.
   const double table = price(*basis, step.rows, step.laneCap), predicted = table + perPass_ * passes;
-  const double wall = std::min(milliseconds, 2.0 * predicted);
+  const double wall = std::min(milliseconds, kMostOverPrice * predicted);
   if (const auto own = std::ranges::find(tables_, step.lanes, &Table::lanes); own != tables_.end()) {
     own->residual = kContextDecay * own->residual + (wall - predicted);
     own->cycles = kContextDecay * own->cycles + 1.0;
