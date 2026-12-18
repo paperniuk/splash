@@ -511,14 +511,15 @@ kernel void moe_combine_vec(
 
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
-// and then short_convolution's ROUNDED_SUM of its rows write, in one
-// dispatch: threadgroup (channel group, lane) runs the lane's rows of
-// MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y) the lane's row y
-// at the group's channel x. Each combines its row's channel as moe_combine
-// does into the threadgroup's rows and the tape; then each convolves it along
-// its row's path from those rows (and before the lane's anchor its state,
-// its entry of `lanes`) onto the residual. No combined row reaches memory but
-// the tape. A lane whose rows run past the step's writes nothing.
+// and then short_convolution's RoundedSum (ops::ShortConvOutput) of its rows
+// write, in one dispatch: threadgroup (channel group, lane) runs the lane's
+// rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y) the lane's
+// row y at the group's channel x. Each combines its row's channel as
+// moe_combine does into the threadgroup's rows and the tape; then each
+// convolves it along its row's path from those rows (and before the lane's
+// anchor its state, its entry of `lanes`) onto the residual. No combined row
+// reaches memory but the tape. A lane whose rows run past the step's writes
+// nothing.
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],

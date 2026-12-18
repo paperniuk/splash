@@ -38,12 +38,10 @@ struct ShortConvShape final {
 // What a convolution writes of bf16(y): bf16 rows of it (Plain); fp32 rows
 // of a bf16 residual plus it, or of it alone without a residual (Sum: the
 // residual inside a layer); bf16 rows of an fp32 residual plus it, rounded
-// (RoundedSum: a layer's output, as the source rounds it).
-enum class ShortConvOutput : uint8_t {
-  Plain = SHORT_CONVOLUTION_OUTPUT_PLAIN,
-  Sum = SHORT_CONVOLUTION_OUTPUT_SUM,
-  RoundedSum = SHORT_CONVOLUTION_OUTPUT_ROUNDED_SUM,
-};
+// (RoundedSum: a layer's output, as the source rounds it). The kernels tell
+// them apart by their names (Sum is short_convolution_sum's) and by
+// ShortConvolutionParams::residual.
+enum class ShortConvOutput : uint8_t { Plain, Sum, RoundedSum };
 
 // A convolution's rows: its input, bf16 rows of inputStride values (0: the
 // channels) as a projection writes them, the convolution's channels from

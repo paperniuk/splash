@@ -25,12 +25,12 @@ struct ShortConvolutionCaptured {
 // command's first row, rows p.input_stride values apart), before the
 // sequence's first row from its state (its channels from `state_column`, the
 // tape's too). The sum of the taps' products and the row's input, over the
-// divisor, is rounded to bf16 and written as the output asks: Out bf16
-// (SHORT_CONVOLUTION_OUTPUT_PLAIN, or ROUNDED_SUM of an fp32 residual) or fp32
-// (SUM of a bf16 residual or none); Residual is the other type. A prompt's
-// rows are a chain, whose inputs a thread reads once and passes down its
-// tile; the tile that holds a sequence's last row writes its state after its
-// rows (write_state), and one that holds the last of a capture's rows the
+// divisor, is rounded to bf16 and written as the output asks
+// (ops::ShortConvOutput): Out bf16 (Plain, or RoundedSum of an fp32 residual)
+// or fp32 (Sum of a bf16 residual or none); Residual is the other type. A
+// prompt's rows are a chain, whose inputs a thread reads once and passes down
+// its tile; the tile that holds a sequence's last row writes its state after
+// its rows (write_state), and one that holds the last of a capture's rows the
 // capture's. A verify block's rows (p.tree, a row's place in `tree`) count
 // back along their paths and copy their input into the tape, which the commit
 // reads; a prompt's bind another buffer for the tree and the tape, which they

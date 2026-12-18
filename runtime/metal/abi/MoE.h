@@ -343,7 +343,7 @@ static_assert(sizeof(MoeCombineParams) == 12,
 // A verify step's combine with the short convolution of its rows
 // (moe_combine_convolution, ops::MoeCombineConvolution): the combine's, and
 // the convolution's of static taps (heads 0) along the lanes' trees (tree 1)
-// onto an fp32 residual (residual 1, SHORT_CONVOLUTION_OUTPUT_ROUNDED_SUM),
+// onto an fp32 residual (residual 1, ops::ShortConvOutput::RoundedSum),
 // its sequences the step's lanes. A threadgroup runs a lane's rows, at most
 // MOE_COMBINE_CONVOLUTION_ROWS (a verify block's), of
 // MOE_COMBINE_CONVOLUTION_CHANNELS channels, a thread a row's channel: the
