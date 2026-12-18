@@ -51,9 +51,9 @@ void attention() {
                   "a prompt chunk's workspace omitted the plan of a sequence of its rows");
         }
       }
-    // A decode step's lanes over the longest histories, where they take the
-    // most splits, attend in one dispatch of stepSlots, on GPUs of few cores
-    // and many.
+    // A decode step's lanes over the longest histories, where each wants more
+    // splits than the step can give it, attend in one dispatch of all its
+    // stepSlots, on GPUs of few cores and many.
     std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
     for (uint32_t lane = 0; lane < lanes.size(); ++lane)
       lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, 32, (1'000'008 + 31) / 32);
@@ -63,8 +63,8 @@ void attention() {
         const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,
                                                     splash::test::onCores(ops::kApple10Attention, cores),
                                                     ops::Int8Activations::Off, slots(most), ops::StepKind::Decode);
-        require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots <= most,
-                "a decode step's lanes do not attend in one dispatch of the step's splits");
+        require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots == most,
+                "a decode step's lanes at the most splits do not attend in one dispatch of all the step's splits");
       }
     rejects([&] { (void)slots(0); }, "invalid attention workspace slots", "a workspace of no tile splits was sized");
     rejects([&] { (void)ops::PagedAttention::workspace(1, 0, layout); }, "no paged-attention kernel for layout",
