@@ -623,8 +623,11 @@ std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
 
 // Each checked output against the reference, gated by its head's gate: within
 // the bf16 rounding of the probabilities (2^-9 of the mass, twice over) and of
-// the attention row, both times the gate, and of the gated row. Returns the
-// largest error in units of that bound.
+// the attention row, both times the gate, and of the gated row. The kernel's
+// FP16 biases (relative_attention_part.h: a weight off by a factor of at most
+// e^(1/256) for biases of 8 to 16, e^(1/128) past 16, where a full layer's
+// position scale takes a model's past 8K tokens, by 1.35 at 256K) have no term
+// of their own. Returns the largest error in units of that bound.
 double checkOutput(const Case &data, const Step &step, const std::string &what) {
   double largest = 0;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {

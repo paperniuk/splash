@@ -37,6 +37,14 @@
 // SplashChunkMostWeight, within FP16's range, where the row alone takes a
 // reference from the step's largest and rescales what it holds. So a row's
 // bits follow its own scores, whatever rows share its part.
+//
+// A row's biases reach its scores through FP16 (kept), each off by at most
+// half an FP16 unit: a weight is off by a factor of at most e^(1/256) where
+// its bias lies between 8 and 16, and e^(1/128) between 16 and 32.
+// Inkling-2-Mini's biases stay within 16, its bias table's rows of norms at
+// most 2.0 and its states clipped to 8; a full layer's position scale grows
+// its states past 8K tokens, by 1.35 at 256K and 1.49 at the KV ceiling's 1M,
+// and its biases past 16 with them, to 24 at most.
 
 constant constexpr ushort SplashRelativeGroup = SPLASH_RELATIVE_ATTENTION_GROUP;
 constant constexpr ushort SplashRelativeKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
