@@ -18,18 +18,17 @@ static_assert(GGUF_COLUMN_COLUMNS == GGUF_STAGED_COLUMNS &&
                   GGUF_STAGED_THREADS / 32 == GGUF_TILE_COLUMNS / GGUF_COLUMN_COLUMNS,
               "a matrix pass's simdgroup takes a staged simdgroup's columns");
 
-// Four lanes read a column's group, a chunk each, and need its scales. Where the group's lie packed in the header of a
-// super-block of eight, a lane parses its own column's alone and stages them for the four, the next eight pairs of a
-// scale and an offset at a time: eight groups', or four groups' of two scales. Q6_K's, whole bytes, and IQ4_XS's, three
-// shifts of two words, are as fast parsed four times over. Those of a format read by entry (IQ1_M's) are parsed so too:
-// staged, its down pass of one column tile a threadgroup lost sums under shader validation, zeros for up to three of a
-// simdgroup's in rows 8 to 15 of tiles of 30 to 32, in some 4% of steps on a 12-core M6 and 0.5% on a 32-core M5 Max
-// (macOS 27), though never without validation.
+// Four lanes read a column's group, a chunk each, and need its scales. Q4_K, Q5_K, Q3_K, Q2_K and NVFP4 pack a
+// super-block's in bit fields of its header, eight groups': a lane parses its own column's alone and stages them for
+// the four, the next eight pairs of a scale and an offset at a time: eight groups', or four groups' of two scales.
+// Q6_K's, whole bytes, and IQ4_XS's, three shifts of two words, are as fast parsed four times over. Those of a format
+// read by entry (IQ1_M's) are parsed so too: staged, its down pass of one column tile a threadgroup lost sums under
+// shader validation, zeros for up to three of a simdgroup's in rows 8 to 15 of tiles of 30 to 32, in some 4% of steps
+// on a 12-core M6 and 0.5% on a 32-core M5 Max (macOS 27), though never without validation.
 constant constexpr uint kMoeStagedPairs = 8, kMoeScaleStage = kMoeStagedPairs * GGUF_COLUMN_COLUMNS;
 template <class F>
-constant constexpr bool kMoeStagesScales =
-    F::MetaGroups == 8 && !F::ScaleInChunk && F::Id != GGUF_FMT_Q6K && !QuantEntries<F>::value &&
-    (F::Kind == QuantLinear || (F::Kind == QuantCodebook && F::Group == 16));
+constant constexpr bool kMoeStagesScales = F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K || F::Id == GGUF_FMT_Q3K ||
+                                           F::Id == GGUF_FMT_Q2K || F::Id == GGUF_FMT_NVFP4;
 
 // The coefficients moe_dequant_chunk takes, of the format's: a linear format's codes are the low bits of halves there,
 // which hold 2^-24 times a code exactly, so its scale is 2^24 times as large and its code offset part of m, exactly.
@@ -63,6 +62,8 @@ inline void moe_matrix_walk(thread Four (&rows)[Fragments][2], uint input_size, 
   // another order than the staged tile's.
   constexpr bool Entries = QuantEntries<F>::value;
   constexpr uint Pairs = F::Group == 16 ? 2 : 1, StagedGroups = kMoeStagedPairs / Pairs;
+  static_assert(!kMoeStagesScales<F> || (F::MetaGroups == 8 && !F::ScaleInChunk && !Entries),
+                "a lane stages the scales of a header of eight groups");
   constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
