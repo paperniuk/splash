@@ -329,10 +329,13 @@ public:
   // own.
   [[nodiscard]] uint32_t planOutputs() const noexcept { return planOutputs_; }
   // The projection planned as one of `columns` output columns (planOutputs):
-  // a view of fewer of a tensor's rows planned as a wider view of them takes
-  // that view's configuration and storage rows on every device, and so never
-  // more scratch than it (DFlashDraft's narrower subset).
+  // a view of no more of a tensor's rows planned as a wider view of them
+  // takes that view's configuration and storage rows on every device, and so
+  // never more scratch than it (DFlashDraft's vocabularies). Throws for a
+  // view of more rows than `columns`, which could take more.
   [[nodiscard]] Projection plannedAs(uint32_t columns) const {
+    if (outputSize > columns)
+      throw std::invalid_argument("a projection is planned as one of fewer output columns than its own");
     Projection result = *this;
     result.planOutputs_ = columns;
     return result;
