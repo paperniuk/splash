@@ -1005,11 +1005,11 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
   addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type);
 }
 
-// Simdgroup: 8 columns of 32 rows per threadgroup of 8 simdgroups. Neural
-// accelerator: 32 columns of 64 rows per threadgroup of 4 simdgroups, at least
-// 16 rows and K a multiple of 32 (floatAcceleratorRuns). Every
-// projection is checked before any dispatch is added; a dispatch's slots past
-// its last projection bind that one's buffers again and take no columns.
+// A threadgroup of either tile runs its columns and rows of metal/abi/Gguf.h
+// (GGUF_FLOAT_*, GGUF_FLOAT_NA_*), the accelerator's where
+// floatAcceleratorRuns. Every projection is checked before any dispatch is
+// added; a dispatch's slots past its last projection bind that one's buffers
+// again and take no columns.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
                   uint32_t rows, FloatOutput type) {
   const uint32_t k = projections.empty() ? 0 : projections.front().weights->inputSize;
@@ -1036,7 +1036,8 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].plan == lead.plan)
       ++count;
     const bool accelerator = lead.plan.tile == FloatTile::NeuralAccelerator;
-    const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
+    const uint32_t columns = accelerator ? GGUF_FLOAT_NA_COLUMNS : GGUF_FLOAT_COLUMNS,
+                   tileRows = accelerator ? GGUF_FLOAT_NA_ROWS : GGUF_FLOAT_ROWS;
     GgufFloatParams params{rows, k, {}, {}, {}, lead.plan.rowsFirst};
     metal::BufferList bindings{input};
     uint32_t tiles = 0;
@@ -1054,7 +1055,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
                   (type == FloatOutput::Float32 ? "f32" : "bf16"),
               std::move(bindings), params,
               lead.plan.rowsFirst ? metal::DispatchSize{rowTiles, tiles, 1} : metal::DispatchSize{tiles, rowTiles, 1},
-              {accelerator ? 128u : 256u, 1, 1});
+              {accelerator ? GGUF_FLOAT_NA_THREADS : GGUF_FLOAT_THREADS, 1, 1});
     first += count;
   }
 }

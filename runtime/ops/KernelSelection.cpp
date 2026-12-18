@@ -595,7 +595,8 @@ uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, u
 FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize, uint32_t formatId,
                           uint32_t inputSize) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;
-  const uint64_t tiles = uint64_t{floatTileRows(calibration, rows)} * ((outputSize + 31) / 32);
+  const uint64_t tiles =
+      uint64_t{floatTileRows(calibration, rows)} * ((outputSize + GGUF_FLOAT_NA_COLUMNS - 1) / GGUF_FLOAT_NA_COLUMNS);
   // The grid in half tiles per core.
   const uint32_t halves = formatId == GGUF_FMT_BF16                 ? f.bf16Halves
                           : formatId == QuantizedSegment::kFloat32 ? f.f32Halves
@@ -608,7 +609,9 @@ FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, u
 
 uint32_t floatTileRows(const KernelCalibration &calibration, uint32_t rows) noexcept {
   const bool accelerators = calibration.matmulLanes == MatmulLanes::Quads;
-  return accelerators && rows >= calibration.floatTile.minimumRows ? (rows + 63) / 64 : 0;
+  return accelerators && rows >= calibration.floatTile.minimumRows
+             ? (rows + GGUF_FLOAT_NA_ROWS - 1) / GGUF_FLOAT_NA_ROWS
+             : 0;
 }
 
 uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept {

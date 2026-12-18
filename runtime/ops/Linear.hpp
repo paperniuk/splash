@@ -30,10 +30,11 @@ namespace splash::ops {
 // matmul on each weight's three bf16 parts, which sum to it exactly. Both
 // round only in fp32 accumulation.
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
-// Whether the accelerator tile runs `rows` rows of `inputSize` inputs: at
-// least 16 rows, in K steps of 32 inputs (kernels/shared/gguf_float.metal).
+// Whether the accelerator tile runs `rows` rows of `inputSize` inputs: a
+// fragment's rows at least, in K steps of GGUF_FLOAT_NA_STEP inputs
+// (metal/abi/Gguf.h).
 [[nodiscard]] constexpr bool floatAcceleratorRuns(uint32_t rows, uint32_t inputSize) noexcept {
-  return rows >= 16 && inputSize % 32 == 0;
+  return rows >= GGUF_FRAGMENT_ROWS && inputSize % GGUF_FLOAT_NA_STEP == 0;
 }
 // How a float projection runs: its tile, and whether its grid lies with its
 // row tiles on x, which writes the same bits either way. A device's is

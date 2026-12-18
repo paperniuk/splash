@@ -320,8 +320,27 @@ static_assert(sizeof(GgufRotationParams) == 4, "GGUF rotation parameters are 4 b
 // W_p[n][k] for rows r < rows, W_p the values as stored
 // ([output_size[p]][input_size]).
 #define GGUF_FLOAT_PROJECTIONS 2u
-// K parts of the projections of few rows (gguf_float_few_*), a simdgroup each.
+// The simdgroup tile (gguf_float_*): a threadgroup's GGUF_FLOAT_COLUMNS
+// columns of GGUF_FLOAT_ROWS rows in GGUF_FLOAT_SPLITS K parts, a simdgroup
+// each: a router's decode dispatch has few threadgroups (32 to 64), and 8
+// parts are the fastest there, where 16 take up to 29% longer. The
+// projections of few rows (gguf_float_few_*) take GGUF_FLOAT_FEW_ROWS rows a
+// threadgroup in GGUF_FLOAT_FEW_SPLITS parts.
+#define GGUF_FLOAT_COLUMNS 8u
+#define GGUF_FLOAT_ROWS 32u
+#define GGUF_FLOAT_SPLITS 8u
+#define GGUF_FLOAT_THREADS (GGUF_FLOAT_SPLITS * 32u)
+#define GGUF_FLOAT_FEW_ROWS 8u
 #define GGUF_FLOAT_FEW_SPLITS 32u
+// The neural accelerator's tile (gguf_float_na_*): a threadgroup's
+// GGUF_FLOAT_NA_COLUMNS columns of GGUF_FLOAT_NA_ROWS rows, a fragment
+// (GGUF_FRAGMENT_ROWS) a simdgroup, in K steps of GGUF_FLOAT_NA_STEP inputs,
+// over a fragment's rows at least.
+#define GGUF_FLOAT_NA_COLUMNS 32u
+#define GGUF_FLOAT_NA_SIMDGROUPS 4u
+#define GGUF_FLOAT_NA_ROWS (GGUF_FLOAT_NA_SIMDGROUPS * GGUF_FRAGMENT_ROWS)
+#define GGUF_FLOAT_NA_STEP 32u
+#define GGUF_FLOAT_NA_THREADS (GGUF_FLOAT_NA_SIMDGROUPS * 32u)
 struct GgufFloatParams {
   uint32_t rows;
   uint32_t input_size;                          // K, a multiple of 8

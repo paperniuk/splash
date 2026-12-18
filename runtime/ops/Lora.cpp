@@ -33,7 +33,8 @@ void addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffe
   if (decode && rows <= kMaximumStagedRows) {
     const GgufFloatParams params{rows, inputs, {values, 0}, {values, values}, {0, 0}, 0};
     graph.add("gguf_float_few_bf16_bf16", {x, update.a.plane0, t, update.a.plane0, t}, params,
-              {values / 8, (rows + 7) / 8, 1}, {32 * GGUF_FLOAT_FEW_SPLITS, 1, 1});
+              {values / GGUF_FLOAT_COLUMNS, (rows + GGUF_FLOAT_FEW_ROWS - 1) / GGUF_FLOAT_FEW_ROWS, 1},
+              {32 * GGUF_FLOAT_FEW_SPLITS, 1, 1});
     return;
   }
   addGgufFloat(graph, std::move(x), update.a, std::move(t), rows, values, 0, FloatOutput::BFloat16,
