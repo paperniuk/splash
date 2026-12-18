@@ -500,7 +500,10 @@ class ServerRecoveryTests(HarnessTestCase):
             self.assertTrue(refreshing.wait(1))
             runtime.fail(backend, served=120.0)
             release.set()
-            wait_until(lambda: runtime.startup_calls == 1)
+            # At once: well inside the relaunch backoff's first 5 s.
+            wait_until(
+                lambda: runtime.startup_calls == 1, "a relaunch at once", timeout=0.5
+            )
 
     def test_relaunch_refused_for_host_memory_keeps_relaunching(self):
         """A relaunch the host refuses memory backs off and relaunches again:
