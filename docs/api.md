@@ -468,8 +468,9 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-Until the first output token, each event carries `prompt_progress.processed`
-and `prompt_progress.total` at its top level, with an empty `choices[0].delta`.
+Until the first output token, each progress event carries `prompt_progress`
+at its top level, with an empty `choices[0].delta`; the first event, which
+carries the assistant's role, and the keepalives carry none.
 
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
