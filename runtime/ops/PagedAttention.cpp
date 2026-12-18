@@ -40,13 +40,13 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, SPLASH_ATTENTION_DISPATCH_SPLITS); }
 
 // The compiled attention geometries (kernels/shared/attention_qkv.metal,
-// paged_attention.metal, sparse_attention.metal and
-// kv_path_commit.metal): query heads over KV heads of a head dimension and
-// how they read the pages, and their kernels' name suffix, the path commits'
-// by KV heads, head dimension and the value order of the reader. The sparse
-// kernels read selected blocks of token-major values (the Qwen4 families');
-// the dense page loop reads every page of dimension-major ones. Each
-// geometry's kernels are compiled for:
+// sparse_attention.metal, kv_path_commit.metal, and the dense splits and
+// reduces of SPLASH_ATTENTION_DENSE_GEOMETRIES): query heads over KV heads of
+// a head dimension and how they read the pages, and their kernels' name
+// suffix, the path commits' by KV heads, head dimension and the value order
+// of the reader. The sparse kernels read selected blocks of token-major
+// values (the Qwen4 families'); the dense page loop reads every page of
+// dimension-major ones. Each geometry's kernels are compiled for:
 // - gated: projection rows that hold each query head's output gate after its
 //   queries, by whose sigmoid the reduce multiplies the attention rows it
 //   writes (Qwen3.5's); without, it writes them as they are;

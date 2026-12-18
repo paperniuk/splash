@@ -33,6 +33,22 @@
 static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight rows");
 #define SPLASH_ATTENTION_TILE_PARTS(group) ((group) <= 8u ? 1u : 2u)
 
+// The geometries the dense split and reduce kernels are compiled for, a
+// decode step's and a prompt chunk's (kernels/shared/paged_attention.metal,
+// kernels/prefill/chunk_attention.metal), as X(suffix, KV heads, group, head
+// dimension, window, output): the suffix ends the names of its kernels; a
+// row reads only the `window` keys before it where that is nonzero
+// (ops::PagedAttention's compiled geometries hold the last two as one, of a
+// window); and its reduce multiplies each query head's rows by the head's
+// output gate, GATED, or adds the layer's learned sink of each query head,
+// SINKS, a reduce whose name then ends in _sinks.
+#define SPLASH_ATTENTION_DENSE_GEOMETRIES(X) \
+  X(, 4, 6, 256, 0, GATED)                   \
+  X(_kv2_g8, 2, 8, 256, 0, GATED)            \
+  X(_kv2_g16, 2, 16, 256, 0, GATED)          \
+  X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)       \
+  X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)
+
 // A prompt chunk's attention over every page of its history
 // (kernels/common/chunk_attention_tile.h): a sequence's fused rows, a row of
 // each query head of a KV head's group after another, run in parts of
