@@ -178,8 +178,6 @@ void moe() {
               "a staged step past the narrow rows read its rows in place");
       checkMoe(plan.workspace(), shape, rows, 8);
     }
-    rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M8, .narrowRows = MOE_NARROW_ROWS + 1}); },
-            "invalid MoE narrow rows", "a narrow step past the in-place matmul's rows was planned");
     // Chained passes' counters follow the tile count: a word for each tile's
     // gate/up arrivals and one for each of its down column tiles; their
     // kernels run tiles of 8 and 32 rows alone.

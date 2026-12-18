@@ -265,7 +265,6 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
       config.expertTile = tile;
       config.matrixTile = matrix;
       config.chainedPasses = false;
-      config.narrowRows = matrix ? 0 : MOE_NARROW_ROWS;
       config.downColumnTiles = downColumnTiles;
       return MoE::plan(shape, rows, config);
     };

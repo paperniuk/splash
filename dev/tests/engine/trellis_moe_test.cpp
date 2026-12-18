@@ -376,7 +376,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   if (staged) config.trellisWide = false;
   if (expertTile) config.expertTile = *expertTile, config.trellisWide = wide;
   const MoePlan plan = MoE::plan(block.shape, rows, config);
-  require(plan.tileRows() >= 16 && !config.narrowRows && !config.int8Passes && !config.chainedPasses,
+  require(plan.tileRows() >= 16 && !plan.narrow() && !config.int8Passes && !config.chainedPasses,
           "a trellis block's plan gathers onto 16-row tiles at least");
   MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
   const std::string label =

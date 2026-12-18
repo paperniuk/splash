@@ -202,8 +202,7 @@ StepPlan streamedStep(const MetalBackend &backend, const Model &m, const StepPla
       splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes != splash::ops::MatmulLanes::Quads)
     return step;
   return {MoE::plan(m.shape, step.plan.rows(),
-                    {.expertTile = MoeExpertTile::M32, .narrowRows = 0, .matrixTile = true,
-                     .downColumnTiles = downColumnTiles})};
+                    {.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = downColumnTiles})};
 }
 // The step of resident experts whose bits `step` gives streamed ones: `step`
 // itself on the staged tile, or on the matrix tile too where that sums the

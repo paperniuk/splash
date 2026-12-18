@@ -763,7 +763,6 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   if (config.int8Passes || (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts)) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = !config.int8Passes;
-    config.narrowRows = 0;
     const uint32_t downColumns = shape.hiddenSize / GGUF_TILE_COLUMNS;
     config.chainedPasses = config.matrixTile && chaining == MoeChaining::On &&
                            rows <= (shape.gridLookupExperts ? calibration.moe.gridChainedRows
@@ -805,7 +804,6 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // one tile.
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
-    config.narrowRows = 0;
     config.chainedPasses = false;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
     config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;

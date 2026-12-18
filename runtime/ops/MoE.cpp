@@ -266,9 +266,6 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // (selectMoe).
   if ((config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M64) && shape.sharedSlices != 1)
     throw std::invalid_argument("invalid MoE expert tiles: 16- and 64-row passes run one shared slice alone");
-  // A narrow step's in-place matmul is compiled for MOE_NARROW_ROWS rows.
-  if (config.narrowRows > MOE_NARROW_ROWS)
-    throw std::invalid_argument("invalid MoE narrow rows: past the in-place matmul's");
   // The chained passes are compiled for tiles of 8 and 32 rows (moe_gguf.metal).
   if (config.chainedPasses &&
       (config.int8Passes ||
@@ -284,8 +281,8 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
     throw std::invalid_argument("invalid MoE down threadgroups: whole column tiles, on the matrix tile or the int8 "
                                 "passes alone");
   // A trellis block's passes gather (moe_trellis_rotate) onto tiles of whole 16-row fragments, apart, on bf16 rows.
-  if (shape.trellisExperts && (config.expertTile == MoeExpertTile::M8 || config.narrowRows || config.int8Passes ||
-                               config.chainedPasses || config.matrixTile))
+  if (shape.trellisExperts && (config.expertTile == MoeExpertTile::M8 || config.int8Passes || config.chainedPasses ||
+                               config.matrixTile))
     throw std::invalid_argument("invalid trellis MoE plan");
   // Its staged passes are compiled for tiles of 16 and 32 rows (trellis_moe.metal): no device that runs them takes
   // wider ones (MoeCalibration::wideTileRoutes).

@@ -639,7 +639,7 @@ void checkMixedTrellisExperts() {
     geometry.finish(blocks, head);
     const auto plan = plans.moe(geometry.moeShape(), geometry.moeRouterFormat, 8, ops::StepKind::Decode);
     require(plan.shape().trellisExperts == matrix &&
-                (!matrix || (plan.tileRows() >= 16 && !plan.configuration().narrowRows)),
+                (!matrix || (plan.tileRows() >= 16 && !plan.narrow())),
             "wrong shared plan for Qwen4 experts");
     return plan;
   };

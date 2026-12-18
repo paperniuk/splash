@@ -454,10 +454,6 @@ struct MoeConfig final {
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
-  // The most rows of a narrow step (MoePlan::narrow): MOE_NARROW_ROWS on the
-  // staged tile, none where the passes read every step in place or gather it
-  // (the matrix tile, a trellis block's; selectMoe).
-  uint32_t narrowRows = MOE_NARROW_ROWS;
   // A resident block's gate/up and down passes over all its tiles in one
   // dispatch, on staged tiles of 8 or 32 rows (moe_expert_gguf_m<rows>_chained)
   // or the matrix tile (moe_expert_gguf_matrix_chained) and at most
@@ -490,15 +486,18 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Whether the step is narrow, of at most MoeConfig::narrowRows rows on the
-  // staged tile: its gate/up pass reads its input
-  // rows in place, a column tile each route's row through the grouped routes,
-  // a staged tile all of the step's rows in one 8-row matmul
+  // Whether the step is narrow, of at most MOE_NARROW_ROWS rows on the GGUF
+  // staged passes (not the matrix tile's, the int8 ones or a trellis block's,
+  // which read every step in place or gather it): its gate/up pass reads its
+  // input rows in place, a column tile each route's row through the grouped
+  // routes, a staged tile all of the step's rows in one 8-row matmul
   // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
   // (a row's sums are the same bits on every tile's matmul), so the step runs
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
-  [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  [[nodiscard]] bool narrow() const noexcept {
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts;
+  }
   // Whether the gate/up pass reads the step's rows in place, through the
   // grouped routes, and the step runs no gather: a narrow step's, and one on
   // the matrix tile (MoeConfig::matrixTile) or the int8 passes, whose lanes

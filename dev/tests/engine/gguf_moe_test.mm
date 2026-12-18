@@ -1808,7 +1808,7 @@ int routingLoads(MetalBackend &backend) {
       std::array<std::vector<uint16_t>, 2> outputs;
       for (const bool matrix : {false, true}) {
         const MoePlan plan = MoE::plan(
-            shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0,
+            shape, rows, {.expertTile = MoeExpertTile::M32,
                           .chainedPasses = matrix && rows % 2,
                           .matrixTile = matrix,
                           .downColumnTiles = matrix && rows % 2 == 0 ? splash::ops::kMoeDownColumnTiles : uint8_t{1}});
