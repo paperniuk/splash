@@ -3437,10 +3437,7 @@ waiting for memory or a prefix, or in prefill, a promoted leader gets at
 most one chunk, including any joiners, and a promoted joiner cannot bring
 multiple chunks into another command (`Scheduler::bounded`): that request
 would wait for the whole command. Otherwise a promoted command has the size
-an unpromoted one would, a group where it runs in passes, but that a long
-prompt's unit beside decoders takes the longer time its fixed part asks for
-with no other prompt waiting too
-([prefill and decode scheduling](#prefill-and-decode-scheduling)). A group
+an unpromoted one would, a group where it runs in passes, and a group
 interrupted between passes runs again at that size: its passes are as many
 at fewer rows (`Scheduler::passesFor`), so a cut would cost their fixed part
 for a fraction of the rows. A command already in flight keeps its shape. If
@@ -3448,14 +3445,14 @@ a prefill only rebuilds old rows and hands the lane back to decode, it keeps
 its turn for one decode step. It has to compete again for another prefill.
 
 Each promotion buys one command of the work above, the time it takes: a lane
-more in its decode, a prefill unit cut to its time or the Neural Engine
-split's least rows, or a command in passes whole, a chunk of it while a
-request of a higher own priority waits. Beside a Foreground lane that
-decodes without end and a Foreground prompt every 8 s, a starved Normal
-and Background request cost the Foreground lane 0.4% of its decode on
-Flint, 1.1% on the Studio's 35B at 18G, 6% on the Studio's Flash-Next,
-11% on the M6's 27B with its Neural Engine split off and 17% on the
-M6's Flash-Next, whose commands in passes take seconds (engine-sim).
+more in its decode, a prefill unit cut to G or its floor's rows, or a
+command in passes whole, a chunk of it while a request of a higher own
+priority waits. Beside a Foreground lane that decodes without end and a
+Foreground prompt every 8 s, a starved Normal and Background request cost
+the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's 35B at
+18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B with its Neural
+Engine split off and 17% on the M6's Flash-Next, whose commands in passes
+take seconds (engine-sim).
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a
@@ -3972,10 +3969,10 @@ units as it would counted in commands. The threshold decides when a request
 passed over by later arrivals with fewer rows left leads, as an agent's turn
 passed over by chats does: that request's first token against the shortest-first
 order, which answers the later arrivals sooner. It follows the prompt's own
-length: units on that Mac's 27B took 1.7 s at the median and 2.6 at most under
-the fixed share below, at 16 clients, so seven of G alone made an agent's turn
-overdue after some two commands, and a long prompt as soon, though its first
-token waits for its last command and a command run early brings it no sooner.
+length: units on that Mac's 27B took 1.7 s at the median and 2.6 at most at 16
+clients when it was set, so seven of G alone made an agent's turn overdue
+after some two commands, and a long prompt as soon, though its first token
+waits for its last command and a command run early brings it no sooner.
 The serving benchmark's load scenario replayed on engine-sim's fakes, at that
 Mac's recorded costs and 1.8.2's scheduler beside, gave its chats their median
 first token with a threshold of G alone after 1.9 times 1.8.2's time at eight
@@ -4027,7 +4024,7 @@ a whole command, its layers together, and so only how long a waiting group's
 prompt takes. Any
 other command runs whole in one pass: a chunk, or, while a lane of its priority
 or a higher one decodes, the most whole tiles of the leader's rows that the
-commands' cost line puts within a unit's time at the leader's depth
+commands' cost line puts within G at the leader's depth
 (`Scheduler::cutRows`). The line prices a command at a fixed part, a part a row
 and a part a query-key pair over its attention layers, fitted as the decode cost
 line is (`model::CostLine`): least squares over the latest timed commands that
@@ -4038,64 +4035,45 @@ through their mean at about no fixed part, a command counted at most twice the
 larger of its price and the mean. Commands below the least rows of the Neural
 Engine split, whose FFN runs on the GPU alone, and those from them have
 lines of their own, each priced by the other's until it has a command;
-before any command was timed a row costs G over 512 rows, 1.8.2's floor.
-A unit's time is G, or where the line's fixed part would take more than the
-fixed share of G, an eighth
-(`SchedulerConfig::prefillFixedShare`), the time that part takes that share of
-(`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
-of its units takes about that share of its prefill. A long prompt takes the
-longer units only while another request waits to prefill, whatever its priority.
-With none waiting they would spare that prompt alone part of its prefill, and
-the next one to come, as every decoding lane, would wait them out: in the replay
-above, at four clients on the 48 GB Mac's 27B, whose split's commands have 250
-ms of it, a long prompt's units of G, there the split's least rows, give the
-chats their first token at a median of 1.9 s instead of 2.6 and the streams a
-99th percentile gap of 1.7 s instead of 2.2, and the 16K prompts theirs 32%
-later, still 27% sooner than 1.8.2; from eight clients on some prompt always
-waits, and nothing changes. A promoted long prompt takes them with none waiting
-too, as its promotion buys that one command: in units of G a Normal 16K prompt
-beside one Foreground answer without an end, on the costs of the M6's dense 27B
-below, would answer after 1,463 s instead of 686. As a prompt deepens the fit
-puts that part lower, which cuts deep units shorter, so that the part takes more
-of them than that share: on the M6's dense 27B below, the fit puts it at 0.86 of
-its 132 ms at 40K, where at the fixed share the 132 ms take about 14.6% of each
-unit. Cut within G, a runtime whose fixed part dominates pays it as often as G
-makes units: in engine-sim the M6's dense 27B with its split off, 132 ms a
-command, prefilled a 64K prompt beside two decoders in units of 72-120 rows 35%
-slower than alone, as one that none waits behind does still, and beside a
-Foreground decoder with a Foreground prompt every 8 s a 1K prompt waited 8.5 s
-for its first token, where 1.8.2's 512-row floor took 5.8 s; the prompts filled
-the four lanes and preempted a starved Background request each time, which
-progressed once in 96 s. In units of eight times that part, about 1.05 s, the
-64K prompt prefills 13% slower than alone (4.8% at that floor, whose units took
-up to 2.6 s) and its decoders' longest gap is 1.17 s, against 0.72 s cut within
-G; the 1K prompt waits 6.7 s, and the Background request progresses every 24 s.
-Against that floor this costs the Foreground decoder 6-7% of its tokens, a lone
-prompt's first token 14% and the 64K prompt's prefill 8%, for a longest decode
-gap of 1.17 s where the floor's units of up to 2.6 s would hold gaps of up to
-about 2.7 s. A cut never goes below 64 rows, so a unit passes its time only
-where 64 rows at the leader's depth take more. A rest the line puts within a
-tenth past the unit's time runs whole, one past that which two units hold in two
-even halves of whole tiles. 1.8.2 sized a cut from the last command alone,
-scaled by its heaviest attention layer's pairs as if attention were all its
-cost, from a floor of 512 rows or the split's least: on a 48 GB M5 Pro's
-Qwen3.8-27B units of the split's 517 rows took 766-1109 ms where G holds about
-300 rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s, and on an M6's
-Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms. A runtime
-whose Neural Engine split is on keeps that floor at the split's least rows
-(`CommandLimits::minimumUnitRows`): no half holds fewer, and a rest a unit
-would leave below them runs with it, so that, as with its chunks, no command
-a prompt leads holds fewer of its rows than the split takes but its last and
-one that ends at the state a waiting request starts from or at a state
-boundary whose capture was refused. Its units so pass G, and by more where its
-commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
-chunks from 514-543 rows over its starts, which the fixed share makes units
-of some 2.5 s. Under the load scenario's 16 clients the cut units there took
-1.76 s at the median and 2.7 s at most and held about 1,350 rows. At a share
-of 1, which only tests set, they kept to the floor, 510 rows and 0.83 s, for 10%
-fewer tokens a second, a median first token 24% later and a p99 of the gaps
-between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
-Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
+before any command was timed a row costs G over the floor's rows.
+A unit never holds fewer rows than a floor of 512 (`Scheduler::kFloorRows`),
+1.8.2's, so it passes G only where 512 rows at the leader's depth take more, by
+what they take there. The floor is there because a unit pays its command's
+fixed part whatever its rows. In engine-sim the M6's dense 27B with its split
+off, 132 ms a command and 2.97 ms a row, holds some 120 rows in G. Cut to
+those, a 64K prompt beside two decoders prefilled 35% slower than alone, and
+beside a Foreground decoder with a Foreground prompt every 8 s a 1K prompt
+waited 8.5 s for its first token; the prompts filled the four lanes and
+preempted a starved Background request each time, which progressed once in 96
+s. At the floor the 64K prompt prefills 4.8% slower than alone, the 1K prompt
+waits 5.8 s, 6.8 s beside the starved requests, and the Background one
+progresses every 24 s. What the floor costs is a unit past G on a slow model or
+a deep history: on that dense 27B 1.66 s at a prompt's start and 2.6 s at 64K,
+where a decoder's longest gap beside the prompt is 2.75 s, and on the 48 GB M5
+Pro's 27B with its split off 0.86 s at a prompt's start. A rest the line puts
+within a tenth past the unit's time, G or what the floor's rows take, runs
+whole, and one past that which two units within G hold in two even halves of
+whole tiles, neither below the floor. 1.8.2 sized a cut from the last command
+alone, scaled by its heaviest attention layer's pairs as if attention were all
+its cost, from the same floor, and ran a rest of up to 1,023 rows whole: on a
+48 GB M5 Pro's Qwen3.8-27B units of the split's 517 rows took 766-1109 ms where
+G holds about 300 rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s,
+and on an M6's Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms.
+A runtime whose Neural Engine split is on has its floor at the split's least
+rows where those are more (`CommandLimits::minimumUnitRows`): no half holds
+fewer, and a rest a unit would leave below them runs with it, so that, as with
+its chunks, no command a prompt leads holds fewer of its rows than the split
+takes but its last and one that ends at the state a waiting request starts from
+or at a state boundary whose capture was refused. Its units so pass G: on that
+48 GB Mac, whose split took chunks from 514-543 rows over its starts, they held
+510 rows and took 0.83 s under the load scenario's 16 clients, with a p99 of
+the gaps between a stream's events of 1.2-1.4 s. Units grown instead to eight
+times their commands' fixed part, about 0.3 s there, which 1.9.0's candidates
+tried, held about 1,350 rows and took 1.76 s at the median and 2.7 s at most:
+against them the floor gives 10% fewer tokens a second and a median first token
+24% later, for those gaps in place of 2.0-2.5 s; on the dense 27B they left the
+64K prompt 13% slower than alone and a decoder's longest gap at 1.17 s. On an
+M6's Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
 units hold 512 rows. The split's share of the FFN still follows a command's
 rows: from 1,024 rows a command runs in two steps at a share of its own, on
 that 48 GB Mac 0.50-0.53 of the channels against 0.35 in one step, so a prompt
@@ -4105,14 +4083,18 @@ differ slightly. A split that stops while serving ([Neural
 Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
 engine reads the model's limits once, as the start sets the split up, so
 its units keep the split's least rows on the GPU alone. `--disable-ane`
-leaves the FFN to the GPU alone and the cuts within the unit's time.
+leaves the FFN to the GPU alone and the floor at 512 rows.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
 G bounds too ([kernels](#kernels)), unless a unit passes G as
 above or the gap has another of the causes `metrics.decode_gap_causes` counts.
 A smaller G keeps those gaps shorter and prefills the prompt slower: its units
-pay their commands' fixed part, or its passes their turnaround, more often.
+pay their commands' fixed part, or its passes their turnaround, more often. It
+shortens units down to the floor's rows and passes down to one layer; where
+those take longer than it already, as at 250 ms the 27B's on the 48 GB M5 Pro
+with the split and a dense 27B's without, it changes only the decode cycle's
+bound.
 `scheduler.bound_cuts` counts the plans whose leader such a cut, or a
 promotion's bound to one chunk, gave fewer rows than it would run alone,
 and `scheduler.prefill_unit_causes` each unit by what sized it. A command's
@@ -4124,8 +4106,8 @@ never its passes (`CommandLimits::attentionPairs`). A lane whose commands
 run in passes joins only a command that does. Another ready prompt of
 the priority joins the command with the fewest rows that spare it a
 command of its own, all of a short prompt's, where the command's rows (a
-group's or a chunk), a cut's time (the unit's, or its leader's where that
-is more), its lanes past a chunk and its attention pairs allow, and a
+group's or a chunk), a cut's time (G, or its leader's where that is
+more), its lanes past a chunk and its attention pairs allow, and a
 command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
 left one out for it). When the leader will finish its prompt in this
