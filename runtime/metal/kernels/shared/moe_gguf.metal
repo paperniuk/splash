@@ -1,5 +1,6 @@
-// GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h) and, from 32-row tiles on, the matrix
-// tile (kernels/common/moe_matrix_tile.h).
+// GGUF MoE experts on the staged decode tile (kernels/common/gguf_staged_tile.h), Apple9's passes, and the matrix tile
+// (kernels/common/moe_matrix_tile.h), every pass of Apple10 and Apple11 (ops::MoeConfig::matrixTile), each running an
+// expert's only tile of at most GGUF_COLUMN_ROWS live rows on the column tile (moe_column_sums).
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/moe_matrix_tile.h"
@@ -41,9 +42,10 @@ struct moe_chained_down_formats {
 
 // MOE_CONSTANT_STAGED_ONLY, which production never defines, so that kMoeColumnTiles folds to true and an expert's
 // only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile. The instrumented backend defines it true
-// (metal/BackendInstrumentation.hpp: stageExpertTiles): every tile then runs the staged tile, whose 8-, 16-, 32- and
-// 64-row matmuls give a row the same bits (gguf-moe), so that a route's output depends on its own row alone, not on how
-// many rows its step routes to its expert (moe_expert_slab.h).
+// (metal/BackendInstrumentation.hpp: stageExpertTiles): no tile then runs the column tile, every one the pass's
+// matmuls, the staged tile's 8-, 16-, 32- and 64-row ones or the matrix tile's fragments, which give a row the same bits
+// on any tile (gguf-moe), so that a route's output depends on its own row alone, not on how many rows its step routes
+// to its expert (moe_expert_slab.h).
 constant bool kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
 constant bool kMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
 

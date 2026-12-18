@@ -3,7 +3,9 @@
 // combine of their bf16 outputs. A pass rotates its grouped rows in their experts' input signs (moe_trellis_rotate),
 // the gate/up pass's from the step's rows; the gate/up and down passes then run the matrix tile's sums
 // (trellis_strip_sums, kernels/common/gguf_matrix_tile.h), their weights staged where the device has no matrix tile
-// (the `s` instances), and transform whole output blocks in the threadgroup.
+// (the `s` instances), which take an expert's only tile of one or two rows on column sums (trellis_strip_columns), or
+// on Apple10 and Apple11 a 32-row tile's on strips of 32 columns whose lanes load the rotated rows themselves
+// (trellis_wide_walk, the w32 passes), and transform whole output blocks in the threadgroup.
 #pragma clang fp reassociate(off)
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"

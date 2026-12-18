@@ -104,8 +104,10 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
+// The matrix tile's parameters and the prefill tile's mix (GgufMatrixParams,
+// GgufPrefillMixParams) hold these, `rows` the plan's live rows, any number.
 struct GgufColumnParams {
-  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
+  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS on the column tile
   uint32_t input_size;  // K
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
@@ -116,7 +118,7 @@ static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 byt
 // A fused projection's segments on the column tile (gguf_column_fused), as
 // GgufDecodeFusedParams's on the staged tile.
 struct GgufColumnFusedParams {
-  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
+  uint32_t rows;        // live rows, as GgufColumnParams'
   uint32_t input_size;  // K
   uint32_t out_stride;  // columns of a destination row
   uint32_t cols[3];     // columns per segment; 0 past the last
