@@ -1057,14 +1057,16 @@ The rules:
    tile: 8-row tiles (oQh experts 16-row ones) while a step's routes average at
    most one row per expert (up to 32 rows on Qwen3.6-35B-A3B, 8 of 256 experts a
    row, and 16 on Inkling-2-Mini, 8 of 128) and 32-row tiles beyond.
-   There a step of at most 8 rows reads them in place (`ops::MoePlan::narrow`),
-   and Apple9's decode steps chain their passes too, on 8-row tiles up to 32
-   rows and on 32-row ones up to 64. A prefill chunk keeps 32-row tiles however
-   many routes an expert it has: 64-row ones, which dequantize an expert's
-   weights once for up to 64 of its rows, took 1-11% longer at 2,048 rows of the
-   35B's shape on a 20-core M5 Pro, the one GPU that ran them, in oQh codes and
-   in GGUF formats alike. A routing of one shared slice, which every target of
-   oQh experts has, is the only one with 16-row passes (`ops::MoePlan` refuses
+   There a GGUF block's step of at most 8 rows reads them in place
+   (`ops::MoePlan::narrow`), and Apple9's decode steps chain their passes too,
+   on 8-row tiles up to 32 rows and on 32-row ones up to 64; a target of oQh
+   experts gathers every step's rows and runs its passes apart. A prefill chunk
+   keeps 32-row tiles however many routes an expert it has: 64-row ones, which
+   dequantize an expert's weights once for up to 64 of its rows, took 1-11%
+   longer at 2,048 rows of the 35B's shape on a 20-core M5 Pro, the one GPU
+   that ran them, in oQh codes and in GGUF formats alike. A routing of one
+   shared slice, which every target of oQh experts has, is the only one with
+   16-row passes (`ops::MoePlan` refuses
    others). A row's
    result is the same bits on every tile but in the grid lookup formats
    (IQ3_XXS, IQ2 and IQ1): a lane of the matrix tile reads one of a group's
@@ -1218,17 +1220,16 @@ every projection
   and 33 on 32, where a decode tile's class starts too); a MoE target's
   expert passes
   (`ops::selectMoe`) where no class before them and no chunk of the most rows
-  runs their pipelines: on Apple9 the 32-row passes from the rows
-  whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
-  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), on Apple10 and
-  Apple11 the matrix tile's, chained from 1 row and apart from 257 (grid
-  lookups' from 17 on Apple10 and 9 on Apple11, where a decode tile's class
-  starts too), and, where the
+  runs their pipelines: on Apple9 none, as its 8-row passes start with the
+  first class and its 32-row passes are the chunk of the most rows', on
+  Apple10 and Apple11 the matrix tile's, chained from 1 row and apart from 257
+  (grid lookups' from 17 on Apple10 and 9 on Apple11, where a decode tile's
+  class starts too), and, where the
   chunk of the most rows runs the int8 passes, a bf16 down pass of several
   column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
-  run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
-  on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes are the
-  chunk of the most rows'.
+  run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 257 rows on 10 and 12
+  cores, where its passes stop chaining, and 300 on 16, up to the int8 passes'
+  308); the int8 passes are the chunk of the most rows'.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
   tile, the staged norm, the GDN scan in blocks, each of the two kernels of a
@@ -1278,7 +1279,7 @@ The start counts its warm-up in steps, a command each: the prefill of the most
 rows, each row class's, each decode width a batch may take, the state restore
 and the Neural Engine split's set-up where there is one. A step that runs no
 command, as that of a width the start does not measure or memory keeps from
-running, ends once its kernels are created.
+running, ends at once, and its kernels are created after it.
 Warming says how many of all have ended, as the warm-up begins and as each
 step ends ([Native protocol](#native-protocol)); the server prints each
 (`Warming up · 3 of 11 steps`) and writes it to its serve record, from which
@@ -4057,7 +4058,7 @@ beside one Foreground answer without an end, on the costs of the M6's dense 27B
 below, would answer after 1,463 s instead of 686. As a prompt deepens the fit
 puts that part lower, which cuts deep units shorter, so that the part takes more
 of them than that share: on the M6's dense 27B below, the fit puts it at 0.86 of
-its 132 ms at 40K, where at the default the 132 ms take about 14.6% of each
+its 132 ms at 40K, where at the fixed share the 132 ms take about 14.6% of each
 unit. Cut within G, a runtime whose fixed part dominates pays it as often as G
 makes units: in engine-sim the M6's dense 27B with its split off, 132 ms a
 command, prefilled a 64K prompt beside two decoders in units of 72-120 rows 35%
@@ -4091,7 +4092,7 @@ commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
 chunks from 514-543 rows over its starts, which the fixed share makes units
 of some 2.5 s. Under the load scenario's 16 clients the cut units there took
 1.76 s at the median and 2.7 s at most and held about 1,350 rows. At a share
-of 1 they kept to the floor, 510 rows and 0.83 s, for 10%
+of 1, which only tests set, they kept to the floor, 510 rows and 0.83 s, for 10%
 fewer tokens a second, a median first token 24% later and a p99 of the gaps
 between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
 Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
