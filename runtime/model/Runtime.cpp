@@ -2828,12 +2828,12 @@ struct Runtime::Impl {
 
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
   // of that many, of the draft's row tensors those of its storage
-  // (draftStepLanes), and the lanes' rings.
+  // (draftStepLanes, decodeTensorArenaLanes), and the lanes' rings.
   DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
     const auto lanes = static_cast<uint32_t>(entries.size());
     const uint32_t storage = draftStepLanes(geometry, operators, lanes);
     auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, draftRowTensor(tensor) ? storage : lanes);
+      return decodeArena->batchSlice(tensor, decodeTensorArenaLanes(tensor, lanes, storage));
     };
     DFlashDecodeBuffers buffers;
     buffers.linearScratch = decodeArena->linearScratch();
