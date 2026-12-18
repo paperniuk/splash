@@ -19,8 +19,9 @@
 // tasks; the state cells' strides come from the host.
 
 // The prefill prepare, solve and scan kernels. key_blocks: the prepare writes
-// the chunk's keys and queries in blocks (SPLASH_GDN_KEY_BLOCK_BYTES), its
-// key binding every block of it but the last, its query binding the last.
+// the chunk's keys and queries in blocks (SPLASH_GDN_KEY_BLOCK_BYTES): its key
+// binding holds every block of the chunk but the last, and its query binding
+// the last.
 struct GDNPrefillParams {
   uint32_t tokens;
   uint32_t key_blocks;

@@ -214,16 +214,21 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     const bool inBlocks = plan.inBlocks(shape, count), keyBlocks = inBlocks && plan.accelerators;
     const metal::MetalBuffer keyRows = rows(buffers.keyRows, 2 * keyWidth, 2 * keyWidth, 2);
     const metal::MetalBuffer scratch = rows(buffers.hidden, valueWidth(shape), valueWidth(shape), 2);
-    // The run's queries and its keys; for the accelerators its last block of
-    // both and the blocks before it, which fill the run's key rows where they
-    // are whole. A partial last one, whose padding the rows do not hold, lies
-    // after the solutions.
+    // The run's queries and its keys, their rows in turn; for the accelerators,
+    // which read whole blocks of both, the run's last block in the queries'
+    // place and the blocks before it, which fill the start of the key rows, in
+    // the keys'. A partial last block, whose padding the rows do not hold, lies
+    // after the solutions. A run of a single block has none before it
+    // (ExecutionPlans::gdnPrefill scans two at least): its keys bind the last
+    // block, which no kernel reaches through them.
     const metal::MetalBuffer queries =
         !keyBlocks      ? backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2)
         : blocks.padded ? backend.view(scratch, blocks.solutionBytes, blocks.keyBytes)
                         : backend.view(keyRows, uint64_t{blocks.count - 1} * blocks.keyBytes, blocks.keyBytes);
     const metal::MetalBuffer keys =
-        keyBlocks ? keyRows : backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);
+        !keyBlocks         ? backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2)
+        : blocks.count > 1 ? backend.view(keyRows, 0, uint64_t{blocks.count - 1} * blocks.keyBytes)
+                           : queries;
     const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
     const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
     const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
