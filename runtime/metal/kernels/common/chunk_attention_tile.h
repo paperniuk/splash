@@ -2,6 +2,7 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/attention_gate.h"
+#include "metal/kernels/common/chunk_softmax.h"
 #include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
@@ -33,15 +34,6 @@
 // keeps fewer bits, and one 2^29 below it none.
 
 constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
-constant constexpr float SplashLog2E = 1.44269504088896f;
-constant constexpr float SplashChunkHead = 4.0f;
-// The weight a row's reference is raised at: what the sum of the weights of a
-// lane's eight tokens of a page, each at the largest value scale among those
-// the row sees, may reach.
-constant constexpr float SplashChunkMostWeight = 0x1p15f;
-// A value scale counts in its token's logarithm as at least this, so that a
-// token of zero values weighs its row's sum and not its reference.
-constant constexpr float SplashChunkLeastValueScale = 0x1p-40f;
 
 // A part's threadgroup memory: the step's weights [page][row][token], each
 // row's reference, running sum of weights, rescale and score scale, a value a

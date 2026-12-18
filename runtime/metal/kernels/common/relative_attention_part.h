@@ -3,6 +3,7 @@
 #include "metal/abi/RelativeAttention.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/attention_sequence.h"
+#include "metal/kernels/common/chunk_softmax.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/matmul_lanes.h"
@@ -32,8 +33,8 @@
 //
 // A row's weights are 2^(score - reference), FP16. Its reference sets the
 // largest weight of the part's first step, its value scale counted in, at
-// 2^SplashRelativeHead; a later weight may pass that until
-// SplashRelativeMostWeight, within FP16's range, where the row alone takes a
+// 2^SplashChunkHead (chunk_softmax.h); a later weight may pass that until
+// SplashChunkMostWeight, within FP16's range, where the row alone takes a
 // reference from the step's largest and rescales what it holds. So a row's
 // bits follow its own scores, whatever rows share its part.
 
@@ -52,14 +53,6 @@ static_assert(SplashRelativeSpan == SplashKvPageTokens + SplashRelativeSlack + 1
               "a page's product takes its tokens' distances and the slack's");
 static_assert(SPLASH_RELATIVE_ATTENTION_TABLE_PAD >= SplashRelativeSpan,
               "a page's product that starts past the table's top reads its zeros alone");
-constant constexpr float SplashLog2E = 1.44269504088896f;
-constant constexpr float SplashRelativeHead = 4.0f;
-// What the sum of a lane's eight weights of a page, each at the largest value
-// scale among those the row sees, may reach before the row's reference rises.
-constant constexpr float SplashRelativeMostWeight = 0x1p15f;
-// A value scale counts in its token's logarithm as at least this, so that a
-// token of zero values weighs its row's sum and not its reference.
-constant constexpr float SplashRelativeLeastValueScale = 0x1p-40f;
 
 #define RELATIVE_INLINE __attribute__((always_inline))
 
@@ -370,13 +363,13 @@ RELATIVE_INLINE inline void relative_attention_pages(
           if (held)
 #pragma unroll
             for (ushort j = 0; j < Runs; ++j) {
-              const Few own_scale = log2(max(value_scales(j), Few(SplashRelativeLeastValueScale)));
+              const Few own_scale = log2(max(value_scales(j), Few(SplashChunkLeastValueScale)));
               const Few of = select(Few(-INFINITY), score[r * Runs + j] + own_scale, seen(r, j));
 #pragma unroll
               for (ushort i = 0; i < Run; ++i) largest = max(largest, of[i]);
             }
           largest = matmul_row_max(largest);
-          if (x == 0) scratch.reduced[slot * M + scored_row(r)] = largest - SplashRelativeHead;
+          if (x == 0) scratch.reduced[slot * M + scored_row(r)] = largest - SplashChunkHead;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -435,7 +428,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
       if (!raise)
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
-          if (added[r] * largest_scale[r] >= SplashRelativeMostWeight)
+          if (added[r] * largest_scale[r] >= SplashChunkMostWeight)
             atomic_fetch_or_explicit(&scratch.raised, 1u << scored_row(r), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
