@@ -2924,7 +2924,9 @@ a lane, and it could not wait for a write. That drop took the newest KV of
 conversations between two turns, which no request names until the next
 turn arrives: on a 24 GB M6 mini, 32 agent conversations on
 Qwen3.6-35B-A3B lost the last 1,000 tokens of 83 of 352 turns, each to
-save a write of about 10 MiB that lands in milliseconds.
+save a write of about 10 MiB that lands in milliseconds. With a persistent
+cache, and for a target whose requests may spill, the drop was off, and a
+start under the warning beside such leaves waited for a lane to end.
 
 For a sliding window, admission counts every projected block with its
 window unit. Without a writable SSD tier, a request with no restored

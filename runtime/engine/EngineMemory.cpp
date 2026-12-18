@@ -188,7 +188,7 @@ bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimI
   if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
       model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
     return true;
-  return governor().fitsInCache(spec, startExchange(*start), 0, claim);
+  return governor().exchangeFit(spec, startExchange(*start), 0, claim) == MemoryGovernor::ExchangeFit::Fits;
 }
 
 Engine::LaneDemand Engine::laneDemand(bool withScratch) const {

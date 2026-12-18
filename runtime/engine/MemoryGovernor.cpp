@@ -429,11 +429,6 @@ std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) co
   return ledger_.heldPages(claim, std::min(roomBytes(), hostRoom));
 }
 
-bool MemoryGovernor::fitsInCache(const ClaimSpec &spec, const StartExchange &exchange,
-                                 uint64_t bytes, ClaimId claim) {
-  return exchangeFit(spec, exchange, bytes, claim) == ExchangeFit::Fits;
-}
-
 MemoryGovernor::ExchangeFit MemoryGovernor::exchangeFit(const ClaimSpec &spec, const StartExchange &exchange,
                                                         uint64_t bytes, ClaimId claim) {
   const auto host = sampleHost();

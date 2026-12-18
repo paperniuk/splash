@@ -268,19 +268,17 @@ public:
   // of an Optional one its lane needs (ClaimSpec::laneNeeds), pass the host,
   // and another claim falls short unless an immediate exchange covers it.
   [[nodiscard]] FreeResult free(ClaimId claim, const Need &need, const StartExchange *exchange = nullptr);
-  // A start wholly from the pool makes no reservation. Under pressure
-  // count what memory its prompt will require before admitting the lane.
-  [[nodiscard]] bool fitsInCache(const ClaimSpec &spec, const StartExchange &exchange,
-                                 uint64_t bytes = 0, ClaimId claim = {});
   // Whether the cache that frees at once pays for the start's projection and
-  // `bytes` (Fits). Where it would only once written, those writes start
-  // (MemoryLedger::writeAhead) and nothing is taken (Writing): the start
-  // retries as they land. Short otherwise, and where the exchange is not the
-  // cache's to pay: critical pressure, no measure of the host, or a deficit,
-  // which the host's pass meets first.
+  // `bytes` (Fits): a start wholly from the pool makes no reservation, so
+  // under pressure this counts what its prompt will require before the lane
+  // is admitted. Where the cache would pay only once written, it starts
+  // those writes (MemoryLedger::writeAhead) and takes nothing (Writing): the
+  // start retries as they land. Short otherwise, and where the exchange is
+  // not the cache's to pay: critical pressure, no measure of the host, or a
+  // deficit, which the host's pass meets first.
   enum class ExchangeFit : uint8_t { Fits, Writing, Short };
-  [[nodiscard]] ExchangeFit exchangeFit(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes,
-                                        ClaimId claim);
+  [[nodiscard]] ExchangeFit exchangeFit(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes = 0,
+                                        ClaimId claim = {});
   // What free() would find for such a claim, up to `enough`, taking nothing
   // and leaving the chains `kept` (VictimQuery::kept).
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
