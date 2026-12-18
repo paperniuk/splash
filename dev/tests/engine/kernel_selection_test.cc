@@ -1650,7 +1650,7 @@ void startCreatesPipelines(const std::string &name, const ExecutionPlans &plans,
             ++(each ? encoded : refused);
             if (each) names.merge(*each);
           }
-          for (uint32_t rows = kMatrixFragmentRows; rows <= last; rows += rows < 512 ? kMatrixFragmentRows : 64) {
+          for (uint32_t rows = GGUF_FRAGMENT_ROWS; rows <= last; rows += rows < 512 ? GGUF_FRAGMENT_ROWS : 64) {
             const std::optional<std::set<std::string>> each = named(rows, false);
             if (each ? refused : encoded) missed(rows, each ? "is encoded, where the start was refused one"
                                                             : "is refused, where the start encoded one");

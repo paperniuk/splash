@@ -10,7 +10,7 @@
 // MatmulLaneQuads::at holds inputs x .. x + 3 of a step in rows y and y + 8 of a fragment and takes them from each row
 // where it lies, with no gather before the pass. For Apple10 and Apple11 alone: Apple9's left operand lies otherwise,
 // and its plans take no matrix pass (ops::MatmulLanes).
-constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * kMatrixFragmentRows;
+constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * GGUF_FRAGMENT_ROWS;
 typedef float MoeMatrixSums[kMoeMatrixFragments][16];
 // The passes take the staged tile's grid (ops/MoE.cpp: a gate/up threadgroup GGUF_STAGED_COLUMNS columns, a down one
 // GGUF_TILE_COLUMNS) and threads: a simdgroup of the matrix tile owns GGUF_COLUMN_COLUMNS of them.
@@ -64,7 +64,7 @@ inline void moe_matrix_walk(thread Four (&rows)[Fragments][2], uint input_size, 
   constexpr uint Pairs = F::Group == 16 ? 2 : 1, StagedGroups = kMoeStagedPairs / Pairs;
   static_assert(!kMoeStagesScales<F> || (F::MetaGroups == 8 && !F::ScaleInChunk && !Entries),
                 "a lane stages the scales of a header of eight groups");
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
   auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
@@ -186,11 +186,11 @@ inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSeg
     for (ushort fi = 0; fi < Fragments; ++fi)
 #pragma unroll
       for (ushort r = 0; r < 2; ++r)
-        x[fi][r] = input_cast<uint2>(row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) +
+        x[fi][r] = input_cast<uint2>(row_at(min(fi * GGUF_FRAGMENT_ROWS + coord.y + 8 * r, rows - 1)) +
                                      coord.x * (QuantEntries<F>::value ? 2 : 1));
     moe_matrix_walk<F, Fragments>(x, input_size, s, column0, table, scales, lane, sums);
   };
-  if (rows <= kMatrixFragmentRows) run(integral_constant<ushort, 1>());
+  if (rows <= GGUF_FRAGMENT_ROWS) run(integral_constant<ushort, 1>());
   else run(integral_constant<ushort, kMoeMatrixFragments>());
 }
 // fn(row, column, sum) for the lane's sums of the tile's live rows, which lie in the lane as matrix_sums' do
@@ -203,7 +203,7 @@ inline void moe_matrix_elements(uint rows, ushort lane, thread const MoeMatrixSu
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) {
       const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
-      const uint row = fi * kMatrixFragmentRows + coord.y + offset.y;
+      const uint row = fi * GGUF_FRAGMENT_ROWS + coord.y + offset.y;
       if (row < rows) fn(row, uint(coord.x + offset.x), sums[fi][e]);
     }
 }

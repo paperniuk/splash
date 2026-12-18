@@ -171,19 +171,18 @@ inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABL
 // shapes alone, 6-7% at 33-48 rows on the down projection (5120 x 17408) and
 // the vocabulary head, which kept up to 3% to 144 rows; there the others took
 // 2-7% more, and Q4_K's gate 15%.
-inline constexpr uint32_t kMatrixFragmentRows = 16;
-inline constexpr uint32_t kMatrixGroupRows = 2 * kMatrixFragmentRows;
+inline constexpr uint32_t kMatrixGroupRows = 2 * GGUF_FRAGMENT_ROWS;
 struct MatrixRowGroups final {
   uint32_t groups;
   uint32_t rows;   // a group's: its fragments' rows
 };
 [[nodiscard]] constexpr MatrixRowGroups matrixRowGroups(uint32_t rows) noexcept {
-  if (rows <= kMatrixFragmentRows) return {1, kMatrixFragmentRows};
+  if (rows <= GGUF_FRAGMENT_ROWS) return {1, GGUF_FRAGMENT_ROWS};
   return {(rows + kMatrixGroupRows - 1) / kMatrixGroupRows, kMatrixGroupRows};
 }
 // The rows a matrix plan of `rows` rows stores: the fragments they fill.
 [[nodiscard]] constexpr uint32_t matrixStorageRows(uint32_t rows) noexcept {
-  return (rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows;
+  return (rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS * GGUF_FRAGMENT_ROWS;
 }
 // The row groups a block of a matrix plan's walk over K inputs holds, 0 all of
 // them: all side by side while they are at most half the GPU's cores, whose
@@ -204,7 +203,7 @@ struct MatrixRowGroups final {
 // weights and those hold the rest (TRELLIS_LAST_ROWS), the prefill tile's
 // halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
 [[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
-  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
+  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : GGUF_FRAGMENT_ROWS;
   return (rows + step - 1) / step * step;
 }
 // The rows that name an oQh plan's kernel: its one row group's fragments on

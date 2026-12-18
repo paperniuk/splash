@@ -16,7 +16,7 @@ using namespace mpp::tensor_ops;
 // K loop. A plan costs the 16 rows of each fragment its rows fill, so 3 rows cost what 16 do.
 // Includers set `#pragma clang fp reassociate(off)` first.
 
-constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
+constant constexpr ushort kMatrixStep = 16;
 // The runs of four columns a row of a fragment's sums holds in a lane (MatmulLaneQuads).
 constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::Stride;
 
@@ -42,15 +42,15 @@ template <class F, ushort Fragments, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
   // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kMatrixStep, GGUF_FRAGMENT_ROWS>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -128,9 +128,9 @@ template <ushort Rows, bool Staged, bool Split, class Fold>
 inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low, uint input_size,
                                device const uint *strip, uint code, uint u_begin, uint u_end, uint stride, ushort lane,
                                threadgroup half *stage, Fold fold) {
-  constexpr ushort kUnit = 64, kColumns = 16, Fragments = Rows / kMatrixFragmentRows, Last = Rows % kMatrixFragmentRows;
+  constexpr ushort kUnit = 64, kColumns = 16, Fragments = Rows / GGUF_FRAGMENT_ROWS, Last = Rows % GGUF_FRAGMENT_ROWS;
   static_assert(Fragments <= 4 && (!Last || (Staged && Last == TRELLIS_LAST_ROWS)), "fragments of 16 rows, then one of 8");
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, kColumns, kUnit, false, true, false,
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kColumns, kUnit, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate),
                  last_descriptor = matmul2d_descriptor(TRELLIS_LAST_ROWS, kColumns, kUnit, false, true, false,
                                                        matmul2d_descriptor::mode::multiply_accumulate);
@@ -139,15 +139,15 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
   device bfloat *rows = const_cast<device bfloat *>(x), *lows = const_cast<device bfloat *>(low);
   const array<int, 2> strides{1, int(input_size)};
   const auto unit_rows = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kUnit, GGUF_FRAGMENT_ROWS>(), strides);
   };
   const auto unit_lows = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(lows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+    return tensor(lows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kUnit, GGUF_FRAGMENT_ROWS>(), strides);
   };
   const auto last_rows = [&](device bfloat *from, uint input) __attribute__((always_inline)) {
-    return tensor(from + input + ulong(Fragments) * kMatrixFragmentRows * input_size,
+    return tensor(from + input + ulong(Fragments) * GGUF_FRAGMENT_ROWS * input_size,
                   extents<int, kUnit, TRELLIS_LAST_ROWS>(), strides);
   };
   auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();

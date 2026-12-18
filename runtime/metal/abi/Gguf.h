@@ -14,6 +14,12 @@
 // The int8 prefill tile's activation group is the MLX weight group of 64
 // inputs, two Q8_0 groups (GGUF_PREFILL_INT8_GROUP).
 #define GGUF_TILE_COLUMNS 64u
+// The rows of a fragment, which Apple10's and Apple11's matmuls compute at
+// once (kernels/common/matmul_lanes.h lays out a fragment's lanes): a matrix
+// tile's matmuls are a fragment each and its rows whole fragments
+// (ops::matrixStorageRows, ops::trellisStorageRows), the int8 prefill tile's
+// two, a staged prefill row group's three or two.
+#define GGUF_FRAGMENT_ROWS 16u
 // Decode tile of the staged kernels, which runs plans of up to
 // GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike, and
 // Apple9's of up to GGUF_FINE_STAGED_ROWS: two simdgroups, each staging its own
@@ -61,12 +67,10 @@
 // simdgroups each staging its own GGUF_STAGED_COLUMNS columns, over one of the
 // plan's row groups: the first `whole_groups` of GGUF_PREFILL_GROUP_ROWS rows,
 // the rest of GGUF_PREFILL_SHORT_ROWS (ops::prefillWholeGroups), three and two
-// of the matmuls' fragments of GGUF_PREFILL_FRAGMENT_ROWS rows.
-#define GGUF_PREFILL_FRAGMENT_ROWS 16u
+// fragments (GGUF_FRAGMENT_ROWS).
 #define GGUF_PREFILL_GROUP_ROWS 48u
 #define GGUF_PREFILL_SHORT_ROWS 32u
-static_assert(GGUF_PREFILL_GROUP_ROWS == 3u * GGUF_PREFILL_FRAGMENT_ROWS &&
-                  GGUF_PREFILL_SHORT_ROWS == 2u * GGUF_PREFILL_FRAGMENT_ROWS,
+static_assert(GGUF_PREFILL_GROUP_ROWS == 3u * GGUF_FRAGMENT_ROWS && GGUF_PREFILL_SHORT_ROWS == 2u * GGUF_FRAGMENT_ROWS,
               "gguf_prefill_most_whole_groups takes whole groups of three fragments and short ones of two");
 // The groups that hold `rows` rows, and the first row of one.
 inline constexpr uint32_t gguf_prefill_groups(uint32_t rows, uint32_t whole_groups) {
@@ -83,9 +87,7 @@ inline constexpr uint32_t gguf_prefill_group_row(uint32_t group, uint32_t whole_
 // do not reach into: all but the last one or two where the rows' fragments are
 // no multiple of three. A plan of at most 16 rows computes one short group.
 inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
-  const uint32_t fragments = rows > GGUF_PREFILL_FRAGMENT_ROWS
-                                 ? (rows + GGUF_PREFILL_FRAGMENT_ROWS - 1u) / GGUF_PREFILL_FRAGMENT_ROWS
-                                 : 2u,
+  const uint32_t fragments = rows > GGUF_FRAGMENT_ROWS ? (rows + GGUF_FRAGMENT_ROWS - 1u) / GGUF_FRAGMENT_ROWS : 2u,
                  short_groups = (3u - fragments % 3u) % 3u;
   return (fragments - 2u * short_groups) / 3u;
 }

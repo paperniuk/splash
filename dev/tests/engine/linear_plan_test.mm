@@ -247,7 +247,7 @@ void decodeStepsRunRowGroups() {
                 "a matrix plan stores the 16-row fragments its rows fill");
   for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
     const MatrixRowGroups groups = matrixRowGroups(rows);
-    require(groups.rows == (rows <= kMatrixFragmentRows ? kMatrixFragmentRows : 2 * kMatrixFragmentRows) &&
+    require(groups.rows == (rows <= GGUF_FRAGMENT_ROWS ? GGUF_FRAGMENT_ROWS : 2 * GGUF_FRAGMENT_ROWS) &&
                 groups.groups == (rows + groups.rows - 1) / groups.rows,
             "a matrix plan of " + std::to_string(rows) + " rows runs other than one 16-row group or groups of 32");
   }

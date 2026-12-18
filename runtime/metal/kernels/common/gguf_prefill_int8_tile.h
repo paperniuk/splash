@@ -18,7 +18,7 @@ struct PrefillInt8Shape {
   uint input_size, rows, storage_rows, out_stride, out_offset, plane_input_size;
 };
 
-constant constexpr int kInt8FragM = 16, kInt8FragN = 32, kInt8FragK = 16, kInt8RowFrags = 2, kInt8Elements = 16;
+constant constexpr int kInt8FragN = 32, kInt8FragK = 16, kInt8RowFrags = 2, kInt8Elements = 16;
 // The runs of four columns a row of a fragment's sums holds in a lane (MatmulLaneQuads).
 constant constexpr ushort kInt8Runs = kInt8FragN / MatmulLaneQuads::Stride;
 
@@ -75,9 +75,9 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const int cx = coord.x >> 2;
 
-  constexpr auto desc = matmul2d_descriptor(kInt8FragM, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto desc_set = matmul2d_descriptor(kInt8FragM, kInt8FragN, kInt8FragK, false, true, false,
+  constexpr auto desc_set = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kInt8FragN, kInt8FragK, false, true, false,
                                                 matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> op;
   matmul2d<desc_set, execution_simdgroup> op_set;
@@ -109,7 +109,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   const auto step = [&](int f, uint at, bool first) __attribute__((always_inline)) {
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-      const char4 quad = rows.quad(m_base + f * kInt8FragM + r * 8, at);
+      const char4 quad = rows.quad(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, at);
       ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
     }
     if (first) {
@@ -133,7 +133,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)
 #pragma unroll
-      for (int r = 0; r < 2; ++r) c.sa[f][r] = rows.scale(m_base + f * kInt8FragM + r * 8, g);
+      for (int r = 0; r < 2; ++r) c.sa[f][r] = rows.scale(m_base + f * GGUF_FRAGMENT_ROWS + r * 8, g);
   };
   // An affine format's fold of a group: its int32 sums times s and the scales of the lane's rows, plus z times their
   // scales times their codes' sums. The tile multiplies 8-bit codes q as q - 128, so theirs take z + 128 s:
@@ -257,7 +257,7 @@ template <uint F, bool Early, GgufEpilogue Ep, class Out>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane) {
-  constexpr int BM = kInt8RowFrags * kInt8FragM;
+  constexpr int BM = kInt8RowFrags * GGUF_FRAGMENT_ROWS;
   static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
   const uint row_base = tile.y * BM, col_base = tile.x * kInt8FragN;
@@ -272,7 +272,7 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
 #pragma unroll
     for (ushort e = 0; e < kInt8Elements; ++e) {
       const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-      const uint m = m_base + i * kInt8FragM + offset.y;
+      const uint m = m_base + i * GGUF_FRAGMENT_ROWS + offset.y;
       if (m >= p.rows) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + offset.x;
       output[o] = gguf_epilogue<Ep, Out>(cf[i][e], aux, o);

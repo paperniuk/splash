@@ -52,11 +52,11 @@ inline void moe_int8_sums(device const char *codes, device const float2 *scales,
 #pragma unroll
       for (ushort e = 0; e < kInt8Elements; ++e) {
         const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-        const uint row = coord.y + kInt8FragM * f + offset.y;
+        const uint row = coord.y + GGUF_FRAGMENT_ROWS * f + offset.y;
         if (row < rows) fn(row, uint(coord.x + offset.x), sums[f][e]);
       }
   };
-  if (rows <= uint(kInt8FragM)) run(integral_constant<ushort, 1>());
+  if (rows <= GGUF_FRAGMENT_ROWS) run(integral_constant<ushort, 1>());
   else run(integral_constant<ushort, 2>());
 }
 
