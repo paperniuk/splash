@@ -3999,8 +3999,10 @@ same way at the time a layer of the group's own heaviest pass so far took
 (`Scheduler::nextPass`), so a group whose first passes were sized for more
 work than it has runs in about its time over G passes; before such a pass,
 the time of its passes holds none of its attention, and the planned passes
-stay. Passes keep this pricing for now, not the groups' own cost line, fitted as
-the ones below, which prices only how long a waiting group's prompt takes. Any
+stay. A pass holds whole layers, so passes are sized by the time a layer
+took, not by the groups' own cost line, fitted as the ones below, which prices
+a whole command, its layers together, and so only how long a waiting group's
+prompt takes. Any
 other command runs whole in one pass: a chunk, or, while a lane of its priority
 or a higher one decodes, the most whole tiles of the leader's rows that the
 commands' cost line puts within a unit's time at the leader's depth

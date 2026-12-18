@@ -568,8 +568,8 @@ uint32_t Scheduler::passesFor(std::span<const model::PrefillLane> lanes, bool gr
   const uint32_t layers = limits_.maximumPasses;
   if (!measured_)
     return layers;
-  const double scale = std::max({1.0, double(rowsOf(lanes)) / measured_->rows,
-                                 measured_->pairs ? double(layerPairs(lanes)) / double(measured_->pairs) : 1.0});
+  const double pairs = measured_->layerPairs ? double(layerPairs(lanes)) / double(measured_->layerPairs) : 1.0;
+  const double scale = std::max({1.0, double(rowsOf(lanes)) / measured_->rows, pairs});
   return passesOver(layers, measured_->layerMilliseconds * scale);
 }
 
@@ -884,7 +884,7 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
     const std::vector<model::PrefillLane> lanes = prefillLanes(plan.items, in);
     const model::CommandWork work = work_.prefillWork(lanes, 0, 1);
     command_ = {.rows = static_cast<uint32_t>(rowsOf(lanes)),
-                .pairs = work.layerAttentionPairs,
+                .layerPairs = work.layerAttentionPairs,
                 .attentionPairs = work.attentionPairs};
   }
   activeContended_ = prefill && contended(priority);

@@ -493,8 +493,9 @@ private:
   // scaled up by these rows and pairs where more, never down (a command's
   // fixed part does not shrink with its rows); every layer its own pass
   // before any command was measured. Its later passes may be sized from its
-  // own passes (nextPass). Passes keep this pricing for now, not their cost
-  // line's (groupCost_).
+  // own passes (nextPass). A pass holds whole layers, so passes are sized by
+  // the time a layer took; a cost line (groupCost_) prices a whole command,
+  // its layers together, and sizes no pass.
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group) const;
   // The fewest passes of `layers` layers whose every pass holds no more
   // layers than fit in G at `layerMilliseconds` a layer, at least one.
@@ -599,7 +600,7 @@ private:
   // its attention).
   struct Measured final {
     uint32_t rows = 0;
-    uint64_t pairs = 0, attentionPairs = 0;
+    uint64_t layerPairs = 0, attentionPairs = 0;
     double milliseconds = 0.0;
     double heaviestMilliseconds = 0.0;
     double layerMilliseconds = 0.0;
