@@ -880,8 +880,8 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
 // side by side in grid.x (matrixRowGroups), a gate/up as a gate pass and an
 // up pass (addDecodeTensor); a fused projection's segments in one dispatch
 // (gguf_matrix_fused_*), in tile order (heaviestFirst), as the column tile
-// runs them. A hyper-connection mix's up projection (gguf_matrix_u_m16) runs
-// its groups of one fragment in grid.z, each streaming the weights.
+// runs them. A hyper-connection mix's up projection (gguf_matrix_u_*) runs the
+// same row groups over its output's hidden columns.
 void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, const Projection *gate) const {
   // The matrix tile is written for the quads layout (MatmulLanes). Its kernels write values outside their bounds on
@@ -914,11 +914,11 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     if (segments.size() != 1) throw std::invalid_argument("hyper-connection mix takes a single quantized segment");
     const QuantizedSegment &s = segments.front();
     const uint32_t hidden = w.matrix.outputSize / HYPER_CONNECTION_MAXIMUM_STREAMS;
-    const uint32_t rowGroups = (w.rows + 15) / 16;
-    graph.add("gguf_matrix_u_m16",
+    graph.add("gguf_matrix_u" + rows,
               {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
-              {hidden / GGUF_COLUMN_COLUMNS, 1, rowGroups}, {GGUF_COLUMN_THREADS, 1, 1});
+              GgufMatrixParams{
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
+              {hidden / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
     return;
   }
