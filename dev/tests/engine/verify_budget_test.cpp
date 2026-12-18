@@ -444,8 +444,7 @@ void betweenPoints() {
            {8, false, {16, 24, 32, 40, 56, 64, 64, 128}},
            {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 49, 56, 57, 64, 64, 65, 121, 128}},
            {16, false, {24, 32, 40, 56, 64, 128, 128, 192, 256}}}) {
-    const std::vector<std::vector<uint32_t>> classes(e.lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
-    StepCosts costs(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    StepCosts costs(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     std::vector<uint32_t> rows;
     for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
     const std::string label = std::to_string(e.lanes) + (e.rising ? " lanes, rising: " : " lanes: ");
@@ -464,7 +463,7 @@ void betweenPoints() {
                   std::abs(point.milliseconds - cost(point)) < 1e-9,
               label + std::to_string(point.last) + " rows cost other than the line between the points about them");
     // A start that recalls the table takes every point's cost back, the derived ones' too.
-    StepCosts recalled(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    StepCosts recalled(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     recalled.recall(e.lanes, costs.text(e.lanes));
     require(recalled.measured(e.lanes) && recalled.text(e.lanes) == costs.text(e.lanes),
             label + "a recalled table lost its derived points");
@@ -473,8 +472,7 @@ void betweenPoints() {
     for (const bool rising : {false, true}) {
       const uint32_t most = ExecutionLimits::stepRows(lanes);
       const StepCosts coarse(lanes, kCoarseClasses, most, rising);
-      const std::vector<std::vector<uint32_t>> classes(lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
-      const StepCosts fine(classes, most, rising, kBetween);
+      const StepCosts fine(lanes, kFineClasses, most, rising, kBetween);
       // The rows its steps' projections compute, where the two tiles' heights differ (stagedTileRows).
       const auto rows = [&](const StepCosts &costs, bool whole8) {
         uint64_t sum = 0;

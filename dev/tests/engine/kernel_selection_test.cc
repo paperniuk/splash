@@ -1854,17 +1854,19 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
                 [&](uint32_t rows) { return trellisKernelRows(rows, trellisStaged(plans.calibration())); }, stepRows);
       }
       // A start of any lanes measures its measured widths' steps of these
-      // classes on the least startup runway its extents give it, from page 5
-      // (model::Runtime's measureDecodeSteps), which refuses a table that
-      // runs past it (StepCosts::requireRunway): a start of each lane count,
-      // whose classes are all taken above, and of an oQh checkpoint of the
-      // family that may be one.
+      // classes on the least startup runway its extents give it, from its
+      // decode warmup block (model::Runtime's measureDecodeSteps), which
+      // refuses a table that runs past it (StepCosts::requireRunway): a start
+      // of each lane count, over the classes of its step's most rows, which
+      // are all taken above, and of an oQh checkpoint of the family that may
+      // be one.
       const auto runwaysHold = [&](const std::string &what, const std::vector<std::vector<uint32_t>> &all,
                                    std::span<const uint32_t> derived) {
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
           try {
-            model::StepCosts(std::span(all).first(lanes), most, true, derived)
-                .requireRunway(5, model::ExecutionLimits::runwayPages(1, lanes, 1));
+            model::StepCosts(lanes, all[lanes - 1], most, true, derived)
+                .requireRunway(model::ExecutionLimits::decodeWarmupBlock,
+                               model::ExecutionLimits::runwayPages(1, lanes, 1));
           } catch (const std::logic_error &) {
             misses.push_back(name + " " + f + " " + set.name + what + ": a start of " + std::to_string(lanes) +
                              " lanes measures more steps than its startup runway holds");

@@ -635,8 +635,8 @@ struct Runtime::Impl {
   bool warmedUp = false, measuredSteps = false;
   // The fewest rows of each class of a decode step's kernels, up to the most
   // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
-  // each of the runtime's lane counts', stepClasses[lanes - 1].
-  std::vector<std::vector<uint32_t>> stepClasses;
+  // which no lane count changes.
+  std::vector<uint32_t> stepClasses;
   // The widths the start warms and whose decode steps it measures
   // (ExecutionLimits::measuredLanes); it prepares the others
   // (Runtime::prepareDecodeBatch).
@@ -904,14 +904,13 @@ struct Runtime::Impl {
                                    .hyperNorms = layout.hyperConnected(),
                                    .decodeInt8 = decodeInt8};
     }, geometry.layout);
-    stepClasses.assign(geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, rowKernels));
+    stepClasses = operators.decodeRowClasses(mostStepRows, moe, rowKernels);
     // A target of oQh projections prices its steps by theirs, whose rows grow
     // by more than its others', while the start creates every class's kernels.
     const bool trellis = std::ranges::any_of(geometry.target.decodeProjections, &ops::ProjectionShape::trellis);
     ops::DecodeRowKernels pricedKernels = rowKernels;
     pricedKernels.trellis = trellis;
-    const std::vector<std::vector<uint32_t>> pricedClasses(
-        geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, pricedKernels));
+    const std::vector<uint32_t> pricedClasses = operators.decodeRowClasses(mostStepRows, moe, pricedKernels);
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
     relativeAttention = std::visit(
         [](const auto &layout) {
@@ -923,10 +922,10 @@ struct Runtime::Impl {
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
-        costLine.emplace(pricedClasses);
+        costLine.emplace(geometry.target.lanes, pricedClasses);
       } else {
-        stepCosts.emplace(pricedClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe,
-                          operators.betweenRowClasses(trellis));
+        stepCosts.emplace(geometry.target.lanes, pricedClasses, mostStepRows,
+                          geometry.target.ffnKind == QwenFfnKind::SparseMoe, operators.betweenRowClasses(trellis));
         // Each measured width's measurement fits the startup runway from its
         // decode warmup block (Runtime::measureDecodeSteps,
         // ExecutionLimits::runwayPages).
@@ -2342,7 +2341,7 @@ struct Runtime::Impl {
     const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
-      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1))
+      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses, rows + 1))
         for (const uint32_t cap : {kDraftRows, kDecodeRows})
           if (rows <= lanes * cap)
             steps.push_back({lanes, rows, cap});

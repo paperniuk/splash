@@ -132,19 +132,17 @@ public:
   // a stall away, and neither differs from the 64th by a millisecond a cycle.
   static constexpr double kContextDecay = 1.0 - 1.0 / 64.0;
 
-  // The steps of a runtime of classes.size() lanes, a table at each width it
-  // measures (ExecutionLimits::measuredLanes) over that width's classes,
-  // classes[lanes - 1], the fewest rows of each class of a decode step's
-  // kernels of that many lanes (ops::ExecutionPlans::decodeRowClasses), of up
-  // to `mostRows` rows, the rows a step runs in one pass, a step's most
-  // (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
-  // table: CostLine); `rising` where a class's cost rises with its rows (a MoE
-  // target's); `between` the fewest rows of the classes whose points are
-  // derived. The second form gives each of `lanes` lane counts the same
-  // classes.
-  StepCosts(std::span<const std::vector<uint32_t>> classes, uint32_t mostRows, bool rising,
+  // The steps of a runtime of `lanes` lanes: a table at each width it
+  // measures (ExecutionLimits::measuredLanes), over `classes` up to the
+  // width's most rows. `classes` are the fewest rows of each class of a
+  // decode step's kernels (ops::ExecutionPlans::decodeRowClasses), the same
+  // at every width; `mostRows` the rows a step runs in one pass, a step's
+  // most (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
+  // table: CostLine); `rising` where a class's cost rises with its rows (a
+  // MoE target's); `between` the fewest rows of the classes whose points are
+  // derived.
+  StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
             std::span<const uint32_t> between = {});
-  StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
 
   // A class of a lane count's steps, or of a rising class the rows past its
   // first: its rows from `first` to `last`, at the lane cap `cap` its last
@@ -381,16 +379,14 @@ public:
   // cycles would pull it.
   static constexpr double kPriorCycles = 5.0;
 
-  // The lines of a runtime of classes.size() lanes, each lane count's over
-  // its classes, classes[lanes - 1], the fewest rows of each class of a
-  // decode step's kernels (ops::ExecutionPlans::decodeRowClasses), up to the
-  // store's fewest whole rounds (ExpertStore::cycleRows) that hold an anchor
-  // a lane and a draft's block, which bound every step the line chooses
-  // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
-  // 10-core M4, a step past a round, which loads its experts in two, took
-  // 11.05 ms a token where steps within one took 8.15.
-  explicit CostLine(std::span<const std::vector<uint32_t>> classes);
-  // Each of `lanes` lane counts over the same classes.
+  // The lines of a runtime of `lanes` lanes, each lane count's over
+  // `classes`, the fewest rows of each class of a decode step's kernels
+  // (ops::ExecutionPlans::decodeRowClasses), the same at every lane count,
+  // up to the store's fewest whole rounds (ExpertStore::cycleRows) that hold
+  // an anchor a lane and a draft's block, which bound every step the line
+  // chooses (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B
+  // on a 10-core M4, a step past a round, which loads its experts in two,
+  // took 11.05 ms a token where steps within one took 8.15.
   CostLine(uint32_t lanes, std::span<const uint32_t> classes);
 
   // The shape of a cycle's cost by its rows (a cycle of every row costs 1),
@@ -439,9 +435,9 @@ private:
   [[nodiscard]] static double seedSlope(uint32_t lanes);
   [[nodiscard]] const Cost &table(uint32_t lanes, bool constrained) const;
 
-  // Each lane count's classes, and its lines and cycles, unconstrained and
+  // The classes, and each lane count's lines and cycles, unconstrained and
   // constrained.
-  std::vector<std::vector<uint32_t>> classes_;
+  std::vector<uint32_t> classes_;
   std::array<std::vector<Cost>, 2> tables_;
   std::array<std::vector<uint64_t>, 2> cycles_;
 };

@@ -61,34 +61,22 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
 
 namespace {
 
-// The same classes for each of `lanes` lane counts.
-std::vector<std::vector<uint32_t>> everyLane(uint32_t lanes, std::span<const uint32_t> classes) {
-  return std::vector<std::vector<uint32_t>>(lanes, {classes.begin(), classes.end()});
-}
-
-// Throws unless there are lanes and each lane count's classes start a step
-// of one row and rise.
-void requireClasses(std::span<const std::vector<uint32_t>> classes) {
-  if (classes.empty())
+// Throws unless there are lanes and the classes start a step of one row and
+// rise.
+void requireClasses(uint32_t lanes, std::span<const uint32_t> classes) {
+  if (!lanes || classes.empty() || classes.front() != 1 || !std::ranges::is_sorted(classes))
     throw std::invalid_argument("invalid step classes");
-  for (const std::vector<uint32_t> &each : classes)
-    if (each.empty() || each.front() != 1 || !std::ranges::is_sorted(each))
-      throw std::invalid_argument("invalid step classes");
 }
 
 } // namespace
 
-StepCosts::StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
-    : StepCosts(everyLane(lanes, classes), mostRows, rising) {}
-
-StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t mostRows, bool rising,
+StepCosts::StepCosts(uint32_t runtimeLanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
                      std::span<const uint32_t> between)
     : mostRows_(mostRows) {
-  requireClasses(classesOf);
+  requireClasses(runtimeLanes, classes);
   if (!mostRows || !std::ranges::is_sorted(between))
     throw std::invalid_argument("invalid step classes");
-  for (const uint32_t lanes : ExecutionLimits::measuredLanes(static_cast<uint32_t>(classesOf.size()))) {
-    const std::vector<uint32_t> &classes = classesOf[lanes - 1];
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(runtimeLanes)) {
     std::vector<Point> &points = tables_.emplace_back(Table{.lanes = lanes}).points;
     // The narrow cap's last step: a draft's block a lane, or the most rows
     // where they hold less, where the wide cap's point is measured too.
@@ -443,13 +431,10 @@ constexpr std::array<std::array<double, 4>, 4> kSeed{{
 
 } // namespace
 
-CostLine::CostLine(uint32_t lanes, std::span<const uint32_t> classes) : CostLine(everyLane(lanes, classes)) {}
-
-CostLine::CostLine(std::span<const std::vector<uint32_t>> classes)
-    : classes_(classes.begin(), classes.end()),
-      tables_{std::vector<Cost>(classes.size()), std::vector<Cost>(classes.size())},
-      cycles_{std::vector<uint64_t>(classes.size()), std::vector<uint64_t>(classes.size())} {
-  requireClasses(classes);
+CostLine::CostLine(uint32_t lanes, std::span<const uint32_t> classes)
+    : classes_(classes.begin(), classes.end()), tables_{std::vector<Cost>(lanes), std::vector<Cost>(lanes)},
+      cycles_{std::vector<uint64_t>(lanes), std::vector<uint64_t>(lanes)} {
+  requireClasses(lanes, classes);
 }
 
 double CostLine::seed(uint32_t lanes, uint32_t rows) {
@@ -471,7 +456,7 @@ double CostLine::seedSlope(uint32_t lanes) {
 }
 
 const CostLine::Cost &CostLine::table(uint32_t lanes, bool constrained) const {
-  if (!lanes || lanes > classes_.size())
+  if (!lanes || lanes > tables_[0].size())
     throw std::invalid_argument("invalid cost line lane count");
   return tables_[constrained ? 1 : 0][lanes - 1];
 }
@@ -532,7 +517,7 @@ StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chanc
     passed += std::min({1 + static_cast<uint32_t>(above), holds[lane], kBlockRows});
   }
   passed = std::max(passed, kBlockRows);
-  if (const auto next = std::ranges::upper_bound(classes_[lanes - 1], passed); next != classes_[lanes - 1].end())
+  if (const auto next = std::ranges::upper_bound(classes_, passed); next != classes_.end())
     choice.step.rows = std::min(choice.step.rows, *next - 1);
   return choice;
 }
