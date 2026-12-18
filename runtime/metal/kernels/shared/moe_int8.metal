@@ -1,6 +1,6 @@
 // The MoE experts' prefill passes on int8 activations (ops/MoE.cpp): the dense prefill tile's walk of K
 // (int8_group_sums, kernels/common/gguf_prefill_int8_tile.h) over the grouping's tiles (kernels/shared/moe.metal), each
-// tile's expert reached as the bf16 passes reach it (moe_gguf_segment), in af4g64 or af5g64 (quant_moe_int8_format).
+// tile's expert reached as the bf16 passes reach it (moe_gguf_segment), in af4g64 or af5g64 (QUANT_MOE_INT8_FORMATS).
 // The chunk's rows are quantized once for all the experts that read them, and the gate/up pass takes each where it
 // lies, through its route, as the matrix tile takes the bf16 ones (moe_matrix_tile.h). It computes an expert's gate and
 // up on the 64 columns of a group of the down pass's inputs, so that it quantizes their product in the threadgroup.
@@ -145,14 +145,14 @@ using MoeExpertInt8DownKernel = void(device const char *, device const float2 *,
                                      device const uint *, device uchar *, device uchar *, device uchar *,
                                      device bfloat *, device const uint *, device const float *,
                                      constant MoeInt8ExpertParams &, constant ulong *, uint2, uint2, ushort, ushort);
-// moe_expert_int8_<format>_<gate_up|down><slices suffix>.
+// moe_expert_int8_<format>_<gate_up|down><slices suffix>, of one shared slice and of two, for each format of
+// QUANT_MOE_INT8_FORMATS.
 #define MOE_EXPERT_INT8(F, f, Shared, suffix)                                                                         \
   template [[host_name("moe_expert_int8_" #f "_gate_up" suffix)]] kernel MoeExpertInt8GateUpKernel                   \
       moe_expert_int8_gate_up<F, Shared>;                                                                            \
   template [[host_name("moe_expert_int8_" #f "_down" suffix)]] kernel MoeExpertInt8DownKernel                        \
       moe_expert_int8_down<F, Shared>;
-MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 1, "")
-MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 1, "")
-MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 2, "_s2")
-MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 2, "_s2")
+#define MOE_EXPERT_INT8_FORMAT(F, f) MOE_EXPERT_INT8(F, f, 1, "") MOE_EXPERT_INT8(F, f, 2, "_s2")
+QUANT_MOE_INT8_FORMATS(MOE_EXPERT_INT8_FORMAT)
+#undef MOE_EXPERT_INT8_FORMAT
 #undef MOE_EXPERT_INT8
