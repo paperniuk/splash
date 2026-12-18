@@ -1058,14 +1058,12 @@ The rules:
    row, and 16 on Inkling-2-Mini, 8 of 128) and 32-row tiles beyond.
    There a step of at most 8 rows reads them in place (`ops::MoePlan::narrow`),
    and Apple9's decode steps chain their passes too, on 8-row tiles up to 32
-   rows and on 32-row ones up to 64. On the M5 Pro from 20 cores (Apple10, up to
-   31) a prefill chunk of a target of oQh experts whose routes average
-   `ops::MoeCalibration::wideTileRoutes` (64) or more an expert runs 64-row
-   tiles, which dequantize an expert's weights once for up to 64 of its rows:
-   at 2048 rows at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's shapes. The
-   16-core keeps 32-row ones, where 64-row tiles took the 35B's prefill
-   1.5-2.5% longer. A routing of one shared slice, which every target of oQh
-   experts has, is the only one with 64-row passes (`ops::MoePlan` refuses
+   rows and on 32-row ones up to 64. A prefill chunk keeps 32-row tiles however
+   many routes an expert it has: 64-row ones, which dequantize an expert's
+   weights once for up to 64 of its rows, took 1-11% longer at 2,048 rows of the
+   35B's shape on a 20-core M5 Pro, the one GPU that ran them, in oQh codes and
+   in GGUF formats alike. A routing of one shared slice, which every target of
+   oQh experts has, is the only one with 16-row passes (`ops::MoePlan` refuses
    others). A row's
    result is the same bits on every tile but in the grid lookup formats
    (IQ3_XXS, IQ2 and IQ1): a lane of the matrix tile reads one of a group's
@@ -1228,8 +1226,8 @@ every projection
   chunk of the most rows runs the int8 passes, a bf16 down pass of several
   column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
   run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
-  on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes and the
-  M5 Pro's 64-row passes of oQh experts are the chunk of the most rows'.
+  on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes are the
+  chunk of the most rows'.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
   tile, the staged norm, the GDN scan in blocks, each of the two kernels of a
@@ -1434,7 +1432,7 @@ slice s - 1's (`moe_gguf_segment`). The select kernel names the routing's select
 (`moe_route_select_f32_sigmoid_s2`), the grouping and expert passes its slices suffix
 (`moe_group_routes_s2`, `moe_expert_gguf_m8_down_s2`); the softmax router's one gated slice is the
 unsuffixed instances. The grouping packs the tiles' rows, a grouped row per route, each tile's after
-the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16-, 32- or 64-row matmul reads past
+the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16- or 32-row matmul reads past
 its live rows into the next tile's, or past the last tile into the `tileRows - 1` rows the scratch
 holds past the routes', and stores its live rows alone. The gather copies each grouped row's input
 there for the gate/up pass, but not for a step on the matrix tile (below), whose lanes load their
@@ -1638,11 +1636,11 @@ finite, and a plan of one or two rows on the column tile in every format and in 
 triples within the bound, a fused triple's segments bitwise each one's projection alone, the
 rows past its own unread and unwritten; and
 `gguf-moe`: the float projections on both float tiles and the MoE layer on every GGUF
-plan, the staged 8-, 16- (oQh targets'), 32- and 64-row tiles and, on Apple10 and Apple11, the matrix
+plan, the staged 8-, 16- (oQh targets') and 32-row tiles and, on Apple10 and Apple11, the matrix
 tile, in every
 format as each routed and shared expert tensor, against fp64, bitwise against the full grids and two
-gate/up passes, every row of the 64-row tiles and of the matrix tile bitwise its row of the staged
-32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of
+gate/up passes, every row of the matrix tile bitwise its row of the staged
+32-row tiles (also over matrix tiles of every count of
 live rows), the passes chained in one dispatch bitwise the passes apart, the staged ones up to 64
 rows, whether their down threadgroups wait or hand their tiles over (in the grid lookup formats,
 which the matrix tile sums in another order, its runs against each other, and the values it decodes
@@ -1688,7 +1686,7 @@ instead, their grids with the column tiles on x and with the row tiles, marking 
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
 expert passes alone stream its distinct experts at (`'tiles …'`: steps on the staged 8- and 32-row
-tiles, then prefill chunks on the staged 32- and 64-row ones and on the matrix tile; `'chained …'`:
+tiles, then prefill chunks on the staged 32-row ones and on the matrix tile; `'chained …'`:
 decode steps with the two expert passes apart and in one dispatch; `'int8 …'`: prefill chunks on the
 bf16 and the int8 expert passes); `GGUF_MOE_ARGS='repack'` times the repack of
 streamed experts into their slots (`moe_expert_load`, 1 to 32 jobs) and of tensors into an image

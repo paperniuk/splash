@@ -64,11 +64,11 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
 }
 
 // A chunk's rows pick its projections' tile, and a tile's height names its
-// kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
+// kernels (gguf_decode_<format>_m<rows>, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe) where neither a class
-// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
-// or 64-row bf16 passes, staged or on the matrix tile, chained or apart, whose
+// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 16-
+// or 32-row bf16 passes, staged or on the matrix tile, chained or apart, whose
 // down pass compiles the column tiles a threadgroup runs, an oQh target's on
 // strips of 16 or 32 columns, or the int8 passes. A hyper-connected target's
 // mix norms run a threadgroup per stream of one row, then of two, and past 64

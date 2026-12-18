@@ -426,15 +426,13 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // on the matrix tile (MoeConfig::matrixTile), as every plan on it does. Staged
 // plans run their passes on M8 tiles and on M32 tiles where their routes
 // average more than a row per expert (selectMoe). In a target of oQh experts
-// M16 tiles take the M8 ones' place, and M64 tiles a prefill chunk whose routes
-// average the device's MoeCalibration::wideTileRoutes; both are compiled for
-// its routing of one shared slice alone: a plan of another on them throws. A
-// row's bits are the same on every tile: the staged tiles' 8-, 16-, 32- and
-// 64-row matmuls (moe_live_rows) and the matrix tile's 16-row fragments sum its
-// products in one order, but for the grid lookup formats, which the matrix tile
-// reads by entry (kernels/common/quant_entries.h) and sums in an order of its
-// own.
-enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
+// M16 tiles take the M8 ones' place, compiled for its routing of one shared
+// slice alone: a plan of another on them throws. A row's bits are the same on
+// every tile: the staged tiles' 8-, 16- and 32-row matmuls (moe_live_rows) and
+// the matrix tile's 16-row fragments sum its products in one order, but for the
+// grid lookup formats, which the matrix tile reads by entry
+// (kernels/common/quant_entries.h) and sums in an order of its own.
+enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32 };
 
 // The column tiles a down threadgroup on the matrix tile runs in turn on a
 // wide grid (selectMoe): a divisor of every hidden size's, a multiple of 256

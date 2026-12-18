@@ -35,8 +35,7 @@ inline auto moe_tile_input_rows(uint live) {
 // ops::kCompiledMoeRoutings), in the format the tile picks at run time (within -11..+8% of a dispatch per format). Two
 // simdgroups each stream their own 32 columns through the decode tile, grid (N / 64, tiles), on 8-row tiles (decode
 // steps, short prefill chunks), 16-row tiles (those steps of a target with oQh experts, for its layers of other
-// formats), 32-row tiles (longer chunks) or 64-row tiles (an M5 Pro's chunks whose routes average 64 an expert and
-// which the matrix tile does not take, ops::selectMoe), where a tile runs the 8-, 16-, 32- or 64-row matmul that holds
+// formats) or 32-row tiles (longer chunks, ops::selectMoe), where a tile runs the 8-, 16- or 32-row matmul that holds
 // its live rows (moe_live_rows): an expert's last tile is mostly partial. Each matmul sums a row's products over each
 // 32-input step as the others do and the steps in one order, so a row's output is the same bits on every tile. An
 // expert's only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile instead

@@ -337,10 +337,6 @@ struct MoeCalibration final {
   // The rows from which a target's oQh experts run strips of 32 columns on
   // 32-row tiles (MoeConfig::trellisWide): the family's (KernelCalibration::of).
   uint32_t trellisWideRows = kNever;
-  // A prefill chunk on the staged expert passes (not on the matrix tile) whose
-  // routes average at least this many an expert runs 64-row expert tiles
-  // (MoeExpertTile::M64); kNever never.
-  uint32_t wideTileRoutes;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -934,30 +930,6 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 
 // ---- MoE experts ------------------------------------------------------------
 
-// A prefill chunk's staged expert passes dequantize an expert's weights once a
-// tile, on 32-row tiles for up to 32 of its rows, on 64-row tiles for up to
-// 64. The M5 Pro (Apple10) runs 64-row tiles from 20 cores where a chunk's
-// routes average 64 or more an expert, in the targets that keep the staged
-// passes there, those of oQh experts (selectMoe): at 2048 rows of the 35B's or
-// the 122B's shape (8 of 256 experts). One layer of the 35B's (Q4_K, Q5_K and
-// Q8_0, gguf-moe-benchmark tiles, random routes, macOS 27.0) took 1.8% less
-// time on them than on 32-row tiles at 2048 rows of the 20-core M5 Pro, 1.1%
-// less at 1536 (48 routes an expert) and 0.9% more at 1024 (32), and a 4K
-// prefill within 0.3% either way (decode-profile, ABBA rounds). The 16-core M5
-// Pro took 3.9% more at 2048 rows and 7.3% and 6.9% more at 1024 and 1536, and
-// 1.5-2.3% more for prefills of 4K and 8K tokens, so it keeps 32-row tiles. So
-// do the 12-core M6, which took 3-6% more at 1024 to 2048 rows, Apple9, where
-// they gained nothing on a 10-core M4, and the 10-core M5 and the M5 Max,
-// unmeasured. On the M5 Pro every other target's chunks run the matrix tile
-// (MoeConfig::matrixTile), on 32-row tiles of rows it reads in place: at
-// the 35B's 2048 rows of a real prompt's routes it took 16-19% less time than
-// the 64-row staged tiles on a 32-core M5 Max.
-inline constexpr uint32_t kApple10ProGpuCores = 16;
-// From as many cores an M5 Pro runs 64-row tiles.
-inline constexpr uint32_t kApple10ProMoeFromCores = 20;
-inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
-inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
-
 // The most rows of a step that chains its two passes on the matrix tile
 // (MoeCalibration::matrixChainedRows, gridChainedRows). A layer of the 35B's
 // shape, its rows blocks of 8 of different texts as lanes hold them, chained
@@ -1091,8 +1063,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
   attention.matmulLanes = lanes;
-  const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
-  MoeCalibration moe = pro && cores >= kApple10ProMoeFromCores ? kApple10ProMoe : kThirtyTwoRowMoe;
+  MoeCalibration moe;
   if (lanes == MatmulLanes::Quads) {
     moe.matrixChainedRows = kMatrixMoeChainedRows;
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;

@@ -34,6 +34,7 @@
 // run(integral_constant<ushort, R>{}) for R = moe_matmul_rows(rows, Max).
 template <ushort Max, typename Run>
 inline void moe_live_rows(uint rows, Run run) {
+  static_assert(Max <= 32, "expert tiles hold up to 32 rows");
   const uint matmul = moe_matmul_rows(rows, Max);
   if constexpr (8 < Max) {
     if (matmul == 8)
@@ -42,10 +43,6 @@ inline void moe_live_rows(uint rows, Run run) {
   if constexpr (16 < Max) {
     if (matmul == 16)
       return run(integral_constant<ushort, 16>{});
-  }
-  if constexpr (32 < Max) {
-    if (matmul == 32)
-      return run(integral_constant<ushort, 32>{});
   }
   run(integral_constant<ushort, Max>{});
 }

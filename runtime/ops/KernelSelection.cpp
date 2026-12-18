@@ -660,18 +660,15 @@ bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexce
 // the step's routes (MoeScratch). The router's float tile follows
 // selectFloatTile by its rows' format.
 //
-// A prefill chunk on the staged passes whose routes average
-// MoeCalibration::wideTileRoutes or more an expert (64 on the M5 Pro from 20
-// cores, never elsewhere: KernelCalibration.hpp) runs
-// 64-row tiles, which stream an expert's weights once for up to 64 of its
-// rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
-// rows; a row's bits are the same on every staged tile. On an M5 Pro a target
-// of oQh experts alone keeps the staged passes, whose router and one gated
-// shared expert are the 35B's: of its shape or the 122B's (8 of 256 experts)
-// it takes them at 2048 rows, where Flash-Next's (10 of 512) averages 40
-// routes an expert. The int8 passes, whose
-// tile holds 32 rows (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row
-// tiles.
+// A prefill chunk on the staged passes runs 32-row tiles however many routes
+// its experts average. 64-row ones, which stream an expert's weights once for
+// up to 64 of its rows, took longer where they ran, on the 20-core M5 Pro, in
+// the one kind of target that keeps the staged passes on it, one of oQh experts:
+// at 2,048 rows of the 35B's shape (64 routes an expert) a layer took 10.7% more
+// time on them in oQh code T3 (T4 down), 9.0% more in T4 and 1.1% more in the
+// 35B's GGUF formats (Q4_K, Q5_K and Q8_0), at 1,536 rows 6.5%, 4.3% and 3.0%
+// more (macOS 26.5, 20 and 10 rounds in turn). The int8 passes' tile holds 32
+// rows too (GGUF_PREFILL_INT8_ROWS), and so does the matrix tile's.
 //
 // Every step of bf16 rows, a prefill chunk's as a decode step's, runs the
 // matrix tile on Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh
@@ -771,11 +768,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // their routed rows, the same bits: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row decode
   // step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
   // Ultra).
-  config.expertTile = routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill &&
-                              routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
-                          ? MoeExpertTile::M64
-                          : MoeExpertTile::M32;
+  config.expertTile = routes <= shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
   // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
   // 64) chains its passes here too. On the 35B UD-Q4_K_M's shape and formats 40
   // layers took 0.68, 0.50 and 0.24 ms less a cycle at 8, 12 and 16 rows routed

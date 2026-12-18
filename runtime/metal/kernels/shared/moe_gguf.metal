@@ -43,7 +43,7 @@ struct moe_chained_down_formats {
 // MOE_CONSTANT_STAGED_ONLY, which production never defines, so that kMoeColumnTiles folds to true and an expert's
 // only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile. The instrumented backend defines it true
 // (metal/BackendInstrumentation.hpp: stageExpertTiles): no tile then runs the column tile, every one the pass's
-// matmuls, the staged tile's 8-, 16-, 32- and 64-row ones or the matrix tile's fragments, which give a row the same bits
+// matmuls, the staged tile's 8-, 16- and 32-row ones or the matrix tile's fragments, which give a row the same bits
 // on any tile (gguf-moe), so that a route's output depends on its own row alone, not on how many rows its step routes
 // to its expert (moe_expert_slab.h).
 constant bool kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
@@ -83,10 +83,9 @@ template [[host_name("moe_expert_gguf_m8_down_s2")]] kernel MoeExpertGgufKernel 
 template [[host_name("moe_expert_gguf_m32_down_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 2>;
 template [[host_name("moe_expert_gguf_m8_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<8, 0>;
 template [[host_name("moe_expert_gguf_m32_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<32, 0>;
-// The 16- and 64-row passes, here and below, of a routing of one shared slice, the only one a target of oQh experts
-// has, whose other blocks alone run them (ops::selectMoe; ops::MoePlan refuses another's).
+// The 16-row passes, here and below, of a routing of one shared slice, the only one a target of oQh experts has,
+// whose other blocks alone run them (ops::selectMoe; ops::MoePlan refuses another's).
 template [[host_name("moe_expert_gguf_m16_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<16, 1>;
-template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1>;
 
 // Column tiles first .. first + across - 1 of tile t of the matrix tile's down pass, one after another: the projection
 // of the intermediate rows `input` by the tile's expert, times its down scale, in bf16 to `output`. They are of one
@@ -356,10 +355,6 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s2")]] kernel MoeExpertGg
     moe_expert_gguf_gate_up<8, 2, 2, MoeSiluGate>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 2, MoeSiluGate>;
-template [[host_name("moe_expert_gguf_m64_gate_up")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 1, 1, MoeSiluGate>;
-template [[host_name("moe_expert_gguf_m64_gate_up_mixed")]] kernel MoeExpertGgufGateUpKernel
-    moe_expert_gguf_gate_up<64, 2, 1, MoeSiluGate>;
 // A compiled routing's softcapped activation (ops::kCompiledMoeRoutings), without a shared expert.
 template [[host_name("moe_expert_gguf_m8_gate_up_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<8, 1, 0, SoftcappedSwiglu<4, 25>>;

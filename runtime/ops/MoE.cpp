@@ -261,11 +261,11 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // The int8 passes run an expert tile's rows in one int8 tile (moe_expert_int8).
   if (config.int8Passes && tileRows() > GGUF_PREFILL_INT8_ROWS)
     throw std::invalid_argument("invalid MoE int8 passes: expert tiles past the int8 tile's rows");
-  // The 16- and 64-row passes are compiled for a routing of one shared slice
+  // The 16-row passes are compiled for a routing of one shared slice
   // (moe_gguf.metal), as every target of oQh experts has, which alone run them
   // (selectMoe).
-  if ((config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M64) && shape.sharedSlices != 1)
-    throw std::invalid_argument("invalid MoE expert tiles: 16- and 64-row passes run one shared slice alone");
+  if (config.expertTile == MoeExpertTile::M16 && shape.sharedSlices != 1)
+    throw std::invalid_argument("invalid MoE expert tiles: 16-row passes run one shared slice alone");
   // The chained passes are compiled for tiles of 8 and 32 rows (moe_gguf.metal).
   if (config.chainedPasses &&
       (config.int8Passes ||
@@ -284,10 +284,6 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   if (shape.trellisExperts && (config.expertTile == MoeExpertTile::M8 || config.int8Passes || config.chainedPasses ||
                                config.matrixTile))
     throw std::invalid_argument("invalid trellis MoE plan");
-  // Its staged passes are compiled for tiles of 16 and 32 rows (trellis_moe.metal): no device that runs them takes
-  // wider ones (MoeCalibration::wideTileRoutes).
-  if (config.trellisStaged && config.expertTile == MoeExpertTile::M64)
-    throw std::invalid_argument("invalid trellis MoE tiles: 64-row ones in registers alone");
   // Its strips of 32 columns are compiled for 32-row tiles, in registers.
   if (config.trellisWide && (!shape.trellisExperts || config.expertTile != MoeExpertTile::M32 || config.trellisStaged))
     throw std::invalid_argument("invalid trellis MoE strips: 32-row tiles in registers alone");

@@ -189,8 +189,8 @@ inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code
                               StripOf strip_of, uint sg, uint lane,
                               threadgroup TrellisPassShared<Parts, Staged> &shared, Finish finish) {
   constexpr ushort Most = TileRows / kMatrixFragmentRows;
+  static_assert(Most <= 2, "a pass's tiles hold 16 or 32 rows");
   if constexpr (Staged) {
-    static_assert(Most <= 2, "a staged pass's tiles hold 16 or 32 rows");
     if (column)
       return trellis_matrix_pass<GGUF_COLUMN_ROWS>(x, input_size, code, live, local0, strip_of, sg, lane, shared,
                                                    finish);
@@ -203,14 +203,8 @@ inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code
   const uint fragments = (live + kMatrixFragmentRows - 1) / kMatrixFragmentRows;
   if (Most < 2 || fragments <= 1)
     return trellis_matrix_pass<16>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
-  if constexpr (Most >= 2)
-    if (Most < 3 || fragments == 2)
-      return trellis_matrix_pass<32>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
-  if constexpr (Most >= 3)
-    if (Most < 4 || fragments == 3)
-      return trellis_matrix_pass<48>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
-  if constexpr (Most >= 4)
-    trellis_matrix_pass<64>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
+  if constexpr (Most == 2)
+    trellis_matrix_pass<32>(x, input_size, code, live, local0, strip_of, sg, lane, shared, finish);
 }
 
 // A tile of at most 32 live rows on strips of 32 columns (ops::MoeConfig::trellisWide): simdgroup s walks all of K for
@@ -367,7 +361,6 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
       uint2, uint, uint);
 MOE_TRELLIS_PASS("moe_trellis_pass_m16", 16, false, false)
 MOE_TRELLIS_PASS("moe_trellis_pass_m32", 32, false, false)
-MOE_TRELLIS_PASS("moe_trellis_pass_m64", 64, false, false)
 MOE_TRELLIS_PASS("moe_trellis_pass_sm16", 16, true, false)
 MOE_TRELLIS_PASS("moe_trellis_pass_sm32", 32, true, false)
 MOE_TRELLIS_PASS("moe_trellis_pass_w32", 32, false, true)

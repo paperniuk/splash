@@ -329,56 +329,42 @@ void ggufMoePlans() {
     require(plans.moeWorkspace(shape, kRouterFormat, 2048, StepKind::Prefill) == devicePlans,
             "GGUF MoE prefill bound is not the bound of the device's plans");
   }
-  // The M5 Pro from 20 cores (Apple10, up to 31) runs a prefill chunk whose
-  // routes average MoeCalibration::wideTileRoutes (64) or more an expert on
-  // 64-row tiles, 2048 rows of 8 of 256 experts, where its experts keep the
-  // staged passes (oQh ones, MoeShape::trellisExperts); others' run the matrix
-  // tile on 32-row ones. Its decode steps and shorter chunks run as every GPU's
-  // do; the 16-core, the 10-core M5, the M5 Max, the M6 and Apple9 keep 32-row
-  // tiles. The prefill bound holds the 64-row plans.
+  // Every GPU runs a prefill chunk's expert passes on 32-row tiles, those of a
+  // target of oQh experts (MoeShape::trellisExperts), which keep the staged
+  // passes, too, and the prefill bound holds the plans of each.
   MoeShape oqh = shape, codes = shape;
   oqh.trellisExperts = true;
   codes.experts = 128;
-  // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
-  // shared slices) takes 64-row tiles on no device, and a plan of it on them
-  // throws, as one of any routing but one shared slice's: its passes have no
-  // 64-row kernels.
-  MoeShape flint = shape;
-  flint.expertsPerToken = 6;
-  flint.router = MoeRouter::SigmoidNormalized;
-  flint.sharedSlices = 2;
-  flint.sharedGate = false;
   for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 19U}, {10U, 20U}, {10U, 31U}, {10U, 10U}, {10U, 32U},
                                      {10U, 40U}, {10U, 64U}, {10U, 80U}, {11U, 20U}, {9U, 20U}, {9U, 80U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
-    const bool sixtyFour = family == 10 && cores >= 20 && cores < 32;
-    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
-      for (const auto &[block, wide] : {std::pair{oqh, sixtyFour && rows == 2048}, {codes, false}})
-        require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
+    for (const MoeShape &block : {oqh, codes}) {
+      for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
+        require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == 32U,
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
                     " rows left its tiles");
-    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
-      require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
-              "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
-                  " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
-    for (const MoeShape &block : {oqh, codes}) {
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
-                "a GGUF MoE decode plan runs 64-row tiles");
       const MoePlan widest = plans.moe(block, kRouterFormat, 2048, StepKind::Prefill);
       covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
   }
+  // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
+  // shared slices) has no 16-row passes, and a plan of it on them throws, as
+  // one of any routing but one shared slice's.
+  MoeShape flint = shape;
+  flint.expertsPerToken = 6;
+  flint.router = MoeRouter::SigmoidNormalized;
+  flint.sharedSlices = 2;
+  flint.sharedGate = false;
   MoeShape unshared = flint;
   unshared.sharedSlices = 0;
   for (const MoeShape &block : {flint, unshared})
-    rejects([&] { (void)MoE::plan(block, 2048, MoeConfig{MoeExpertTile::M64}); },
-            "16- and 64-row passes run one shared slice alone",
-            "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 64-row tiles was accepted");
+    rejects([&] { (void)MoE::plan(block, 16, MoeConfig{MoeExpertTile::M16}); },
+            "16-row passes run one shared slice alone",
+            "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 16-row tiles was accepted");
 }
 
 // A dense decode lane of two tiles takes a history split per the device's
