@@ -659,7 +659,11 @@ private:
   double nextHealthCheckMilliseconds_ = 0.0;
 
   [[nodiscard]] Request &request(uint64_t requestId);
-  [[nodiscard]] bool admitQueued(double nowMilliseconds);
+  // The tick's admission pass, true when it made progress. `waiting` takes
+  // the starts it left waiting with a lane free for them or a lower
+  // priority's to take, which the tick's planning reads: an overdue long
+  // prompt leads them only within the long-prompt share (PlanInputs::waiting).
+  [[nodiscard]] bool admitQueued(double nowMilliseconds, std::vector<PrefillAdmission> &waiting);
   [[nodiscard]] bool admit(Request &request, double nowMilliseconds);
   // Whether the request competes for the SSD cache's quota of active KV
   // (Cache::spillRoom): a lane while it holds some of it by its own count,
@@ -1478,10 +1482,6 @@ private:
     double since = 0.0, until = 0.0;
   };
   std::optional<UnitWait> unitWait_;
-  // The starts the tick's admission left waiting with a lane free for them or
-  // a lower priority's to take (admitQueued): an overdue long prompt leads
-  // them only within the long-prompt share (PlanInputs::waiting).
-  std::vector<PrefillAdmission> waitingStarts_;
   // The lanes admit() has obtained so far, including those it gave back when
   // the attempt's pages were refused (Request::admission).
   uint64_t admissions_ = 0;

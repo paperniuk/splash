@@ -415,7 +415,8 @@ bool Engine::tick(double now) {
   // The tick's host time runs from here, its first planning call, to the
   // submission of the command it plans (tickHostMilliseconds).
   const AwakeClock::time_point planning = AwakeClock::now();
-  progressed = admitQueued(now) || progressed;
+  std::vector<PrefillAdmission> waitingStarts;
+  progressed = admitQueued(now, waitingStarts) || progressed;
   sweepTerminal(now);
   // Lanes that wait for memory on its way back cannot run before it lands;
   // the command runs the other lanes meanwhile, but for a prefill unit that
@@ -455,7 +456,7 @@ bool Engine::tick(double now) {
     const PlanInputs in{.excluded = excluded,
                         .shapes = shapes,
                         .passes = passCommand_.progress(),
-                        .waiting = waitingStarts_,
+                        .waiting = waitingStarts,
                         .landing = landing,
                         .now = now};
     const std::optional<BatchPlan> plan = scheduler_.next(in);
@@ -726,7 +727,7 @@ EngineSnapshot Engine::snapshot() const {
   return result;
 }
 
-bool Engine::admitQueued(double now) {
+bool Engine::admitQueued(double now, std::vector<PrefillAdmission> &waiting) {
   refreshBeforeExchange_ = true;
   const std::optional<RequestPriority> tier = suspendedTier();
   // Once pressure has preempted work, let resident lanes finish while memory
@@ -855,13 +856,13 @@ bool Engine::admitQueued(double now) {
         candidates, {.shapes = shapes, .passes = passCommand_.progress(), .restoring = restoring});
   }
   bool startWaits = false;
-  waitingStarts_.clear();
+  waiting.clear();
   for (const PrefillAdmission &candidate : candidates)
     if (std::ranges::find(wanted, candidate.requestId) == wanted.end()) {
       queue(candidate.requestId);
       startWaits = true;
       if (resident + wanted.size() < model_.commandLimits().lanes || takesLane(request(candidate.requestId)))
-        waitingStarts_.push_back(candidate);
+        waiting.push_back(candidate);
     }
   // The wanted starts are tried in lead order, each once its backoff is over.
   // One that stands refused or is refused holds back the wanted starts after
@@ -911,7 +912,7 @@ bool Engine::admitQueued(double now) {
         }
         if (takesLane(active) && preemptBelow(active.request.priority, now)) {
           // The suspension is this pass's progress, whatever the next admits.
-          static_cast<void>(admitQueued(now));
+          static_cast<void>(admitQueued(now, waiting));
           return true;
         }
         waitForLane(id, active);
