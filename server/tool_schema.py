@@ -1478,15 +1478,36 @@ def _check_tool_schema(name, schema):
         ) from error
 
 
+def redeclared(declarations):
+    """What `declarations`, each a mapping of the names one list declares to
+    their definitions, declare together, in order: each name once, in the
+    place of its first declaration, as its last defines it. A later list's
+    tool replaces the one of its name before it, as a client whose tool
+    changed during a conversation declares it again, so that a call follows
+    a name's last definition."""
+    merged = {}
+    for declared in declarations:
+        merged |= declared
+    return merged
+
+
+def declared_tools(lists):
+    """The tools that `lists`, lists of tools normalize_tools normalized,
+    declare together (redeclared), as one list declares them; None for
+    none."""
+    tools = redeclared(
+        {tool["function"]["name"]: tool for tool in listed} for listed in lists
+    )
+    return list(tools.values()) or None
+
+
 def normalize_tools(
     tools, tool_choice, parallel, responses_tools=None, declarations=()
 ):
     """The tools of a request, its top-level `tools` then those of each list
-    its system messages declare, `declarations`, in order, and its
-    ToolPolicy. A list names a tool once; a later list's tool replaces the
-    one of its name before it, as a client whose tool changed during a
-    conversation declares it again, so a call follows a name's last
-    definition."""
+    its system messages declare, `declarations`, each list normalized, in
+    order, and its ToolPolicy, None where it offers none. A list names a
+    tool once, and the lists declare their tools together (redeclared)."""
     if parallel is None:
         parallel = True
     if not isinstance(parallel, bool):
@@ -1496,12 +1517,10 @@ def normalize_tools(
     if tools is None and not declarations:
         if tool_choice not in (None, "none", "auto"):
             raise APIError(400, "tool_choice requires tools")
-        return None, None
-    schemas = {}
-    marked = set()
-    offered = []
+        return [[]], None
+    lists, definitions = [], []
     for listed in (tools or [], *declarations):
-        names = set()
+        normalized, defined = [], {}
         for tool in listed:
             # A tool that names no type is a function, the only kind there
             # is, and the template declares it as one.
@@ -1514,16 +1533,15 @@ def normalize_tools(
                 tool = {"type": "function"} | {
                     key: value for key, value in tool.items() if key != "type"
                 }
-            offered.append(tool)
+            normalized.append(tool)
             function = tool.get("function")
             if not isinstance(function, dict):
                 raise APIError(400, "a function tool needs a function object")
             name = function.get("name")
             if not is_tag_name(name):
                 raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
-            if name in names:
+            if name in defined:
                 raise APIError(400, f"duplicate tool name: {name}")
-            names.add(name)
             schema = function.get("parameters")
             if schema is None:
                 schema = {}
@@ -1544,19 +1562,20 @@ def normalize_tools(
                     _check_depth(schema, f"invalid tool schema for {name}")
                 except APIError:
                     schema = None
-            schemas[name] = schema
-            if strict:
-                marked.add(name)
-            else:
-                marked.discard(name)
+            defined[name] = (schema, bool(strict))
+        lists.append(normalized)
+        definitions.append(defined)
+    latest = redeclared(definitions)
+    schemas = {name: schema for name, (schema, _) in latest.items()}
+    marked = {name for name, (_, strict) in latest.items() if strict}
     choice = "auto" if tool_choice is None else tool_choice
-    if not offered:
+    if not schemas:
         if choice not in ("auto", "none"):
             raise APIError(400, "tool_choice requires at least one tool")
-        return None, None
+        return lists, None
     if choice == "none":
         # The prompt keeps every tool; the grammar lets no call start.
-        return offered, ToolPolicy(
+        return lists, ToolPolicy(
             schemas={},
             required=False,
             parallel=parallel,
@@ -1600,7 +1619,7 @@ def normalize_tools(
         responses_tools=responses_tools or {},
         declared=declared,
     )
-    return offered, policy
+    return lists, policy
 
 
 def tool_grammar(policy, thinking, response_schema=None, *, chat_format):

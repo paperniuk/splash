@@ -43,6 +43,7 @@ from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
 from .tool_schema import (
     ToolPolicy,
+    declared_tools,
     json_grammar,
     normalize_response_format,
     normalize_tools,
@@ -83,7 +84,7 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
 class Prompt:
     messages: list
     # The tools the request offers, as one block declares them
-    # (_last_definitions): the top-level ones, which those of the leading
+    # (declared_tools): the top-level ones, which those of the leading
     # system messages join, then those each later system message declares,
     # which its declaration holds as sent (_declarations).
     tools: list | None
@@ -110,7 +111,7 @@ class Prompt:
 
 def _declarations(messages):
     """Normalized messages without the declarations among their leading
-    system messages, the tools each declaration declares, in order, and the
+    system messages, the tools each of those declares, in order, and the
     later declarations. A leading system message's tools are declared with
     the top-level tools, as its text leads as one system message: the
     top-level tools come first (normalize_tools), then those, then each
@@ -119,21 +120,14 @@ def _declarations(messages):
     start = next(
         index for index, message in enumerate(messages) if message["role"] != "system"
     )
-    declared = [message["tools"] for message in messages if "tools" in message]
+    leading = [message["tools"] for message in messages[:start] if "tools" in message]
     later = [message for message in messages[start:] if "tools" in message]
     messages = [
         message
         for index, message in enumerate(messages)
         if index >= start or "tools" not in message
     ]
-    return messages, declared, later
-
-
-def _last_definitions(tools):
-    """Each name of `tools` once, as one block declares them: its last
-    definition, which replaces those before it (normalize_tools), in the
-    place of its first."""
-    return list({tool["function"]["name"]: tool for tool in tools}.values())
+    return messages, leading, later
 
 
 def _head_tokens(messages, tools, tokens, openings):
@@ -722,7 +716,7 @@ class Frontend:
             reasoning_effort, enable_thinking = self.reasoning_effort, None
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
-        messages, declared, later = _declarations(
+        messages, leading, later = _declarations(
             normalize_messages(
                 body.get("messages"),
                 vision=self.vision,
@@ -731,20 +725,20 @@ class Frontend:
         )
         # Every declaration's tools share one name space, tool_choice and
         # grammar with the top-level ones; a later declaration's tool
-        # replaces the one of its name.
-        tools, tool_policy = normalize_tools(
+        # replaces the one of its name (redeclared).
+        lists, tool_policy = normalize_tools(
             body.get("tools"),
             body.get("tool_choice"),
             body.get("parallel_tool_calls", True),
             responses_tools,
-            declarations=declared,
+            declarations=[*leading, *(message["tools"] for message in later)],
         )
-        head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
-        offset = head_count
-        for message in later:
-            end = offset + len(message["tools"])
-            message["tools"] = tools[offset:end]
-            offset = end
+        # The head's lists, the top-level one and the leading declarations',
+        # then each later declaration's, which it holds normalized.
+        head = lists[: 1 + len(leading)]
+        for message, listed in zip(later, lists[len(head) :], strict=True):
+            message["tools"] = listed
+        tools = declared_tools(lists)
         response_schema, response_validator = normalize_response_format(
             body.get("response_format")
         )
@@ -755,9 +749,9 @@ class Frontend:
         )
         return Prompt(
             messages,
-            tools and _last_definitions(tools),
+            tools,
             tool_policy,
-            tools and _last_definitions(tools[:head_count]),
+            declared_tools(head),
             reasoning_effort,
             response_schema,
             response_validator,

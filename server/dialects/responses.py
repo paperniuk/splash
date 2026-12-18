@@ -14,7 +14,7 @@ from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
 from ..output import BlockSequencer
-from ..tool_schema import TAG_NAME_RULE, ResponsesTool, is_tag_name
+from ..tool_schema import TAG_NAME_RULE, ResponsesTool, is_tag_name, redeclared
 
 RESPONSE_PATH = re.compile(r"/v1/responses/(resp_[A-Za-z0-9_]+)")
 
@@ -517,16 +517,16 @@ def to_chat_tools(tools):
 
 
 def _merged_names(names, later):
-    """`names` and the tool names declared after them, `later`. A tool
-    declared again, of the same namespace and name, goes as declared later,
-    another kind too. Another tool that goes by a name already taken, as
-    namespace `a`'s `b__c` after namespace `a__b`'s `c` (both `a__b__c`),
-    returns 400."""
+    """`names` and the tool names declared after them, `later`, as the lists
+    declare their tools together (redeclared): a tool declared again, of the
+    same namespace and name, goes as declared later, another kind too.
+    Another tool that goes by a name already taken, as namespace `a`'s
+    `b__c` after namespace `a__b`'s `c` (both `a__b__c`), returns 400."""
     for alias, tool in later.items():
         known = names.get(alias, tool)
         if (known.namespace, known.name) != (tool.namespace, tool.name):
             raise APIError(400, f"duplicate tool name: {alias}")
-    return names | later
+    return redeclared((names, later))
 
 
 def _response_format(text):
