@@ -431,22 +431,32 @@ std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) co
 
 bool MemoryGovernor::fitsInCache(const ClaimSpec &spec, const StartExchange &exchange,
                                  uint64_t bytes, ClaimId claim) {
+  return exchangeFit(spec, exchange, bytes, claim) == ExchangeFit::Fits;
+}
+
+MemoryGovernor::ExchangeFit MemoryGovernor::exchangeFit(const ClaimSpec &spec, const StartExchange &exchange,
+                                                        uint64_t bytes, ClaimId claim) {
   const auto host = sampleHost();
   sampleHostRule(host);
   if (!host || hostRule_.level() == MemoryPressure::Critical)
-    return false;
+    return ExchangeFit::Short;
   if (!bytes && exchange.pooled == StartExchange::Reuse::FullProjection)
-    return true;
+    return ExchangeFit::Fits;
   if (hostRule_.deficitBytes(ledger_.hostRefusedWaitingBytes(claim), 0))
-    return false;
+    return ExchangeFit::Short;
   // Without a deficit a pooled restore can use its prompt now and grow later as in-service work.
   if (!bytes && exchange.pooled == StartExchange::Reuse::RestoredPrompt)
-    return true;
+    return ExchangeFit::Fits;
   Need projected = exchange.projected;
   projected.bytes = saturatingAdd(projected.bytes, bytes);
   ClaimSpec immediate = spec;
   immediate.timing = NeedTiming::Immediate;
-  return ledger_.available(immediate, projected, 0, hostRule_.level()) == projected.bytes;
+  const uint64_t offer = ledger_.available(immediate, projected, 0, hostRule_.level());
+  if (offer == projected.bytes)
+    return ExchangeFit::Fits;
+  // Cache that would pay once written is written first, not dropped.
+  return ledger_.writeAhead(immediate, projected, projected.bytes - offer, hostRule_.level()) ? ExchangeFit::Writing
+                                                                                              : ExchangeFit::Short;
 }
 
 FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExchange *exchange) {
@@ -456,7 +466,12 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   // Only the immediate cache pays for a state: no landing, no free room
   // under the budget, no part of a payment the host is still owed. The
   // waiting request's own refusal is the allocation, not a second debt.
-  if (exchange && (scope_ != claim || !fitsInCache(state.spec, *exchange, need.bytes, claim)))
+  // Cache that would pay once written is written first (exchangeFit): the
+  // exchange takes nothing of it, and the start retries as the writes land.
+  const ExchangeFit fit =
+      exchange && scope_ == claim ? exchangeFit(state.spec, *exchange, need.bytes, claim) : ExchangeFit::Short;
+  const bool writing = fit == ExchangeFit::Writing;
+  if (fit != ExchangeFit::Fits)
     exchange = nullptr;
   const uint64_t before = exchange ? chargedBytes(true) : 0;
   if (exchange) {
@@ -479,6 +494,9 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   if (exchange && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes)
     exchangeLimit_ = std::min(saturatingSubtract(before, exchange->prepayBytes),
                               saturatingAdd(chargedBytes(true), result.nowBytes));
+  // The start waits for the writes its exchange started.
+  if (writing && result.outcome == FreeOutcome::Short)
+    result.outcome = FreeOutcome::Pending;
   return result;
 }
 

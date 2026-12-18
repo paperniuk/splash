@@ -255,7 +255,6 @@ struct TakeRights final {
   bool inUse = false;             // units other requests use
   CertainReuse certainReuse = CertainReuse::None;
   Reserves reserves = Reserves::None;
-  bool dropCold = false;         // an immediate start may give up unreferenced temporary history
   bool rebuiltPools = false;      // pool units that cost only their rebuild (PoolState::rebuildOnly)
   bool storeAboveFloor = false;   // the other pools' units above their floors
   bool passCommand = false;       // the command between passes its work supersedes
@@ -398,6 +397,11 @@ public:
   // The free pages of each form the source's units for `query` count on
   // moving pages into (VictimQuery::movedInto); none by default.
   [[nodiscard]] virtual std::array<uint32_t, kv::kPageForms> movesInto(const VictimQuery &) const { return {}; }
+  // Starts the writes of the units of the source that `query`'s claim, which
+  // waits for none, would take once they are written, the oldest first, as
+  // far as VictimQuery::lackingBytes, and takes nothing. True while such a
+  // write is on its way. A source that writes nothing has none.
+  virtual bool writeAhead(const VictimQuery &) { return false; }
 };
 
 // What transfers free when they land (Cache::returning). Landing: in flight
@@ -595,6 +599,11 @@ public:
                                 FreeMode mode = FreeMode::Normal);
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, uint64_t freeBytes,
                                    MemoryPressure pressure, const RestoredChains *kept = nullptr) const;
+  // The sources write what the claim lacks `lackingBytes` of and could take
+  // only once written (VictimSource::writeAhead): a start's exchange, which
+  // takes nothing until the cache that frees at once pays for it whole. True
+  // while a write is on its way.
+  bool writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes, MemoryPressure pressure);
   // An allocation of the claim was granted, of KV pages (`kv`) or of its
   // other memory: what it lacks next of that logs afresh (free), and a wait
   // for it a line of the claim's logged since logs that it ended, which no

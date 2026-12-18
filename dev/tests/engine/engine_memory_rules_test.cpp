@@ -1997,6 +1997,76 @@ void startsBesideUnwrittenWindows(WindowStart scenario) {
     require(h.events.outputs.at(id).size() == 64, "a lane lost progress under warning");
 }
 
+// The M6's agent conversations of 12-18: a conversation between two turns
+// has its state on the SSD and its newest KV in memory with no copy yet,
+// and no request names it until its next turn. A start the host refuses
+// under warning exchanges cache for its lane: it has that KV written and
+// waits for the write, where until 1.9.0 it dropped it (and where, with a
+// persistent cache, whose points this short are not copied ahead, it never
+// started). The lanes decode together, and every conversation's next turn
+// finds its whole prefix.
+void startsBesideConversationsBetweenTurns(bool persistent) {
+  test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 16,
+                         .tier = test::TierOptions{.capacity = 1024, .transferLimit = 16, .bytesPerMillisecond = 100,
+                                                   .persistent = persistent},
+                         .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 16384}});
+  h.model.decodeFinishes = false;
+  h.model.restoreControl->ready = true;
+  // The twelve conversations' KV, 3072 bytes, pays for three lanes and their prompts.
+  h.model.laneFootprintBytes = 512;
+  h.model.statesLacked = [] { return std::nullopt; };
+  h.model.offloadTier = std::make_shared<test::OffloadControl>();
+  h.model.offloadTier->ready = true;
+  std::vector<EngineRequest> old;
+  for (uint32_t id = 10; id < 22; ++id) {
+    old.push_back(waitRequest(id, 513, id, 1));
+    h.engine.submit(old.back());
+    h.runUntilIdle();
+  }
+  // Their states leave RAM through their writes, as other lanes' reply
+  // captures take them; their KV stays, with no copy.
+  for (int step = 0; step < 64 && h.cache.snapshot().stateCache.bytes; ++step) {
+    static_cast<void>(test::stateStep(h.cache));
+    static_cast<void>(h.cache.pollTransfers());
+  }
+  const auto found = [&] {
+    return std::ranges::all_of(old, [&](const EngineRequest &each) {
+      return h.cache.probe(each.prompt, {}).cachedTokens() == 512;
+    });
+  };
+  require(!h.cache.snapshot().stateCache.bytes && found() && h.tier->writes.empty(),
+          "the conversations did not rest with their states on the SSD and their KV in memory alone");
+  h.engine.submit(waitRequest(1, 60, 1, 128));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not decode");
+  auto &memory = *h.memory;
+  const uint64_t before = memory.total();
+  const size_t mark = memory.changes().size();
+  memory.setHost(memory.otherBytes(), MemoryPressure::Warning);
+  h.governor->setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 2; id <= 4; ++id)
+    h.engine.submit(waitRequest(id, 60, id, 64));
+  for (int tick = 0; tick < 60; ++tick)
+    settledTick(h);
+  require(h.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0,
+          "the four lanes never decoded together: " + std::to_string(h.events.startIds.size() - old.size()) +
+              " of 4 started, with " + std::to_string(h.tier->writes.size()) + " KV writes");
+  require(found(), "a start's exchange dropped the KV of a conversation between two turns");
+  require(!h.tier->writes.empty(), "the starts were paid without a write of the conversations' KV");
+  for (size_t i = mark; i < memory.changes().size(); ++i)
+    require(memory.changes()[i].totalAfter <= before, "a start spent memory before it was released");
+  memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
+  h.governor->setPressure(MemoryPressure::Normal);
+  static_cast<void>(h.governor->evaluate());
+  h.runUntilIdle();
+  require(!h.events.failedCount && found(), "a request failed, or a conversation lost its prefix after the warning");
+}
+
+void testAnExchangeWritesTheKvOfConversationsBetweenTurns() { startsBesideConversationsBetweenTurns(false); }
+
+void testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache() {
+  startsBesideConversationsBetweenTurns(true);
+}
+
 bool live(const Engine &engine, uint64_t id) {
   return std::ranges::any_of(engine.snapshot().activeRequests,
                              [&](const ActiveRequestSnapshot &active) { return active.id == id; });
@@ -2726,6 +2796,9 @@ std::span<const test::TestCase> rulesTests() {
        [] { startsBesideUnwrittenWindows(WindowStart::Hit); }},
       {"testPooledStartAfterCancellationBesideUnwrittenWindows",
        [] { startsBesideUnwrittenWindows(WindowStart::Cancel); }},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurns", testAnExchangeWritesTheKvOfConversationsBetweenTurns},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache",
+       testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache},
       {"testAColdExchangeProtectsQueuedStartsBetweenHostPasses",
        [] { startsBesideUnwrittenWindows(WindowStart::BetweenPasses); }},
       {"testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds",

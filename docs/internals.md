@@ -2891,7 +2891,7 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV |
 | `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no |
 | `Start`, can wait | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
-| `Start`, immediate exchange | yes | no | yes | no | no | no | yes | no | no | no |
+| `Start`, immediate exchange | yes | once landed: its write starts and the start retries | yes | no | no | no | yes | no | no | no |
 | `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
@@ -2908,6 +2908,23 @@ refusals. The cache must cover the buffer and the lanes' projected
 growth, including verify scratch. The start pays for its extra KV extents
 and any new prompt replay state up front. Only the remaining freed bytes
 can fund the retry, within the engine's limit.
+
+The exchange takes only cache that leaves at no loss: a copied page or
+state, a dead leaf, a reply's opportunistic state. It is all or nothing:
+short of the whole payment it takes none of it. Cache that would pay once
+written is written first (`MemoryGovernor::exchangeFit`,
+`Cache::writeAhead`): the uncopied leaves a state restores through, the
+oldest first, each with the chain above it that leaves with it, as far as
+the exchange lacks. The start waits for those writes and retries as they
+land, when their pages and the copied pages above them free at once. A leaf
+the tier cannot write goes as for any claim. Until 1.9.0 the exchange
+dropped such leaves instead, with the states that restore through them:
+under macOS's warning the host admits no start, so only the exchange funds
+a lane, and it could not wait for a write. That drop took the newest KV of
+conversations between two turns, which no request names until the next
+turn arrives: on a 24 GB M6 mini, 32 agent conversations on
+Qwen3.6-35B-A3B lost the last 1,000 tokens of 83 of 352 turns, each to
+save a write of about 10 MiB that lands in milliseconds.
 
 For a sliding window, admission counts every projected block with its
 window unit. Without a writable SSD tier, a request with no restored

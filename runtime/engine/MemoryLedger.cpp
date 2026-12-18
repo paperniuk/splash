@@ -109,8 +109,9 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   const bool host = spec.cls == ClaimClass::Host;
   const bool inService = spec.cls == ClaimClass::InService;
   const bool hostCritical = host && critical;
-  // A start seeking an immediate exchange spends cold cache. The usual
-  // waiting start and a host pass on its behalf can take a queued chain.
+  // A start seeking an immediate exchange takes cache that frees at once
+  // with no loss. The usual waiting start and a host pass on its behalf can
+  // take a queued chain.
   const bool exchange = spec.cls == ClaimClass::Start && spec.timing == NeedTiming::Immediate;
   const bool waits = (host ? !critical : spec.timing == NeedTiming::CanWait) && !need.hostRefused;
   const bool belowALane = highestLane && *highestLane < spec.priority;
@@ -122,7 +123,6 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
                           : spec.cls == ClaimClass::Optional || exchange ? Reuse::ResumePoint
                                                                          : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
-          .dropCold = exchange && !critical && !belowALane && need.afterStart && !need.hostRefused,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
           .passCommand = inService && waits && spec.supersedes,
@@ -901,6 +901,16 @@ uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64
   const Lacking lack{.bytes = saturatingSubtract(saturatingAdd(enough, held), room)};
   const uint64_t taken = bound(query, lack).bytes;
   return std::min(enough, saturatingSubtract(saturatingAdd(room, taken), held));
+}
+
+bool MemoryLedger::writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes,
+                              MemoryPressure pressure) {
+  VictimQuery query = claimQuery(spec, need, pressure, nullptr);
+  query.lackingBytes = lackingBytes;
+  bool writing = false;
+  for (VictimSource *source : sources_)
+    writing = source->writeAhead(query) || writing;
+  return writing;
 }
 
 // Each pass first takes from every pool what it holds above its cap. Then
