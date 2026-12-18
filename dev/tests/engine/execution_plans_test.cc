@@ -733,7 +733,7 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
         }
         const RelativeAttentionPlan plan = RelativeAttention::plan(
             sequences, layout, calibration, Int8Activations::On, RelativeAttention::stepWorkspace(layout, lanes),
-            {.windowTokens = window, .positionScaled = !window}, StepKind::Decode,
+            {.windowTokens = window}, StepKind::Decode,
             forced ? std::optional(forced) : std::nullopt);
         require(!plan.storesApart(), "a decode step of one part a KV head stores its K/V in a dispatch of its own");
         const std::string end = std::string(family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");

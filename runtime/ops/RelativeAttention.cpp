@@ -87,10 +87,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
                                               StepKind step, std::optional<uint32_t> splits) {
   requireLayout(layout);
   static_cast<void>(commandRows(sequences, layout));
-  if (variant != RelativeAttentionVariant{.positionScaled = true} &&
-      variant != RelativeAttentionVariant{.windowTokens = kWindowTokens})
-    throw std::invalid_argument("no relative attention kernel for the variant: a full layer's whole history is "
-                                "position-scaled, a sliding layer's window unscaled");
+  if (variant.windowTokens && variant.windowTokens != kWindowTokens)
+    throw std::invalid_argument("no relative attention kernel for the variant: a full layer attends its whole "
+                                "history, a sliding layer its window");
   if (splits && (!*splits || *splits > SPLASH_RELATIVE_ATTENTION_SPLITS))
     throw std::invalid_argument("relative attention takes 1 to 32 splits");
   const bool decode = step == StepKind::Decode;
@@ -99,7 +98,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     for (const kv::ChunkedPrefillParams &chunk : sequences)
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
-  RelativeAttentionPlan plan(layout, step, variant);
+  RelativeAttentionPlan plan(layout, step);
   const AttentionWorkspace slot = attentionWorkspace(SPLASH_RELATIVE_ATTENTION_PART_ROWS, kHeadDimension);
   const uint64_t slots = std::min({capacity.partialsBytes / slot.partialsBytes,
                                    capacity.statisticsBytes / slot.statisticsBytes, uint64_t{kDispatchSlots}});

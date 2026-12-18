@@ -36,13 +36,12 @@ namespace splash::ops {
 // attention of a prompt chunk, whose K/V a dispatch before it stores
 // (addStore), and of a decode step, whose lanes' K/V it stores too.
 
-// How one layer attends: over its whole history, its queries and relative
-// states positionScaled by their rows' log scale (a full layer), or over a
-// window of the windowTokens keys before each row, unscaled (kWindowTokens, a
-// sliding layer).
+// How one layer attends: over its whole history (windowTokens 0, a full
+// layer), its queries and relative states scaled by their rows' log scale, or
+// over a window of the windowTokens keys before each row (kWindowTokens, a
+// sliding layer), unscaled.
 struct RelativeAttentionVariant final {
   uint32_t windowTokens = 0;
-  bool positionScaled = false;
   bool operator==(const RelativeAttentionVariant &) const = default;
 };
 
@@ -107,7 +106,6 @@ public:
 
   const kv::Layout layout;
   const StepKind step;
-  const RelativeAttentionVariant variant;
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }
   [[nodiscard]] std::span<const Dispatch> dispatches() const noexcept { return {dispatches_.data(), dispatchCount_}; }
@@ -133,8 +131,7 @@ public:
 
 private:
   friend class RelativeAttention;
-  RelativeAttentionPlan(kv::Layout layout, StepKind step, RelativeAttentionVariant variant)
-      : layout(layout), step(step), variant(variant) {}
+  RelativeAttentionPlan(kv::Layout layout, StepKind step) : layout(layout), step(step) {}
   std::array<Sequence, SPLASH_MAXIMUM_BATCH_WIDTH> sequences_{};
   uint32_t sequenceCount_ = 0;
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};

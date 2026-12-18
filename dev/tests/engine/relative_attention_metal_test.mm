@@ -67,8 +67,8 @@ constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
 // The layer under test is the second of a pool's two.
 constexpr uint32_t kLayer = 1;
 // A sliding layer's variant and a full layer's.
-constexpr ops::RelativeAttentionVariant kSliding{.windowTokens = kWindow, .positionScaled = false};
-constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0, .positionScaled = true};
+constexpr ops::RelativeAttentionVariant kSliding{.windowTokens = kWindow};
+constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0};
 // Sinks below, inside and above the scores, and above every score: a row's
 // head h takes kSinks[(h + row) % 4] and a quarter for each four heads before
 // it, so that each row's and head's sink is its own.
@@ -549,15 +549,16 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
 Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint32_t lane, uint32_t row,
                     uint32_t head) {
   const uint32_t absolute = step.first + row;
-  const double scale =
-      data.variant.positionScaled ? logScale(data.histories[lane] + step.depth(lane, row)) : 1.0;
+  // A full layer's are position-scaled, a sliding layer's not.
+  const bool positionScaled = !data.variant.windowTokens;
+  const double scale = positionScaled ? logScale(data.histories[lane] + step.depth(lane, row)) : 1.0;
   const auto prepared = [&](uint32_t count, double clip, auto value) {
     std::vector<double> values(count);
     for (uint32_t i = 0; i < count; ++i) values[i] = value(i);
     const double factor = clipFactor(values, clip);
     for (double &v : values) {
       v = bf16(float(v * factor));
-      if (data.variant.positionScaled) v = bf16(float(v * scale));
+      if (positionScaled) v = bf16(float(v * scale));
     }
     return values;
   };
@@ -903,11 +904,8 @@ void checkPlans(const metal::MetalBackend &backend) {
                         ops::StepKind step, ops::AttentionWorkspace held) {
     return RelativeAttention::plan(sequences, layout, device, ops::Int8Activations::On, held, variant, step);
   };
-  for (const ops::RelativeAttentionVariant variant :
-       {ops::RelativeAttentionVariant{}, ops::RelativeAttentionVariant{.windowTokens = kWindow, .positionScaled = true},
-        ops::RelativeAttentionVariant{.windowTokens = 512}})
-    rejects([&] { static_cast<void>(plan(prompt, variant, ops::StepKind::Prefill, capacity)); },
-            "no relative attention kernel", "a variant no layer attends was planned");
+  rejects([&] { static_cast<void>(plan(prompt, {.windowTokens = 512}, ops::StepKind::Prefill, capacity)); },
+          "no relative attention kernel", "a window no layer attends was planned");
   for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS} + 1})
     rejects(
         [&] {

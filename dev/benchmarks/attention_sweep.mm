@@ -145,8 +145,7 @@ bool isInkling(const std::string &shape) { return shape == "inkling-window" || s
 // An Inkling-2-Mini shape's application: a sliding one's window, or a full
 // one's whole history, position-scaled (Inkling2LoopLayout).
 RelativeAttentionVariant relativeVariant(const std::string &shape) {
-  return shape == "inkling-window" ? RelativeAttentionVariant{RelativeAttention::kWindowTokens, false}
-                                   : RelativeAttentionVariant{0, true};
+  return {.windowTokens = shape == "inkling-window" ? RelativeAttention::kWindowTokens : 0};
 }
 
 AttentionShape shapeOf(const std::string &shape, kv::Format format) {
