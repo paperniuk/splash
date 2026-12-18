@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/NemoChonk.h"
 #include "model/WeightImages.hpp"
 #include "model/WeightMemory.hpp"
 #include "ops/AneNemoFfn.hpp"
@@ -101,8 +102,8 @@ public:
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
   static constexpr uint64_t pageBytes() noexcept {
-    // 8 DSA layers * kv::kPageTokens (32) tokens/page * (256 K + 256 V + 128 IK) * 2 bytes (BF16).
-    return 8ULL * kv::kPageTokens * (2 * 256 + 128) * 2;
+    // 8 DSA layers * kv::kPageTokens (32) * (2*(256+2) K/V + (128+1) IK) block-scaled FP8 E4M3 + UE8M0 scales.
+    return 8ULL * kv::kPageTokens * (2ULL * (256u + 2u) + (128u + 1u));
   }
   [[nodiscard]] static uint64_t requiredBytes(uint32_t context, bool aneEnabled) noexcept;
   [[nodiscard]] static uint32_t autoContext(uint64_t budgetBytes, bool aneEnabled) noexcept;
@@ -142,7 +143,8 @@ public:
   // Asynchronous chunk submission for ResidentDecoder.
   [[nodiscard]] NemoPendingCommand submitChunk(std::span<const uint32_t> tokens, bool computeLogits,
                                                std::span<const uint32_t> pages,
-                                               metal::CommandCompletion completion = {});
+                                               metal::CommandCompletion completion = {},
+                                               uint32_t argmaxAllowMask = NEMO_ALLOW_ALL);
   [[nodiscard]] NemoChonkStepStats finishChunk(NemoPendingCommand &pending);
 
   // Prefill a sequence of prompt tokens (chunked into <= maxChunkRows commands).
@@ -155,8 +157,9 @@ public:
   // Host-readable view of the most recently computed FP32 logits [vocab].
   [[nodiscard]] std::span<const float> logits() const noexcept;
 
-  // Greedy argmax token id from the most recent logits.
-  [[nodiscard]] uint32_t argmaxToken() const noexcept;
+  // Greedy argmax token id from the most recent logits (honors argmaxAllowMask passed to submitChunk).
+  // Sets *nonfinite = true and returns UINT32_MAX if any allowed logit was NaN or Inf.
+  [[nodiscard]] uint32_t argmaxToken(bool *nonfinite = nullptr) const noexcept;
 
 private:
   struct LayerWeights final {
@@ -196,9 +199,12 @@ private:
   };
 
   struct DsaState final {
-    metal::MetalBuffer kCache;  // BF16 [maxSeqLen, 256]
-    metal::MetalBuffer vCache;  // BF16 [maxSeqLen, 256]
-    metal::MetalBuffer ikCache; // BF16 [maxSeqLen, 128]
+    metal::MetalBuffer kCache;   // FP8 E4M3 [totalPositions, 256]
+    metal::MetalBuffer kScales;  // UE8M0    [totalPositions, 2]
+    metal::MetalBuffer vCache;   // FP8 E4M3 [totalPositions, 256]
+    metal::MetalBuffer vScales;  // UE8M0    [totalPositions, 2]
+    metal::MetalBuffer ikCache;  // FP8 E4M3 [totalPositions, 128]
+    metal::MetalBuffer ikScales; // UE8M0    [totalPositions]
   };
 
   void loadWeights(const std::filesystem::path &ggufPath);

@@ -81,49 +81,86 @@ struct ResidentDecoder::Sequence final {
   std::vector<uint32_t> mask;
   std::vector<uint32_t> scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
+  bool gpuArgmaxValid = false;
+
+  bool hasPenalties() const noexcept {
+    return sampling.presencePenalty != 0.0F || sampling.frequencyPenalty != 0.0F || sampling.repetitionPenalty != 1.0F;
+  }
+
+  uint32_t allowMask() const noexcept {
+    uint32_t m = 0u;
+    if (!ignoreEos) m |= NEMO_ALLOW_END;
+    if (thinking) m |= NEMO_ALLOW_END_THINK;
+    if (tools && !thinking) m |= NEMO_ALLOW_CALL | NEMO_ALLOW_ARGS;
+    return m;
+  }
+
+  bool canUseGpuArgmax() const noexcept {
+    return gpuArgmaxValid && sampling.temperature == 0.0F && !constrained && !hasPenalties() &&
+           !(thinking && budget && generated >= budget->tokens);
+  }
+
+  bool tokenAllowed(uint32_t id) const noexcept {
+    if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
+        !(tools && !thinking && (id == kCall || id == kArgs))) {
+      return false;
+    }
+    return !constrained || (mask[id / 32] & (1u << (id % 32))) != 0;
+  }
+
+  double adjustedScore(uint32_t id, float raw) const {
+    double score = raw;
+    if (!std::isfinite(score)) throw std::runtime_error("nonfinite target logits");
+    if (!counts.empty()) {
+      if (const auto it = counts.find(id); it != counts.end()) {
+        score = score > 0.0 ? score / sampling.repetitionPenalty : score * sampling.repetitionPenalty;
+        score -= sampling.presencePenalty + static_cast<double>(it->second) * sampling.frequencyPenalty;
+      }
+    }
+    return score;
+  }
 
   void accept(uint32_t token, ModelStepResult &result) {
     if (token == kEndThink || (thinking && budget && (token == budget->end.back() || token == budget->alsoEnds)))
       thinking = false;
-    if (sampling.presencePenalty != 0.0F || sampling.frequencyPenalty != 0.0F || sampling.repetitionPenalty != 1.0F)
-      ++counts[token];
+    if (hasPenalties()) ++counts[token];
     result.outputTokens.push_back(token);
     ++generated;
   }
 
   std::optional<uint32_t> sample(std::span<const float> logits) {
-    auto allowed = [&](uint32_t id) {
-      return !constrained || (mask[id / 32] & (1u << (id % 32))) != 0;
-    };
     if (thinking && budget && generated >= budget->tokens) {
       const uint32_t token = budget->end.at(generated - budget->tokens);
-      return allowed(token) ? std::optional{token} : std::nullopt;
+      return tokenAllowed(token) ? std::optional{token} : std::nullopt;
     }
     const auto &p = sampling;
+    double bestScore = -INFINITY;
+    uint32_t bestId = 0;
+    for (uint32_t id = 0; id < logits.size(); ++id) {
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id;
+      }
+    }
+    if (!std::isfinite(bestScore)) return std::nullopt;
+    if (p.temperature == 0.0F) return bestId;
+
+    // O(N) threshold pre-filter before sorting (avoids O(V log V) sort over 262K vocab).
     struct Candidate {
       uint32_t id;
       double score;
     };
+    const double cutoff = bestScore + p.temperature * std::log(std::max<double>(p.minP, 1e-8));
     std::vector<Candidate> candidates;
-    if (p.temperature != 0.0F) candidates.reserve(logits.size());
-    Candidate best{0, -INFINITY};
+    candidates.reserve(256);
     for (uint32_t id = 0; id < logits.size(); ++id) {
-      if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
-          !(tools && !thinking && (id == kCall || id == kArgs))) {
-        continue;
-      }
-      if (!allowed(id)) continue;
-      double score = logits[id];
-      if (!std::isfinite(score)) throw std::runtime_error("nonfinite target logits");
-      if (const auto it = counts.find(id); it != counts.end()) {
-        score = score > 0.0 ? score / p.repetitionPenalty : score * p.repetitionPenalty;
-        score -= p.presencePenalty + static_cast<double>(it->second) * p.frequencyPenalty;
-      }
-      if (score > best.score) best = {id, score};
-      if (p.temperature != 0.0F) candidates.push_back({id, score});
+      if (!tokenAllowed(id)) continue;
+      const double score = adjustedScore(id, logits[id]);
+      if (score >= cutoff) candidates.push_back({id, score});
     }
-    if (!std::isfinite(best.score)) return std::nullopt;
-    if (p.temperature == 0.0F) return best.id;
+    if (candidates.empty()) candidates.push_back({bestId, bestScore});
     auto higher = [](const Candidate &a, const Candidate &b) {
       return a.score == b.score ? a.id < b.id : a.score > b.score;
     };
@@ -134,18 +171,32 @@ struct ResidentDecoder::Sequence final {
       std::sort(candidates.begin(), candidates.end(), higher);
     }
     double total = 0.0;
-    for (auto &token : candidates) {
-      const double weight = std::exp((token.score - best.score) / p.temperature);
-      if (weight >= p.minP) total += weight;
-      token.score = total;
+    std::vector<Candidate> dist;
+    dist.reserve(candidates.size());
+    for (const auto &c : candidates) {
+      const double weight = std::exp((c.score - bestScore) / p.temperature);
+      if (weight >= p.minP) {
+        total += weight;
+        dist.push_back({c.id, weight});
+      }
     }
-    auto last = std::lower_bound(candidates.begin(), candidates.end(), total * p.topP,
-                                 [](const Candidate &token, double value) { return token.score < value; });
-    if (last == candidates.end()) --last;
-    const double draw = std::generate_canonical<double, 53>(random) * last->score;
-    auto chosen = std::upper_bound(candidates.begin(), last, draw,
-                                   [](double value, const Candidate &token) { return value < token.score; });
-    return chosen->id;
+    if (dist.empty()) return bestId;
+    double kept = 0.0;
+    size_t keepCount = 0;
+    const double topCutoff = total * p.topP;
+    for (size_t i = 0; i < dist.size(); ++i) {
+      kept += dist[i].score;
+      keepCount = i + 1;
+      if (kept >= topCutoff) break;
+    }
+    dist.resize(keepCount);
+    const double draw = std::generate_canonical<double, 53>(random) * kept;
+    double acc = 0.0;
+    for (const auto &c : dist) {
+      acc += c.score;
+      if (draw <= acc) return c.id;
+    }
+    return dist.back().id;
   }
 };
 
@@ -223,6 +274,7 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   auto &sequence = *sequences_.at(request.id);
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
+  sequence.gpuArgmaxValid = false;
   model_.reset();
   active_ = request.id;
   return {.lane = 0};
@@ -259,7 +311,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const bool last = model_.length() + item.tokenCount == s.prefill;
     const PrefillLane lane{model_.length(), item.tokenCount};
     step->timing.work = prefillWork({&lane, 1}, 0, 1);
-    step->pending = model_.submitChunk(item.inputTokens, last, item.pageTable, std::move(completion));
+    s.gpuArgmaxValid = last;
+    step->pending = model_.submitChunk(item.inputTokens, last, item.pageTable, std::move(completion), s.allowMask());
     if (last && !s.scoreTokens.empty()) {
       step->finish = [this, &s](ModelStepResult &r) {
         const auto logits = model_.logits();
@@ -272,7 +325,15 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     return step;
   }
   if (s.constrained && s.mask.empty()) throw std::logic_error("target decode without a mask");
-  const auto token = s.sample(model_.logits());
+  std::optional<uint32_t> token;
+  if (s.canUseGpuArgmax()) {
+    bool nonfinite = false;
+    const uint32_t best = model_.argmaxToken(&nonfinite);
+    if (nonfinite) throw std::runtime_error("nonfinite target logits");
+    if (best != UINT32_MAX) token = best;
+  } else {
+    token = s.sample(model_.logits());
+  }
   s.mask.clear();
   if (!token) {
     result.failure = "no token satisfies the output constraint";
@@ -283,7 +344,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     if (s.generated == s.limit) {
       result.outputTokensWithoutKv = 1;
     } else {
-      step->pending = model_.submitChunk(result.outputTokens, true, item.pageTable, std::move(completion));
+      s.gpuArgmaxValid = true;
+      step->pending =
+          model_.submitChunk(result.outputTokens, true, item.pageTable, std::move(completion), s.allowMask());
       if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
   }

@@ -28,6 +28,17 @@ typedef struct {
   uint32_t idx;
 } NemoArgmaxPartial;
 
+#define NEMO_ALLOW_ALL 1u
+#define NEMO_ALLOW_END 2u
+#define NEMO_ALLOW_END_THINK 4u
+#define NEMO_ALLOW_CALL 8u
+#define NEMO_ALLOW_ARGS 16u
+
+typedef struct {
+  uint32_t vocab;
+  uint32_t allow_mask;
+} NemoArgmaxParams;
+
 typedef struct {
   uint32_t rows;
   uint32_t hidden_size;

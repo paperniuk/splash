@@ -46,26 +46,30 @@ void addGdpPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkvg, c
 
 void addDsaWriteCache(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &ikRaw,
                       const metal::MetalBuffer &kNormW, const metal::MetalBuffer &kNormB,
-                      const metal::MetalBuffer &kCache, const metal::MetalBuffer &vCache,
-                      const metal::MetalBuffer &ikCache, const metal::MetalBuffer &pageTable,
-                      const NemoDsaWriteParams &params);
+                      const metal::MetalBuffer &kCache, const metal::MetalBuffer &kScales,
+                      const metal::MetalBuffer &vCache, const metal::MetalBuffer &vScales,
+                      const metal::MetalBuffer &ikCache, const metal::MetalBuffer &ikScales,
+                      const metal::MetalBuffer &pageTable, const NemoDsaWriteParams &params);
 
 void addLayerNorm(metal::CommandGraph &graph, const metal::MetalBuffer &in, const metal::MetalBuffer &weight,
                   const metal::MetalBuffer &bias, const metal::MetalBuffer &out, const NemoNormParams &params);
 
 void addDsaIndexerChunk(metal::CommandGraph &graph, const metal::MetalBuffer &iq, const metal::MetalBuffer &ikCache,
-                        const metal::MetalBuffer &iw, const metal::MetalBuffer &scores,
-                        const metal::MetalBuffer &pageTable, const metal::MetalBuffer &topkScratch,
-                        const metal::MetalBuffer &topk, const NemoDsaIndexerParams &params);
+                        const metal::MetalBuffer &ikScales, const metal::MetalBuffer &iw,
+                        const metal::MetalBuffer &scores, const metal::MetalBuffer &pageTable,
+                        const metal::MetalBuffer &topkScratch, const metal::MetalBuffer &topk,
+                        const NemoDsaIndexerParams &params);
 
 void addDsaMqaDecode(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
-                     const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk,
+                     const metal::MetalBuffer &kScales, const metal::MetalBuffer &vCache,
+                     const metal::MetalBuffer &vScales, const metal::MetalBuffer &topk,
                      const metal::MetalBuffer &partialM, const metal::MetalBuffer &partialL,
                      const metal::MetalBuffer &partialO, const metal::MetalBuffer &pageTable,
                      const metal::MetalBuffer &out, const NemoDsaMqaParams &params);
 
 void addDsaMqaPrefill(metal::CommandGraph &graph, const metal::MetalBuffer &qkv, const metal::MetalBuffer &kCache,
-                      const metal::MetalBuffer &vCache, const metal::MetalBuffer &topk, const metal::MetalBuffer &out,
+                      const metal::MetalBuffer &kScales, const metal::MetalBuffer &vCache,
+                      const metal::MetalBuffer &vScales, const metal::MetalBuffer &topk, const metal::MetalBuffer &out,
                       const metal::MetalBuffer &pageTable, const NemoDsaMqaParams &params);
 
 void addClampedRelu2(metal::CommandGraph &graph, const metal::MetalBuffer &buf, const NemoClampedRelu2Params &params);
@@ -82,7 +86,7 @@ void addLatentExperts(metal::CommandGraph &graph, const metal::MetalBuffer &late
                       uint32_t upFmt, uint32_t dnFmt, float rmsEps, bool useMmaMoe);
 
 void addArgmaxF32(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &partials,
-                  uint32_t vocab, uint32_t groups);
+                  uint32_t vocab, uint32_t allowMask, uint32_t groups);
 
 } // namespace resident
 } // namespace splash::ops

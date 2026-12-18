@@ -82,8 +82,8 @@ kernel void nemo_gdp_prep_qk_gb(device float *conv_out [[buffer(0)]],
 
 // Tile-cached multi-row 3-Householder GDP recurrence for prefill.
 // Grid: (heads=24, val_groups=4, 1) = 96 TGs, TG: (32, 4, 1) = 128 threads.
-// Each simdgroup holds 4 dv rows in registers (16 dv rows per TG -> 4x less conv_out DRAM reads
-// and 4x register reuse of q and k[0..2] across dv rows).
+// 8 lanes per value row x 16 keys/lane = 128 keys (only 3 shuffle_xor steps per dot product,
+// 4 value rows in parallel per simdgroup = 16 dv rows per TG, 8.8 KiB TG mem -> 3 TGs/core).
 kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
                           device const float *beta_in [[buffer(1)]],
                           device const float *decay_in [[buffer(2)]],
@@ -100,41 +100,43 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
   threadgroup float tg_decay[4];
 
   const uint h = group.x;
-  const uint dv_base = group.y * 16;
-  const uint dv0 = dv_base + sg * 4;
-  if (h >= p.heads || dv0 >= p.val_dim) return;
+  const uint dv_base = group.y * 16u;
+  const uint v_local = sg * 4u + (lane >> 3);
+  const uint dv = dv_base + v_local;
+  const uint k_lane = lane & 7u;
+  if (h >= p.heads || dv >= p.val_dim) return;
 
   const ulong head_state_off = ulong(h) * p.val_dim * p.key_dim;
-  float4 ls0 = *reinterpret_cast<device const float4 *>(ssm_state + head_state_off + ulong(dv0 + 0) * p.key_dim + lane * 4);
-  float4 ls1 = *reinterpret_cast<device const float4 *>(ssm_state + head_state_off + ulong(dv0 + 1) * p.key_dim + lane * 4);
-  float4 ls2 = *reinterpret_cast<device const float4 *>(ssm_state + head_state_off + ulong(dv0 + 2) * p.key_dim + lane * 4);
-  float4 ls3 = *reinterpret_cast<device const float4 *>(ssm_state + head_state_off + ulong(dv0 + 3) * p.key_dim + lane * 4);
+  device float4 *state_row = reinterpret_cast<device float4 *>(ssm_state + head_state_off + ulong(dv) * p.key_dim);
+  float4 m0 = state_row[k_lane * 4u + 0u];
+  float4 m1 = state_row[k_lane * 4u + 1u];
+  float4 m2 = state_row[k_lane * 4u + 2u];
+  float4 m3 = state_row[k_lane * 4u + 3u];
 
   const uint q_dim = p.heads * p.key_dim;
   const uint v_base = q_dim + p.householder * q_dim;
-  const uint tid = sg * 32 + lane;
+  const uint tid = sg * 32u + lane;
 
-  for (uint t0 = 0; t0 < p.tokens; t0 += 4) {
+  for (uint t0 = 0; t0 < p.tokens; t0 += 4u) {
     const uint bt_len = min(4u, p.tokens - t0);
-    // Collaboratively load q and k[0..2] for bt_len tokens: sg selects 0=q, 1..3=k[0..2].
     for (uint bt = 0; bt < bt_len; ++bt) {
       device const float *row = conv_out + ulong(t0 + bt) * p.conv_channels;
-      if (sg == 0) {
-        tg_qk[bt][0][lane] = *reinterpret_cast<device const float4 *>(row + ulong(h) * p.key_dim + lane * 4);
+      if (sg == 0u) {
+        tg_qk[bt][0][lane] = *reinterpret_cast<device const float4 *>(row + ulong(h) * p.key_dim + lane * 4u);
       } else {
-        const uint r = sg - 1;
+        const uint r = sg - 1u;
         tg_qk[bt][sg][lane] = *reinterpret_cast<device const float4 *>(
-            row + q_dim + ulong(r * p.heads + h) * p.key_dim + lane * 4);
+            row + q_dim + ulong(r * p.heads + h) * p.key_dim + lane * 4u);
       }
-      if (tid < 48) {
-        const uint r = tid / 16;
-        const uint j = tid % 16;
+      if (tid < 48u) {
+        const uint r = tid / 16u;
+        const uint j = tid % 16u;
         tg_v[bt][r][j] = row[v_base + ulong(r * p.heads + h) * p.val_dim + dv_base + j];
       }
-      if (tid < 3) {
+      if (tid < 3u) {
         tg_beta[bt][tid] = beta_in[(ulong(t0 + bt) * p.householder + tid) * p.heads + h];
       }
-      if (tid == 3) {
+      if (tid == 3u) {
         tg_decay[bt] = decay_in[ulong(t0 + bt) * p.heads + h];
       }
     }
@@ -142,44 +144,46 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
 
     for (uint bt = 0; bt < bt_len; ++bt) {
       const float g_exp = tg_decay[bt];
-      ls0 *= g_exp;
-      ls1 *= g_exp;
-      ls2 *= g_exp;
-      ls3 *= g_exp;
+      m0 *= g_exp;
+      m1 *= g_exp;
+      m2 *= g_exp;
+      m3 *= g_exp;
 
-      for (uint r = 0; r < 3; ++r) {
-        const float4 kr = tg_qk[bt][1 + r][lane];
-        const float br = tg_beta[bt][r];
-        const float d0 = (tg_v[bt][r][sg * 4 + 0] - simd_sum(dot(ls0, kr))) * br;
-        const float d1 = (tg_v[bt][r][sg * 4 + 1] - simd_sum(dot(ls1, kr))) * br;
-        const float d2 = (tg_v[bt][r][sg * 4 + 2] - simd_sum(dot(ls2, kr))) * br;
-        const float d3 = (tg_v[bt][r][sg * 4 + 3] - simd_sum(dot(ls3, kr))) * br;
-        ls0 += d0 * kr;
-        ls1 += d1 * kr;
-        ls2 += d2 * kr;
-        ls3 += d3 * kr;
+      for (uint r = 0; r < 3u; ++r) {
+        const float4 k0 = tg_qk[bt][1u + r][k_lane * 4u + 0u];
+        const float4 k1 = tg_qk[bt][1u + r][k_lane * 4u + 1u];
+        const float4 k2 = tg_qk[bt][1u + r][k_lane * 4u + 2u];
+        const float4 k3 = tg_qk[bt][1u + r][k_lane * 4u + 3u];
+        float pred = dot(k0, m0) + dot(k1, m1) + dot(k2, m2) + dot(k3, m3);
+        pred += simd_shuffle_xor(pred, 1);
+        pred += simd_shuffle_xor(pred, 2);
+        pred += simd_shuffle_xor(pred, 4);
+        const float upd = (tg_v[bt][r][v_local] - pred) * tg_beta[bt][r];
+        m0 = fma(k0, float4(upd), m0);
+        m1 = fma(k1, float4(upd), m1);
+        m2 = fma(k2, float4(upd), m2);
+        m3 = fma(k3, float4(upd), m3);
       }
 
-      const float4 qv = tg_qk[bt][0][lane];
-      const float o0 = simd_sum(dot(ls0, qv));
-      const float o1 = simd_sum(dot(ls1, qv));
-      const float o2 = simd_sum(dot(ls2, qv));
-      const float o3 = simd_sum(dot(ls3, qv));
-      if (lane == 0) {
-        device float *dst = out_f32 + (ulong(t0 + bt) * p.heads + h) * p.val_dim + dv0;
-        dst[0] = o0;
-        dst[1] = o1;
-        dst[2] = o2;
-        dst[3] = o3;
+      const float4 q0 = tg_qk[bt][0][k_lane * 4u + 0u];
+      const float4 q1 = tg_qk[bt][0][k_lane * 4u + 1u];
+      const float4 q2 = tg_qk[bt][0][k_lane * 4u + 2u];
+      const float4 q3 = tg_qk[bt][0][k_lane * 4u + 3u];
+      float res = dot(q0, m0) + dot(q1, m1) + dot(q2, m2) + dot(q3, m3);
+      res += simd_shuffle_xor(res, 1);
+      res += simd_shuffle_xor(res, 2);
+      res += simd_shuffle_xor(res, 4);
+      if (k_lane == 0u) {
+        out_f32[(ulong(t0 + bt) * p.heads + h) * p.val_dim + dv] = res;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  *reinterpret_cast<device float4 *>(ssm_state + head_state_off + ulong(dv0 + 0) * p.key_dim + lane * 4) = ls0;
-  *reinterpret_cast<device float4 *>(ssm_state + head_state_off + ulong(dv0 + 1) * p.key_dim + lane * 4) = ls1;
-  *reinterpret_cast<device float4 *>(ssm_state + head_state_off + ulong(dv0 + 2) * p.key_dim + lane * 4) = ls2;
-  *reinterpret_cast<device float4 *>(ssm_state + head_state_off + ulong(dv0 + 3) * p.key_dim + lane * 4) = ls3;
+  state_row[k_lane * 4u + 0u] = m0;
+  state_row[k_lane * 4u + 1u] = m1;
+  state_row[k_lane * 4u + 2u] = m2;
+  state_row[k_lane * 4u + 3u] = m3;
 }
 
 // Single-dispatch fully fused GDP decode (tokens == 1):

@@ -320,11 +320,21 @@ kernel void nemo_moe_combine_rmsnorm(device const bfloat *expert_output [[buffer
   }
 }
 
+inline bool nemo_token_allowed(uint id, uint allow_mask) {
+  if (id >= 1000u || (allow_mask & NEMO_ALLOW_ALL)) return true;
+  if (id == 2u) return (allow_mask & NEMO_ALLOW_END) != 0u;
+  if (id == 35u) return (allow_mask & NEMO_ALLOW_END_THINK) != 0u;
+  if (id == 9u) return (allow_mask & NEMO_ALLOW_CALL) != 0u;
+  if (id == 32u) return (allow_mask & NEMO_ALLOW_ARGS) != 0u;
+  return false;
+}
+
 // Multi-threadgroup vectorized GPU argmax over FP32 logits [vocab] -> partial {val, idx} per TG.
+// Honors Tekken allow_mask and propagates any nonfinite allowed logit as val=INFINITY, idx=UINT_MAX.
 // Grid: (32, 1, 1), TG: (256, 1, 1). CPU reduces the 32 partials in ~20 ns.
 kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
                             device NemoArgmaxPartial *partials [[buffer(1)]],
-                            constant uint &vocab [[buffer(2)]],
+                            constant NemoArgmaxParams &p [[buffer(2)]],
                             uint group [[threadgroup_position_in_grid]],
                             uint groups [[threadgroups_per_grid]],
                             uint tid [[thread_index_in_threadgroup]],
@@ -333,44 +343,62 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
   threadgroup float sg_val[8];
   threadgroup uint sg_idx[8];
 
-  const uint chunk = (vocab + groups - 1u) / groups;
+  const uint chunk = (p.vocab + groups - 1u) / groups;
   const uint start = group * chunk;
-  const uint end = min(vocab, start + chunk);
+  const uint end = min(p.vocab, start + chunk);
 
   float best_v = -INFINITY;
   uint best_i = 0xFFFFFFFFu;
+  const auto consider = [&](uint id, float v) {
+    if (!nemo_token_allowed(id, p.allow_mask)) return;
+    if (!isfinite(v)) {
+      best_v = INFINITY;
+      best_i = 0xFFFFFFFFu;
+    } else if (best_v != INFINITY && (v > best_v || (v == best_v && id < best_i))) {
+      best_v = v;
+      best_i = id;
+    }
+  };
 
   const uint start4 = (start + 3u) & ~3u;
   const uint end4 = end & ~3u;
   for (uint i = start + tid; i < min(start4, end); i += 256u) {
-    const float v = logits[i];
-    if (v > best_v || (v == best_v && i < best_i)) {
-      best_v = v;
-      best_i = i;
-    }
+    consider(i, logits[i]);
   }
   if (end4 > start4) {
     device const float4 *logits4 = reinterpret_cast<device const float4 *>(logits);
-    for (uint i4 = (start4 >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
-      const float4 v4 = logits4[i4];
-      const uint base = i4 << 2;
-      if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
-      if (v4.y > best_v || (v4.y == best_v && base + 1u < best_i)) { best_v = v4.y; best_i = base + 1u; }
-      if (v4.z > best_v || (v4.z == best_v && base + 2u < best_i)) { best_v = v4.z; best_i = base + 2u; }
-      if (v4.w > best_v || (v4.w == best_v && base + 3u < best_i)) { best_v = v4.w; best_i = base + 3u; }
+    if ((p.allow_mask & NEMO_ALLOW_ALL) || start4 >= 1000u) {
+      for (uint i4 = (start4 >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
+        const float4 v4 = logits4[i4];
+        const uint base = i4 << 2;
+        if (!isfinite(v4.x) || !isfinite(v4.y) || !isfinite(v4.z) || !isfinite(v4.w)) {
+          best_v = INFINITY;
+          best_i = 0xFFFFFFFFu;
+        } else if (best_v != INFINITY) {
+          if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+          if (v4.y > best_v || (v4.y == best_v && base + 1u < best_i)) { best_v = v4.y; best_i = base + 1u; }
+          if (v4.z > best_v || (v4.z == best_v && base + 2u < best_i)) { best_v = v4.z; best_i = base + 2u; }
+          if (v4.w > best_v || (v4.w == best_v && base + 3u < best_i)) { best_v = v4.w; best_i = base + 3u; }
+        }
+      }
+    } else {
+      for (uint i4 = (start4 >> 2) + tid; i4 < (end4 >> 2); i4 += 256u) {
+        const float4 v4 = logits4[i4];
+        const uint base = i4 << 2;
+        consider(base + 0u, v4.x);
+        consider(base + 1u, v4.y);
+        consider(base + 2u, v4.z);
+        consider(base + 3u, v4.w);
+      }
     }
   }
   for (uint i = max(end4, start) + tid; i < end; i += 256u) {
-    const float v = logits[i];
-    if (v > best_v || (v == best_v && i < best_i)) {
-      best_v = v;
-      best_i = i;
-    }
+    consider(i, logits[i]);
   }
 
   const float max_sg = simd_max(best_v);
-  const uint cand = (best_v == max_sg) ? best_i : 0xFFFFFFFFu;
-  const uint win = simd_min(cand);
+  const uint cand = (max_sg == INFINITY) ? 0xFFFFFFFFu : ((best_v == max_sg) ? best_i : 0xFFFFFFFFu);
+  const uint win = (max_sg == INFINITY) ? 0xFFFFFFFFu : simd_min(cand);
   if (lane == 0) {
     sg_val[sg] = max_sg;
     sg_idx[sg] = win;
@@ -380,7 +408,10 @@ kernel void nemo_argmax_f32(device const float *logits [[buffer(0)]],
     float g_v = sg_val[0];
     uint g_i = sg_idx[0];
     for (uint s = 1; s < 8; ++s) {
-      if (sg_val[s] > g_v || (sg_val[s] == g_v && sg_idx[s] < g_i)) {
+      if (sg_val[s] == INFINITY) {
+        g_v = INFINITY;
+        g_i = 0xFFFFFFFFu;
+      } else if (g_v != INFINITY && (sg_val[s] > g_v || (sg_val[s] == g_v && sg_idx[s] < g_i))) {
         g_v = sg_val[s];
         g_i = sg_idx[s];
       }
@@ -454,6 +485,7 @@ kernel void nemo_layernorm_bf16(device const bfloat *src [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float mean = red[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float var = 0.0f;
   for (uint d = tid; d < p.width; d += 256) {
