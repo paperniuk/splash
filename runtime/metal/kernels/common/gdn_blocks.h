@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/kernels/common/gdn_solve.h"
+#include "metal/kernels/common/matmul_lanes.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -16,15 +17,12 @@ using namespace mpp::tensor_ops;
 // to 128 terms, an M5 Pro and an M6 alike).
 // Includers set `#pragma clang fp reassociate(off)`, which the parts need.
 
-// The place of a lane in the layouts of matmul2d(16, 32, 16) on these
-// families: x = 8 bit 3 + 4 bit 0 and y = 4 bit 4 + bits 1-2 of the lane. Its
-// left operand's element 4r + i is row y + 8r, input x + i; its destination's
-// element 8h + 4r + i row y + 8r, column x + 16h + i. So a lane's sums of one
-// product are its elements of the next one's left operand, and neither the
-// state nor its updates ever move between lanes.
-inline ushort2 gdn_block_place(ushort lane) {
-  return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
-}
+// A lane's place (x, y) in the layouts of matmul2d(16, 32, 16) on these
+// families is MatmulLaneQuads::at's: its left operand's element 4r + i is row
+// y + 8r, input x + i; its destination's element 8h + 4r + i row y + 8r,
+// column x + 16h + i. So a lane's sums of one product are its elements of the
+// next one's left operand, and neither the state nor its updates ever move
+// between lanes.
 
 // The two parts of a value that a scale has brought into half's range.
 struct GdnHalfParts {
@@ -108,7 +106,7 @@ inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfl
   constexpr uint HeadDim = 128, ValueWidth = ValueHeads * HeadDim, Block = kGdnBlockRows;
   static_assert(SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 16, "a simdgroup's state rows are matmul2d(16, 32, 16)'s rows");
   static_assert(Block == 16, "a block's rows are the inputs of matmul2d(16, 32, 16)");
-  const ushort2 at = gdn_block_place(lane);
+  const ushort2 at = MatmulLaneQuads::at(lane);
   matmul2d<kGdnOuter, execution_simdgroup> outer;
   matmul2d<kGdnOuterFirst, execution_simdgroup> outer_first;
   matmul2d<kGdnUpdate, execution_simdgroup> update;

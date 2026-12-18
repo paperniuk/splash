@@ -7,9 +7,9 @@
 // The matrix tile of an expert pass (MoeConfig::matrixTile, kernels/shared/moe_gguf.metal): a simdgroup's sums of 32
 // columns over all of K for a tile of at most kMoeMatrixRows live rows, in the dense matrix tile's matmuls and operand
 // layouts (kernels/common/gguf_matrix_tile.h). An expert's rows lie apart, so the lanes load them too: lane (x, y) =
-// matrix_coord holds inputs x .. x + 3 of a step in rows y and y + 8 of a fragment and takes them from each row where
-// it lies, with no gather before the pass. For Apple10 and Apple11 alone: Apple9's left operand lies otherwise, and its
-// plans take no matrix pass (ops::MatmulLanes).
+// MatmulLaneQuads::at holds inputs x .. x + 3 of a step in rows y and y + 8 of a fragment and takes them from each row
+// where it lies, with no gather before the pass. For Apple10 and Apple11 alone: Apple9's left operand lies otherwise,
+// and its plans take no matrix pass (ops::MatmulLanes).
 constant constexpr uint kMoeMatrixFragments = 2, kMoeMatrixRows = kMoeMatrixFragments * kMatrixFragmentRows;
 typedef float MoeMatrixSums[kMoeMatrixFragments][16];
 
@@ -76,7 +76,7 @@ inline void moe_matrix_walk(thread Four (&rows)[Fragments][2], uint input_size, 
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) total[e] = 0.0f;
   });
-  const ushort2 coord = matrix_coord(lane);
+  const ushort2 coord = MatmulLaneQuads::at(lane);
   const ushort chunk = coord.x / 4;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   // The planes of the 32 columns, which lie in one plane tile ([N / 64][G][64][P]), then of the first of the lane's
@@ -172,7 +172,7 @@ template <class F, class RowAt>
 inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSegment s, uint column0,
                             threadgroup half2 *table, threadgroup float2 *scales, ushort lane,
                             thread MoeMatrixSums &sums) {
-  const ushort2 coord = matrix_coord(lane);
+  const ushort2 coord = MatmulLaneQuads::at(lane);
   const auto run = [&](auto fragments) {
     constexpr ushort Fragments = decltype(fragments)::value;
     decltype(input_cast<uint2>(row_at(0u))) x[Fragments][2];
@@ -187,16 +187,17 @@ inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSeg
   if (rows <= kMatrixFragmentRows) run(integral_constant<ushort, 1>());
   else run(integral_constant<ushort, kMoeMatrixFragments>());
 }
-// fn(row, column, sum) for the lane's sums of the tile's live rows: destination element e of a fragment is row
-// y + 8 bit 2, column x + 16 bit 3 + bits 0-1 of e (matrix_coord).
+// fn(row, column, sum) for the lane's sums of the tile's live rows, which lie in the lane as matrix_sums' do
+// (MatmulLaneQuads).
 template <class Fn>
 inline void moe_matrix_elements(uint rows, ushort lane, thread const MoeMatrixSums &sums, Fn fn) {
-  const ushort2 coord = matrix_coord(lane);
+  const ushort2 coord = MatmulLaneQuads::at(lane);
 #pragma unroll
   for (ushort fi = 0; fi < kMoeMatrixFragments; ++fi)
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) {
-      const uint row = fi * kMatrixFragmentRows + coord.y + 8 * ((e >> 2) & 1);
-      if (row < rows) fn(row, uint(coord.x + 16 * (e >> 3) + (e & 3)), sums[fi][e]);
+      const ushort2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      const uint row = fi * kMatrixFragmentRows + coord.y + offset.y;
+      if (row < rows) fn(row, uint(coord.x + offset.x), sums[fi][e]);
     }
 }

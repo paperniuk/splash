@@ -213,8 +213,8 @@ inline void trellis_tile_sums(device const bfloat *x, uint input_size, uint code
 
 // A tile of at most 32 live rows on strips of 32 columns (ops::MoeConfig::trellisWide): simdgroup s walks all of K for
 // columns 32 s .. of output block `local0`, two 16-column strips, in the GGUF matrix tile's matmuls, 16 rows by 32
-// columns by 16 inputs (matrix_coord), and the lanes load the rotated rows themselves, as the expert matrix tile's do
-// (moe_matrix_tile.h): lane (x, y) takes inputs x .. x + 3 of a step in rows y and y + 8 of a fragment, a fragment's
+// columns by 16 inputs (MatmulLaneQuads), and the lanes load the rotated rows themselves, as the expert matrix tile's
+// do (moe_matrix_tile.h): lane (x, y) takes inputs x .. x + 3 of a step in rows y and y + 8 of a fragment, a fragment's
 // rows past the live ones the last live row again, and decodes columns y + 8 j (j < 4) at quad x / 4 of a unit's four
 // steps at once (trellis_bytes over uint4 words). Every sum leaves the registers into `sums` before finish(row, sum)
 // runs the live rows, as trellis_matrix_pass runs them.
@@ -240,7 +240,7 @@ inline void trellis_wide_walk(device const bfloat *x, uint input_size, uint code
 #pragma unroll
     for (ushort e = 0; e < 16; ++e) total[e] = 0.0f;
   });
-  const ushort2 coord = matrix_coord(ushort(lane));
+  const ushort2 coord = MatmulLaneQuads::at(ushort(lane));
   device const uint2 *rows[Fragments][2];
 #pragma unroll
   for (ushort fi = 0; fi < Fragments; ++fi)
@@ -285,9 +285,10 @@ inline void trellis_wide_walk(device const bfloat *x, uint input_size, uint code
   }
   each([&](ushort fi, thread auto &total) __attribute__((always_inline)) {
 #pragma unroll
-    for (ushort e = 0; e < 16; ++e)
-      sums[fi * kMatrixFragmentRows + coord.y + 8 * ((e >> 2) & 1)][sg * 32 + coord.x + 16 * (e >> 3) + (e & 3)] =
-          total[e];
+    for (ushort e = 0; e < 16; ++e) {
+      const ushort2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      sums[fi * kMatrixFragmentRows + coord.y + offset.y][sg * 32 + coord.x + offset.x] = total[e];
+    }
   });
 }
 // trellis_tile_sums on these strips, which take an expert's only tile of one or two rows too: their weights decode in

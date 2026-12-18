@@ -20,7 +20,7 @@ inline void gdn_solve_blocks(device bfloat *blocks, device bfloat *last_block, d
   if (simd_group == 0) {
     device bfloat *rows =
         (first + Block >= tokens ? last_block : blocks + ulong(group.y) * KeyHeads * Elements) + group.x * Elements;
-    const ushort2 at = gdn_block_place(lane);
+    const ushort2 at = MatmulLaneQuads::at(lane);
     matmul2d<kGdnOuter, execution_simdgroup> op;
     auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();

@@ -13,7 +13,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// A lane's rows y + 8 i of a tile (prefill_int8_coord) as int8_group_sums reads them, wherever each one's codes lie,
+// A lane's rows y + 8 i of a tile (MatmulLaneQuads::at) as int8_group_sums reads them, wherever each one's codes lie,
 // its groups' scales `stride` apart. (m - y) / 8 is a constant at each of the walk's reads, so the pointers stay in
 // registers.
 template <ushort Fragments> struct MoeInt8Rows {
@@ -32,7 +32,7 @@ template <ushort Fragments> struct MoeInt8Rows {
 template <uint F, class IndexAt, class Fn>
 inline void moe_int8_sums(device const char *codes, device const float2 *scales, uint stride, IndexAt index_at,
                           uint rows, uint input_size, MoeGgufSegment s, uint column0, ushort lane, Fn fn) {
-  const short2 coord = prefill_int8_coord(lane);
+  const ushort2 coord = MatmulLaneQuads::at(lane);
   const auto run = [&](auto fragments) __attribute__((always_inline)) {
     constexpr ushort Fragments = decltype(fragments)::value;
     MoeInt8Rows<Fragments> x;
@@ -51,8 +51,9 @@ inline void moe_int8_sums(device const char *codes, device const float2 *scales,
     for (ushort f = 0; f < Fragments; ++f)
 #pragma unroll
       for (ushort e = 0; e < kInt8Elements; ++e) {
-        const uint row = coord.y + kInt8FragM * f + 8 * ((e & 7) >> 2);
-        if (row < rows) fn(row, uint(coord.x + 16 * (e >> 3) + (e & 3)), sums[f][e]);
+        const ushort2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
+        const uint row = coord.y + kInt8FragM * f + offset.y;
+        if (row < rows) fn(row, uint(coord.x + offset.x), sums[f][e]);
       }
   };
   if (rows <= uint(kInt8FragM)) run(integral_constant<ushort, 1>());
