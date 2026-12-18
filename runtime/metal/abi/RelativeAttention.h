@@ -62,8 +62,8 @@
 // product reaches past either end, entry e the distance
 // SPLASH_RELATIVE_ATTENTION_TABLE_TOP - e; then as many rows of what bf16 left
 // of each value, which a table of BF16's values, as Inkling-2-Mini's is, has
-// none of (ops::RelativeAttention::biasTable, SplashRelativeAttentionParams::
-// low_table).
+// none of (ops::RelativeAttention::writeBiasTable,
+// SplashRelativeAttentionParams::low_table).
 #define SPLASH_RELATIVE_ATTENTION_TABLE_PAD 64u
 #define SPLASH_RELATIVE_ATTENTION_TABLE_TOP \
   (SPLASH_RELATIVE_ATTENTION_EXTENT - 1u + SPLASH_RELATIVE_ATTENTION_TABLE_PAD)
