@@ -59,14 +59,16 @@ GAP_TARGET_S = 0.5
 # rests 562 to 564). A lane's gap holds at most such a unit and the decode
 # command after it.
 UNIT_G = 1.15
-# Where the Neural Engine split is on (ane_ffn.minimum_rows, 0 without it) a
-# contended unit holds at least the split's least rows, and a rest it would
-# leave below them runs with it, which G does not bound: on the 48 GB M5 Pro,
-# whose split takes 517 rows where G holds about 300, such units took 0.77 to
-# 1.9 s on 1.8.2. Their own p99, of the units the server sized by the floor
-# and of its rests (scheduler.prefill_unit_causes), is the target where it is
-# past UNIT_G times G.
-SPLIT_UNIT_CAUSES = ("floor", "rest")
+# A contended unit never holds fewer rows than the scheduler's floor (the
+# engine's Scheduler::kFloorRows, or where more the Neural Engine split's
+# least rows: ane_ffn.minimum_rows, 0 without the split), a rest within a
+# tenth past what the floor's rows take runs whole, and with the split a rest
+# a unit would leave below its least rows runs with it. G bounds none of
+# these: on the 48 GB M5 Pro, whose split takes 517 rows where G holds about
+# 300, such units took 0.77 to 1.9 s on 1.8.2. Their own p99, of the units the
+# server sized by the floor and of its rests (scheduler.prefill_unit_causes),
+# is the target where it is past UNIT_G times G.
+FLOOR_UNIT_CAUSES = ("floor", "rest")
 # The causes a server counts the decode gaps past its G by
 # (metrics.decode_gap_causes), which a load run's check reads.
 SERVER_GAP_CAUSES = (
@@ -567,15 +569,17 @@ def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
 def unit_bound(status: dict, target: float) -> tuple[float, str]:
     """The target of a server's contended prefill units at p99, from its
     last /status document and its G (`target`), in milliseconds, and what
-    sets it: UNIT_G times G, or where the Neural Engine split is on, if
-    longer, the p99 of its units of SPLIT_UNIT_CAUSES."""
+    sets it: UNIT_G times G, or if longer the p99 of its units of
+    FLOOR_UNIT_CAUSES, which the Neural Engine split's least rows size where
+    the split is on."""
     least = value(status, "ane_ffn.minimum_rows", 0)
-    split = [
+    floor = max(
         value(status, f"scheduler.prefill_unit_causes.{cause}.ms.p99", 0)
-        for cause in SPLIT_UNIT_CAUSES
-    ]
-    if least and max(split) > UNIT_G * target:
-        return max(split), f"the split's {least}-row floor's units at p99"
+        for cause in FLOOR_UNIT_CAUSES
+    )
+    if floor > UNIT_G * target:
+        which = f"the split's {least}-row floor's" if least else "the floor's"
+        return floor, f"{which} units at p99"
     return UNIT_G * target, f"{UNIT_G:g} G"
 
 

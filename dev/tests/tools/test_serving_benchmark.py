@@ -3918,12 +3918,13 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
-    def test_with_the_split_on_its_floors_units_set_the_units_target(self):
+    def test_the_floors_units_set_the_units_target(self):
         # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
         # units took 1,050 ms at p99: those its floor sized 900 ms and its
-        # rests 1,100. Where the Neural Engine split takes 517 rows and more
-        # (N=8) their target is 1,100 ms; without the split (N=4) it is
-        # 575 ms, as it is with it where its floor's units took no more (N=2).
+        # rests 1,100. Their target is 1,100 ms, the split's floor's where the
+        # Neural Engine split takes 517 rows and more (N=8) and the floor's
+        # without the split (N=4); where the floor's units took no more than
+        # 575 ms it is that (N=2).
         def served(least, floor=900, rest=1100):
             return {
                 "ane_ffn__minimum_rows": least,
@@ -3940,11 +3941,10 @@ class LoadScenarioTests(unittest.TestCase):
         self.level(8, [0.0, 100.0, 1250.0], **served(517))
         result = self.judged()
         self.assertEqual(result["invalid"] + result["failures"], [])
-        floor = "the split's 517-row floor's units at p99"
         for n, gap, target in (
             (2, 600, "575 ms, 1.15 G"),
-            (4, 1150, "575 ms, 1.15 G"),
-            (8, 1150, f"1100 ms, {floor}"),
+            (4, 1150, "1100 ms, the floor's units at p99"),
+            (8, 1150, "1100 ms, the split's 517-row floor's units at p99"),
         ):
             self.assertIn(
                 f"l-n{n}: client gaps 2, p99 {gap:.1f} ms, max {gap:.1f} ms, "
