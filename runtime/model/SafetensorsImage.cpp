@@ -1295,7 +1295,7 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
       std::vector<uint16_t> values(geometry.attentionHeadDimension);
       tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
       for (const uint16_t value : values)
-        sum += tensor->dtype == "F16" ? static_cast<float>(std::bit_cast<__fp16>(value)) : widenBfloat16(value);
+        sum += widenFloat16(value, tensor->dtype == "F16");
       count += values.size();
     }
   }

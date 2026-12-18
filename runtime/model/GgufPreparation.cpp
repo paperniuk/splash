@@ -144,11 +144,6 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
   if (largest > kMaxMxfp8Exponent) throw GgufError("non-finite MXFP8 coefficient of " + name);
 }
 
-// The float the bits of a BF16 or, with float16, an F16 value hold.
-float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
-}
-
 // An MLX affine tensor's F16 scales or biases, which MLX writes where it
 // quantized F16 weights, rounded in place to the nearest bf16s (ties to
 // even), the type its native blocks hold: the values of the checkpoint with

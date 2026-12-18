@@ -28,4 +28,9 @@ namespace splash {
 // The float a bf16's bits hold.
 [[nodiscard]] inline float widenBfloat16(uint16_t bits) { return std::bit_cast<float>(uint32_t{bits} << 16); }
 
+// The float the bits of a bf16 or, with float16, an F16 value hold.
+[[nodiscard]] inline float widenFloat16(uint16_t bits, bool float16) {
+  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
+}
+
 } // namespace splash
