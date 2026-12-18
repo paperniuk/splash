@@ -141,6 +141,7 @@ the SSD:
 
 | Unsloth GGUF | Experts held | Chat first token | Decode | Advertised context limit |
 | --- | ---: | ---: | ---: | ---: |
+| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 14% | 1.8 s | 17–18 tok/s | 1,048,576 tokens |
 | `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 45% | 0.9 s | 47–48 tok/s | 73,713 tokens |
 | `Inkling-2-Mini-GGUF:UD-Q2_K_XL` | 52% | 1.5–2.0 s | 24–32 tok/s | 66,385 tokens |
 
@@ -154,3 +155,14 @@ spare and ran after the first, while Inkling-2-Mini's ran together at about 15
 tokens a second each. Inkling-2-Mini's UD-IQ3_XXS holds 37% of its experts
 there and decoded at 16 tokens a second, so the desktop app suggests
 UD-Q2_K_XL on 16 GB Macs and UD-IQ3_XXS from 24 GB.
+
+Qwen4-35B-A3B also streams its per-layer embedding table, of which 10.7 GiB
+stays on the SSD, and serves its whole window, a request's KV past 253,937
+tokens spilling to the SSD. A prompt of about 4,000 tokens had its first token
+after 8.4 s and then decoded at 15 tokens a second, and two requests at once
+ran together at 8 to 10 tokens a second each. Planning its expert store beside
+the whole window's floors rather than 64K tokens' costs it about 30% of its
+decode on 16 GB Macs: on an earlier build that sized the store for 64K tokens
+it held 23% of its experts and decoded at 25 tokens a second. On that build
+UD-Q4_K_M held 12% and decoded at 11 to 12 tokens a second, so the desktop app
+suggests UD-Q2_K_XL on 16 GB Macs and UD-Q4_K_M from 24 GB.
