@@ -248,9 +248,6 @@ inline void splash_sparse_chunk_split(
         qk.run(slice, keys, scores);
       }
     }
-    // The step before's weights and values are read: this step's may take
-    // their place.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const Block block = resolve(first + simd_group * OwnEntries + own);
     float4 key_scales(Quantized ? 0.0f : 1.0f), value_scales(Quantized ? 0.0f : 1.0f);
     if constexpr (Quantized)
@@ -321,7 +318,8 @@ inline void splash_sparse_chunk_split(
       pv.run(weights, values, running);
     }
     // As the dense chunk's step (splash_attention_chunk_split): past the
-    // products a barrier, before the lanes go on.
+    // products a barrier, before the lanes go on; the next step's weights and
+    // values take these' place.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     first += Scratch::Entries;
   }
