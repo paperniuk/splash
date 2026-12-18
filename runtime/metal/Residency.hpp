@@ -31,7 +31,7 @@ namespace splash::metal {
 // fold near the GPU's working set limit. A command makes resident only what
 // its encoders use (MetalBackend::setTableReach).
 //
-// On Apple7/8 the heartbeat also rests while the backend is busy: while a
+// On Apple7/8 the heartbeat normally rests while the backend is busy: while a
 // command is in flight, or for kQuiet after one completed. A request
 // makes the whole set resident, buffers no command of the moment uses among
 // them, and near the working set limit Metal then evicts what the next
@@ -56,6 +56,8 @@ public:
   // completed (the epoch before the first).
   struct Busy {
     bool inFlight = false;
+    // A long command with ample headroom can keep its entire set wired.
+    bool renew = false;
     AwakeClock::time_point completed;
   };
 
@@ -159,7 +161,7 @@ private:
       recent = now - busy.completed < kQuiet;
     }
     if (!lapsed) {
-      if (!busy_ || (!recent && !busy.inFlight && !usedSince)) [set_ requestResidency];
+      if (!busy_ || (!usedSince && (busy.inFlight ? busy.renew : !recent))) [set_ requestResidency];
       return;
     }
     dispatch_source_set_timer(heartbeat_, DISPATCH_TIME_FOREVER, 0, 0);

@@ -37,6 +37,10 @@ public:
   ~ResidentDecoder() override;
 
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
+  [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t pass,
+                                        uint32_t passes) const override;
+  [[nodiscard]] uint32_t prefillCommandBuffers() const noexcept override;
+  [[nodiscard]] uint32_t prefillTailAlignment() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
   void suspend(uint64_t id) override;
   [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;

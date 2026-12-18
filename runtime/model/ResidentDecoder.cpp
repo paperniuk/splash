@@ -185,6 +185,28 @@ CommandLimits ResidentDecoder::commandLimits() const noexcept {
   return {.commandRows = kRows, .lanes = 1};
 }
 
+CommandWork ResidentDecoder::prefillWork(std::span<const PrefillLane> lanes, uint32_t, uint32_t) const {
+  CommandWork work;
+  const uint64_t topK = model_.config().idxTopK ? uint64_t{model_.config().idxTopK} : 2048ULL;
+  for (const PrefillLane &lane : lanes) {
+    // 32/40 layers are O(1) GDP and 8/40 DSA layers are capped at top_k keys per row,
+    // so prefill time scales linearly with rows rather than quadratically with position.
+    work.attentionPairs += uint64_t{lane.rows} * topK;
+  }
+  work.layerAttentionPairs = work.attentionPairs;
+  return work;
+}
+
+uint32_t ResidentDecoder::prefillCommandBuffers() const noexcept {
+  // ANE offload splits each prefill chunk into >100 short hostBeside command buffers;
+  // GPU-only 512-row chunks run in ~1.1s, well within the display-stall budget.
+  return (model_.aneMixer() || model_.aneFfn()) ? 8u : 2u;
+}
+
+uint32_t ResidentDecoder::prefillTailAlignment() const noexcept {
+  return (model_.aneMixer() || model_.aneFfn()) ? 256u : 128u;
+}
+
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
   if (active_) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   sequences_.emplace(request.id, std::make_unique<Sequence>(request));

@@ -1204,7 +1204,11 @@ NemoPendingCommand NemoChonkModel::submitChunk(std::span<const uint32_t> tokens,
 
   if (useAneMixer && aneMixer_->hasJobs()) aneMixer_->enqueuePending();
   if (useAneFfn && aneFfn_->hasJobs()) aneFfn_->enqueuePending();
-  metal::CommandTicket ticket = backend_.submitCommandAsync(graph.command(), std::move(completion));
+  metal::Command command = graph.command();
+  // ANE offload splits a prefill chunk into >100 short hostBeside command buffers;
+  // allow the residency heartbeat to keep all resident layer weights wired across them.
+  command.renewResidency = useAneMixer || useAneFfn;
+  metal::CommandTicket ticket = backend_.submitCommandAsync(command, std::move(completion));
   return NemoPendingCommand{std::move(ticket), rows, useAneMixer, useAneFfn};
 }
 
