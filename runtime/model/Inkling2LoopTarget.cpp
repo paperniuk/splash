@@ -19,15 +19,6 @@
 namespace splash::model {
 namespace {
 
-// A prompt chunk's rows as its layout holds them
-// (QwenTargetPrefillBuffers::laneRows): its sequences' `rows` rows, each at
-// most the longest's.
-ops::LayoutRows promptRows(std::span<const QwenTargetPrefillSequence> sequences, uint32_t rows) {
-  uint32_t longest = 0;
-  for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
-  return {static_cast<uint32_t>(sequences.size()), rows, longest};
-}
-
 // A message gate's projections, each one float segment (Inkling2Loop.cpp).
 ops::MessageGateWeights gateWeights(const Inkling2LoopGateWeights &gate) {
   const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
@@ -101,11 +92,8 @@ std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGra
     step.scratch = step.decode ? steps_.verifyScratch() : steps_.prefillScratch(index);
     planRelativeAttention(step);
     if (const QwenTargetDecodeBuffers *d = step.decode) {
-      step.layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
       step.ffn.lanes = d->step.lanes;
       step.ffn.laneRows = step.buffers.laneRows;
-    } else {
-      step.layoutRows = promptRows(step.sequences, step.rows);
     }
   }
   return addPrefillLayers(std::span(steps), *this, layers);
@@ -201,7 +189,7 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .matrices = step.auxiliary,
         .state = convolutionState(application, Inkling2LoopConvolution::Mixer),
         .layout = b.laneRows,
-        .rows = step.layoutRows,
+        .rows = step.layoutRows(),
         .tree = d->tree,
         .tape = s.tape});
   } else {
@@ -359,7 +347,7 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
       step.graph, std::array<ops::ShortConvBuffers, 2>{keys, values}, kv,
       std::array<ops::ShortConvState, 2>{convolutionState(application, Inkling2LoopConvolution::Key),
                                          convolutionState(application, Inkling2LoopConvolution::Value)},
-      step.auxiliary, b.laneRows, step.layoutRows, convolutionCaptures(step),
+      step.auxiliary, b.laneRows, step.layoutRows(), convolutionCaptures(step),
       step.decode ? step.decode->tree : metal::MetalBuffer{}, step.decode ? s.tape : metal::MetalBuffer{});
 
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
@@ -412,7 +400,7 @@ void Inkling2LoopTarget::addPromptConvolution(const PrefillStep &step, uint32_t 
     throw std::logic_error("a decode step's convolutions run inside its mix and its experts' combine");
   ops::ShortConvolution::addConvolution(step.graph, buffers, shape, output, step.auxiliary,
                                         convolutionState(application, convolution), step.buffers.laneRows,
-                                        step.layoutRows, convolutionCaptures(step));
+                                        step.layoutRows(), convolutionCaptures(step));
 }
 
 // A prompt chunk's MoE sum goes to the rows its convolution then reads; a
@@ -435,7 +423,7 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
         .matrices = step.auxiliary,
         .state = convolutionState(application, Inkling2LoopConvolution::Ffn),
         .layout = step.buffers.laneRows,
-        .rows = step.layoutRows,
+        .rows = step.layoutRows(),
         .tree = d->tree,
         .tape = step.scratch.tape};
     ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe, &combined);

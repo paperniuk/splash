@@ -74,15 +74,12 @@ private:
   // (QwenTarget::addPrefillLayers), a "layer" of it an application.
   friend class QwenTarget;
 
-  // A step's family state: the shared one, its scratch, its relative
-  // attention's plans (the full layers' and the sliding layers'), and its rows
-  // as the convolutions take them: a prompt chunk's sequences', or a decode
-  // step's lanes' along their trees.
+  // A step's family state: the shared one, its scratch, and its relative
+  // attention's plans (the full layers' and the sliding layers').
   struct PrefillStep : QwenTarget::PrefillStep {
     Inkling2LoopScratch scratch{};
     std::optional<ops::RelativeAttentionPlan> fullAttention{};
     std::optional<ops::RelativeAttentionPlan> slidingAttention{};
-    ops::LayoutRows layoutRows{};
   };
 
   // With the first application, the embedding's rows through the token

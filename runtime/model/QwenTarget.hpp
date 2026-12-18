@@ -684,6 +684,15 @@ protected:
       return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
               windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
     }
+    // The step's rows as its layout holds them (QwenTargetPrefillBuffers::
+    // laneRows): a prompt chunk's sequences', each at most the longest's, or
+    // a decode step's lanes', each at most its lane cap.
+    [[nodiscard]] ops::LayoutRows layoutRows() const {
+      if (decode) return {decode->step.lanes, decode->step.rows, decode->step.laneCap};
+      uint32_t longest = 0;
+      for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
+      return {static_cast<uint32_t>(sequences.size()), rows, longest};
+    }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.

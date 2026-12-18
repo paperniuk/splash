@@ -76,15 +76,6 @@ bool addIndexerKeyProjection(metal::CommandGraph &graph, const ops::Linear &line
   return false;
 }
 
-// A prompt chunk's rows as its layout holds them
-// (QwenTargetPrefillBuffers::laneRows): its sequences' `rows` rows, each at
-// most the longest's.
-ops::LayoutRows promptRows(std::span<const QwenTargetPrefillSequence> sequences, uint32_t rows) {
-  uint32_t longest = 0;
-  for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
-  return {static_cast<uint32_t>(sequences.size()), rows, longest};
-}
-
 // Where each attention layer's QSA index sits in the extents of `kv` that
 // index tables reach (kv::PageStorage::writeIndexEntries).
 std::vector<uint32_t> indexOffsets(const kv::PageStorage &kv, uint32_t layers) {
@@ -272,17 +263,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     // command the history after its row), a decode lane's each along its
     // path of the lane's tree, whose commit writes the history after the path
     // it accepts.
-    ops::LayoutRows layoutRows;
-    metal::MetalBuffer tree;
-    if (const QwenTargetDecodeBuffers *d = step.decode) {
-      layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
-      tree = d->tree;
-    } else {
-      layoutRows = promptRows(step.sequences, rows);
-    }
+    const metal::MetalBuffer tree = step.decode ? step.decode->tree : metal::MetalBuffer{};
     ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), step.auxiliary,
                                         ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
-                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
+                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, step.layoutRows(),
+                                        tree);
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
@@ -454,11 +439,11 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                   rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
-                                  promptRows(step.sequences, step.rows));
+                                  step.layoutRows());
   } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows,
                                       b.linearScratch)) {
     ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
-                                      b.laneRows, promptRows(step.sequences, step.rows));
+                                      b.laneRows, step.layoutRows());
   }
   std::vector<ops::AttentionBlocks> blocks(step.sequences.size());
   std::vector<ops::BlockListRows> sparseRows;
