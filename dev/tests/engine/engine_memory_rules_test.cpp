@@ -956,6 +956,79 @@ void testARestoredStateIsPromotedInAClaim() {
   }
 }
 
+// Two streams decoding at the limit beside the waiting claim of a prompt sent before them, which ranks above them by
+// its arrival once it has waited for memory (ClaimRank::queued), take an idle conversation's cached pages for their KV
+// growth and keep decoding, with no lane suspended: within one priority a decoding lane's growth holds room ahead of
+// prefill (MemoryLedger::heldBytes). Held behind the prompt's room, as on the 48 GB Mac's soak at 26 GB, they waited,
+// taking nothing, for as long as the prompt's claim did.
+void testStreamsGrowBesideAWaitingPromptSentBeforeThem() {
+  test::EngineHarness harness({.memory = test::FakeMemory::Config{}, .timing = &test::kM6FlashNextQ2});
+  constexpr uint32_t page = KvCache::pageTokens;
+  constexpr std::array<uint64_t, 2> streams{2, 3};
+  // The idle conversation.
+  harness.engine.submit(harness.request(1, std::vector<uint32_t>(8 * page + 1, 7)));
+  harness.runUntilIdle();
+  harness.model.decodeFinishes = false;
+  // Each prompt fills its first extent, so that its next token grows its KV.
+  for (const uint64_t id : streams) {
+    EngineRequest stream = harness.request(id, std::vector<uint32_t>(4 * page, static_cast<uint32_t>(id)));
+    stream.maxNewTokens = 4 * page;
+    stream.deadlineMilliseconds = 1e12;
+    harness.engine.submit(std::move(stream));
+  }
+  const auto outputs = [&](uint64_t id) {
+    const auto found = harness.events.outputs.find(id);
+    return found == harness.events.outputs.end() ? size_t{0} : found->second.size();
+  };
+  harness.runUntil(
+      [&] { return outputs(streams[0]) && outputs(streams[1]) && !harness.engine.commandInFlight(); },
+      "the streams did not decode");
+  // The prompt's claim, of the streams' priority, waits for a landing it alone takes (the cached chain is set aside
+  // meanwhile); the landing then leaves, so nothing lands for the streams, and the claim holds its need.
+  MemoryLedger &ledger = harness.governor->ledger();
+  const uint64_t pageBytes = harness.cache.bytesPerPage(kv::PageForm::Full);
+  LandingUnit landing(64 * pageBytes);
+  ledger.removeSource(harness.cache);
+  ledger.addSource(landing);
+  ClaimSpec spec{.rank = {.priority = static_cast<uint8_t>(RequestPriority::Background) -
+                                      static_cast<uint8_t>(RequestPriority::Normal),
+                          .queued = 1},
+                 .kvGrowth = true,
+                 .priority = RequestPriority::Normal};
+  const ClaimId prompt = ledger.open(spec);
+  require(ledger.free(prompt, {.bytes = 64 * pageBytes}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Pending &&
+              ledger.claim(prompt).waiting,
+          "the prompt's claim did not wait for the landing");
+  ledger.removeSource(landing);
+  ledger.addSource(harness.cache);
+  harness.memory->hold("limit", harness.governor->snapshot().headroomBytes - 32);
+  const std::array<size_t, 2> decoded{outputs(streams[0]), outputs(streams[1])};
+  const auto grew = [&](size_t index) { return outputs(streams[index]) >= decoded[index] + 2 * page; };
+  size_t seen = decoded[0] + decoded[1];
+  double last = harness.now();
+  harness.runUntil(
+      [&] {
+        if (const size_t now = outputs(streams[0]) + outputs(streams[1]); now != seen) {
+          seen = now;
+          last = harness.now();
+        }
+        return (grew(0) && grew(1)) || harness.now() > last + 2'000.0 ||
+               harness.engine.snapshot().resourceSuspensions;
+      },
+      "the streams neither decoded two pages more, stopped for 2 s nor were suspended");
+  const uint64_t suspensions = harness.engine.snapshot().resourceSuspensions;
+  require(grew(0) && grew(1) && suspensions == 0 && ledger.claim(prompt).waiting,
+          "beside the room the prompt's claim holds, the streams decoded " +
+              std::to_string(outputs(streams[0]) - decoded[0]) + " and " +
+              std::to_string(outputs(streams[1]) - decoded[1]) + " tokens and stopped " +
+              std::to_string((harness.now() - last) / 1000.0) + " s, with " + std::to_string(suspensions) +
+              " suspensions");
+  ledger.close(prompt);
+  harness.memory->release("limit", harness.memory->held("limit"));
+  harness.runUntilIdle();
+  require(harness.events.completedCount == 3 && harness.events.failedCount == 0, "the streams did not finish");
+}
+
 // A lane below a waiting claim, refused an extent by the host, takes in place the pages it lacks beyond those held
 // for the claim, and keeps its lane.
 void testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages() {
@@ -2663,6 +2736,7 @@ std::span<const test::TestCase> rulesTests() {
        testALaneOfACommandTakenOutsidePreparationEndsAtTheNextTick},
       {"testLandingPaysItsOwnerFirst", testLandingPaysItsOwnerFirst},
       {"testQuotaWaitIsNotAMemoryClaim", testQuotaWaitIsNotAMemoryClaim},
+      {"testStreamsGrowBesideAWaitingPromptSentBeforeThem", testStreamsGrowBesideAWaitingPromptSentBeforeThem},
       {"testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages",
        testALaneBelowAWaitingClaimTakesWhatItLacksBeyondTheHeldPages},
       {"testARestoredStateIsPromotedInAClaim", testARestoredStateIsPromotedInAClaim},

@@ -1075,7 +1075,7 @@ private:
   // The governor whose ledger holds the requests' claims.
   [[nodiscard]] MemoryGovernor &governor() const;
   // The pages a request's KV admission leaves free for the waiting claims
-  // ranked above its claim (MemoryLedger::heldPages); none before its claim
+  // ahead of its claim (MemoryLedger::heldPages); none before its claim
   // opens.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(const Request &request) const;
   // Settles every lane that ended (Request::pendingEnd) that no command in

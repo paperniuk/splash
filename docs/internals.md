@@ -2776,8 +2776,17 @@ above it are not held back. It holds the room from its first refusal that
 waited, for the resource wait's limit, and only while it is retried;
 meanwhile a lane below it leaves a command where it would take what is held,
 ends one at a state boundary past which it would, and runs within what it
-holds. `/status` reports the waiting claims and the bytes transfers will
-return under `memory_governor.claims` and `owed`, and each account of the
+holds. Within one priority one claim holds room out of that order: a decoding
+lane's KV growth holds room ahead of prefill and starts, whatever arrived
+first, and they hold none against it (`MemoryLedger::heldBytes`). A stream
+stalls while its growth waits, where a prompt or a start only waits a little
+longer: behind the waiting chunks of a cold prompt that had waited for memory,
+and so ranked above every later lane, three streams on the 48 GB Mac at a
+26 GB limit each waited 17-20 s, a whole 16K prefill, in one gap. So a request
+that has waited may wait for the growth of a lane sent after it, which the
+lane's next pages end, though it never yields to one: the order in which
+lanes yield is the rank's. `/status` reports the waiting claims and the bytes
+transfers will return under `memory_governor.claims` and `owed`, and each account of the
 ledger under `memory_governor.accounts`.
 
 The host's rule weighs each claim against the host's headroom: its spare

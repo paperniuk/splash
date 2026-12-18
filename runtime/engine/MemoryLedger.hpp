@@ -62,7 +62,9 @@ enum class ClaimClass : uint8_t { Floor, InService, Start, Optional, Growth, Hos
 enum class NeedTiming : uint8_t { CanWait, Immediate };
 
 // Who memory goes to first, the larger first: Engine::yieldsBefore inverted,
-// then the earlier submission (Engine::laneToYield's tie).
+// then the earlier submission (Engine::laneToYield's tie). Waiting claims
+// hold room in this order, but that within one priority a decoding lane's KV
+// growth holds room ahead of prefill and starts (MemoryLedger::heldBytes).
 struct ClaimRank final {
   uint8_t priority = 0;          // 2 - RequestPriority: Foreground 2, Background 0
   uint64_t queued = 0;           // then a request queued for memory by its earliness (Engine::rankOf), 0 for none
@@ -536,15 +538,17 @@ public:
   [[nodiscard]] const ClaimState &claim(ClaimId claim) const;
   // Every open claim by its id, for the checks of the ledger's relations.
   [[nodiscard]] const std::map<uint64_t, ClaimState> &claims() const noexcept { return claims_; }
-  // What admission holds against an allocation in `claim`'s scope: waiting
-  // claims ranked above it, and for a Growth claim the lanes' projected
-  // growth.
+  // What admission holds against an allocation in `claim`'s scope: the
+  // needs of the waiting claims that hold room ahead of it, those of a higher
+  // priority and, within its priority, a decoding lane's KV growth ahead of
+  // prefill and starts, then those ranked above it (ClaimRank); and for a
+  // Growth claim the lanes' projected growth.
   [[nodiscard]] uint64_t heldBytes(ClaimId claim) const;
   // The free KV pages of each form held against a page handed out in
-  // `claim`'s scope: the pages waiting claims ranked above it lack, plus the
-  // bytes they lack beyond `roomBytes` (room admission already holds for
-  // them) in that form's pages, since a page from a kept extent's free pages
-  // takes room they wait for.
+  // `claim`'s scope: the pages waiting claims ahead of it (heldBytes) lack,
+  // plus the bytes they lack beyond `roomBytes` (room admission already holds
+  // for them) in that form's pages, since a page from a kept extent's free
+  // pages takes room they wait for.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(ClaimId claim, uint64_t roomBytes) const;
   // Whether a claim waits; the bytes the host refused the claims that wait
   // or whose requests wait to retry.
@@ -617,8 +621,8 @@ private:
   struct Run;
   class Order;
 
-  // The needs of waiting claims ranked above `rank`.
-  [[nodiscard]] uint64_t heldByClaims(const ClaimRank &rank, std::optional<uint64_t> self) const noexcept;
+  // The needs of waiting claims that hold room ahead of `spec`'s (heldBytes).
+  [[nodiscard]] uint64_t heldByClaims(const ClaimSpec &spec, std::optional<uint64_t> self) const noexcept;
   // What admission holds against `spec`'s claim (heldBytes).
   [[nodiscard]] uint64_t heldFor(const ClaimSpec &spec, std::optional<uint64_t> self) const noexcept;
   // Whether the pools hold off growing (grow): a request's claim waits for
