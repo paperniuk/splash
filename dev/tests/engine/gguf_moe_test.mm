@@ -1768,7 +1768,8 @@ int routingLoads(MetalBackend &backend) {
     if (!matrixTile(backend)) continue;
     // Chunks of 1 to 65 rows, whose concentrated rows leave experts 0 and 1 a tile of each count of live rows: the
     // matrix tile's outputs are the staged tile's, bit for bit, its passes chained at odd rows and apart, in
-    // down threadgroups of several column tiles, at even ones, and it gathers no row.
+    // down threadgroups of several column tiles, at even ones, and it gathers no row, as a narrow staged step
+    // (MoePlan::narrow) does not.
     uint32_t chunks = 0, differ = 0;
     for (uint32_t rows = 1; rows <= 65; ++rows) {
       std::array<std::vector<uint16_t>, 2> outputs;
@@ -1784,7 +1785,8 @@ int routingLoads(MetalBackend &backend) {
         splash::test::addMoeStep(graph, b.moe, m.weights, plan);
         require(std::ranges::any_of(graph.dispatches(), [](const ComputeDispatch &d) {
                   return d.pipelineName == "moe_gather_rows";
-                }) != matrix, name + ": a chunk gathers its rows on the staged tile alone");
+                }) == (!matrix && !plan.narrow()),
+                name + ": a chunk gathers its rows on the staged tile alone, unless narrow");
         static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
         const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
         outputs[matrix].assign(output, output + uint64_t{rows} * kHidden);
