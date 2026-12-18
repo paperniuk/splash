@@ -2600,6 +2600,16 @@ void qsaShardedRankTest(MetalBackend &backend) {
                      for (uint32_t i = 0; i < candidates; ++i)
                        v[(uint64_t{i} * (v.size() - 200)) / candidates + 100] = 1.0f + float(i % 700) * 0x1p-20f;
                    });
+  // A first-pass bin of 8,300 scores, past the gather's most, whose finer
+  // bin in the single pass holds the threshold inside a run of 1,000 equal
+  // scores: the single pass's gathered candidates on 256 threads, after the
+  // sharded passes, and on 1,024.
+  qsaShardedRank(backend, "ties past the gather's most", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    for (uint32_t i = 0; i < 100; ++i) v[i] = 4.0f + float(i) / 64;
+    for (uint32_t i = 0; i < 8300; ++i)
+      v[(uint64_t{i} * (v.size() - 200)) / 8300 + 100] = i % 83 < 10 ? 1.1f : 1.0f + float(i % 700) * 0x1p-20f;
+  });
   // Lanes of 1 to 16 rows on either side of the threshold, one causal.
   const std::array<QsaRankLane, 4> mixed{{{1000, 1}, {4 * 50'000 + 3, 16}, {4 * 35'000 + 1, 4}, {131'075, 7}}};
   qsaShardedRank(backend, "mixed lanes", mixed, top, [&](uint32_t row, std::vector<float> &v) {
@@ -3126,8 +3136,10 @@ int main(int argc, const char *argv[]) {
         plePackedCommit(backend);
         qsaTest(backend, {150, 20, 16, 0, 1, 7});
         // A threshold inside a run of equal scores: fewer other blocks than
-        // the budget.
+        // the budget; and inside a run of 1,800, near the most scores the
+        // select gathers (1,920).
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});
+        qsaTest(backend, {8200, 8, 1500, 1800, 1, 2048});
         // Sequences of 8 rows on a full batch of lanes and on three, sparse
         // and causal rows among them.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021});
