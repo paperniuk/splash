@@ -48,9 +48,9 @@ struct SchedulerConfig final {
   // of G (Scheduler::unitMilliseconds), a cut at its floor does, with the
   // Neural Engine FFN split at least its least rows, or a rest runs whole:
   // within a tenth past the unit's time, or with the split below its least
-  // rows (Scheduler::cutRows). While such a prefill waits, G bounds a decode
-  // cycle too, by its step's predicted cost
-  // (BatchPlan::cycleBoundMilliseconds). Finite and positive.
+  // rows (Scheduler::cutRows). While a prefill of the decoding lanes' own
+  // priority waits, G bounds their decode cycle too, by its step's predicted
+  // cost (BatchPlan::cycleBoundMilliseconds). Finite and positive.
   double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
   // The most of a contended prefill unit's time, above none and at most all,
   // its commands' fixed part may take: where it would take more of G, the

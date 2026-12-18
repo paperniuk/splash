@@ -723,7 +723,7 @@ measures each class of 32 rows past 64, whose halves of the prefill tile those
 compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
-prefill of the cycle's priority or a higher one waits, among the T whose cost
+prefill of the cycle's priority waits, among the T whose cost
 is within G, the decode gap target (`SchedulerConfig::decodeGapMilliseconds`,
 `BatchPlan::cycleBoundMilliseconds`), or a row a lane where no more rows are;
 a lane holds at most eight of them unless the lanes' chances give one lane
