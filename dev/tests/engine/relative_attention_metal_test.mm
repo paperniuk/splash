@@ -785,6 +785,39 @@ void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queri
             << ": largest error " << largest << " of its bound PASS\n";
 }
 
+// A sliding layer whose window holds a step's whole history attends as a full
+// layer does, bit for bit, at one split count, as both read the same pages in
+// the same splits: chains of lanes of the narrow cap's rows and trees of a
+// verify block's rows after histories of none to 1015 tokens, and prompt
+// chunks of 600 rows from position 0 and of 24 after 900, all within the
+// window and short of the positions a full layer scales.
+void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kSplits = 2;
+  const auto outputs = [&](ops::RelativeAttentionVariant variant, ops::StepKind kind, std::vector<uint32_t> histories,
+                           uint32_t rows, bool trees) {
+    const auto lanes = uint32_t(histories.size());
+    const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, std::move(histories));
+    const Step step =
+        makeStep(backend, data, 0, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
+                 trees ? treesOf(lanes, rows) : std::vector<Tree>{});
+    run(backend, data, step, planOf(backend, data, step, kind, kSplits));
+    const auto *begin = contents<uint16_t>(step.output);
+    return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
+  };
+  const auto same = [&](ops::StepKind kind, std::vector<uint32_t> histories, uint32_t rows, bool trees) {
+    return outputs(kSliding, kind, histories, rows, trees) == outputs(kFull, kind, histories, rows, trees);
+  };
+  const std::vector<uint32_t> within{0, 31, 500, 1015, 1, 300, 700, 1008};
+  require(same(ops::StepKind::Decode, within, kLaneRows, false),
+          "a sliding layer's decode within its window differs from a full layer's");
+  require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
+          "a sliding layer's tree decode within its window differs from a full layer's");
+  require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
+          "a sliding layer's prefill within its window differs from a full layer's");
+  std::cout << "windows within the history " << label(format, int8Queries)
+            << ": bit for bit a full layer's PASS\n";
+}
+
 // A row's bits are its own: each lane's output in a step of lanes of unequal
 // rows, whatever rows its neighbours take, at one split count.
 void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
@@ -1003,6 +1036,7 @@ int main(int argc, char **argv) {
                       std::array<uint32_t, 1>{cap}, true, splits);
         checkNeighbours(backend, format, int8Queries, variant);
       }
+      checkWindowWithinHistory(backend, format, int8Queries);
     }
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
