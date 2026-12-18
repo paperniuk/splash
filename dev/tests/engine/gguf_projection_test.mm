@@ -47,6 +47,7 @@
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
+#include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
@@ -155,7 +156,7 @@ bool onePassRuns(const Linear &linear) { return linear.calibration().projection.
 // validation the kernel lies within fp64 and kept its bits over 12,000 runs. test-engine-metal runs the format's
 // prefill cases again without validation.
 bool leftToPlainRun(const MetalBackend &backend, Fmt format, LinearEpilogue epilogue) {
-  return std::getenv("MTL_SHADER_VALIDATION") && backend.capabilities().appleGpuFamily == 9 &&
+  return splash::test::shaderValidation() && backend.capabilities().appleGpuFamily == 9 &&
          format == fmtNamed("af8g32") && epilogue == LinearEpilogue::Residual;
 }
 

@@ -53,6 +53,7 @@
 #include "Bfloat16.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestChecks.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
@@ -1285,7 +1286,7 @@ int main(int argc, char **argv) {
       }
       // Shader validation compiles the kernels apart, which can move a value
       // by its last bit (qwen4_kernels_test.mm).
-      if (bitwise && std::getenv("MTL_SHADER_VALIDATION"))
+      if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);

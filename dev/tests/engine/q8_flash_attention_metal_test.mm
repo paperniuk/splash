@@ -160,16 +160,6 @@ makePipeline(id<MTLDevice> device, id<MTLLibrary> library,
   return result;
 }
 
-// Shader validation (MTL_SHADER_VALIDATION=1, how make test-engine runs this
-// test) instruments every pipeline's threadgroup memory (2x-12 bytes for
-// these tiles), so the printed lengths are the kernels' own only when it is
-// off. The checks below compare pipelines with each other, which holds
-// either way; an absolute bound would only ever be checked uninstrumented.
-bool shaderValidationEnabled() {
-  const char *value = std::getenv("MTL_SHADER_VALIDATION");
-  return value && std::strcmp(value, "0") != 0;
-}
-
 void finish(id<MTLCommandBuffer> command) {
   [command commit];
   [command waitUntilCompleted];
@@ -560,8 +550,12 @@ Pipelines makePipelines(id<MTLDevice> device, id<MTLLibrary> library,
   result.splitName = shape.split();
   result.split = makePipeline(device, library, result.splitName);
   result.reduce = makePipeline(device, library, shape.reduce());
+  // Shader validation (how make test-engine runs this test) instruments every
+  // pipeline's threadgroup memory (2x-12 bytes for these tiles), so the
+  // printed lengths are the kernels' own only when it is off. The checks
+  // compare pipelines with each other, which holds either way.
   std::cout << "pipeline=" << result.splitName << " threadgroup_bytes=" << result.split.staticThreadgroupMemoryLength
-            << (shaderValidationEnabled() ? " (instrumented by shader validation)" : "")
+            << (splash::test::shaderValidation() ? " (instrumented by shader validation)" : "")
             << '\n';
   return result;
 }

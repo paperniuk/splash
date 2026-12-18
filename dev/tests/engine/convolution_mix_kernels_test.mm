@@ -36,6 +36,7 @@
 //   the form and the call's rows, and against their reference path;
 // - the logit finish's softcap and padding rows.
 #include "ChainRows.hpp"
+#include "TestChecks.hpp"
 #include "message_gate_reference.h"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
@@ -1780,7 +1781,7 @@ int main(int argc, const char *argv[]) {
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: convolution-mix-kernels METALLIB [bitwise]");
       // Uninstrumented, what is to be the same bits is compared exactly: shader validation compiles the kernels
       // apart. The suite runs the tests both ways.
-      const bool exact = !std::getenv("MTL_SHADER_VALIDATION");
+      const bool exact = !splash::test::shaderValidation();
       if (bitwise && !exact) throw std::runtime_error("bitwise runs without shader validation");
       MetalBackend backend(argv[1]);
       // A key or value projection's dynamic convolution (8 heads of 128) and

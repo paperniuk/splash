@@ -28,6 +28,7 @@
 //   one element short, and their refusal of norms not F32.
 #include "ChainRows.hpp"
 #include "GgufFormatReference.hpp"
+#include "TestChecks.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
@@ -3096,9 +3097,10 @@ int main(int argc, const char *argv[]) {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
+      const bool exact = !splash::test::shaderValidation();
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
-        if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
+        if (!exact) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
@@ -3111,13 +3113,13 @@ int main(int argc, const char *argv[]) {
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
         for (const uint32_t hidden : kNormWidths) {
-          hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
-          hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
+          hyperNormKernelsTest(backend, exact, hidden);
+          hyperCombineNormTest(backend, exact, hidden);
           loopAdapterTest(backend, hidden);
         }
-        hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
-        hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
-        moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperLowTest(backend, exact);
+        hyperMixUpTest(backend, exact);
+        moeCombineVecTest(backend, exact);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
