@@ -148,6 +148,12 @@ bool matrixRuns(const Linear &linear) { return linear.calibration().matmulLanes 
 // lockstep walk and every run without validation exact, so it must gain a spread law there only with these cases
 // passing.
 bool spreadRuns(const Linear &linear) { return linear.calibration().projection.spreadFromCores != kNever; }
+// Whether this device's family runs the prefill tile's row groups and shared stage: every family but Apple7/8, whose
+// prefill plans run the MMA prefill tile (Linear::addGgufPrefillMma), 64-row tiles of the chunk's rows alone, with no
+// row groups or stage to choose. A family whose plans never take them runs none of their cases: an Apple9 or Apple11
+// policy's plans run on Apple7/8 through those kernels, not the device's own, and differ from its MMA tile's rows by
+// the sum's order; the MMA tile's own rule (a row's bits whatever the chunk's rows) is the chunks of 8, 40 and 57 rows.
+bool prefillGroupsRun(const Linear &linear) { return !linear.calibration().simdgroupMma; }
 // Whether this device's family runs a gate/up pair in one pass on the staged tile
 // (ProjectionCalibration::onePassFromCores: Apple10's and Apple11's rows).
 bool onePassRuns(const Linear &linear) { return linear.calibration().projection.onePassFromCores != kNever; }
@@ -1578,6 +1584,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     if (prefillWholeGroups(shortGroups.calibration(), kChunks[0], covered) != 0)
       fail(label + ": an 80-core Apple9 runs whole row groups over few columns");
     for (const auto &[groups, rows] : {std::pair{&linear, 8u}, {&linear, 40u}, {&linear, 57u}, {&shortGroups, kChunks[0]}}) {
+      if (groups != &linear && !prefillGroupsRun(linear)) continue;
       const LinearPlan plan = Linear::plan(workload(rows), kTiles, FloatOutput::BFloat16);
       const std::string name = label + " " + std::to_string(rows) + " rows" + (groups == &linear ? "" : " in short groups");
       const Outcome out = run(backend, *groups, plan, p, nullptr, storageRows(x, K, rows, plan.storageRows()),
@@ -1587,7 +1594,8 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     }
     // Where a format stores 8 bits a weight or more, the chunks on the stage their simdgroups share, as a GPU runs them
     // whose memory the weights outrun.
-    if (std::ranges::any_of(parts, [](const Tensor *t) { return quant_wide_format(t->segment.formatId); })) {
+    if (prefillGroupsRun(linear) &&
+        std::ranges::any_of(parts, [](const Tensor *t) { return quant_wide_format(t->segment.formatId); })) {
       DeviceCapabilities slowMemory;
       slowMemory.appleGpuFamily = 11;
       slowMemory.gpuCoreCount = 1;
