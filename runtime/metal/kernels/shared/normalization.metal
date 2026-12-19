@@ -217,10 +217,12 @@ NORM_RMS_RESIDUAL(norm_rms_residual_e8_f32, float, RmsEpsilonE8)
 // pairs of each simdgroup's 64-column spans, which read back the stream the
 // threadgroup wrote once a device barrier of the threadgroup orders it. A
 // chunk past the first is read again from the stream. Widths of whole spans.
-struct NoTable {};
+struct NoTable {
+  using Elem = bfloat;
+};
 template <class Table, class W, class Post, class Next>
 inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W *post, device float *stream,
-                                      device const W *next, device bfloat *output, device bfloat *table,
+                                      device const W *next, device bfloat *output, device typename Table::Elem *table,
                                       device float *sums, uint width, uint row, uint tid, uint lane, uint sg,
                                       threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
@@ -263,7 +265,7 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
                                                       tid, lane, sg, reductions); \
   }
 #define NORM_RMS_RESIDUAL_RMS_TABLE(Name, Table, W, Post, Next) \
-  kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device bfloat *table [[buffer(5)]], \
+  kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device Table::Elem *table [[buffer(5)]], \
                    device float *sums [[buffer(6)]], constant uint &width [[buffer(7)]], \
                    NORM_RMS_RESIDUAL_RMS_THREADS) { \
     threadgroup float reductions[16]; \
@@ -273,6 +275,8 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
 // Muse Glimmer's: post norms of 1e-8, norms of 1e-5, F32 weights.
 NORM_RMS_RESIDUAL_RMS(norm_rms_residual_e8_rms_e5_f32, float, RmsEpsilonE8, RmsEpsilonE5)
 NORM_RMS_RESIDUAL_RMS_TABLE(norm_rms_residual_e8_rms_table16_decode_e5_f32, gguf_sg::Table16, float, RmsEpsilonE8,
+                            RmsEpsilonE5)
+NORM_RMS_RESIDUAL_RMS_TABLE(norm_rms_residual_e8_rms_table16f_decode_e5_f32, gguf_sg::Table16F, float, RmsEpsilonE8,
                             RmsEpsilonE5)
 #undef NORM_RMS_RESIDUAL_RMS_TABLE
 #undef NORM_RMS_RESIDUAL_RMS
@@ -475,4 +479,6 @@ NORM_RMS_TABLE(norm_rms_table16_decode_e5, gguf_sg::Table16, bfloat, bfloat, Rms
 NORM_RMS_TABLE(norm_rms_table16_decode_f32_input_e5_f32, gguf_sg::Table16, float, float, RmsEpsilonE5)
 NORM_RMS_TABLE(norm_rms_table16f_decode, gguf_sg::Table16F, bfloat, bfloat)
 NORM_RMS_TABLE(norm_rms_table16f_decode_f32, gguf_sg::Table16F, bfloat, float)
+NORM_RMS_TABLE(norm_rms_table16f_decode_e5, gguf_sg::Table16F, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS_TABLE(norm_rms_table16f_decode_f32_input_e5_f32, gguf_sg::Table16F, float, float, RmsEpsilonE5)
 #undef NORM_RMS_TABLE
