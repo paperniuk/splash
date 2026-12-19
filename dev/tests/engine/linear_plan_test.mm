@@ -2783,22 +2783,29 @@ void apple7DecodePasses() {
           }
         }
     }
-  // storageRows is unchanged from base 1.7.3 for every family at 1-32 and 57-128 rows, and at all rows on Apple9-11
-  // and on prefill chunks.
+  // storageRows is upstream's (1.9.0's Linear::storageRows: the prefill tile's rows past the matrix tile's first row
+  // group, and each epilogue's selected plan, unfused and fused) for every family at 1-32 and 57-128 rows, and at all
+  // rows on Apple9-11 and on prefill chunks.
   const auto baseStorageRows = [](const Linear &linear, StepKind kind, uint32_t rows, ProjectionShape shape) {
     UnitFormats unit = unitFormats(shape);
-    uint32_t storage = 0;
-    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp}) {
-      if (epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) continue;
+    uint32_t storage = linear.calibration().matmulLanes == MatmulLanes::Quads && rows > kMatrixGroupRows
+                           ? prefillStorageRows(rows) : 0;
+    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
+      if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
+          (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
+        continue;
       const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, epilogue};
       unit.oneFormat = epilogue == LinearEpilogue::GateUp;
       LinearWorkload selected = w;
       if (shape.planOutputs) selected.matrix.outputSize = shape.planOutputs;
-      storage = std::max(storage, Linear::plan(w,
-                                               selectProjection(linear.calibration(), linear.int8Activations(), kind,
-                                                                selected, unit),
-                                               FloatOutput::BFloat16)
-                                      .storageRows());
+      for (const bool fused : {false, true}) {
+        unit.fused = fused;
+        storage = std::max(storage, Linear::plan(w,
+                                                 selectProjection(linear.calibration(), linear.int8Activations(), kind,
+                                                                  selected, unit),
+                                                 FloatOutput::BFloat16)
+                                        .storageRows());
+      }
     }
     return storage;
   };

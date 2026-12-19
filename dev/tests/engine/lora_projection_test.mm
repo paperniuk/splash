@@ -656,9 +656,15 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
         !intermediateRows.intact() || !output.intact())
       fail(label + ": a write past a buffer");
     const std::vector<uint16_t> h = intermediateRows.halves(), y = output.halves();
-    // The plain plans' sums of gate and up.
+    // The plain plans' sums of gate and up. On Apple7/8 the up's are its up-with-gate plan's tile's: at one and two
+    // rows that is the register tile, whose fp32 tables sum in another order than the plain plan's column tile, past
+    // a bf16 unit where a row cancels (gate only, rows 1, up 49: -0.000118 on the column tile, -0.000100 on it).
+    const LinearPlan upSums = linear.calibration().simdgroupMma
+        ? Linear::plan({{intermediate, hidden}, rows, LinearEpilogue::None},
+                       linear.plan(plainUp, rows, LinearEpilogue::UpWithGate).configuration(), FloatOutput::BFloat16)
+        : linear.plan(plainUp, rows);
     const std::vector<uint16_t> g0 = run(backend, linear, linear.plan(plainGate, rows), plainGate, x, {}, label),
-                                u0 = run(backend, linear, linear.plan(plainUp, rows), plainUp, x, {}, label);
+                                u0 = run(backend, linear, upSums, plainUp, x, {}, label);
     const Corrections dg = corrections(gate, gateUpdate, x, rows), du = corrections(up, upUpdate, x, rows);
     const auto g1 = gateScratch.halves();
     if (gate.lora)
