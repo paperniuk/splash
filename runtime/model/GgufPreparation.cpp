@@ -128,15 +128,6 @@ uint16_t roundedBfloat16(uint16_t bits, const std::string &name) {
   return roundBfloat16(value);
 }
 
-// Rounds `values`, F16 values, to bf16 in place.
-void roundToBfloat16(std::span<uint8_t> values, const std::string &name) {
-  for (size_t at = 0; at + 2 <= values.size(); at += 2) {
-    uint16_t bits;
-    std::memcpy(&bits, values.data() + at, 2);
-    bits = roundedBfloat16(bits, name);
-    std::memcpy(values.data() + at, &bits, 2);
-  }
-}
 
 // The bytes of a native block of a quantized safetensors tensor's format
 // from its codes tensor and from its scales tensor; an affine tensor's
@@ -170,12 +161,13 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
 // exact where the F16 weights were cast from BF16 ones; a scale, that weight
 // over an integer of at least 2^(bits - 1), where the integer is a power of
 // two, mostly 2^(bits - 1) itself, and otherwise where the quotient happens
-// to be a bf16.
-void roundToBfloat16(std::span<uint8_t> values) {
-  for (uint64_t at = 0; at < values.size(); at += 2) {
+// to be a bf16. A non-finite one, a corrupt checkpoint, is refused by name
+// (roundedBfloat16); copies of F16 tensors (RoundToBfloat16) round the same way.
+void roundToBfloat16(std::span<uint8_t> values, const std::string &name) {
+  for (uint64_t at = 0; at + 2 <= values.size(); at += 2) {
     uint16_t bits;
     std::memcpy(&bits, values.data() + at, 2);
-    bits = roundBfloat16(widenFloat16(bits, true));
+    bits = roundedBfloat16(bits, name);
     std::memcpy(values.data() + at, &bits, 2);
   }
 }
@@ -218,8 +210,8 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     if (id == GGUF_FMT_MXFP8) requireMxfp8Scales(scales, rows.name);
     if (affine) rows.safetensors.biases->read(at * 2, biases, read);
     if (float16) {
-      roundToBfloat16(scales);
-      roundToBfloat16(biases);
+      roundToBfloat16(scales, rows.name);
+      roundToBfloat16(biases, rows.name);
     }
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
