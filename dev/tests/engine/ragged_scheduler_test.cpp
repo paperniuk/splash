@@ -545,10 +545,10 @@ void testAUnitsWaitEndsWithItsReason() {
 // 500 ms after the last one ended, not 650. With a decode share of 3, a unit owing three times its time, a decoder
 // whose memory does not land holds each next unit that unit's time and no longer, until the 1,500 ms owed are waited
 // off: three units. A unit that ran while the decoder, which had decoded, was left out owes it nothing more, and is
-// the unit in its gap: the next one waits from that unit's end. And the wait is no longer than a unit beside a
-// decoder is sized to take: after a decoder's own prompt's last command, whole and uncontended at 5,000 ms for its
-// 2,048 rows, the next prompt's first unit, the floor's 512 rows where that command's time a row puts 200 within G,
-// waits the decode gap target, 500 ms.
+// the unit in its gap: the next one waits from that unit's end. And the wait is no longer than the decode gap
+// target, the time a unit beside a decoder is cut for: after a decoder's own prompt's last command, whole and
+// uncontended at 5,000 ms for its 2,048 rows, the next prompt's first unit, the floor's 512 rows where that
+// command's time a row puts 200 within G, waits 500 ms.
 void testAUnitsWaitLastsOneUnitsTime() {
   {
     DenseSim sim(0.5);

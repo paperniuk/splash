@@ -124,9 +124,9 @@ struct PlanInputs final {
 
 // What sized a prefill unit, a command or one pass of it: no lane of its
 // priority or a higher one decoded; the leader's rows its cost line puts
-// within a unit's time, or the floor where fewer fit; the rest of the
-// leader's prompt, whole or one of two halves; or a pass of a group
-// (Scheduler::cutRows).
+// within G (SchedulerConfig::decodeGapMilliseconds), or the floor where
+// fewer fit; the rest of the leader's prompt, whole or one of two halves; or
+// a pass of a group (Scheduler::cutRows).
 enum class UnitCause : uint8_t { Uncontended, Cut, Floor, Rest, GroupPass };
 inline constexpr size_t kUnitCauses = 5;
 

@@ -976,12 +976,12 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   }
   // The next unit waits for decoders whose memory lands (waitsForDecoders)
   // until this one has ended for as long as it took, at most the decode gap
-  // target: a unit beside a decoder is sized to that, where the command that
-  // ended a decoder's own prompt ran whole (in ragged-scheduler's case 5,000
-  // ms for 2,048 rows, where the unit after it, cut to the floor's 512, takes
-  // 1,250). A unit that ran while the decoder was left out sets it too,
-  // though it owes nothing more: it is the unit in that decoder's gap. An
-  // untimed one leaves no wait.
+  // target, the time a unit beside a decoder is cut for, though the floor's
+  // rows may take longer: the command that ended a decoder's own prompt ran
+  // whole (in ragged-scheduler's case 5,000 ms for 2,048 rows, where the unit
+  // after it, cut to the floor's 512, takes 1,250). A unit that ran while the
+  // decoder was left out sets it too, though it owes nothing more: it is the
+  // unit in that decoder's gap. An untimed one leaves no wait.
   if (prefill)
     waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
   // An intermediate pass can still be discarded. Reset the wait and
