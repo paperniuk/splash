@@ -390,10 +390,19 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
 // (is_function_constant_defined, as kMoeStagedOnly) are not counted. The check
 // reads the function's declarations once per pipeline created, never per
 // dispatch.
+//
+// On Apple7/8 a function with an Apple7/8 instance in the library (`name`
+// plus "_apple7") compiles as that instance under the same pipeline name, so
+// that no op or plan tells the families apart: the block residual mixes'
+// precise scores.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
     NSString *key = checkedNSString(name, "pipeline name");
+    if (apple7Or8) {
+        NSString *apple7 = [key stringByAppendingString:@"_apple7"];
+        if ([source.functionNames containsObject:apple7]) key = apple7;
+    }
     id<MTLFunction> function = nil;
     if (apple7Or8) {
         function = [source newFunctionWithName:key];
