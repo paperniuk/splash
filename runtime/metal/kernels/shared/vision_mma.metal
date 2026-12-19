@@ -269,7 +269,8 @@ using DenseScaledKernel = void(device bfloat *, device bfloat *, device bfloat *
   DENSE_MMA_GEMM(name, rows, columns, None, false, bfloat, 0, 0) \
   DENSE_MMA_GEMM(name##_residual, rows, columns, None, true, float, 0, 0) \
   DENSE_MMA_GEMM(name##_gelu_tanh, rows, columns, GeluTanh, false, bfloat, 0, 0) \
-  DENSE_MMA_GEMM(name##_gelu_erf, rows, columns, GeluErf, false, bfloat, 0, 0)
+  DENSE_MMA_GEMM(name##_gelu_erf, rows, columns, GeluErf, false, bfloat, 0, 0) \
+  DENSE_MMA_GEMM(name##_f32, rows, columns, None, false, float, 0, 0)
 
 DENSE_MMA_TILE(dense_linear_mma_m8n64, 8, 64)
 DENSE_MMA_TILE(dense_linear_mma_m16n64, 16, 64)
