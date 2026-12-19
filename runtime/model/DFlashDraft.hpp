@@ -98,6 +98,18 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  // The epsilon of its RMS norms where its target's family states another
+  // than the compiled one (QwenTargetDimensions::statedNormEpsilon, which its
+  // config states too): zero, or Muse Glimmer's 1e-5 (ops::NormWeights::epsilon).
+  float normEpsilon = 0.0F;
+  // Its head's finish before its selector, as its config states it: the target's
+  // multiplier and softcap where the draft states both (Muse Glimmer 1.0's
+  // does), or unscaled where it states neither (Muse Glimmer 1.5's does).
+  float finishScale = 1.0F;
+  float finishSoftcap = 0.0F;
+  // A sampled lane's verify rows cap from the draft's layout: zero keeps the
+  // full block; Muse Glimmer 1.5 uses 5 rows (61% acceptance at temperature 1.0).
+  uint32_t sampledVerifyRows = 0;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
@@ -110,7 +122,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention};
+            attentionHeadDimension, causalAttention, normEpsilon};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
