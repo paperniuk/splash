@@ -734,13 +734,18 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         if (!prefill.calibration().simdgroupMma)
           cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
       }
+      // Apple7/8's steps past the decode tiles run the MMA prefill tile, which has no mix (Linear::hyperMixPlan), so
+      // they mix apart; and their Linear encodes their own plans alone (its staged MMA tile holds one row group), so
+      // Apple9's plans are checked as selected here and run on Apple9 and later.
+      const bool mmaTiles = linear.calibration().simdgroupMma;
       for (const ops::Linear *policy : {&linear, &apple9})
         for (const uint32_t rows : kStepRows) {
           const std::vector<ops::LinearConfig> step = planned(*policy, up, rows);
           const ops::LinearConfig own = policy->plan(up, rows).configuration();
           const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kMostStagedMixRows;
-          stepsMix &= step.size() == (apart ? 0 : 1);
+          stepsMix &= step.size() == (apart || (mmaTiles && policy == &linear) ? 0 : 1);
           stagedSteps += staged;
+          if (mmaTiles && policy != &linear) continue;
           if (apart) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill}, own);
           for (const ops::LinearConfig &config : step) cases.emplace_back(rows, config, own);
         }
