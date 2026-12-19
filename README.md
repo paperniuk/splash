@@ -239,10 +239,12 @@ follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.8.2-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.8.2 plus the M1/M2 work. New on M1/M2: faster MLX and Q3_K
-  experts in decode, and Qwen3.8-27B about 5% faster with two requests.
-  Thanks to @alexborshak for #169 and #170.
+- Stable: [1.8.2-m1.1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.8.2 plus the M1/M2 work. New in 1.8.2-m1.1: a fix for large
+  models that hung at start or decoded at 2 to 3 tok/s (#177), and long
+  prompts read 6 to 14% faster. Thanks to @sady4850, @yeli19950109 and
+  @alexborshak for #182, #176, #166 and #178, and to @tvillaluz for finding
+  the cause of #177.
 - Known gap: this release was tested on a 64 GB M1 Max only, not on smaller
   Macs or an M2.
 
