@@ -136,21 +136,34 @@ inline void load_inputs(device const bfloat *x, uint input_size, uint k0, sgmatr
 }
 
 // load_inputs over `live` rows: the rows past them read row live - 1, so that a tile reads no row past a chunk's.
-// Their sums are not stored (prefill_store). A clamped row costs less than a predicated load on Apple7/8.
+// Their sums are not stored (prefill_store). A clamped row costs less than a predicated load on Apple7/8. One pointer
+// a lane and 32-bit row offsets, as load_inputs: a 64-bit address a row took 8 more loads and 10 more integer
+// operations a step.
 template <uint FM>
 inline void load_live_inputs(device const bfloat *x, uint input_size, uint k0, sgmatrix::Lane l, uint live,
                              thread uint2 (&v)[FM][2]) {
   const uint k = k0 + 4 * (l.fm >> 1) + 16 * (l.fm & 1);
+  device const uint2 *first = reinterpret_cast<device const uint2 *>(x + k);
+  const uint row = input_size / 4;  // in uint2s: a row holds whole groups
 #pragma unroll
   for (uint r = 0; r < FM; ++r)
 #pragma unroll
-    for (uint e = 0; e < 2; ++e)
-      v[r][e] = *reinterpret_cast<device const uint2 *>(x + ulong(min(8 * r + l.fn + e, live - 1)) * input_size + k);
+    for (uint e = 0; e < 2; ++e) v[r][e] = first[min(8 * r + l.fn + e, live - 1) * row];
+}
+
+// bf16 element j of v0 and of v1 as the B pair. With Lanes the bf16s are taken as 16-bit lanes, alike for every j,
+// where the mask cost an odd j a third mov a fragment (the word's low half zeroed in place, then copied whole): the
+// MoE passes' tiles of 16 to 32 rows take 11 fewer movs a 64-MMA step. The prefill tile ran 1% slower with them, and
+// the 8-row passes took a register past an occupancy step.
+template <bool Lanes> inline float2 bf16_pair(uint2 v0, uint2 v1, uint j) {
+  if constexpr (Lanes) return as_type<float2>(ushort4(0, as_type<ushort4>(v0)[j], 0, as_type<ushort4>(v1)[j]));
+  return float2(bf16_at(v0, j), bf16_at(v1, j));
 }
 
 // acc += one group of FN column fragments, a(i, j) giving the lane's A elements of fragment i at step j, times the
 // lane's activations v. Row fragments one after another, so that one widened B fragment is live beside the step's A.
-template <uint FM, class A>
+// Lanes: bf16_pair's.
+template <uint FM, bool Lanes, class A>
 inline void mma_group(thread uint2 (&v)[FM][2], A a, thread float2 (&acc)[FN][FM]) {
 #pragma unroll
   for (uint j = 0; j < 4; ++j) {
@@ -160,7 +173,7 @@ inline void mma_group(thread uint2 (&v)[FM][2], A a, thread float2 (&acc)[FN][FM
 #pragma unroll
     for (uint r = 0; r < FM; ++r) {
       simdgroup_float8x8 b;
-      sgmatrix::te(b) = float2(bf16_at(v[r][0], j), bf16_at(v[r][1], j));
+      sgmatrix::te(b) = bf16_pair<Lanes>(v[r][0], v[r][1], j);
 #pragma unroll
       for (uint i = 0; i < FN; ++i) {
         simdgroup_float8x8 c, d;
@@ -230,7 +243,7 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
     }
     if constexpr (!Early) load_inputs<FM>(x, input_size, step * kStep, l, v);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    mma_group<FM>(v, [&](uint i, uint j) { return staged(stage + lane_offset(l), i, j); }, acc);
+    mma_group<FM, (FM > 1)>(v, [&](uint i, uint j) { return staged(stage + lane_offset(l), i, j); }, acc);
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -301,9 +314,10 @@ inline void prefill_store(thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8], s
   });
 }
 
-// prefill_accumulate's K loop. With Live, a simdgroup with fewer than 32 live rows reads them alone
-// (load_live_inputs); without it every simdgroup reads 32 rows whole, a half short of 32 from its shift back
-// (prefill_half), which only a tile whose chunk holds more than 32 rows may do.
+// prefill_accumulate's K loop. With Live, a simdgroup reads its live rows alone (load_live_inputs, which at 32 live
+// rows reads them as load_inputs: one load path in the loop, whose registers a second one raised); without it every
+// simdgroup reads 32 rows whole, a half short of 32 from its shift back (prefill_half), which only a tile whose chunk
+// holds more than 32 rows may do.
 template <class F, bool Live>
 inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
                                     uint input_size, uint origin, uint rows, uint step_begin, uint step_end,
@@ -317,7 +331,6 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   const bool owns = half_m * kPrefillSimdgroupRows < rows;  // uniform per simdgroup
   const PrefillHalf h = prefill_half(rows, half_m);
   const uint live = h.live;
-  const bool full = live == kPrefillSimdgroupRows;
   zero(acc);
   if (step_begin >= step_end) return owns;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
@@ -354,12 +367,12 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns) {
       uint2 v[FM][2];
-      if (!Live || full)
-        load_inputs<FM>(x, input_size, step * kStep, l, v);
-      else
+      if constexpr (Live)
         load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
+      else
+        load_inputs<FM>(x, input_size, step * kStep, l, v);
       threadgroup const half *mine = buffer + (half_n * kSimdgroupStage + lane_offset(l));
-      mma_group<FM>(v, [&](uint i, uint j) { return staged(mine, i, j); }, acc);
+      mma_group<FM, false>(v, [&](uint i, uint j) { return staged(mine, i, j); }, acc);
     }
   }
   return owns;
