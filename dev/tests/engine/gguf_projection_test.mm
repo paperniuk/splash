@@ -1081,7 +1081,8 @@ void fourSegments(MetalBackend &backend) {
       const Linear &linear = rows <= kMaximumDecodeTileRows ? decode : prompt;
       const LinearWorkload wl{{columns, K}, rows, LinearEpilogue::None};
       std::vector<LinearPlan> plans{linear.plan(wl, four)};
-      if (rows <= kMaximumDecodeTileRows)
+      // The staged tile at the rows this GPU runs it (stagedLanes: Apple7/8's MMA staged tiles stop at 32 rows).
+      if (rows <= kMaximumDecodeTileRows && rows <= stagedLanes * kLaneRows)
         for (const uint32_t splits : {1u, 4u})
           plans.push_back(Linear::plan(wl, config(linear, LinearTile::GgufStaged, splits), FloatOutput::BFloat16));
       for (const LinearPlan &plan : plans) {
