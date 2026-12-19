@@ -79,6 +79,13 @@ model::CommandLimits reported(const test::TimingProfile &profile, model::Command
   return commandLimits;
 }
 
+// The M1 rules' tests give the model's least rows themselves (the Neural
+// Engine split's, e.g. 280), where reported() takes the profile's.
+model::CommandLimits withLeastRows(model::CommandLimits commandLimits, uint32_t leastRows) {
+  if (leastRows > 1) commandLimits.minimumUnitRows = leastRows;
+  return commandLimits;
+}
+
 RequestSpec request(uint64_t id, uint32_t prompt, RequestPriority priority = RequestPriority::Normal) {
   return {id, priority, prompt};
 }
@@ -139,7 +146,7 @@ public:
   // A target whose scheduler also takes this fork's M1 prefill rules
   // (isolated bound, tail alignment, contended floor) from `rules`.
   Sim(const test::TimingProfile &profile, const M1Rules &rules)
-      : work(profile), commandLimits(reported(profile, rules.limits)),
+      : work(profile), commandLimits(withLeastRows(reported(profile, rules.limits), rules.limits.minimumUnitRows)),
         scheduler({.decodeGapMilliseconds = kGap,
                    .isolatedBoundMilliseconds = rules.isolatedBoundMilliseconds,
                    .isolatedBuffers = rules.isolatedBuffers,
