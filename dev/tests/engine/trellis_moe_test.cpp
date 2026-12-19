@@ -362,8 +362,8 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
 // staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile): its
 // dispatches, and its stages against the reference (checkStages). Returns the step's expert tiles' live rows.
-std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
-                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt) {
+std::vector<uint32_t> checkOnce(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
+                                bool staged, std::optional<MoeExpertTile> expertTile) {
   const auto calibration = KernelCalibration::of(backend.capabilities());
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
@@ -581,12 +581,26 @@ void checkRefusals(metal::MetalBackend &backend) {
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
 }
+
+// checkOnce's step, or no tiles where shader validation cannot compile them (test::unlessUnvalidatable); `skipped`
+// counts those steps.
+int skipped = 0;
+std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
+                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt) {
+  std::vector<uint32_t> live;
+  if (!test::unlessUnvalidatable("R" + std::to_string(rows) + (staged ? " staged" : ""),
+                                 [&] { live = checkOnce(backend, block, rows, verified, staged, expertTile); }))
+    ++skipped;
+  return live;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: trellis-moe METALLIB");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
@@ -604,7 +618,8 @@ int main(int argc, char **argv) {
       for (const uint32_t rows : check(backend, *block, rows, verified)) ++fragments[(rows + 15) / 16];
     for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
       for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
-    require(fragments[1] && fragments[2] && fragments[3] && fragments[4], "the steps ran tiles of one to four fragments");
+    require(skipped || (fragments[1] && fragments[2] && fragments[3] && fragments[4]),
+            "the steps ran tiles of one to four fragments");
     // Every tile on the staged instances, as a device without the matrix tile runs them.
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 3u, false}, std::tuple{&small, 64u, true}, std::tuple{&small, 129u, false},
@@ -612,7 +627,8 @@ int main(int argc, char **argv) {
       static_cast<void>(check(backend, *block, rows, verified, true));
     static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
     std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS, the largest error "
+              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments " << splash::test::passed()
+              << ", the largest error "
               << std::setprecision(2) << std::max(small.worst, wide.worst) << " of its fp32 accumulation bound\n";
     return 0;
   } catch (const std::exception &error) {

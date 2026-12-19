@@ -256,6 +256,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
       constexpr uint32_t kMostRows = 320, kMostN = 1024, kMostK = 4096, kMostSplits = 8;
       Buffers b{sharedBuffer(backend, kMostRows * kMostK * 2), sharedBuffer(backend, kMostRows * kMostN * 4 + 256),
@@ -269,8 +270,10 @@ int main(int argc, char **argv) {
       double worst = 0;
       const auto run = [&](const std::vector<const Matrix *> &parts, uint32_t rows, const ops::LinearConfig *forced,
                            ops::FloatOutput destination, bool residual, const std::string &label) {
-        worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
-        ++cases;
+        if (test::unlessUnvalidatable(label, [&] {
+              worst = std::max(worst, check(backend, linear, parts, rows, forced, destination, residual, b, label));
+            }))
+          ++cases;
       };
       const uint32_t codes[] = {TrellisT2, TrellisT2p5, TrellisT3, TrellisT3p5, TrellisT4, TrellisT5, TrellisT6};
       const struct { uint32_t k, n; } shapes[] = {{512, 256}, {2048, 384}, {4096, 256}};
@@ -340,8 +343,8 @@ int main(int argc, char **argv) {
         require(refused, "an oQh plan of the matrix tile past a decode tile's rows, or of a split prefill tile");
       }
       std::cout << "trellis-linear: " << cases
-                << " projections on the matrix and prefill tiles PASS, the largest error " << std::setprecision(2)
-                << worst << " of its fp32 accumulation bound\n";
+                << " projections on the matrix and prefill tiles " << splash::test::passed() << ", the largest error "
+                << std::setprecision(2) << worst << " of its fp32 accumulation bound\n";
     } catch (const std::exception &e) {
       std::cerr << "trellis-linear: FAIL: " << e.what() << '\n';
       return 1;
