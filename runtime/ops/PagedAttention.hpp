@@ -418,9 +418,9 @@ public:
   // splits, as many as attentionSplits gives its sequence, read at least the
   // device's `int8QueriesFromPages` pages each: a command's sequences share the
   // choice, as a decode step's lanes do. Apple7/8 run the register `tile` for
-  // dense tiles (never a chunk's parts; sparse plans keep the per-part MPP
-  // kernels), whose sequences of more than one tile split their history at
-  // least until their threadgroups fill the device's `gpuCores`. With a
+  // dense tiles and sparse tiles' parts (never a chunk's parts), whose
+  // sequences of more than one tile split their history at least until their
+  // threadgroups fill the device's `gpuCores`. With a
   // `pieceWork` (kApple7PrefillAttentionPieceWork, a prompt chunk's on
   // Apple7/8) a dense sequence attends in pieces of at most about that many
   // pairs of its rows and the history they attend, a window's at most, each

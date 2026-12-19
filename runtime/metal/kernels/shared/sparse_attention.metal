@@ -1,4 +1,5 @@
 #include "metal/kernels/common/attention_gate.h"
+#include "metal/kernels/common/sparse_attention_sgf.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
 
 // Sparse attention (metal/abi/PagedAttention.h): the block lists a tile's
@@ -224,6 +225,101 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY
+
+// Apple7/8 register tile (sparse_attention_sgf.h): the bindings and grid of
+// the splits above, a part's Rows x G fused rows in simdgroups of eight
+// (4 x Rows x G threads), writing its rows of the tile's slot as the MPP
+// part does, so the reduce below combines them unchanged.
+#define SGF_SPARSE_SPLIT_BODY(Heads, Group, CacheElement, Located, Locations,  \
+                              LocationPages)                                   \
+    constexpr uint Parts = SPLASH_SPARSE_PARTS;                                \
+    constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;                          \
+    threadgroup q8sgf::SparseScratch<CacheElement> scratch;                    \
+    const uint s = splash_attention_sequence_of_tile(params, group.y);         \
+    constant SplashAttentionSequence &sequence = params.sequence[s];           \
+    const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
+    const uint kv_head = group.x % Heads, split = group.x / Heads / Parts;     \
+    const uint first_row = group.x / Heads % Parts * Rows;                     \
+    const uint tile_index = group.y - sequence.first_tile;                     \
+    const SplashAttentionTile tile =                                           \
+        splash_attention_tile<Heads, Group, SPLASH_KV_HEAD_DIMENSION>(         \
+            params, sequence, rows, kv_head, tile_index);                      \
+    if (!tile.active || split >= tile.splits || first_row >= tile.active_rows) \
+      return;                                                                  \
+    const uint first_position = tile.first_position + first_row;               \
+    const uint part_rows = min(Rows, tile.active_rows - first_row);            \
+    const SplashSparseList list = splash_sparse_list(                          \
+        lists, counts, sequence.block_stride,                                  \
+        sequence.block_list + tile_index * Parts + first_row / Rows,           \
+        first_position, part_rows, Locations);                                 \
+    q8sgf::sparse_tile<Heads, Group, CacheElement, Located, Rows>(             \
+        queries + tile.offset +                                                \
+            ulong(first_row) * Group * SPLASH_KV_HEAD_DIMENSION,               \
+        splash_attention_page_table(page_tables, params, s), params.kv,        \
+        kv_head, first_position, first_row, part_rows, list.entries,           \
+        list.count, list.locations, LocationPages, tile.splits, split,         \
+        partials, statistics, tile.first_slot + split, scratch,                \
+        splash_attention_tree(params, sequence, rows, tree, first_position),   \
+        params.trees && list.entries                                           \
+            ? row_masks + rows.first +                                         \
+                  (first_position - sequence.committed_tokens)                 \
+            : nullptr,                                                         \
+        sg, simd_lane);
+
+#define SGF_SPARSE_SPLIT(Name, Heads, Group, CacheElement)                     \
+  kernel void Name(                                                            \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device float *partials [[buffer(1)]],                                    \
+      device float *statistics [[buffer(2)]],                                  \
+      device const SplashTreeRow *tree [[buffer(3)]],                          \
+      device const SplashLaneRows *layout [[buffer(4)]],                       \
+      device const uint *lists [[buffer(5)]],                                  \
+      device const uint *counts [[buffer(6)]],                                 \
+      device const uint *row_masks [[buffer(7)]],                              \
+      constant SplashAttentionParams &params [[buffer(8)]],                    \
+      constant ulong *page_tables [[buffer(9)]],                               \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint simd_lane [[thread_index_in_simdgroup]]) {                          \
+    SGF_SPARSE_SPLIT_BODY(Heads, Group, CacheElement, false, nullptr, nullptr) \
+  }
+
+#define SGF_SPARSE_LOCATED_SPLIT(Name, Heads, Group, CacheElement)             \
+  kernel void Name(                                                            \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device float *partials [[buffer(1)]],                                    \
+      device float *statistics [[buffer(2)]],                                  \
+      device const SplashTreeRow *tree [[buffer(3)]],                          \
+      device const SplashLaneRows *layout [[buffer(4)]],                       \
+      device const uint *lists [[buffer(5)]],                                  \
+      device const uint *counts [[buffer(6)]],                                 \
+      device const uint *row_masks [[buffer(7)]],                              \
+      device const uint *locations [[buffer(8)]],                              \
+      device const SplashKvPage *location_pages [[buffer(9)]],                 \
+      constant SplashAttentionParams &params [[buffer(10)]],                   \
+      constant ulong *page_tables [[buffer(11)]],                              \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint simd_lane [[thread_index_in_simdgroup]]) {                          \
+    SGF_SPARSE_SPLIT_BODY(Heads, Group, CacheElement, true, locations,         \
+                          location_pages)                                      \
+  }
+// Each geometry's register splits: the MPP splits' names with _sgf before
+// the geometry suffix.
+#define SGF_SPARSE_SPLITS(Format, Suffix, Heads, Group, CacheElement)          \
+  SGF_SPARSE_SPLIT(attention_##Format##_sparse_sgf##Suffix, Heads, Group,      \
+                   CacheElement)                                               \
+  SGF_SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located_sgf##Suffix,    \
+                           Heads, Group, CacheElement)
+SGF_SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, int8_t)
+SGF_SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, bfloat)
+SGF_SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, int8_t)
+SGF_SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, bfloat)
+SGF_SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, SplashKvNvfp4)
+#undef SGF_SPARSE_SPLITS
+#undef SGF_SPARSE_LOCATED_SPLIT
+#undef SGF_SPARSE_SPLIT
+#undef SGF_SPARSE_SPLIT_BODY
 
 // Combines the splits that took entries of the row's part's list, and writes
 // the row as the out-projection's input (splash_attention_output_row, gated
