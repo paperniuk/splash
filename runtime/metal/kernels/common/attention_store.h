@@ -30,6 +30,7 @@ using namespace metal;
 // INT8; BF16 has none, and NVFP4's reduce within a simdgroup.
 #define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
 #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
+#define SPLASH_STORE_MAXIMA_uchar(HeadDim) threadgroup float *maxima = nullptr;
 #define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
 
 // The largest magnitude of each of the threadgroup's two values, keys' first
@@ -93,7 +94,10 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
     static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
     const ulong key_index = splash_kv_key_index<KVHeads, HeadDim>(0, 0, page_token, dimension);
     const ulong value_index = splash_kv_value_index<KVHeads, HeadDim, ValuesTokenMajor>(0, 0, page_token, dimension);
-    if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
+    if constexpr (is_same<CacheElement, uchar>::value) {
+      slab.keys[key_index] = splash_kv_e4m3(as_type<ushort>(key));
+      slab.values[value_index] = splash_kv_e4m3(as_type<ushort>(value));
+    } else if constexpr (!SplashKvFormat<CacheElement>::TokenScales) {
       slab.keys[key_index] = key;
       slab.values[value_index] = value;
     } else {

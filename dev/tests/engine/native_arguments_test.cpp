@@ -131,6 +131,7 @@ void testServerCommandLines(const char *path) {
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
       {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
+      {"fp8_full", [](NativeArguments &read) { read.kvFormat = kv::Format::Fp8Full; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -360,9 +361,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16 or nvfp4");
+          "--kv-format requires int8, bf16, nvfp4 or fp8-full");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or nvfp4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or fp8-full");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");

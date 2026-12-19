@@ -53,8 +53,8 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
 // model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
-// page formats `formats` holds: INT8 and BF16 for every geometry, and NVFP4
-// for Qwen4-35B-A3B's alone, the family trained with it.
+// page formats `formats` holds: INT8 and BF16 for every geometry, NVFP4
+// for Qwen4-35B-A3B and FP8 full attention for Muse Glimmer.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -77,6 +77,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
+                      kv::kElementFormats | kv::formatBit(kv::Format::Fp8Full)},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -283,7 +285,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                    Int8Activations int8Activations, AttentionWorkspace capacity,
                                    AttentionVariant variant, AttentionTile tile, uint32_t gpuCores,
                                    uint64_t pieceWork) {
+  // Only the register tile has FP8 fragment loads. Windowed layers keep
+  // the device's regular BF16 kernels, including both RoPE conventions.
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  layout = layout.forAttention(variant.windowTokens != 0);
+  if (layout.format == kv::Format::Fp8Full) tile = AttentionTile::Register;
   static_cast<void>(commandRows(sequences, layout));
   const AttentionWorkspace slot = attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
@@ -406,6 +412,9 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  layout = layout.forAttention(variant.windowTokens != 0);
+  if (layout.format == kv::Format::Fp8Full && (variant.rotated || !queryNorm.eps1e5 || !queryNorm.float32))
+    throw std::invalid_argument("FP8 KV projection requires Muse Glimmer NoPE attention");
   const CommandRows command = commandRows(sequences, layout);
   if (pageTables.size() != sequences.size())
     throw std::invalid_argument("a q/k projection takes a page table per sequence");
@@ -417,9 +426,9 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries), pageTables);
   bindings.push_back(rows.layout);
-  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
-                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
-                         queryNorm, keyNorm, layout.headDimension),
+  const std::string ropeSuffix = !variant.rotated ? "_nope" : (variant.interleavedRope ? "_interleaved" : "");
+  const std::string base = kernelName(kernelFormat(layout) + "_qkv", std::string(kernel.suffix) + ropeSuffix);
+  graph.add(qkNormKernel(base, queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
 }

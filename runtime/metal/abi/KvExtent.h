@@ -42,6 +42,21 @@ typedef uint64_t SplashKvPage;
 #define SPLASH_KV_VALUES 2u
 #define SPLASH_KV_VALUE_SCALES 3u
 
+// BF16 bits to E4M3FN, round-to-nearest-even and saturate at 448. A normal
+// value loses four fraction bits, and a subnormal rounds in units of 2^-9.
+// The store works directly on bits so it needs no floating-point logs.
+inline uint8_t splash_kv_e4m3(uint16_t bits) {
+  const uint32_t sign = (bits >> 8) & 128u, magnitude = bits & 0x7fffu;
+  const uint32_t exponent = magnitude >> 7;
+  if (exponent < 117u) return uint8_t(sign); // below half the least subnormal
+  if (magnitude >= 0x43e0u) return uint8_t(sign | 126u);
+  const uint32_t shift = exponent < 121u ? 125u - exponent : 4u;
+  const uint32_t mantissa = 128u | (magnitude & 127u);
+  const uint32_t bias = (1u << (shift - 1u)) - 1u + ((mantissa >> shift) & 1u);
+  const uint32_t base = exponent < 121u ? 0u : (exponent - 121u) << 3;
+  return uint8_t(sign | (base + ((mantissa + bias) >> shift)));
+}
+
 // The bytes one page holds of one tensor of one layer: data_bytes for keys
 // and values, scale_bytes for their scales.
 inline uint32_t splash_kv_page_bytes(uint32_t data_bytes, uint32_t scale_bytes,

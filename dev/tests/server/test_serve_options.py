@@ -148,7 +148,7 @@ OPTIONS = {
     ),
     "--kv-format": values(
         "--kv-format",
-        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4", "fp8-full": "fp8-full"},
         ("fp16", "fp4"),
     ),
     "--state-format": values(

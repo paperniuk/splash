@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -555,6 +556,59 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"sliding_window", target.slidingWindow}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  for (const ExpectedNumber &field : {ExpectedNumber{"rms_norm_eps", target.rmsNormEps},
+                                      ExpectedNumber{"post_norm_eps", target.postNormEps},
+                                      ExpectedNumber{"final_logit_softcapping", target.logitSoftcap}})
+    if (text[@(field.key)]) requireNumbers(text, name, "text config", {field});
+  for (const auto &[key, expected] :
+       {std::pair{"qk_scale_factor", target.qkScaleFactor}, std::pair{"output_multiplier", target.logitScale}}) {
+    if (!text[@(key)]) continue;
+    const std::string label = std::string("text config ") + key;
+    NSNumber *number = requireNumber(text[@(key)], label);
+    if (number.floatValue != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+  if (text[@"hidden_activation"])
+    requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "silu", name,
+                 "text config hidden_activation");
+  if (text[@"hidden_act"])
+    requireEqual(requireString(text, @"hidden_act", "text config hidden_act"), "silu", name, "text config hidden_act");
+  if (text[@"rope_parameters"]) {
+    NSDictionary *rope = requireObject(text, @"rope_parameters", "text config rope_parameters");
+    if (rope[@"rope_theta"])
+      requireNumbers(rope, name, "text config rope_parameters", {{"rope_theta", target.rotaryTheta}});
+    if (rope[@"rope_type"])
+      requireEqual(requireString(rope, @"rope_type", "text config rope_parameters rope_type"), "default", name,
+                   "text config rope_parameters rope_type");
+  }
+  if (text[@"layer_rope_theta"]) {
+    NSArray *thetas = requireArray(text, @"layer_rope_theta", "text config layer_rope_theta");
+    if (thetas.count != target.layers)
+      throw std::invalid_argument("text config layer_rope_theta count mismatch: " + std::string(name) + " " +
+                                  std::to_string(thetas.count) + ", runtime " + std::to_string(target.layers));
+    for (uint32_t layer = 0; layer < target.layers; ++layer) {
+      const double expected = (target.unrotatedLayers >> layer & 1) == 0 ? target.rotaryTheta : 0.0;
+      const double actual =
+          requireNumber(thetas[layer], "text config layer_rope_theta " + std::to_string(layer)).doubleValue;
+      if (actual != expected)
+        throw std::invalid_argument("text config layer_rope_theta " + std::to_string(layer) + " mismatch: " +
+                                    std::string(name) + " " + std::to_string(actual) + ", runtime " +
+                                    std::to_string(expected));
+    }
+  }
+  for (const char *key : {"attention_bias", "tie_word_embeddings"})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
+}
+
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
 // names (dflash_config.mask_token_id), which must be one of the target's
 // reserved tokens; readDraftLayout then holds the draft to it.
@@ -1062,7 +1116,8 @@ void requireQuantization(NSDictionary *config, std::vector<gguf::IntegerScheme> 
 // as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
-DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
+DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target,
+                                  uint32_t blockRows) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
@@ -1073,7 +1128,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"rms_norm_eps", target.rmsNormEps}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
@@ -1081,7 +1136,8 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
       .kv = requireWhole(draft[@"num_key_value_heads"], "draft config num_key_value_heads"),
-      .causal = requireBoolean(draft, @"is_causal", "draft config is_causal")};
+      .causal = requireBoolean(draft, @"is_causal", "draft config is_causal"),
+      .eps1e5 = target.rmsNormEps == 1e-5};
   requireBooleans(draft, "draft config",
                   {{"attention_bias", false},
                    {"tie_word_embeddings", false}});
@@ -1150,10 +1206,9 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // The block it was trained to fill: the kernels' rows or more, of which a
   // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
   // part of the block's length.
-  if (requireWhole(flash[@"block_size"], "draft config dflash_config block_size") <
-      ExecutionLimits::draftQueryRows)
+  if (requireWhole(flash[@"block_size"], "draft config dflash_config block_size") < blockRows)
     throw std::invalid_argument("draft config dflash_config block_size is less than the " +
-                                std::to_string(ExecutionLimits::draftQueryRows) + " rows a cycle drafts");
+                                std::to_string(blockRows) + " rows a cycle drafts");
   // How a target layer's output row becomes the hidden values the draft reads
   // of it, as the draft was trained (target_hidden_reduction): a
   // hyper-connected target's streams by their mean (Qwen4ExpTarget's
@@ -1178,9 +1233,9 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
   // (valid_vocab_size).
-  if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
+  if ((target.draftLogitFinish && target.logitSoftcap != 0.0F) || stated(flash, @"final_logit_softcapping")) {
     requireNumbers(flash, "checkpoint", "draft config dflash_config",
-                   {{"final_logit_softcapping", target.logitSoftcap}});
+                   {{"final_logit_softcapping", target.draftLogitFinish ? target.logitSoftcap : 0.0F}});
     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
                  "after_correction", "checkpoint", "draft config dflash_config selector_softcap_mode");
   }
@@ -1204,12 +1259,16 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers, heads);
+  layout.blockRows = blockRows;
+  if (blockRows == SPLASH_MUSE_BLOCK_ROWS &&
+      (heads.causal || !heads.eps1e5 || heads.query != 32 || heads.kv != 8))
+    throw std::invalid_argument("Muse's 16-row forward requires a noncausal 32Q/8KV draft with epsilon 1e-5");
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
@@ -1362,7 +1421,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
-    if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if (draft) {
+      uint32_t blockRows = ExecutionLimits::draftQueryRows;
+      if (std::holds_alternative<MuseGlimmerLayout>(*target)) {
+        const char *rows = std::getenv("SPLASH_MUSE_DRAFT_ROWS");
+        if (rows && std::string_view(rows) == "16")
+          blockRows = SPLASH_MUSE_BLOCK_ROWS;
+        else if (rows && *rows && std::string_view(rows) != "8")
+          throw std::invalid_argument("SPLASH_MUSE_DRAFT_ROWS must be 8 or 16");
+      }
+      dflashLayout = readDraftLayout(draft, layout, blockRows);
+    }
   }, *target);
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
@@ -1543,6 +1612,9 @@ std::vector<FamilyFacts> familyFacts() {
 
 std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  if (format == kv::Format::Fp8Full)
+    return "--kv-format fp8-full requires Muse Glimmer; " + std::string(model.family()) +
+           " takes " + kv::formatChoices(model.kvFormats());
   // The families trained with it, beside the formats every family takes.
   std::string trained;
   forEachFamily([&](const auto &family) {

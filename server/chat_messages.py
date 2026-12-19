@@ -155,7 +155,9 @@ def _merged(contents, apart):
     )
 
 
-def normalize_messages(messages, *, vision, frames_text_parts=False):
+def normalize_messages(
+    messages, *, vision, frames_text_parts=False, recipient_messages=False
+):
     """`messages` checked and in canonical form, each PDF a file part of its
     checked data, not yet rendered. The tools a system or developer message
     carries are a declaration of their own, {"role": "system", "tools":
@@ -206,6 +208,12 @@ def normalize_messages(messages, *, vision, frames_text_parts=False):
             else _text_content(content, frames_text_parts),
         }
         if role == "assistant":
+            if recipient_messages and message.get("recipient") in (
+                "user",
+                "self",
+                "commentary",
+            ):
+                item["recipient"] = message["recipient"]
             # Clients send an assistant's reasoning back as Splash's
             # reasoning_content or as reasoning text.
             reasoning = message.get("reasoning_content")
@@ -242,6 +250,10 @@ def normalize_messages(messages, *, vision, frames_text_parts=False):
             if not isinstance(tool_call_id, str):
                 raise APIError(400, "tool_call_id must be a string")
             item["tool_call_id"] = tool_call_id
+        if recipient_messages and role == "tool" and message.get("name") is not None:
+            if not isinstance(message["name"], str):
+                raise APIError(400, "tool name must be a string")
+            item["name"] = message["name"]
         normalized.append(item)
     if not has_user:
         raise APIError(400, "messages must include a user message")

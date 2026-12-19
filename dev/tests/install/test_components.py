@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from dev.tests.fixture_files import write_safetensors
+from dev.tests.fixture_files import write_gguf, write_safetensors
 from dev.tests.installer_fixtures import FakeHub, missing_repository
 from install import assembly, components, hub, models
 
@@ -389,7 +389,40 @@ class ComponentTest(unittest.TestCase):
         self.assertIn("not a DFlash2 draft", error["message"])
         self.assertEqual(self.hub.downloads, [REPO + "/config.json"])
 
-    def test_draft_weights_must_be_bf16_safetensors(self):
+    def test_a_modelopt_draft_mixes_nvfp4_and_bf16(self):
+        config = DRAFT | {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16,
+            }
+        }
+        (self.repo / "config.json").write_text(json.dumps(config))
+        write_safetensors(
+            self.repo / "model.safetensors",
+            {
+                "norm.weight": BF16,
+                "fc.weight": ([1, 8], "U8", bytes(8)),
+                "fc.weight_scale": ([1, 1], "F8_E4M3", bytes(1)),
+                "fc.weight_scale_2": ([], "F32", bytes(4)),
+            },
+        )
+        self.assertEqual(components.fetch("draft", REPO, self.models), self.snapshot)
+
+    def test_a_gguf_draft_takes_only_its_own_weights(self):
+        (self.repo / "config.json").write_text(json.dumps(DRAFT))
+        (self.repo / "model.gguf").write_bytes(b"target")
+        name = "dflash-model.gguf"
+        write_gguf(
+            self.repo / name,
+            {"general.architecture": "dflash"},
+            [("enc.output_norm.weight", [1], 0, bytes(4))],
+        )
+        self.assertEqual(components.fetch("draft", REPO, self.models), self.snapshot)
+        self.assertTrue((self.snapshot / name).is_file())
+        self.assertFalse((self.snapshot / "model.gguf").exists())
+
+    def test_a_draft_rejects_unrecognized_safetensors_weights(self):
         (self.repo / "config.json").write_text(json.dumps(DRAFT))
         write_safetensors(
             self.repo / "model.safetensors", {"fc.weight": ([1, 1], "F16", bytes(2))}

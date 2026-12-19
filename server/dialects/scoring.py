@@ -41,6 +41,7 @@ import weakref
 from dataclasses import dataclass
 
 from .. import request_fields
+from ..chat_format import MUSE_ASSISTANT, MUSE_USER
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -225,7 +226,7 @@ def encode_prompt(
             "chat_template": chat_template,
             "tokenize": False,
             **template_options(
-                reasoning_effort="none",
+                reasoning_effort="low" if chat_format.recipient_messages else "none",
                 preserve_thinking=None,
                 tools=None,
                 add_generation_prompt=True,
@@ -234,6 +235,8 @@ def encode_prompt(
     )
     if chat_format.think_start_ids:
         rendered += chat_format.think_open + chat_format.think_close
+    if chat_format.recipient_messages:
+        rendered += MUSE_ASSISTANT + MUSE_USER
     if chat_format.text_frames:
         rendered += chat_format.text_frames[0]
     head, tail = prompt_tokenizer.split(tokenizable(rendered))

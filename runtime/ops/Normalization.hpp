@@ -18,14 +18,16 @@ namespace splash::ops {
 struct NormWeights final {
   metal::MetalBuffer buffer;
   bool float32 = false;
+  // Muse uses 1e-5 for its target and draft RMS norms, including QK.
+  bool eps1e5 = false;
 
   [[nodiscard]] constexpr uint64_t bytes(uint32_t width) const noexcept {
     return uint64_t{width} * (float32 ? 4 : 2);
   }
 };
 
-// The variant of kernel `name` that loads `weights`: `name` for bf16,
-// `name`_f32 for F32. Throws unless the buffer holds `width` multipliers.
+// The norm variant appends _eps1e5 for Muse and _f32 for F32 weights.
+// Throws unless the buffer holds `width` multipliers.
 [[nodiscard]] std::string normKernel(std::string_view name, const NormWeights &weights,
                                      uint32_t width);
 
@@ -83,6 +85,11 @@ public:
                               uint32_t width, uint32_t rows,
                               LinearScratch scratch = {},
                               LinearInput layout = LinearInput::Plain);
+  // Post-sublayer sandwich norm + residual add with eps = 1e-8 (Muse Glimmer 1.5):
+  // output = residual + rms_norm(input, eps=1e-8) * weight.
+  static void addRmsResidualEps1e8(metal::CommandGraph &graph, metal::MetalBuffer input,
+                                   const NormWeights &weight, metal::MetalBuffer residual,
+                                   metal::MetalBuffer output, uint32_t width, uint32_t rows);
 };
 
 } // namespace splash::ops

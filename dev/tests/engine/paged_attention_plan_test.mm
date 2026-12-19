@@ -2,6 +2,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "ops/AttentionPlanning.hpp"
+#include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/RoPE.hpp"
@@ -100,6 +101,23 @@ ops::AttentionPlan planOf(std::span<const kv::ChunkedPrefillParams> sequences, u
 ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads, kv::Layout layout,
                           ops::Int8Activations int8 = kBf16, ops::AttentionCalibration calibration = kApple10Row) {
   return planOf(std::span(&sequence, 1), queryHeads, layout, int8, ops::kAttentionSequenceSplits, calibration);
+}
+
+constexpr kv::Layout kMuseFp8{52, 2, 128, kv::Format::Fp8Full, 0, false, 2047, 0x7777777777777ULL};
+
+void checkMuseFp8Plans() {
+  constexpr kv::Layout layout = kMuseFp8;
+  for (const uint32_t rows : {8u, 16u, 1024u}) {
+    const std::array sequences{sequenceOf(8192, rows)};
+    const auto workspace = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 32, layout);
+    const auto global = ops::PagedAttention::plan(sequences, 32, layout, kApple10Row, kBf16, workspace,
+                                                  {.rotated = false});
+    const auto window = ops::PagedAttention::plan(sequences, 32, layout, kApple10Row, kBf16, workspace,
+                                                  {.windowTokens = 2047}, ops::AttentionTile::Register);
+    require(global.splitPipeline() == "attention_fp8_split_sgf_kv2_g16_d128" &&
+                window.splitPipeline() == "attention_bf16_split_sgf_kv2_g16_d128_w2047",
+            "Muse KV plans must read FP8 on global layers and BF16 on sliding layers");
+  }
 }
 
 // A layout's format as its kernels' names hold it.
@@ -522,6 +540,8 @@ struct Case final {
     const uint64_t index =
         tensor == SPLASH_KV_KEYS ? splash_kv_key_element(head, place, dimension) : pool.valueElement(head, place, dimension);
     switch (layout.format) {
+    case kv::Format::Fp8Full:
+      throw std::invalid_argument("mixed KV needs the windowed page storage fixture");
     case kv::Format::BFloat16: return bf16ToFloat(pool.slab<uint16_t>(kLayer, tensor, id)[index]);
     case kv::Format::Int8:
       return pool.slab<int8_t>(kLayer, tensor, id)[index] *
@@ -553,6 +573,64 @@ metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {
   auto buffer = test::sharedBuffer(backend, bytes);
   std::memset(buffer.contents(), 0, bytes);
   return buffer;
+}
+
+// Real pool pages across two extents. Zero queries make attention the
+// causal mean times the zero gate's sigmoid. V=1.03125 rounds to 1 in FP8
+// but survives in BF16. The path commit moves row 32 back across the page.
+void checkMuseFp8Storage(metal::MetalBackend &backend) {
+  constexpr uint32_t rows = 40, width = 4096, packedWidth = 8704;
+  kv::PageStorage pool(backend, metal::admittedWithin, kMuseFp8, 16, 8);
+  require(pool.allocateExtent(0) && pool.allocateExtent(1), "Muse page allocation failed");
+  const auto packed = allocate(backend, rows * packedWidth * 2);
+  for (uint32_t row = 0; row < rows; ++row) {
+    auto *keys = static_cast<uint16_t *>(packed.contents()) + row * packedWidth + 2 * width;
+    std::fill_n(keys, 256, floatToBf16(1));
+    for (uint32_t head = 0; head < 2; ++head)
+      std::fill_n(keys + 256 + head * 128, 128, floatToBf16((head ? -1 : 1) * (row < 32 ? 1.03125f : 2.0625f)));
+  }
+  const auto queries = allocate(backend, 64 * width * 2);
+  const auto cosine = allocate(backend, rows * 64 * 4), sine = allocate(backend, rows * 64 * 4);
+  std::fill_n(static_cast<float *>(cosine.contents()), rows * 64, 1.0f);
+  auto norm = test::makeNormWeights(backend, 128, true, [](uint32_t) { return 1.0f; });
+  norm.eps1e5 = true;
+  const ops::AttentionRows command{allocate(backend, sizeof(SplashLaneRows)), rows};
+  *static_cast<SplashLaneRows *>(command.layout.contents()) = {0, rows};
+  const auto paths = allocate(backend, 4);
+  *static_cast<uint32_t *>(paths.contents()) = 0b101;
+  const std::array sequences{sequenceOf(0, rows)};
+  for (const uint32_t layer : {51u, 50u}) {
+    const uint32_t part = kMuseFp8.blockPage(layer);
+    const bool window = part != 0;
+    const std::array pages{7 - part, 15 - part};
+    const std::array tables{allocate(backend, 2 * sizeof(SplashKvPage))};
+    pool.writeEntries(pages, 0, tables.front());
+    const auto placement = pool.layers()[layer];
+    const ops::AttentionVariant variant{.rotated = window, .windowTokens = window ? 2047u : 0u};
+    const auto plan = ops::PagedAttention::plan(sequences, 32, kMuseFp8, kApple10Row, kBf16,
+        ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 32, kMuseFp8), variant, ops::AttentionTile::Register);
+    metal::CommandGraph graph;
+    ops::PagedAttention::addProjection(graph, packed, norm, norm, cosine, sine, queries, placement, tables, sequences,
+                                       command, 32, kMuseFp8, variant);
+    const auto output = allocate(backend, rows * width * 2);
+    const std::array histories{ops::AttentionHistory{placement, tables.front()}};
+    (void)ops::PagedAttention::addAttention(graph, plan, queries, allocate(backend, plan.workspace().partialsBytes),
+        allocate(backend, plan.workspace().statisticsBytes), sequences, histories, command, {packed, output});
+    ops::PagedAttention::addPathCommit(graph, kMuseFp8.forAttention(window), kMuseFp8.usedSlots(part),
+        pool.kernelExtentPages(), tables, std::array{30u}, 8, paths);
+    (void)backend.submitCommandAsync(graph.dispatches()).wait();
+    for (uint32_t row = 0; row < rows; ++row) {
+      const float mean = (window ? 1.03125f : 1.0f) * (1 + (row < 32 ? 0.0f : float(row - 31) / (row + 1)));
+      for (uint32_t col = 0; col < width; ++col) {
+        const float result = bf16ToFloat(static_cast<uint16_t *>(output.contents())[row * width + col]);
+        require(std::abs(result - (col < width / 2 ? 0.5f : -0.5f) * mean) < 0.004f, "wrong mixed KV attention");
+      }
+    }
+    pool.copyPages(std::array{kv::PageCopy{pages[0], 5}});
+    const auto values = pool.layerSpans(5, layer)[SPLASH_KV_VALUES];
+    require(window ? reinterpret_cast<const uint16_t *>(values.data())[31] == floatToBf16(2.0625f)
+                   : values[31] == std::byte{0x40}, "mixed KV path commit or page copy lost a row");
+  }
 }
 
 // One lane of a case: its rows after its history, of data `seed`, at most
@@ -1844,6 +1922,7 @@ void stageEncoding(metal::MetalBackend &backend) {
   for (const kv::FormatFacts &facts : kv::kFormatFacts) {
     const kv::Layout layout{.attentionLayers = 12, .kvHeads = 2, .headDimension = 256, .format = facts.format,
                             .valuesTokenMajor = true};
+    if (!layout.valid()) continue; // windowed layouts do not stage spilled layers
     const metal::MetalBuffer poolTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage)),
                              stagedTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage));
     metal::CommandGraph graph;
@@ -2693,7 +2772,14 @@ void checkNvfp4MatchesBf16(metal::MetalBackend &backend, uint32_t heads, kv::Lay
 
 int main(int argc, char **argv) {
   try {
-    require(argc >= 1 && argc <= 3, "usage: paged-attention-plan [METALLIB [--long]]");
+    require(argc >= 1 && argc <= 3, "usage: paged-attention-plan [METALLIB [--long|--muse-only]]");
+    if (argc == 3 && std::string_view(argv[2]) == "--muse-only") {
+      metal::MetalBackend backend(argv[1]);
+      checkMuseFp8Plans();
+      checkMuseFp8Storage(backend);
+      std::cout << "Muse FP8 attention: PASS\n";
+      return 0;
+    }
     for (const Geometry geometry : kGeometries)
       for (const kv::Format format : test::familyKvFormats(geometry)) {
         checkSplitRule(geometry.queryHeads, geometry.layout(format));
@@ -2702,6 +2788,7 @@ int main(int argc, char **argv) {
         checkPieces(geometry.queryHeads, geometry.layout(format));
       }
     checkWindowPieces();
+    checkMuseFp8Plans();
     checkDecodeLaw();
     if (argc == 1) {
       std::cout << "paged attention plans: CPU PASS\n";
@@ -2709,6 +2796,7 @@ int main(int argc, char **argv) {
     }
     metal::MetalBackend backend(argv[1]);
     if (backend.capabilities().appleGpuFamily < 9) gTile = ops::AttentionTile::Register;
+    checkMuseFp8Storage(backend);
     checkBf16StoreEdges(backend);
     checkNvfp4Codec(backend);
     for (const Geometry geometry : kGeometries)

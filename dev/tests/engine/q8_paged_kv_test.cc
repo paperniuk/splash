@@ -135,6 +135,41 @@ void testWindows() {
                 !Layout{48, 4, 128, Format::Int8, 0, false, 512, uint64_t{1} << 48}.valid());
 }
 
+void testMuseFp8() {
+  constexpr Layout muse{52, 2, 128, Format::Fp8Full, 0, false, 2047, 0x7777777777777ULL};
+  static_assert(muse.valid() && muse.bytesPerModelPage() == 212992 && muse.blockPages() == 8);
+  static_assert(muse.pageSlots() == 13 && muse.windowSlots() == 6 && muse.usedSlots(7) == 3);
+  static_assert(muse.kvBytesPerModelPage() == 13 * 16384 + 39 * 32768);
+  static_assert(!Layout{52, 2, 128, Format::Fp8Full}.valid());
+  static_assert(storageFormatName(muse.format, false) != storageFormatName(Format::BFloat16, false));
+  static_assert(parseFormat("fp8-full") == muse.format);
+  for (uint32_t layer = 0; layer < 52; ++layer) {
+    const bool sliding = layer % 4 != 3;
+    const uint32_t index = sliding ? layer - layer / 4 : layer / 4;
+    require(muse.blockPage(layer) == (sliding ? 1 + index / 6 : 0) &&
+                muse.slot(layer) == (sliding ? index % 6 : index) &&
+                muse.forAttention(sliding).bytesPerLayerPage() == (sliding ? 32768 : 16384),
+            "Muse layer assigned to the wrong page or storage format");
+  }
+  // Independent oracle: find the nearest representable magnitude to every
+  // finite positive BF16, and check both signs. Adjacent ties go to even.
+  const auto value = [](unsigned code) {
+    if (code < 8) return std::ldexp(float(code), -9);
+    return std::ldexp(float(8 + (code & 7)), int(code >> 3) - 10);
+  };
+  unsigned code = 0;
+  for (uint16_t bits = 0; bits < 0x7f80u; ++bits) {
+    const float x = bfloat16ToFloat(bits);
+    while (code < 126) {
+      const float midpoint = (value(code) + value(code + 1)) / 2;
+      if (x < midpoint || (x == midpoint && !(code & 1))) break;
+      ++code;
+    }
+    require(splash_kv_e4m3(bits) == code && splash_kv_e4m3(bits | 0x8000) == (code | 128),
+            "FP8 KV store did not round to nearest, ties to even");
+  }
+}
+
 void testLayouts() {
   require(splash_kv_key_element(0, 0, 1) == splash_kv_key_element(0, 0, 0) + 1,
           "a key's next dimension is not its next element");
@@ -245,6 +280,7 @@ int main() {
   try {
     testByteAccounting();
     testWindows();
+    testMuseFp8();
     testLayouts();
     testBFloat16();
     testQuantization(kPageTokens);

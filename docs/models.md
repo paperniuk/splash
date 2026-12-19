@@ -918,12 +918,31 @@ stored, and an F32 pair as BF16 where every value is a BF16 value, else as F32.
 Only the PQ2_0 packing is served: PTQ1_0 is a type the engine does not
 implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
+## Muse Glimmer 1.5
+
+The 30B text model loads from Model Optimizer NVFP4 safetensors or GGUF.
+For example, start either distribution with the matching tokenizer and
+the family's default NVFP4 DFlash2 assistant.
+
+```sh
+splash serve --model meta-models/Muse-Glimmer-1.5-30B-NVFP4
+splash serve --model meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K
+```
+
+The default assistant comes from
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`. To use a GGUF
+assistant instead, point `--draft-model` at a directory containing the
+assistant's `config.json` and its DFlash GGUF. See
+[Muse Glimmer on M1](server.md#muse-glimmer-on-m1) for draft length
+and KV formats.
+
 ## Drafts
 
 Every model decodes with a DFlash2 draft. Each family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
-it as the release publishes it: `config.json` and BF16 `model.safetensors`
-(or the shards its index names), and `mask_embedding.safetensors` when the
+its configuration in `config.json`, weights in BF16 or Model Optimizer NVFP4
+safetensors (one file or the shards its index names) or a DFlash2 GGUF,
+and `mask_embedding.safetensors` when the
 release ships its mask token's embedding. Installation downloads only those files and follows the repository's default
 branch as it follows the target's ([Revisions](server.md#revisions)), or the
 branch, tag or commit `--draft-revision` names, which a commit pins; `--draft-model`

@@ -894,6 +894,7 @@ struct ModelTelemetry final {
   uint32_t idleCachedCells = 0;
   uint32_t idleDraftRings = 0;
   uint32_t idleContextWindows = 0;
+  uint32_t draftBlockRows = 0;
   uint64_t targetPrefillRows = 0;
   uint64_t draftContextRowsActive = 0;
   uint64_t draftContextRowsMaterialization = 0;

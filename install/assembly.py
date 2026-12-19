@@ -25,7 +25,7 @@ The paths an assembly links, and what reads each:
                          target that holds only a tiktoken tokenizer, its
                          family's release's tokenizer-compat/ files, a third
                          source the record names ("tokenizer")
-  draft/config.json, draft/<name>.safetensors
+  draft/config.json, draft/<name>.safetensors or draft/<name>.gguf
                          the DFlash2 checkpoint (ModelDescriptor.mm,
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when

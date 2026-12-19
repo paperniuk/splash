@@ -12,14 +12,15 @@
 #define LOGIT_FINISH_THREADS 256u
 
 // `rows` rows of `vocabulary` logits: those of the first `tokens` tokens
-// become softcap * tanh(logit / softcap) (unchanged with a softcap of 0),
-// those past them, rows a checkpoint's head was padded with to whole tiles,
-// -infinity, which no selection or sampling takes.
+// are multiplied by `scale`, then softcap * tanh(logit / softcap) (unchanged
+// with a softcap of 0); those past them, rows a checkpoint's head was padded
+// with to whole tiles, become -infinity, which no selection or sampling takes.
 struct LogitFinishParams {
   uint32_t rows;
   uint32_t vocabulary;
   uint32_t tokens;
   float softcap;
+  float scale;
 };
 
-static_assert(sizeof(LogitFinishParams) == 16, "logit finish parameters are 16 bytes on both sides");
+static_assert(sizeof(LogitFinishParams) == 20, "logit finish parameters are 20 bytes on both sides");

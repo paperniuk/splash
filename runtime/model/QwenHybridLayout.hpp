@@ -82,6 +82,8 @@ struct QwenTargetDimensions {
   // (safetensors::normStorage, where each family's measurement is stated).
   // Every family states it (model::kFamilies).
   float attentionNormMean = 0.0F;
+  // The target and its draft use the same RMS epsilon.
+  double rmsNormEps = SPLASH_RMS_EPSILON;
   // The rotated dimension pairs of each attention head and their RoPE base.
   uint32_t rotaryPairs = 0;
   float rotaryTheta = 0.0F;
@@ -126,6 +128,11 @@ struct QwenTargetDimensions {
   // draft of a softcapped head to take it (dflash_config
   // selector_softcap_mode after_correction).
   float logitSoftcap = 0.0F;
+  float logitScale = 1.0F;
+  // Whether the family's DFlash2 drafts take the target's logit finish
+  // (softcap) on their selector; false for Muse Glimmer 1.5, whose DFlash2
+  // assistant applies neither output_multiplier nor final_logit_softcapping.
+  bool draftLogitFinish = true;
   uint32_t vocabularyTokens = 0;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
@@ -215,10 +222,15 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t tokens() const noexcept {
     return vocabularyTokens ? vocabularyTokens : vocabularySize;
   }
-  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept { return {logitSoftcap, tokens()}; }
-  // Whether its head's finish changes its logits (a softcap, or padding).
+  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept {
+    return {logitSoftcap, tokens(), logitScale};
+  }
+  [[nodiscard]] constexpr ops::LogitFinishValues draftLogitFinishValues() const noexcept {
+    return draftLogitFinish ? logitFinish() : ops::LogitFinishValues{0.0F, tokens(), 1.0F};
+  }
+  // Whether its head's finish changes its logits (a scale, softcap, or padding).
   [[nodiscard]] constexpr bool finishesLogits() const noexcept {
-    return logitSoftcap != 0.0F || tokens() != vocabularySize;
+    return logitSoftcap != 0.0F || logitScale != 1.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
   // with draftReadsLayerInputs; with draftReadsNextMix all but its last,

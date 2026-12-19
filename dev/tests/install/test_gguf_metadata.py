@@ -235,6 +235,60 @@ class GgufMetadataTests(unittest.TestCase):
             metadata.values["tokenizer.chat_template"],
         )
 
+    def test_muse_gguf_matches_the_released_text_config_and_writes_bos_once(self):
+        muse = families.named("Muse-Glimmer-1.5-30B")
+        text = family_config(muse)["text_config"]
+        values = fixture() | {
+            "general.architecture": "muse-glimmer",
+            "muse-glimmer.block_count": 52,
+            "muse-glimmer.embedding_length": 6656,
+            "muse-glimmer.context_length": 1048576,
+            "muse-glimmer.feed_forward_length": 19968,
+            "muse-glimmer.attention.head_count": 32,
+            "muse-glimmer.attention.head_count_kv": 2,
+            "muse-glimmer.attention.key_length": 128,
+            "muse-glimmer.attention.sliding_window": 2048,
+            "muse-glimmer.attention.sliding_window_pattern": [True, True, True, False]
+            * 13,
+            "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-5,
+            "muse-glimmer.rope.freq_base": 500000.0,
+            "muse-glimmer.logit_scale": 0.196116135,
+            "muse-glimmer.final_logit_softcapping": 20.0,
+            "tokenizer.ggml.pre": "inkling2",
+            "tokenizer.ggml.add_bos_token": True,
+            "tokenizer.chat_template": "{{- bos_token -}}{{ messages[0].content }}",
+        }
+        header = self.metadata(values)
+        config = gguf.model_config(header)
+        self.assertEqual(config["model_type"], "muse_glimmer")
+        for key, value in config["text_config"].items():
+            if key == "vocab_size":  # The fixture's tiny tokenizer.
+                self.assertEqual(value, len(values["tokenizer.ggml.tokens"]))
+            elif key == "output_multiplier":
+                self.assertAlmostEqual(value, text[key])
+            else:
+                self.assertEqual(value, text[key], key)
+        for name, data in gguf.tokenizer_files(header).items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        tokenizer = AutoTokenizer.from_pretrained(
+            self.root / "tokenizer", local_files_only=True
+        )
+        self.assertEqual(
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": "ab"}], tokenize=True, return_dict=False
+            ),
+            [257, 256],
+        )
+        for refused in (
+            {"general.architecture": "qwen35"},
+            {"tokenizer.chat_template": "{{ messages[0].content }}"},
+            {"tokenizer.ggml.add_eos_token": True},
+        ):
+            with self.assertRaisesRegex(models.ModelError, "automatic BOS/EOS"):
+                gguf.tokenizer_files(self.metadata(values | refused))
+
     def test_invalid_tokenizer_metadata_is_rejected(self):
         types = fixture()["tokenizer.ggml.token_type"]
         for key, value in (

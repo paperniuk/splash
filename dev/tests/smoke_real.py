@@ -212,6 +212,7 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
         "int8": ("symmetric_int8", "float32"),
         "bf16": ("none", "none"),
         "nvfp4": ("e2m1_block16", "float8_e4m3"),
+        "fp8-full": ("e4m3fn_full_bf16_window", "none"),
     }
     require(actual in formats, "unknown KV format")
     if kv_format is not None:
@@ -1833,7 +1834,7 @@ def add_server_arguments(parser):
     )
     parser.add_argument("--max-image-pixels", type=int)
     parser.add_argument(
-        "--kv-format", choices=("int8", "bf16", "nvfp4"), default="int8"
+        "--kv-format", choices=("int8", "bf16", "nvfp4", "fp8-full"), default="int8"
     )
     parser.add_argument(
         "--cached-states",

@@ -13,8 +13,11 @@ kernel void logit_finish(device float *logits [[buffer(0)]], constant LogitFinis
   const uint token = group.x * LOGIT_FINISH_THREADS + tid, row = group.y;
   if (token >= p.vocabulary || row >= p.rows) return;
   device float &logit = logits[ulong(row) * p.vocabulary + token];
-  if (token >= p.tokens)
+  if (token >= p.tokens) {
     logit = -INFINITY;
-  else if (p.softcap != 0.0f)
-    logit = p.softcap * precise::tanh(logit / p.softcap);
+  } else {
+    float value = logit * p.scale;
+    if (p.softcap != 0.0f) value = p.softcap * precise::tanh(value / p.softcap);
+    logit = value;
+  }
 }

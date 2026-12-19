@@ -1346,6 +1346,15 @@ def _reasoning(thinking, chat_format):
     the template's blank line after the close does, is the rule's too: an
     answer no reasoning comes before starts at its first token."""
     close = f"<[{chat_format.think_end_id}]>"
+    if chat_format.recipient_messages:
+        # The next recipient needs a fresh assistant prefix after each
+        # message. The template already supplied the very first one.
+        # All recipient alternatives start with the same ordinary token
+        # (" to"). Naming its ID would force the parser down this branch.
+        prefix = "" if thinking else '" to=self" <|message|> '
+        return ("think " if thinking else "think* "), (
+            f'think: {prefix}TEXT {close} <|start|> "assistant"'
+        )
     if thinking:
         return "think ", f"think: TEXT {close} WS"
     if chat_format.think_start_ids:
@@ -1367,6 +1376,8 @@ def _answer(schema, chat_format):
     answer = "%json " + json.dumps(
         _grammar_compatible_schema(schema), separators=(",", ":")
     )
+    if chat_format.recipient_messages:
+        return f'" to=user" <|message|> {answer}'
     if chat_format.text_frames:
         opening = _written_tags(chat_format, chat_format.text_frames[0])
         close = _written_tags(chat_format, chat_format.text_close)
@@ -1627,15 +1638,28 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
                 {"name": arguments, "lark_grammar": strict_arguments[name]}
             )
         opening = _function_opening(syntax, name)
+        tag, end = syntax.call_tag, syntax.call_close
+        if chat_format.recipient_messages:
+            tag = f"{json.dumps(' to=' + name)} {tag}"
+            end = json.dumps(end)
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
-        calls.append(
-            f"call_{index}: {syntax.call_tag} {opening} "
-            f"@{arguments}{closing} {syntax.call_close}"
-        )
+        calls.append(f"call_{index}: {tag} {opening} @{arguments}{closing} {end}")
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     text, text_rule = _answer_text(chat_format)
-    if not calls:
+    if chat_format.recipient_messages:
+        # Muse writes one message per tool call. User replies end the turn,
+        # and commentary is never part of a structured JSON response.
+        continuation = '<|eom|> <|start|> "assistant"'
+        body = (
+            "answer" if response_schema is not None else '" to=user" <|message|> TEXT'
+        )
+        if calls:
+            sequence = call + (f" ({continuation} {call})*" if policy.parallel else "")
+            body = sequence if policy.required else f"({sequence} | {body})"
+        if response_schema is None:
+            text_rule = f'commentary: " to=commentary" <|message|> TEXT {continuation}'
+    elif not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
     elif policy.required or response_schema is not None:
@@ -1646,6 +1670,8 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     else:
         body = f"({text} {call})* {text}" if policy.parallel else f"{text} ({call} WS)?"
     think, think_rule = _reasoning(thinking, chat_format)
+    if chat_format.recipient_messages and response_schema is None:
+        think = "think commentary* " if thinking else "(think | commentary)* "
     main = ["%llguidance {}", f"start: {think}{body}"]
     if response_schema is not None and not policy.required:
         main.append(f"answer: {_answer(response_schema, chat_format)} WS")

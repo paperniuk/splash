@@ -115,11 +115,11 @@ def projector_named(name):
 
 def companion_named(name):
     """Whether a GGUF is named as a file published beside a model rather
-    than a model: an MTP head (mtp-*.gguf, as ggml-org publishes one for each
-    quant) or an importance matrix (imatrix*.gguf, *-imatrix.gguf, or
-    *.imatrix.gguf as mradermacher names theirs). Neither is a target."""
+    than a model: an MTP head (mtp-*.gguf), a Muse DFlash2 draft
+    (dflash-*.gguf), or an importance matrix (imatrix*.gguf, *-imatrix.gguf,
+    or *.imatrix.gguf)."""
     stem = Path(name).stem.lower()
-    return stem.startswith(("mtp-", "imatrix")) or stem.endswith(
+    return stem.startswith(("mtp-", "dflash-", "imatrix")) or stem.endswith(
         (".imatrix", "-imatrix")
     )
 
@@ -1997,13 +1997,30 @@ def _former_draft(family, remedy, installation):
     return None
 
 
+def _draft_weight_files(repo):
+    """DFlash2 draft weights: safetensors (BF16 or ModelOpt NVFP4) or GGUF."""
+    if (
+        "model.safetensors.index.json" in repo.files
+        or "model.safetensors" in repo.files
+    ):
+        return _weight_files(repo)
+    ggufs = root_ggufs(repo.files)
+    if not ggufs:
+        return _weight_files(repo)
+    # The published draft and target can share a directory and variant.
+    names = [n for n in ggufs if n.lower().startswith("dflash-")] or ggufs
+    if len(names) > 1 or SPLIT_NAME.search(names[0]):
+        split_order(names, "the split GGUF draft")
+    return set(names)
+
+
 def _whole(draft):
     """Whether draft, read from the Hub cache, holds its checkpoint: its
     config.json and every weight file, which a download stopped part way
     lacks (snapshot_download names the commit first, then links each file
     as it ends)."""
     try:
-        return "config.json" in draft.files and bool(_weight_files(draft))
+        return "config.json" in draft.files and bool(_draft_weight_files(draft))
     except models.ModelError:
         return False
 
@@ -2038,7 +2055,7 @@ def _at(repo):
 
 def draft_files(repo, target, following=0):
     """The DFlash2 draft in repo for target's family, downloaded, by assembly
-    path: config.json, the safetensors weights and the mask embedding when
+    path: config.json, safetensors or GGUF weights and the mask embedding when
     shipped (DRAFT_MASK_EMBEDDING), at the repository's root. The weights
     download only once the engine accepts its configuration with the
     target's (check_model); following is the bytes of the downloads after
@@ -2047,7 +2064,7 @@ def draft_files(repo, target, following=0):
     try:
         if "config.json" not in repo.files:
             raise models.ModelError("no config.json")
-        weights = _weight_files(repo)
+        weights = _draft_weight_files(repo)
     except models.ModelError as error:
         raise models.ModelError(
             f"{repo.name} does not contain a DFlash2 checkpoint for {family.name}"

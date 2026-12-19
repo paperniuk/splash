@@ -10,7 +10,7 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import THINK_END, THINK_START
+from .chat_format import MUSE_ASSISTANT, MUSE_GLIMMER_ATEM, THINK_END, THINK_START
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -167,6 +167,13 @@ class ReasoningSplitter:
         self.reasoning = thinking
         self.think_open = THINK_START if chat_format is None else chat_format.think_open
         self.think_close = THINK_END if chat_format is None else chat_format.think_close
+        self.pending = ""
+        self.recipients = chat_format is not None and chat_format.recipient_messages
+        if self.recipients:
+            self.header = not thinking
+            self.tools = tool_calls
+            self.visible_message = False
+            return
         # Whether the output may yet open its reasoning: until it shows
         # whether it starts with think_open. A format whose reasoning returns
         # opens it wherever its answer holds think_open (content_tags).
@@ -176,7 +183,6 @@ class ReasoningSplitter:
             and bool(chat_format.think_start_ids)
             and not chat_format.reasoning_returns
         )
-        self.pending = ""
         # Whether the newlines after the reasoning's close, which set the
         # answer apart in the chat template's layout of a turn, are still to
         # be dropped.
@@ -214,6 +220,8 @@ class ReasoningSplitter:
                 self.content_tags += (self.call_tag,)
 
     def put(self, text):
+        if self.recipients:
+            return self._messages(text)
         if self.opening:
             self.pending += text
             if len(self.pending) < len(self.think_open) and self.think_open.startswith(
@@ -228,6 +236,69 @@ class ReasoningSplitter:
         if not self.reasoning:
             return self._content(text)
         return self._reasoning(text)
+
+    def _messages(self, text):
+        """Muse's first assistant prefix is already in the prompt. Consume
+        the recipient header only at a message boundary, keeping the native
+        message token for the projector only on tool messages."""
+        self.pending += text
+        output = []
+        tag = MUSE_GLIMMER_ATEM.call_tag
+        while self.pending:
+            if self.header:
+                header = self.pending.removeprefix(MUSE_ASSISTANT)
+                prefix = " to="
+                if MUSE_ASSISTANT.startswith(self.pending) or prefix.startswith(header):
+                    break
+                if header.startswith(prefix):
+                    recipient, marker, rest = header[len(prefix) :].partition(tag)
+                    if marker and len(recipient) <= MAX_NAME_LENGTH:
+                        self.reasoning = recipient == "self"
+                        if recipient in ("user", "commentary"):
+                            if self.visible_message:
+                                output.append(("content", "\n\n"))
+                            self.visible_message = True
+                        elif not self.reasoning and self.tools:
+                            # The projector streams a call as soon as it
+                            # reads its name. Verify both names before it
+                            # sees the marker, even without a grammar.
+                            syntax = MUSE_GLIMMER_ATEM
+                            opening = syntax.name_open
+                            if len(rest) < len(opening) and opening.startswith(rest):
+                                break
+                            if rest.startswith(opening):
+                                name, end, _ = rest[
+                                    len(opening) : len(opening) + MAX_NAME_LENGTH + 1
+                                ].partition(syntax.name_end)
+                                if not end and len(name) <= MAX_NAME_LENGTH:
+                                    break
+                                # Muse also permits the generic "tool"
+                                # recipient for a named invocation.
+                                invoked = _call_name(name)
+                                if end and invoked and recipient in ("tool", invoked):
+                                    output.append(("content", tag))
+                        self.pending = rest
+                    elif not marker and len(recipient) < MAX_NAME_LENGTH + len(tag):
+                        break
+                # Unframed output is still text.
+                self.header = False
+            value, end, rest = self.pending.partition(self.think_close)
+            if end:
+                self.pending = rest
+            else:
+                value, self.pending = hold_partial(value, self.think_close, tag)
+            # A message marker inside a body cannot open an ATEM call.
+            # Marked spellings in quoted text still round-trip.
+            value = value.replace(tag, "")
+            if value:
+                output.append(
+                    ("reasoning_content" if self.reasoning else "content", value)
+                )
+            if not end:
+                break
+            self.reasoning = False
+            self.header = True
+        return output
 
     def _reasoning(self, text):
         self.pending += text
@@ -322,10 +393,13 @@ class ReasoningSplitter:
                 self.in_call = True
 
     def finish(self):
-        if not self.pending:
+        if not self.pending or (self.recipients and self.header):
+            # A truncated recipient header contains no answer text.
             return []
         kind = "reasoning_content" if self.reasoning else "content"
         text, self.pending = self.pending, ""
+        if self.recipients:
+            return [(kind, text)]
         # A message the output ends in before its kind, held at its call_tag
         # (_content): one that names nothing is neither text nor a call, and
         # one that names something goes on as a call's opening, which the

@@ -113,6 +113,7 @@ class SmokeRealTests(unittest.TestCase):
             ("int8", "symmetric_int8", "float32"),
             ("bf16", "none", "none"),
             ("nvfp4", "e2m1_block16", "float8_e4m3"),
+            ("fp8-full", "e4m3fn_full_bf16_window", "none"),
         ):
             kv = {
                 "format": format,

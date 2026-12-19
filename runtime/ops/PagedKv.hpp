@@ -20,7 +20,7 @@ namespace splash::kv {
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving. Its
 // numeric value is never stored: caches, status and logs name it (FormatFacts).
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, Fp8Full = 4 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
@@ -29,8 +29,8 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
 // scaleBlock dimensions of it, or none; whether it stores values token-major
 // alone; the quantization and scale type /status reports and the storage its
 // cache identity names, with values token-major and dimension-major.
-// Every format fact is read here, never by comparing formats, so that a
-// format is a row (the kernels' side: kv_paging.h SplashKvFormat).
+// These facts describe a base page (the kernels' side: kv_paging.h
+// SplashKvFormat). Fp8Full uses BF16 for its window pages.
 //
 // NVFP4 is the KV format Qwen4-35B-A3B was trained with (vLLM's and SGLang's
 // for it; kernels/common/kv_nvfp4.h): per 16 dimensions of a (KV head,
@@ -60,6 +60,8 @@ inline constexpr std::array kFormatFacts{
                 "bf16_k_token_major_v_dimension_major"},
     FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
                 "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
+    FormatFacts{Format::Fp8Full, "fp8-full", "fp8", 8, 0, 0, false, "e4m3fn_full_bf16_window", "none",
+                "", "e4m3fn_full_bf16_window_k_token_major_v_dimension_major"},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -112,7 +114,7 @@ inline constexpr Formats kAllFormats = [] {
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
   const FormatFacts *facts = formatFacts(format);
-  if (!facts || (!valuesTokenMajor && facts->tokenMajorValuesOnly)) return "invalid";
+  if (!facts || (valuesTokenMajor ? facts->storageTokenMajor.empty() : facts->tokenMajorValuesOnly)) return "invalid";
   return valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
 }
 
@@ -266,6 +268,16 @@ struct Layout final {
   // How an attention reads the pages.
   Reads reads = Reads::EveryPage;
 
+  // Mixed precision pages have the same byte size but different layer
+  // strides. Address each as a one-page extent, so the pool can still
+  // relocate and recycle a page without knowing which component it holds.
+  [[nodiscard]] constexpr bool mixed() const noexcept { return format == Format::Fp8Full; }
+  [[nodiscard]] constexpr Layout forAttention(bool window) const noexcept {
+    Layout result = *this;
+    if (window && mixed()) result.format = Format::BFloat16;
+    return result;
+  }
+
   // A block-selecting reader gathers token-major values, and only it reads
   // a block index.
   // A window bounds some layers but not all, and a block index lives in a
@@ -274,6 +286,8 @@ struct Layout final {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
            (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&
            (!formatFacts(format)->scaleBlock || headDimension % formatFacts(format)->scaleBlock == 0) &&
+           (!mixed() || (windowTokens && !valuesTokenMajor && pageSlots() >= 2 &&
+                         !(bytesPerModelPage() & SPLASH_KV_PAGE_INDEX_MASK))) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
@@ -303,9 +317,13 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
     return attentionLayers - static_cast<uint32_t>(std::popcount(windowedLayers));
   }
+  // Muse's 13 FP8 slots hold six whole BF16 layers on a window page.
+  [[nodiscard]] constexpr uint32_t windowSlots() const noexcept {
+    return mixed() ? pageSlots() / 2 : pageSlots();
+  }
   [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
     const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
-    return windowedCount && pageSlots() ? (windowedCount + pageSlots() - 1) / pageSlots() : 0;
+    return windowedCount && windowSlots() ? (windowedCount + windowSlots() - 1) / windowSlots() : 0;
   }
   [[nodiscard]] constexpr uint32_t blockPages() const noexcept { return 1 + windowUnitPages(); }
   // The components of a block's K/V (Component): the base, and the window
@@ -315,12 +333,17 @@ struct Layout final {
   }
   // The page of a block that holds a layer, 0 its base unit's and j its
   // window unit's j-th, and the layer's slot there.
-  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept { return region(layer) / pageSlots(); }
-  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept { return region(layer) % pageSlots(); }
+  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept {
+    return windowed(layer) ? 1 + (region(layer) - pageSlots()) / windowSlots() : 0;
+  }
+  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept {
+    return windowed(layer) ? (region(layer) - pageSlots()) % windowSlots() : region(layer);
+  }
   // The slots page `page` of a block holds a layer in.
   [[nodiscard]] constexpr uint32_t usedSlots(uint32_t page) const noexcept {
-    const uint32_t first = page * pageSlots();
-    return first < attentionLayers ? std::min(pageSlots(), attentionLayers - first) : 0;
+    if (!page) return pageSlots();
+    const uint32_t first = pageSlots() + (page - 1) * windowSlots();
+    return first < attentionLayers ? std::min(windowSlots(), attentionLayers - first) : 0;
   }
   // The slot regions a page of the form holds: all of them, or none (Index).
   [[nodiscard]] constexpr uint32_t regions(PageForm form) const noexcept {
@@ -370,7 +393,8 @@ struct Layout final {
   }
   // A block's K/V in every layer, what its tier slot holds beside its index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * bytesPerLayerPage();
+    return uint64_t{pageSlots()} * bytesPerLayerPage() +
+           uint64_t{attentionLayers - pageSlots()} * forAttention(true).bytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
     return uint64_t{attentionLayers} * indexBytesPerLayerPage();

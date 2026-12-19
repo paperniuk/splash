@@ -114,6 +114,9 @@ PAGED_ATTENTION_SPLIT(attention_q8_split_kv2_g16, 2, 16, 256, 0, int8_t, false)
 // of the 512 keys before each row.
 PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g8_d128, 4, 8, 128, 0, int8_t, false)
 PAGED_ATTENTION_SPLIT(attention_q8_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t, false)
+// Two KV heads of 128 dimensions, G=16 (Muse Glimmer 1.5), full and 2048-token sliding window.
+PAGED_ATTENTION_SPLIT(attention_q8_split_kv2_g16_d128, 2, 16, 128, 0, int8_t, false)
+PAGED_ATTENTION_SPLIT(attention_q8_split_kv2_g16_d128_w2047, 2, 16, 128, 2047, int8_t, false)
 // INT8 query codes against the INT8 keys, where a split reads enough pages
 // (AttentionCalibration::int8QueriesFromPages).
 PAGED_ATTENTION_SPLIT(attention_q8q_split, 4, 6, 256, 0, int8_t, true)
@@ -121,12 +124,16 @@ PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g8, 2, 8, 256, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g16, 2, 16, 256, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128, 4, 8, 128, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t, true)
+PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g16_d128, 2, 16, 128, 0, int8_t, true)
+PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g16_d128_w2047, 2, 16, 128, 2047, int8_t, true)
 // BF16 shares the page loop and reduction, without quantization scales.
 PAGED_ATTENTION_SPLIT(attention_bf16_split, 4, 6, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g8, 2, 8, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16, 2, 16, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128, 4, 8, 128, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat, false)
+PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128, 2, 16, 128, 0, bfloat, false)
+PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g16_d128_w2047, 2, 16, 128, 2047, bfloat, false)
 #undef PAGED_ATTENTION_SPLIT
 
 // Apple7/8 register tile (paged_attention_sgf.h): the bindings and grid of
@@ -179,11 +186,16 @@ SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv2_g8, 2, 8, 256, 0, int8_t)
 SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv2_g16, 2, 16, 256, 0, int8_t)
 SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv4_g8_d128, 4, 8, 128, 0, int8_t)
 SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t)
+SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv2_g16_d128, 2, 16, 128, 0, int8_t)
+SGF_ATTENTION_SPLIT(attention_q8_split_sgf_kv2_g16_d128_w2047, 2, 16, 128, 2047, int8_t)
+SGF_ATTENTION_SPLIT(attention_fp8_split_sgf_kv2_g16_d128, 2, 16, 128, 0, uchar)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf, 4, 6, 256, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g8, 2, 8, 256, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g16, 2, 16, 256, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv4_g8_d128, 4, 8, 128, 0, bfloat)
 SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat)
+SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g16_d128, 2, 16, 128, 0, bfloat)
+SGF_ATTENTION_SPLIT(attention_bf16_split_sgf_kv2_g16_d128_w2047, 2, 16, 128, 2047, bfloat)
 #undef SGF_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a
@@ -247,6 +259,9 @@ PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16, 2, 16, 256, 0, true)
 // Flint's layers have no output gate.
 PAGED_ATTENTION_SINK_REDUCE(attention_reduce_kv4_g8_d128_sinks, 4, 8, 128, 0, false)
 PAGED_ATTENTION_SINK_REDUCE(attention_reduce_kv4_g8_d128_w512_sinks, 4, 8, 128, 512, false)
+// Muse Glimmer 1.5: 2 KV heads, G=16, 128 D, gated, full and 2048-token sliding window.
+PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16_d128, 2, 16, 128, 0, true)
+PAGED_ATTENTION_REDUCE(attention_reduce_kv2_g16_d128_w2047, 2, 16, 128, 2047, true)
 #undef PAGED_ATTENTION_SINK_REDUCE
 #undef PAGED_ATTENTION_REDUCE
 #undef PAGED_ATTENTION_SINK_REDUCE_KERNEL

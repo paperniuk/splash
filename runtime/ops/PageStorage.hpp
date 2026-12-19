@@ -61,6 +61,11 @@ public:
   [[nodiscard]] uint32_t extentPages() const noexcept override {
     return extentPages_;
   }
+  // Mixed-format pages start on the page-entry alignment. Their table
+  // entries point straight to each page, treated as its own kernel extent.
+  [[nodiscard]] uint32_t kernelExtentPages() const noexcept {
+    return layout_.mixed() ? 1 : extentPages_;
+  }
   [[nodiscard]] uint64_t extentBytes(PageForm form = PageForm::Full) const noexcept {
     return uint64_t{extentPages_} * layout_.bytesPerModelPage(form);
   }
@@ -170,7 +175,8 @@ private:
   }
   // The page's spans of its first `regions` slots, then of its index.
   [[nodiscard]] std::vector<std::span<std::byte>> spans(uint32_t page, uint32_t regions) const;
-  [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot) const;
+  [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot,
+                                                            bool window = false) const;
   template <class Entry>
   void writeTable(std::span<const uint32_t> pages, uint32_t first, const metal::MetalBuffer &table,
                   Entry entry) const;

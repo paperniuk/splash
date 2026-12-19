@@ -247,7 +247,7 @@ DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
   // (e.g. Qwen4's 4 groups = 16 threadgroups on a 24+ core Max). Batched
   // drafts keep 4 splits on every GPU.
   if (tile == DraftAttentionTile::K64 && lanes == 1 &&
-      uint64_t{draft_query_groups(shape.queryHeads)} * splits < calibration().cores) {
+      uint64_t{shape.groups()} * splits < calibration().cores) {
     splits = std::min(splits * 2, DraftAttention::maximumSplits(tile));
   }
   return DraftAttention::plan(shape, lanes, splits, tile);

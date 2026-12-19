@@ -39,7 +39,7 @@ from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, KeywordCounts, RejectedCalls
 from .serve_options import STRICT_THINKING_MODES
-from .tokenization import PromptTokenizer, tokenizable, unquoted
+from .tokenization import QUOTE, PromptTokenizer, tokenizable, unquoted
 from .tool_schema import (
     ToolPolicy,
     json_grammar,
@@ -353,6 +353,12 @@ class Frontend:
         if (effort := self.default_reasoning_effort) is not None:
             reasoning["thinks"] = effort != "none"
             reasoning["default"] = template.effort_names.get(effort)
+        if self.chat_format.recipient_messages:
+            # Muse has no off switch. The generic probe otherwise mistakes a
+            # fallback to its xhigh default for a prompt without reasoning.
+            reasoning["thinks"] = True
+            if self.default_reasoning_effort == "none":
+                reasoning["default"] = "low"
         return reasoning
 
     def status(self):
@@ -666,6 +672,8 @@ class Frontend:
         # effort it names (named_effort), as the default and the server's
         # effort already are.
         sent_effort = body.get("reasoning_effort")
+        if self.chat_format.recipient_messages and sent_effort is None:
+            sent_effort = body.get("reasoning_strength")
         if sent_effort is not None:
             sent_effort = named_effort(sent_effort)
             if sent_effort is None:
@@ -684,6 +692,13 @@ class Frontend:
         elif reserved := sorted(RESERVED_TEMPLATE_KWARGS & template_kwargs.keys()):
             raise APIError(400, f"chat_template_kwargs cannot set {reserved[0]}")
         template_kwargs = dict(template_kwargs)
+        if (
+            self.chat_format.recipient_messages
+            and "reasoning_strength" in template_kwargs
+        ):
+            strength = template_kwargs.pop("reasoning_strength")
+            if sent_effort is None:
+                template_kwargs.setdefault("reasoning_effort", strength)
         enable_thinking = template_kwargs.pop("enable_thinking", None)
         if enable_thinking is not None and not isinstance(enable_thinking, bool):
             raise APIError(
@@ -716,6 +731,7 @@ class Frontend:
                 body.get("messages"),
                 vision=self.vision,
                 frames_text_parts=self.chat_templates.frames_text_parts,
+                recipient_messages=self.chat_format.recipient_messages,
             )
         )
         # Every declaration's tools share one name space, tool_choice and
@@ -727,6 +743,14 @@ class Frontend:
             tool_namespaces,
             system_tools=system_tools,
         )
+        if self.chat_format.recipient_messages and tool_policy is not None:
+            # Muse writes function names verbatim as message recipients,
+            # including when replaying a tool call from the conversation.
+            reserved = tool_policy.names.intersection(("self", "user", "commentary"))
+            if reserved:
+                raise APIError(
+                    400, f"Muse reserves {min(reserved)!r} as a message recipient"
+                )
         head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
         offset = head_count
         for message in later:
@@ -834,6 +858,16 @@ class Frontend:
             ),
             **prompt.template_kwargs,
         }
+        if self.chat_format.recipient_messages:
+            # "none" is unsupported. Dropping it silently requests xhigh.
+            if options.get("reasoning_effort") in ("none", "off"):
+                self._report_effort_alias(options["reasoning_effort"], "low")
+                options["reasoning_effort"] = "low"
+            if prompt.response_schema is not None:
+                options["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"schema": prompt.response_schema},
+                }
         with self.latencies.measure("images"):
             images = self._prepare_images(
                 messages, deadline, check_context=check_context
@@ -859,6 +893,10 @@ class Frontend:
                 del options["enable_thinking"]
                 rendered, alias = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
+                if self.chat_format.recipient_messages:
+                    # PromptTokenizer.quote interrupted the template's own
+                    # '<|' -> '< |' escaping of literal control tokens.
+                    rendered = rendered.replace(f"<{QUOTE}|", "< |")
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
             raise
@@ -1082,7 +1120,8 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
+                    (" to=" + name if chat_format.recipient_messages else "")
+                    + chat_format.call_syntax.call_tag
                     + chat_format.call_syntax.function_opening(name),
                     add_special_tokens=False,
                 )["input_ids"],

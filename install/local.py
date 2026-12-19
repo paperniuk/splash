@@ -67,7 +67,7 @@ def prepare_local_model(
     one name, the name's whole file before its split parts, beside any
     vision projector named mmproj.
     draft: the directory of a DFlash2 draft (config.json and safetensors
-    weights) trained for the target's family. Without one, the draft
+    or GGUF weights) trained for the target's family. Without one, the draft
     released for the family is taken from the Hugging Face cache
     (HF_HUB_CACHE), at the commit last recorded there for its default
     branch, as `hf download REPO` and `splash serve` record it; where the
@@ -135,7 +135,7 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
     if draft and not draft.is_dir():
         raise ModelError(
             f"draft {draft} is not a directory: a DFlash2 draft is the "
-            "directory of its config.json and safetensors weights"
+            "directory of its config.json and safetensors or GGUF weights"
         )
     if mmproj and not mmproj.is_file():
         raise ModelError(

@@ -138,6 +138,21 @@ class LocalModelTest(unittest.TestCase):
                 tensors[number::count],
             )
 
+    def test_muse_accepts_nvfp4_and_gguf_drafts(self):
+        # Header shapes of the NVFP4 release, with a representative entry
+        # for each quantization scheme in its mixed ModelOpt configuration.
+        muse = families.named("Muse-Glimmer-1.5-30B")
+        target = mlx_target(self.root / "target", muse)
+        for name in ("model.safetensors", "dflash-Muse-Q4_K.gguf"):
+            draft = draft_dir(self.root / name, muse)
+            if name.endswith(".gguf"):
+                (draft / "model.safetensors").rename(draft / name)
+            prepared = self.prepare(target, draft)
+            record = assembly.verify(prepared, full=True)
+            self.assertEqual(record["family"], muse.name)
+            self.assertEqual(record["vision_format"], "none")
+            self.assertIn("draft/" + name, record["files"])
+
     def test_a_gguf_and_its_draft_are_prepared_as_the_engine_loads_them(self):
         target = self.gguf(self.root / "downloads" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)

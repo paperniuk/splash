@@ -466,6 +466,22 @@ GGUF_PREFILL_DENSE_FORMAT(FmtQ80, q80)
                                   meta + unread_units * F::MetaBytes, output + ulong(first) * p.out_stride,        \
                                   p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane,           \
                                   simd_group, p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);      \
+  }                                                                                                                \
+  kernel void gguf_prefill_##f##_a_leading_inputs(GGUF_PREFILL_BUFFERS,                                            \
+                                                  constant GgufPrefillLeadingParams &leading [[buffer(5)]],        \
+                                                  GGUF_PREFILL_THREAD) {                                           \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    constant GgufPrefillParams &p = leading.prefill;                                                               \
+    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
+    const ulong before = ulong(group.y * GGUF_TILE_COLUMNS / QUANT_TILE_ROWS) * QUANT_TILE_ROWS;                   \
+    const uint groups = p.input_size / 32, plane_groups = leading.plane_input_size / 32;                           \
+    const ulong unread = before * (plane_groups - groups),                                                         \
+                unread_units = before * (plane_groups / F::MetaGroups - groups / F::MetaGroups);                   \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP, \
+                      EpNone>(input + ulong(first) * p.input_size, w0 + unread * F::P0, w1 + unread * F::P1,       \
+                              meta + unread_units * F::MetaBytes, output + ulong(first) * p.out_stride,            \
+                              p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane,               \
+                              simd_group, p.out_stride, p.out_offset);                                             \
   }
 QUANT_FORMATS(GGUF_PREFILL_LEADING_INPUTS)
 #undef GGUF_PREFILL_LEADING_INPUTS

@@ -77,6 +77,7 @@ struct QwenTargetWeightsBase {
   std::string manifestFingerprintSha256;
   std::shared_ptr<ExpertStore> experts;
   std::shared_ptr<SparseRowStore> streamedTable;
+  bool interleavedRope = false;
 };
 
 // The weights of a Qwen target of Layout, whose layers the family keeps in
@@ -181,12 +182,15 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t capturedHiddenSize() const noexcept {
     return hiddenSize * captureLayerCount;
   }
+  // Whether rotated attention layers use interleaved RoPE pairs (e.g. Muse Glimmer GGUF).
+  bool interleavedRope = false;
   // How attention layer `attention` (the a-th attention layer) attends: with
   // the RoPE of the target's pairs unless unrotatedLayers names it, and over
   // the window of kvLayout where that names it.
   [[nodiscard]] constexpr ops::AttentionVariant attentionVariant(uint32_t attention) const noexcept {
     return {.rotated = attention >= 64 || !(unrotatedLayers >> attention & 1),
-            .windowTokens = kvLayout.windowed(attention) ? kvLayout.windowTokens : 0};
+            .windowTokens = kvLayout.windowed(attention) ? kvLayout.windowTokens : 0,
+            .interleavedRope = interleavedRope};
   }
   [[nodiscard]] constexpr std::span<const uint32_t>
   captureLayers() const noexcept {
@@ -484,6 +488,7 @@ template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, con
 template <class Weights>
 [[nodiscard]] QwenTargetGeometry qwenTargetGeometry(const Weights &weights, std::span<const uint32_t> captureLayers) {
   QwenTargetGeometry geometry(weights.layout, captureLayers);
+  geometry.interleavedRope = weights.interleavedRope;
   geometry.kvLayout = weights.layout.kvLayout();
   geometry.stateLayout = weights.layout.gdnStateLayout();
   std::vector<const ops::BlockMoeWeights *> moeBlocks;
@@ -583,8 +588,8 @@ public:
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
-  void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
-                    metal::MetalBuffer hidden, uint32_t rows) const;
+  virtual void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
+                            metal::MetalBuffer hidden, uint32_t rows) const;
   // The rows a DFlash2 draft reads of `rows` tokens of its own (its anchor and
   // mask rows): the token table's rows (addEmbedding), but a family's whose
   // first layer reads them through a norm of their own, which normalizes them

@@ -383,6 +383,17 @@ class UpstreamTest(unittest.TestCase):
         ):
             upstream.check_model("mlx-affine", "none", config)
 
+    def test_gguf_selection_distinguishes_muse_and_its_draft(self):
+        target = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        draft = "dflash-" + target
+        files = {target, draft}
+        for variant in (None, "INT4-Q4_K"):
+            self.assertEqual(upstream.select_gguf(files, variant), ([target], False))
+        repo = hub.Repository.local_files(
+            "Muse", {name: self.root / name for name in files}
+        )
+        self.assertEqual(upstream._draft_weight_files(repo), {draft})
+
     def test_gguf_selection_passes_over_mtp_heads_and_importance_matrices(self):
         # ggml-org/Qwen4-35B-A3B-GGUF's files: an MTP head beside each quant
         # and an importance matrix at the root are no targets, so each
