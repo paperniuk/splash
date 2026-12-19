@@ -667,12 +667,10 @@ void int8ExpertRoutings() {
 }
 
 // A MoE step of at most the device's narrow rows reads its rows in place
-// (MoeCalibration::narrowRows): every family's decode step of 9 to 16 rows, a
-// verify block, does on 16-row tiles on Apple10 and Apple11, and on Apple9
-// gathers them onto 8-row tiles, 1.7.3's path, as its rows route at most once
-// per expert; a step of up to 8 rows reads them in place on every GPU, and a
-// prefill chunk of 9 to 16 rows runs 8-row tiles, in place where a decode
-// step of its rows is.
+// (MoeCalibration::narrowRows): Apple10 and Apple11 decode steps of 9 to 16
+// rows run 16-row tiles, Apple7/8 keep 8-row tiles while reading in place up
+// to 16 rows, and Apple9 gathers 9 to 16 rows onto 8-row tiles; steps of up
+// to 8 rows and narrow prefill chunks match their decode in-place policy.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -682,8 +680,8 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          const bool inPlace = (family == 9 && rows <= 8) || family >= 10;
-          const uint32_t tile = step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
+          const bool inPlace = family <= 8 || (family == 9 && rows <= 8) || family >= 10;
+          const uint32_t tile = family >= 10 && step == StepKind::Decode && rows > 8 && inPlace ? 16 : 8;
           test::require(plan.narrow() == inPlace && plan.tileRows() == tile,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +

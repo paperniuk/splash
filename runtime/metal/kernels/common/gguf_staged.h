@@ -20,7 +20,10 @@ inline half2 staged_linear(uint pair, float s, float m) {
 // each value rounded once to half. The matrix tile decodes the chunk a lane's fragment elements hold alone.
 template <class F>
 inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *tl, thread half4 &lo, thread half4 &hi) {
-  if constexpr (F::Kind == QuantLinear) {
+  if constexpr (F::Id == GGUF_FMT_AF8G32 || F::Id == GGUF_FMT_AF8G64 || F::Id == GGUF_FMT_AF8G128) {
+    lo = half4(fma(float4(as_type<uchar4>(q.x)), k.s.x, k.m.x));
+    hi = half4(fma(float4(as_type<uchar4>(q.y)), k.s.y, k.m.y));
+  } else if constexpr (F::Kind == QuantLinear) {
     const uint4 p = F::codes(q);
     lo = half4(staged_linear<F>(p.x, k.s.x, k.m.x), staged_linear<F>(p.y, k.s.x, k.m.x));
     hi = half4(staged_linear<F>(p.z, k.s.y, k.m.y), staged_linear<F>(p.w, k.s.y, k.m.y));

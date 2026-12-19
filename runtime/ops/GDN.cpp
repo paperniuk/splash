@@ -202,10 +202,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
               params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
     // A threadgroup loads the rows it carries before it stores them, and no
     // other one reads or writes those rows, so a run continues in place.
+    constexpr uint32_t kGdnScanPrefillRows = 32;
     graph.add(scan,
               {queries, keys, values, decay, beta, recurrent, recurrentOut,
                rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+              params, {uint64_t{shape.valueHeads} * shape.headDimension / kGdnScanPrefillRows, 1, 1},
               {SPLASH_GDN_SCAN_THREADS, 1, 1});
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)

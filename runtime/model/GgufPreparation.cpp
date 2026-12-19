@@ -124,13 +124,17 @@ StoredBlock storedBlock(uint32_t id, const QuantFormat &format) {
 // (NVFP4_64's 4), its row's tensor scale and its codes as stored; an fp8
 // tensor's row's tensor scale and its E4M3 values; an mxfp8 tensor's exponent
 // and its E4M3 values (metal/abi/QuantFormat.h).
+void quantizeGroupValues(const std::array<float, 64> &w, uint8_t *block);
+
 void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                  uint8_t *to) {
   const QuantFormat &format = nativeFormat(rows);
   const uint32_t id = gguf_format_of(rows.type);
   const bool affine = quant_affine_format(id);
   const uint64_t block = format.block_bytes, groups = rows.rowBytes / block;
-  const auto [codes, scaleBytes] = storedBlock(id, format);
+  const auto [outCodes, outScaleBytes] = storedBlock(id, format);
+  const uint64_t codes = rows.requantizeAf8ToAf4 ? 64 : outCodes;
+  const uint64_t scaleBytes = rows.requantizeAf8ToAf4 ? 2 : outScaleBytes;
   if (column % block || span % block)
     throw GgufError("quantized safetensors rows are read by whole blocks: " + rows.name);
   // One read of each tensor per run of rows when they are read whole, else per row.
@@ -147,7 +151,15 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
       const float scale = g[row + b / spanBlocks];
-      if (affine) {
+      if (rows.requantizeAf8ToAf4) {
+        uint16_t sBits, bBits;
+        std::memcpy(&sBits, scales.data() + 2 * b, 2);
+        std::memcpy(&bBits, biases.data() + 2 * b, 2);
+        const float s = widenBfloat16(sBits), z = widenBfloat16(bBits);
+        std::array<float, 64> w;
+        for (size_t i = 0; i < 64; ++i) w[i] = z + s * static_cast<float>(in[i]);
+        quantizeGroupValues(w, out);
+      } else if (affine) {
         std::memcpy(out, scales.data() + 2 * b, 2);
         std::memcpy(out + 2, biases.data() + 2 * b, 2);
         std::memcpy(out + 4, in, codes);
@@ -179,15 +191,9 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
 // scale and bias are stored as BF16. The loops have no early exit, so they
 // vectorize; the sign of a zero minimum or maximum, which the order of a
 // vector reduction may change, does not reach any output.
-void quantizeGroup(const uint8_t *weights, uint8_t *block) {
-  std::array<float, 64> w;
+void quantizeGroupValues(const std::array<float, 64> &w, uint8_t *block) {
   bool finite = true;
-  for (size_t i = 0; i < w.size(); ++i) {
-    uint16_t bits;
-    std::memcpy(&bits, weights + 2 * i, 2);
-    w[i] = widenBfloat16(bits);
-    finite &= std::isfinite(w[i]);
-  }
+  for (float value : w) finite &= std::isfinite(value);
   if (!finite) throw GgufError("non-finite weight in a BF16 projection");
   float minimum = w[0], maximum = w[0];
   for (float value : w) {
@@ -212,6 +218,16 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
   std::memcpy(block, &scale, 2);
   std::memcpy(block + 2, &bias, 2);
   for (size_t i = 0; i < w.size(); i += 2) block[4 + i / 2] = static_cast<uint8_t>(code[i] | code[i + 1] << 4);
+}
+
+void quantizeGroup(const uint8_t *weights, uint8_t *block) {
+  std::array<float, 64> w;
+  for (size_t i = 0; i < w.size(); ++i) {
+    uint16_t bits;
+    std::memcpy(&bits, weights + 2 * i, 2);
+    w[i] = widenBfloat16(bits);
+  }
+  quantizeGroupValues(w, block);
 }
 
 // Native af4g64 bytes [column, column + span) of `count` rows of a BF16

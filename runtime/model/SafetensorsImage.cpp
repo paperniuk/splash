@@ -125,9 +125,15 @@ public:
   // (gguf::TensorRows::windows; a shared expert's down projection as slices
   // of the routed experts' width, ops::MoeShape::sharedSlices).
   void projection(const Source &module, uint64_t rows, uint64_t columns, uint32_t windows = 1) {
-    const TensorRows source =
+    TensorRows source =
         sliced(projectionRows(module.module, module.moduleRows ? module.moduleRows : rows, windows * columns, 1, columns),
                module, rows);
+    if (options_.requantizeAf8ToAf4 && gguf_format_of(source.type) == GGUF_FMT_AF8G64 &&
+        module.module.find("hyper_connection") == std::string::npos) {
+      source.type = QUANT_AFFINE_TYPE(4, 64);
+      source.rowBytes = ggufRowBytes(kQuantFormats[GGUF_FMT_AF4G64], windows * columns);
+      source.requantizeAf8ToAf4 = true;
+    }
     Repack repack = image_.planes(gguf_format_of(source.type), windows * rows, columns, module.module);
     for (uint32_t window = 0; window < windows; ++window) {
       TensorRows rows = source;

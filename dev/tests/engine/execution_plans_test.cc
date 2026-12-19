@@ -399,7 +399,8 @@ void ggufMoePlans() {
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
       const bool verifyBlock = lanes == 2 && family >= 10;
-      require(plan.tileRows() == (verifyBlock ? 16U : 8U) && plan.narrow() == ((family >= 9 && lanes == 1) || verifyBlock) &&
+      const bool expectedNarrow = lanes == 1 || (lanes == 2 && (family <= 8 || family >= 10));
+      require(plan.tileRows() == (verifyBlock ? 16U : 8U) && plan.narrow() == expectedNarrow &&
                   plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
               "GGUF MoE decode plan left its 8-row tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);

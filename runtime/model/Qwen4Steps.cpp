@@ -12,6 +12,10 @@
 #include <optional>
 #include <stdexcept>
 
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
 namespace splash::model {
 namespace {
 
@@ -426,24 +430,39 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
   const uint32_t eos = layout.pleEosToken;
   if (history.size() < position) throw std::logic_error("Qwen4 PLE history is shorter than its position");
   const auto token = [&](uint64_t at) { return at >= position ? tokens[at - position] : history[at]; };
-  for (uint32_t row = 0; row < tokens.size(); ++row) {
-    std::array<uint64_t, NGRAM_EMBEDDING_MAXIMUM_NGRAM> context{tokens[row]};
-    bool cut = false;
-    // The sequence's start cuts the window as an EOS does.
-    for (uint32_t back = 1; back < layout.pleNgram; ++back) {
-      cut = cut || position + row < back || token(position + row - back) == eos;
-      context[back] = cut ? eos : token(position + row - back);
-    }
-    uint32_t *rowHeads = out + uint64_t{row} * layout.pleHeads();
-    for (uint32_t gram = 2; gram <= layout.pleNgram; ++gram) {
-      uint64_t mixed = context[0] * hash.multipliers[0];
-      for (uint32_t j = 1; j < gram; ++j) mixed ^= context[j] * hash.multipliers[j];
-      for (uint32_t g = 0; g < layout.pleHeadsPerNgram; ++g) {
-        const uint32_t head = (gram - 2) * layout.pleHeadsPerNgram + g;
-        rowHeads[head] = static_cast<uint32_t>(mixed % hash.headVocabularies[head] + hash.headOffsets[head]);
+  const auto computeRange = [&](uint32_t rowBegin, uint32_t rowEnd) {
+    for (uint32_t row = rowBegin; row < rowEnd; ++row) {
+      std::array<uint64_t, NGRAM_EMBEDDING_MAXIMUM_NGRAM> context{tokens[row]};
+      bool cut = false;
+      // The sequence's start cuts the window as an EOS does.
+      for (uint32_t back = 1; back < layout.pleNgram; ++back) {
+        cut = cut || position + row < back || token(position + row - back) == eos;
+        context[back] = cut ? eos : token(position + row - back);
+      }
+      uint32_t *rowHeads = out + uint64_t{row} * layout.pleHeads();
+      for (uint32_t gram = 2; gram <= layout.pleNgram; ++gram) {
+        uint64_t mixed = context[0] * hash.multipliers[0];
+        for (uint32_t j = 1; j < gram; ++j) mixed ^= context[j] * hash.multipliers[j];
+        for (uint32_t g = 0; g < layout.pleHeadsPerNgram; ++g) {
+          const uint32_t head = (gram - 2) * layout.pleHeadsPerNgram + g;
+          rowHeads[head] = static_cast<uint32_t>(mixed % hash.headVocabularies[head] + hash.headOffsets[head]);
+        }
       }
     }
+  };
+#if defined(__APPLE__)
+  if (tokens.size() >= 256) {
+    constexpr uint32_t kBlockRows = 128;
+    const uint32_t count = static_cast<uint32_t>(tokens.size());
+    const uint32_t blocks = (count + kBlockRows - 1) / kBlockRows;
+    dispatch_apply(blocks, DISPATCH_APPLY_AUTO, ^(size_t block) {
+      const uint32_t begin = static_cast<uint32_t>(block) * kBlockRows;
+      computeRange(begin, std::min(begin + kBlockRows, count));
+    });
+    return;
   }
+#endif
+  computeRange(0, static_cast<uint32_t>(tokens.size()));
 }
 
 // The command that reads the staged rows waits for the stage: a prefill's is

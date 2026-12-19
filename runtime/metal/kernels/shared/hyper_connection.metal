@@ -173,7 +173,6 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
   }
   if (!p.inject) return;
   dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) scratch[simdgroup] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;
@@ -257,7 +256,8 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
         for (uint i = 0; i < kNormValues; ++i)
           dot += w[s * kNormHidden + tid + i * kRowThreads] * values[tid + i * kRowThreads];
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (first + kStagedStreams < kStreams)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   } else {
     device const float *w = inject + ulong(q) * width;
@@ -273,7 +273,6 @@ inline void hyper_norm_quarter_mma_row(device float *streams, device const float
   }
   if (!p.inject) return;
   dot = simd_sum(dot);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lane == 0) scratch[simdgroup] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;
@@ -407,6 +406,29 @@ kernel void hyper_connection_mix(device const bfloat *normalized [[buffer(0)]],
   for (uint s = 0; s < p.streams; ++s)
     sum += float(normalized[base + s * p.hidden]) * splash_sigmoid(float(gate[base + s * p.hidden]));
   mixed[ulong(row) * p.hidden + d] = bfloat(sum / p.streams);
+}
+
+kernel void hyper_connection_mix_vec4(device const bfloat *normalized [[buffer(0)]],
+                                      device const bfloat *gate [[buffer(1)]],
+                                      device bfloat *mixed [[buffer(2)]],
+                                      constant HyperConnectionParams &p [[buffer(3)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x, d = (group.y * kRowThreads + tid) * 4;
+  if (row >= p.rows || d >= p.hidden) return;
+  const ulong base = ulong(row) * p.streams * p.hidden + d;
+  float4 sum(0.0f);
+  for (uint s = 0; s < p.streams; ++s) {
+    const uint2 n_raw = *reinterpret_cast<device const uint2 *>(normalized + base + s * p.hidden);
+    const uint2 g_raw = *reinterpret_cast<device const uint2 *>(gate + base + s * p.hidden);
+    const bfloat4 n_vec = as_type<bfloat4>(n_raw);
+    const bfloat4 g_vec = as_type<bfloat4>(g_raw);
+    for (uint e = 0; e < 4; ++e)
+      sum[e] += float(n_vec[e]) * splash_sigmoid(float(g_vec[e]));
+  }
+  const bfloat4 out(bfloat(sum.x / p.streams), bfloat(sum.y / p.streams), bfloat(sum.z / p.streams),
+                    bfloat(sum.w / p.streams));
+  *reinterpret_cast<device uint2 *>(mixed + ulong(row) * p.hidden + d) = as_type<uint2>(out);
 }
 
 // The mix with the next projection's table (a decode step's rows, hidden a

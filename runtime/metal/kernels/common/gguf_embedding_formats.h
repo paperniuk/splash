@@ -364,6 +364,26 @@ template <uint Bits, uint Group> struct GgufEmbedAffine {
       const float code = float(uint(codes >> (i * Bits)) & ((1u << Bits) - 1));
       return fma(code, float(as_type<bfloat>(s)), float(as_type<bfloat>(z)));
     }
+    __attribute__((always_inline)) void decode8(thread float (&out)[8]) const {
+#pragma clang fp reassociate(off)
+      const float fs = float(as_type<bfloat>(s)), fz = float(as_type<bfloat>(z));
+      if constexpr (Bits == 8) {
+        const uint lo = uint(codes), hi = uint(codes >> 32);
+        out[0] = fma(float(lo & 0xffu), fs, fz);
+        out[1] = fma(float((lo >> 8) & 0xffu), fs, fz);
+        out[2] = fma(float((lo >> 16) & 0xffu), fs, fz);
+        out[3] = fma(float(lo >> 24), fs, fz);
+        out[4] = fma(float(hi & 0xffu), fs, fz);
+        out[5] = fma(float((hi >> 8) & 0xffu), fs, fz);
+        out[6] = fma(float((hi >> 16) & 0xffu), fs, fz);
+        out[7] = fma(float(hi >> 24), fs, fz);
+      } else {
+        constexpr uint mask = (1u << Bits) - 1;
+#pragma unroll
+        for (uint i = 0; i < 8; ++i)
+          out[i] = fma(float(uint(codes >> (i * Bits)) & mask), fs, fz);
+      }
+    }
   };
 };
 // BF16 and F16 values, which a GGUF keeps unquantized (a safetensors checkpoint its bf16 token table): each value is
