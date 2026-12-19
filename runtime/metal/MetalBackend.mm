@@ -367,10 +367,11 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
     if (name.starts_with("block_residual_mix"))
         return BLOCK_RESIDUAL_MIX_THREADS;
-    // The gates' apply takes a simdgroup a worker's columns of a whole 16-row
-    // tile, and as many of a sliced tile's pieces in three slices: 768 threads
-    // for a 2,304-value row, where the M1 Pro compiles it for 384 and 576.
-    if (name.starts_with("message_gate_apply_f32") || name.starts_with("message_gate_apply_bf16"))
+    // The gates' whole 16-row tile takes a simdgroup a worker's columns: 768
+    // threads for a 2,304-value row, where the M1 Pro compiles it for 384. The
+    // sliced tiles keep their own limit (576 at F32), which plans' four or six
+    // slices fit; forced to 768, the F32 apply of three gates took 13% longer.
+    if (name == "message_gate_apply_f32_m16" || name == "message_gate_apply_bf16_m16")
         return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
     return 0;
 }

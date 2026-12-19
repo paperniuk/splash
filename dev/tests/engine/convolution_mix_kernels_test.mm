@@ -1570,6 +1570,11 @@ std::vector<ops::MessageGatePlan> gatePlans(MetalBackend &backend, bool bfloat16
                                           {false, 36, 6}, {false, 7, 1},  {false, 17, 3}};
   if (bfloat16 && runsAccelerators(backend))
     plans.insert(plans.end(), {{true, 1, 1}, {true, 18, 1}, {true, 7, 1}, {true, 17, 1}});
+  // Apple7/8 compile the sliced apply for as many threads as plans' four
+  // slices take (576 at F32 on the M1 Pro), not three slices' 768: six there.
+  if (backend.capabilities().isApple7Or8())
+    for (ops::MessageGatePlan &plan : plans)
+      if (plan.slices == 3) plan.slices = 6;
   return plans;
 }
 
