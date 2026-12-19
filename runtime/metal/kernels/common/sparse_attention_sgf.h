@@ -436,7 +436,7 @@ inline void sparse_store_int8_values(threadgroup SparseScratch<int8_t> &scratch,
 template <bool StepOrder>
 __attribute__((always_inline)) inline void sparse_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low,
                                                                thread uint4 &high) {
-  const float scale = splash_nvfp4_scale_of(scale_byte) * 16384.0f;
+  const float scale = splash_nvfp4_scaled_of(scale_byte);
   const uint nan = scale_byte == SplashNvfp4NanScale ? 0x7E007E00u : 0u;
   uint words[8];
 #pragma unroll

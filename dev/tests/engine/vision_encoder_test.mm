@@ -174,14 +174,6 @@ std::map<std::string, std::string> pinnedDigests(const std::string &path) {
   return pinned;
 }
 
-// Whether Metal's shader validation is on, which compiles the tower's shaders
-// to other bits: under it the embeddings of a 32-core M5 Max and of a 16-core
-// M5 Pro differ from the pins in every digest, and without it they match.
-bool shaderValidation() {
-  const char *value = std::getenv("MTL_SHADER_VALIDATION");
-  return value && *value && std::strcmp(value, "0") != 0;
-}
-
 // Whether every grid's digest equals its pin, where the fixture pins them;
 // under shader validation none is compared.
 bool digestsMatch(const std::map<std::string, std::string> &digests,
@@ -279,7 +271,10 @@ int main(int argc, char **argv) {
       bool pass = parity.relativeError < 0.03 && parity.worstRowError < 0.15;
       const std::string pinFile = digestFile(fixture, backend.capabilities().appleGpuFamily);
       const std::map<std::string, std::string> pinned = pinnedDigests(pinFile);
-      const bool validation = shaderValidation();
+      // Shader validation compiles the tower's shaders to other bits: under it
+      // the embeddings of a 32-core M5 Max and of a 16-core M5 Pro differ from
+      // the pins in every digest, and without it they match.
+      const bool validation = splash::test::shaderValidation();
       if (pinned.empty())
         std::printf("embedding digests: not compared, no pins in %s for this GPU family\n", pinFile.c_str());
       else if (validation)
