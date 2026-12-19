@@ -35,15 +35,55 @@ constant constexpr uint kPrefillStage = GGUF_TILE_COLUMNS * kStride;
 static_assert(kPrefillRows == 2 * kPrefillSimdgroupRows && GGUF_TILE_COLUMNS == 2 * kColumns, "prefill tile");
 static_assert(GGUF_STAGED_STEP == kStep, "decode tiles split K like the staged tile");
 
+// A linear format of one plane of 4-bit codes (Q4_K, Q4_0, Q4_1, MLX and zero-point 4-bit): its codes are the nibble
+// pairs of a chunk word (quant_nibble_pairs).
+template <class F> constant constexpr bool kNibbleCodes = F::Kind == QuantLinear && F::P0 == 16 && F::P1 == 0;
+
+// The pair table of format F, as quant_pair_table, for a pass whose tiles take a nibble-code format's codes from a
+// table (Codes): entry b then holds index byte b's nibbles less Zero, as halves (exact), filled by every thread before
+// one barrier. The table is written only here, so later reads need no other barrier.
+template <class F, bool Codes = false>
+inline void mma_pair_table(threadgroup half2 *tl, uint thread_index, uint threads) {
+  if constexpr (Codes && kNibbleCodes<F>) {
+    for (uint i = thread_index; i < kQuantPairTableEntries; i += threads)
+      tl[i] = half2(half(int(i & 15) - int(F::Zero)), half(int(i >> 4) - int(F::Zero)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    quant_pair_table<F>(tl, thread_index, threads);
+  }
+}
+
 // One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
 // A codebook chunk's pair-table entries are dequant_chunk's, found by byte offsets two to a word:
 // (q & 0x00FF00FF) << 2 holds those of index bytes 0 and 2 in its 16-bit halves, (q >> 6) & 0x03FC03FC those of
 // bytes 1 and 3, and the threadgroup loads take the halves as they are. Two operations for two addresses, where each
 // byte's own took two or three (a mask or shifts, then the scale to a half2 entry).
-template <class F>
+// With Codes, a nibble-code format's chunk takes its codes from mma_pair_table's entries by the same offsets: byte b
+// holds nibbles 2b and 2b + 1, element e0 (bytes 0, 1) or e1 (bytes 2, 3) of pairs 2b & 3 and (2b + 1) & 3. Two
+// operations and four loads a chunk, where the nibble pairs and their halves (| 0x6400, - 1024) took 19; each code
+// then takes staged_linear's fp32 fma (or product) and its one rounding to half.
+template <class F, bool Codes = false>
 inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                         threadgroup half *dst) {
-  if constexpr (F::Kind == QuantCodebook) {
+  if constexpr (Codes && kNibbleCodes<F>) {
+    const QuantCoef k = F::coef(meta, j);
+    threadgroup const uchar *table = reinterpret_cast<threadgroup const uchar *>(tl);
+    const auto codes = [&](ushort offset) { return *reinterpret_cast<threadgroup const half2 *>(table + offset); };
+    const auto linear = [&](half4 c, float s, float m) {
+      if constexpr (F::Zero) return half4(float4(c) * s);
+      else return half4(fma(float4(c), float4(s), float4(m)));
+    };
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint q = F::chunk(w, c);
+      const ushort2 even = as_type<ushort2>((q & 0x00FF00FFu) << 2), odd = as_type<ushort2>((q >> 6) & 0x03FC03FCu);
+      const half2 b0 = codes(even.x), b2 = codes(even.y), b1 = codes(odd.x), b3 = codes(odd.y);
+      const half4 lo = linear(half4(b0.x, b2.x, b0.y, b2.y), k.s.x, k.m.x);
+      const half4 hi = linear(half4(b1.x, b3.x, b1.y, b3.y), k.s.y, k.m.y);
+#pragma unroll
+      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+    }
+  } else if constexpr (F::Kind == QuantCodebook) {
     typedef typename F::Scale S;
     QuantCoef k;
     if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
@@ -162,7 +202,8 @@ inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
 // Early is for the kernels of 8-row tiles, whose few MMAs do not cover a load's latency: a meta unit's header loads a
 // step ahead, with the unit's first payload, and a step's activations before its decode (an MoE layer decodes 8 rows
 // 2.5-4.8% faster on an M1 Pro). Taller kernels, the 8-row tiles of a 32-row kernel among them, ran slower with both.
-template <class F, uint FM, bool Early = FM == 1, class Input>
+// Codes: as stage_group's, after mma_pair_table<F, true>.
+template <class F, uint FM, bool Early = FM == 1, bool Codes = false, class Input>
 inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                        uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane, uint step_begin,
                        uint step_end, thread float2 (&acc)[FN][FM]) {
@@ -180,7 +221,7 @@ inline void accumulate(Input x, device uchar *w0, device uchar *w1, device uchar
     uint2 v[FM][2];
     if constexpr (Early) load_inputs<FM>(x, input_size, step * kStep, l, v);
     else if (step % F::MetaGroups == 0) hdr = F::loadMeta(plane_group(cm, step / F::MetaGroups, F::MetaBytes));
-    stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
+    stage_group<F, Codes>(packed, hdr, ushort(step % F::MetaGroups), tl, stage + lane * kStride);
     if (step + 1 < step_end) {
       packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
       if constexpr (Early)
