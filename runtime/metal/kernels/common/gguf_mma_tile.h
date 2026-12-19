@@ -208,6 +208,16 @@ template <uint FM, class Fn> inline void elements(thread float2 (&acc)[FN][FM], 
 inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
   return reinterpret_cast<device uchar *>(reinterpret_cast<device uint *>(row) + i * (QUANT_TILE_ROWS / 4 * bytes));
 }
+// Entry i of a plane of Bytes-byte entries: a 32-bit offset in the widest of words, halfwords or bytes that divides
+// an entry, from the plane's first byte.
+template <uint Bytes> inline device uchar *plane_entry(device uchar *plane, uint i) {
+  if constexpr (Bytes % 4 == 0)
+    return reinterpret_cast<device uchar *>(reinterpret_cast<device uint *>(plane) + i * (Bytes / 4));
+  else if constexpr (Bytes % 2 == 0)
+    return reinterpret_cast<device uchar *>(reinterpret_cast<device ushort *>(plane) + i * (Bytes / 2));
+  else
+    return plane + i * Bytes;
+}
 
 // One simdgroup's 32 columns from `origin` over rows [0, 8 FM) of x, steps [step_begin, step_end) of K: lane c stages
 // column c's group of each step into the simdgroup's own stage (kSimdgroupStage halves), loading the next step's
@@ -320,6 +330,12 @@ inline void prefill_store(thread float2 (&acc)[FN][kPrefillSimdgroupRows / 8], s
 // rows reads them as load_inputs: one load path in the loop, whose registers a second one raised); without it every
 // simdgroup reads 32 rows whole, a half short of 32 from its shift back (prefill_half), which only a tile whose chunk
 // holds more than 32 rows may do.
+// Indexed (a header for several groups: the K-quants), a staging lane finds its column's planes from one 32-bit
+// value, its (row, group) index o in the planes' [plane tile][group][row] order (quant_tile_index), as offsets from
+// the buffers' first bytes: its meta unit's index is (o / QUANT_TILE_ROWS / MetaGroups) QUANT_TILE_ROWS +
+// o % QUANT_TILE_ROWS, as a row holds whole meta units. Three 64-bit plane pointers and the unit's number held seven
+// registers across the MMAs, where o holds one. A format of a header a group keeps the pointers: with o, Q8_0's
+// loop took 4 registers more (accumulators renamed across the MMAs), past an occupancy step.
 template <class F, bool Live>
 inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, device uchar *w1, device uchar *meta,
                                     uint input_size, uint origin, uint rows, uint step_begin, uint step_end,
@@ -337,32 +353,39 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
   if (step_begin >= step_end) return owns;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = origin / QUANT_TILE_ROWS, plane_row = origin % QUANT_TILE_ROWS + column;
+  constexpr bool Indexed = F::MetaGroups > 1;
+  uint o = (plane_tile * groups + step_begin) * QUANT_TILE_ROWS + plane_row;
   device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  // The payload and header of `step`, from o (at step) with Indexed, else from the planes' pointers.
+  const auto payload = [&](uint step) {
+    if constexpr (Indexed) return F::load(plane_entry<F::P0>(w0, o), plane_entry<F::P1>(w1, o));
+    else return F::load(plane_group(c0, step, F::P0), plane_group(c1, step, F::P1));
+  };
+  const auto header = [&](uint step) {
+    constexpr uint T = QUANT_TILE_ROWS;
+    if constexpr (Indexed) return F::loadMeta(plane_entry<F::MetaBytes>(meta, o / T / F::MetaGroups * T + o % T));
+    else return F::loadMeta(plane_group(cm, step / F::MetaGroups, F::MetaBytes));
+  };
   x += ulong(half_m * kPrefillSimdgroupRows - h.shift) * input_size;
   typename F::Payload packed;
   typename F::Meta hdr;
-  uint unit = step_begin / F::MetaGroups;
   if (stages) {
-    packed = F::load(plane_group(c0, step_begin, F::P0), plane_group(c1, step_begin, F::P1));
-    hdr = F::loadMeta(plane_group(cm, unit, F::MetaBytes));
+    packed = payload(step_begin);
+    hdr = header(step_begin);
   }
   for (uint step = step_begin; step < step_end; ++step) {
     threadgroup half *buffer = stage + ((step - step_begin) & 1) * kPrefillStage;
     if (stages) {
-      if constexpr (F::MetaGroups > 1) {
-        const uint u = step / F::MetaGroups;
-        if (u != unit) {
-          hdr = F::loadMeta(plane_group(cm, u, F::MetaBytes));
-          unit = u;
-        }
-      }
+      if constexpr (F::MetaGroups > 1)
+        if (step % F::MetaGroups == 0 && step != step_begin) hdr = header(step);
       stage_group<F>(packed, hdr, ushort(step % F::MetaGroups), tl, buffer + column * kStride);
+      o += QUANT_TILE_ROWS;
       if (step + 1 < step_end) {
-        packed = F::load(plane_group(c0, step + 1, F::P0), plane_group(c1, step + 1, F::P1));
+        packed = payload(step + 1);
         // A format with a header a group loads both a step ahead: the whole threadgroup waits for the staging threads.
-        if constexpr (F::MetaGroups == 1) hdr = F::loadMeta(plane_group(cm, step + 1, F::MetaBytes));
+        if constexpr (F::MetaGroups == 1) hdr = header(step + 1);
       }
     }
     // The other buffer's last readers passed this barrier's predecessor, so one barrier per step suffices.
