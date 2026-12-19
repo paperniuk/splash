@@ -1090,8 +1090,8 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // ABBA blocks). Where threadgroups share cores they run at DRAM's rate and
 // sixteen take longer: 0.10 ms more a step at 8 rows on a 20-core M5 Pro,
 // whose 32 threadgroups share 20 cores. Apple9 keeps eight, unmeasured. These
-// were measured before 01144ca83 read the chains of more than four rows and
-// the trees eight rows a matrix read; they are not measured again since.
+// were measured before the chains of more than four rows and the trees of
+// eight read their state by matrix products; they are not measured since.
 //
 // A prompt's layer in blocks (its prepare, solve, scan and gate, every state
 // from DRAM) took this much less or more than by tokens, with 32 and with 48

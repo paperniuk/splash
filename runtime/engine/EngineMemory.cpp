@@ -184,11 +184,11 @@ StartExchange Engine::startExchange(const Request &start) {
   return {.projected = projected, .prepayBytes = prepay, .pooled = pooled};
 }
 
-bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim) {
+bool Engine::pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim) {
   if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
       model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
     return true;
-  return governor().exchangeFits(spec, startExchange(*start), 0, claim);
+  return governor().exchangeFitsElseWritesAhead(spec, startExchange(*start), 0, claim);
 }
 
 Engine::LaneDemand Engine::laneDemand(bool withScratch) const {

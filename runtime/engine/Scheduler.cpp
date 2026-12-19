@@ -676,6 +676,7 @@ uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uin
 }
 
 std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
+  // The cut as its declaration states it: floor, unit, then the rest's cases.
   // The floor: kFloorRows (on Apple7/8 the contended floor,
   // SchedulerConfig::contendedFloorRows), or with the Neural Engine FFN split
   // its least rows where more, so that the split takes a contended prompt's
@@ -686,11 +687,6 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
   const double gap = config_.decodeGapMilliseconds;
   const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, gap, most);
   const uint32_t unit = std::min(std::max(fits, floor), most);
-  // A rest the line puts within a tenth past the unit's time, G or what the
-  // floor's rows take here where that is more, runs whole, one past that
-  // which two units within G hold in two even halves of the floor's rows or
-  // more; a rest the unit would leave below the split's least rows runs with
-  // it.
   const uint32_t remaining = leader.remaining();
   const model::PrefillLane cut{leader.processed, unit, leader.shape.indexPages};
   const model::PrefillLane rest{leader.processed, remaining, leader.shape.indexPages};

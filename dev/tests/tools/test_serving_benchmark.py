@@ -896,7 +896,8 @@ class CheckTests(unittest.TestCase):
 
     def test_the_estimates_scheduler_is_the_engines(self):
         # first_token_waits models the engine's scheduler: a long prompt is
-        # one of more uncached tokens than a prefill chunk
+        # one of more uncached tokens than a prefill chunk, a server that
+        # names no lanes runs the default's
         # (runtime/metal/abi/ExecutionGeometry.h), and the overdue rule's lanes
         # and most time and the default shares are Scheduler.hpp's.
         root = Path(__file__).resolve().parents[3]
@@ -910,6 +911,7 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(
             (
                 value(r"#define SPLASH_PREFILL_TOKEN_BUDGET (\d+)u", geometry),
+                value(r"#define SPLASH_DEFAULT_LANES (\d+)u", geometry),
                 value(r"kOvertakeLanes = (\d+);", scheduler),
                 value(r"kMostOvertakenMilliseconds = ([\d']+\.\d+);", scheduler) / 1000,
                 value(r"double decodeShare = ([\d.]+);", scheduler),
@@ -917,6 +919,7 @@ class CheckTests(unittest.TestCase):
             ),
             (
                 check.CHUNK_TOKENS,
+                check.DEFAULT_LANES,
                 check.OVERTAKE_LANES,
                 check.MOST_OVERTAKEN_S,
                 check.DECODE_SHARE,
@@ -934,7 +937,9 @@ class CheckTests(unittest.TestCase):
         # and past the two minutes at eight and at 64, as 9,000 are at four;
         # its own 20 take less than a unit of G and the half of it that owes
         # decode, 2.25 s at four lanes, 5.25 s at eight and at 64, and 1.2 s,
-        # three times their own 0.4, at a G of 250 ms.
+        # three times their own 0.4, at a G of 250 ms. A run whose server
+        # names no lanes, or that has no /status sample, is judged at the
+        # engine's default four, where it ended in a traceback.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -945,6 +950,8 @@ class CheckTests(unittest.TestCase):
         for name, observed, tokens, overtake in (
             ("long", samples(4), 9000, 120),
             ("turn", samples(4), 1000, 54),
+            ("turn unnamed", [status(t) for t in range(0, 181, 60)], 1000, 54),
+            ("turn unsampled", [], 1000, 54),
             ("turn eight", samples(8), 1000, 120),
             ("cached", samples(4), 20, 2.25),
             ("cached eight", samples(8), 20, 5.25),
@@ -981,6 +988,14 @@ class CheckTests(unittest.TestCase):
                 )
                 rate = (9000 + tokens) / 180.0
                 self.assertAlmostEqual(waits["w0-r2"], tokens / rate + overtake)
+                # The run's whole check reads that wait out.
+                self.assertTrue(
+                    [
+                        note
+                        for note in check.check_run(run)["notes"]
+                        if note.startswith("first token: the longest wait")
+                    ]
+                )
 
     def test_a_starved_first_token_fails(self):
         # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
@@ -2721,6 +2736,21 @@ class ConversationScenarioTests(unittest.TestCase):
             [r["turn_kind"] for r in self.events("d", "request")],
             ["first", "loop", "fresh", "loop", "loop", "loop", "fresh", "loop", "loop"],
         )
+        # The fresh prefills, which their salts keep from the cache, count in
+        # none of the run's reuse: the chat's seven turns sent 4,900 prompt
+        # tokens, of which the cache held 3,600. With the fresh prefills'
+        # 1,200 the share read 59 %.
+        (summary,) = self.events("d", "summary")
+        self.assertEqual(
+            (
+                summary["requests"],
+                summary["prompt_tokens"],
+                summary["cached_tokens"],
+                summary["reuse_rate"],
+                summary["ttft_ms"]["fresh"]["n"],
+            ),
+            (9, 4900, 3600, 0.7347, 2),
+        )
         # The fresh prefill sends the turn's request under its salt; the next
         # turn sends the chat with the turn's reply.
         self.assertEqual(sent[2], {**sent[1], "cache_salt": "drift 1"})
@@ -2978,11 +3008,7 @@ class LoadScenarioTests(unittest.TestCase):
             .read_text()
             .splitlines()
         ]
-        requests = [
-            e
-            for e in events
-            if e["kind"] in clients.SERVED + clients.FAILED + ("refused",)
-        ]
+        requests = [e for e in events if e["kind"] in clients.LOAD_OUTCOMES]
         requests.sort(key=lambda e: e["client"])
         (summary,) = [e for e in events if e["kind"] == "summary"]
         self.assertEqual(outcome[1]["outcomes"], summary["outcomes"])
@@ -3252,9 +3278,11 @@ class LoadScenarioTests(unittest.TestCase):
                 "code": 503,
                 "error": "frontend_overloaded",
             },
-            # Its second chunk's event may have lost tokens to its end.
+            # Its second chunk's event may have lost tokens to its end; its
+            # client stopped waiting for it 5 s after its send.
             {
                 "kind": "unanswered",
+                "t": 12.0,
                 "role": "cold",
                 "start": 7.0,
                 "chunks_ms": [2000.0, 2100.0],
@@ -3301,26 +3329,35 @@ class LoadScenarioTests(unittest.TestCase):
             (1, 99),
         )
         # The three tokens after a 50 ms gap waited 16.7 ms each; the
-        # unanswered request's last event timed none, its gap still counts.
+        # unanswered request's last event timed none, and its gaps still
+        # count: the one between its chunks and its open one, the 2.9 s from
+        # its last chunk until its client stopped waiting, which no token
+        # ended. The check's stall guard reads the same two (event_gaps).
         self.assertEqual(
             summary["itl_ms"],
             {"n": 6, "p50": 16.7, "p95": 98.0, "p99": 98.0, "max": 98.0},
         )
         self.assertEqual(
             summary["gap_ms"],
-            {"n": 5, "p50": 50.0, "p95": 100.0, "p99": 100.0, "max": 100.0},
+            {"n": 6, "p50": 50.0, "p95": 2900.0, "p99": 2900.0, "max": 2900.0},
+        )
+        self.assertEqual(
+            clients.event_gaps(records[3]), [(2000.0, 2100.0), (2100.0, 5000.0)]
         )
         self.assertEqual(summary["untimed"], {"requests": 1, "tokens": 1})
+
+        def intervals(kind, chunks_ms):
+            return clients.decode_intervals({"kind": kind, "chunks_ms": chunks_ms})
+
         self.assertEqual(
-            clients.decode_intervals([100.0, 150.0, 151.0, 152.0, 250.0])[1],
+            intervals("done", [100.0, 150.0, 151.0, 152.0, 250.0])[1],
             [50 / 3] * 3 + [98.0],
         )
         self.assertEqual(
-            clients.decode_intervals([0.0, 20.0, 40.0, 41.0], whole=False),
-            ([20.0, 20.0], [20.0]),
+            intervals("cut", [0.0, 20.0, 40.0, 41.0]), ([20.0, 20.0], [20.0])
         )
         # Chunks of one event time nothing.
-        self.assertEqual(clients.decode_intervals([0.0, 5.0, 8.0]), ([], []))
+        self.assertEqual(intervals("done", [0.0, 5.0, 8.0]), ([], []))
         # Fourteen tokens in a minute; each whole answer's time per output
         # token after its first, from its first chunk to its last over its
         # tokens by its usage (150 ms over eight) or, without, a chunk a
@@ -3677,6 +3714,34 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertIn("G4: a client gap of 12.00 s, past 10 s", failures)
         self.assertIn("G9: 4096 bytes owed at the end of l-n16", failures)
 
+    def test_an_unanswered_requests_open_gap_reads_alike_everywhere(self):
+        # A request streamed two chunks, then nothing for 11.85 s, until its
+        # client stopped waiting 12 s after its send. The stall guard fails
+        # that gap, and the level's requests summarized again, which the
+        # scorecard and a soak's thirds read, hold it as their largest, where
+        # they held the 100 ms of the request before it.
+        self.level(
+            8,
+            [0.0, 100.0],
+            events=[
+                {
+                    "kind": "unanswered",
+                    "t": 13.0,
+                    "start": 1.0,
+                    "client": 0,
+                    "role": "agent",
+                    "tag": "agent8-t1",
+                    "chunks_ms": [100.0, 150.0],
+                    "error": "Deadline: a request still streaming",
+                }
+            ],
+        )
+        self.assertIn(
+            "G4: a client gap of 11.85 s, past 10 s", self.judged()["failures"]
+        )
+        events = check.Run(self.directory, "l").servers["l-n8"]["events"]
+        self.assertEqual(check.summarized(events, 60, 1)["gap_ms"]["max"], 11850.0)
+
     def test_metal_held_by_nothing_must_not_rise_over_a_level(self):
         def held(memory, charged, footprint, kv, states):
             return load_sample(
@@ -3725,9 +3790,14 @@ class LoadScenarioTests(unittest.TestCase):
                 )
             )
 
-    def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
-        def request(start, ttft):
-            return {
+    def soaked(self, requests, footprints, events=()):
+        """Load run l's check, its N=1 a soak of a minute: `requests` as
+        (start, ttft_ms, output tokens), each answered whole in three chunks
+        50 ms apart; a /status sample at each time of `footprints`, with that
+        footprint in MiB beside 1,000 MiB of Metal memory; and its clients'
+        other `events`."""
+        records = [
+            {
                 "kind": "done",
                 "t": start + 1,
                 "client": 0,
@@ -3738,12 +3808,13 @@ class LoadScenarioTests(unittest.TestCase):
                 "queue_ms": 0.0,
                 "prompt": 10,
                 "cached": 0,
-                "out": 3,
+                "out": tokens,
                 "chunks_ms": [ttft, ttft + 50.0, ttft + 100.0],
             }
-
-        def sample(t, footprint):
-            return status(
+            for start, ttft, tokens in requests
+        ]
+        samples = [
+            status(
                 t,
                 memory_actual__current_bytes=1000 << 20,
                 memory_governor__charged_bytes=1200 << 20,
@@ -3751,18 +3822,7 @@ class LoadScenarioTests(unittest.TestCase):
                 kv__allocated_bytes=100 << 20,
                 state__allocated_bytes=300 << 20,
             )
-
-        # A soak of a minute: its second third's first tokens took 100 ms and
-        # its last's 130, more than 10 % more; its decode gaps and its output
-        # held; the footprint outside Metal memory was 500 MiB on average
-        # over its second third and 540 over its last, within 10 %.
-        records = [request(at, 100.0) for at in (5.0, 25.0, 30.0)]
-        records += [request(at, 130.0) for at in (45.0, 50.0)]
-        samples = [
-            sample(0, 1400),
-            sample(10, 1450),
-            sample(30, 1500),
-            sample(50, 1540),
+            for t, footprint in footprints.items()
         ]
         values = [(s["t"], clients.load_values(s["status"])) for s in samples]
         write_jsonl(
@@ -3770,12 +3830,25 @@ class LoadScenarioTests(unittest.TestCase):
             [
                 {"kind": "start", "t": 0.0, "scenario": "load", "n": 1, "soak": True},
                 *records,
+                *events,
                 level_summary(1, 60, records, values),
                 {"kind": "end", "t": 61.0},
             ],
         )
         write_jsonl(self.directory / "l-n1.status.jsonl", samples)
-        result = self.judged()
+        return self.judged()
+
+    def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
+        # A soak of a minute: its second third's first tokens took 100 ms and
+        # its last's 130, more than 10 % more; its decode gaps and its output
+        # held; the footprint outside Metal memory was 500 MiB on average
+        # over its second third and 540 over its last, within 10 %.
+        result = self.soaked(
+            [(at, 100.0, 3) for at in (5.0, 25.0, 30.0)]
+            + [(at, 130.0, 3) for at in (45.0, 50.0)],
+            {0: 1400, 10: 1450, 30: 1500, 50: 1540},
+        )
+        self.assertEqual(result["invalid"], [])
         self.assertEqual(
             [f for f in result["failures"] if f.startswith("Soak")],
             [
@@ -3811,6 +3884,94 @@ class LoadScenarioTests(unittest.TestCase):
             windows[6],
             "l-n1 soak 30-35 s: first token p50 100 ms, p99 100 ms; decode gaps p99 "
             "50 ms; 0.6 tokens/s; requests {'done': 1}; " + memory.format("500.0"),
+        )
+
+    def test_a_soak_fails_output_that_fell_and_a_rise_by_a_measures_size(self):
+        def drifted(last, footprints):
+            """The soak's drift failures, its second third's two requests
+            writing 20 tokens each and its last's 20 and `last`."""
+            result = self.soaked(
+                [(at, 100.0, 20) for at in (25.0, 30.0, 45.0)] + [(50.0, 100.0, last)],
+                footprints,
+            )
+            self.assertEqual(result["invalid"], [])
+            return [f for f in result["failures"] if f.startswith("Soak")]
+
+        failed = (
+            "Soak: l-n1's {} from its load window's second third to its last, more "
+            "than 10 % worse"
+        )
+        level = {0: 1400, 30: 1500, 50: 1540}
+        # Output is the measure a fall of is worse: 40 tokens in the second
+        # third's 20 s, then 34, 15 % fewer, where 38 are within 10 %.
+        self.assertEqual(
+            drifted(14, level), [failed.format("output went from 2.0 to 1.7 tokens/s")]
+        )
+        self.assertEqual(drifted(18, level), [])
+        # A footprint 100 MiB under the Metal memory that fell another 5 is no
+        # worse, where 10 % of -100 made any fall of less than 10 a failure;
+        # one that rose 15, more than a tenth of its size, is.
+        self.assertEqual(drifted(20, {0: 900, 30: 900, 50: 895}), [])
+        self.assertEqual(
+            drifted(20, {0: 900, 30: 900, 50: 915}),
+            [failed.format("footprint outside Metal went from -100.0 to -85.0 MiB")],
+        )
+
+    def test_a_soak_measure_a_third_did_not_sample_is_not_judged(self):
+        requests = [(at, 100.0, 3) for at in (25.0, 30.0, 45.0, 50.0)]
+        unsampled = "soak: l-n1's {} has no sample in its load window's {}"
+        # Its /status polls failed from 40 s on, so no sample of its last
+        # third holds the footprint: the leak line passed unjudged, and the
+        # failed polls went unread.
+        result = self.soaked(
+            requests,
+            {0: 1400, 10: 1450, 30: 1500},
+            events=[
+                {"kind": "status_error", "t": t, "error": "timed out"}
+                for t in (45.0, 50.0)
+            ],
+        )
+        self.assertEqual(
+            result["invalid"],
+            [unsampled.format("footprint outside Metal", "last third")],
+        )
+        self.assertIn(
+            "l-n1 soak: 2 /status polls failed, the first at 45 s: timed out",
+            result["notes"],
+        )
+        self.assertIn(
+            "l-n1 soak, its load window's second third then its last: first token "
+            "p50 100.0 then 100.0 ms; first token p99 100.0 then 100.0 ms; decode "
+            "gap p99 50.0 then 50.0 ms; output 0.3 then 0.3 tokens/s",
+            result["notes"],
+        )
+        # Sampled in neither third.
+        result = self.soaked(requests, {0: 1400, 10: 1450})
+        self.assertEqual(
+            result["invalid"],
+            [
+                unsampled.format(
+                    "footprint outside Metal", "second third and last third"
+                )
+            ],
+        )
+        # No request sent in its last third had a first token: its first
+        # tokens and decode gaps are not judged there, and its output fell to
+        # nothing.
+        result = self.soaked(requests[:2], {0: 1400, 10: 1450, 30: 1500, 50: 1540})
+        self.assertEqual(
+            result["invalid"],
+            [
+                unsampled.format(measure, "last third")
+                for measure in ("first token p50", "first token p99", "decode gap p99")
+            ],
+        )
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("Soak")],
+            [
+                "Soak: l-n1's output went from 0.3 to 0.0 tokens/s from its load "
+                "window's second third to its last, more than 10 % worse"
+            ],
         )
 
     def test_a_soak_names_itself_and_samples_its_leak_lines(self):

@@ -135,7 +135,7 @@ for the workloads, memory pressure, SSD settings and limitations, and
 
 Measured on a 16 GB M4 Mac mini (10-core GPU), each model started as the
 desktop app starts it, with four requests, its vision projector and its
-DFlash2 draft, and with the desktop app and ChatGPT/Codex closed. Its Metal
+DFlash2 draft, and with the desktop app and other apps closed. Its Metal
 budget is 10.84 GiB, so the routed experts a model does not hold stream from
 the SSD:
 

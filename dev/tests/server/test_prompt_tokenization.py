@@ -1,3 +1,4 @@
+import json
 import random
 import unicodedata
 import unittest
@@ -605,3 +606,18 @@ class SaltedRequestTests(HarnessTestCase):
                 )
                 self.assertEqual(status, 400, payload)
                 self.assertIn("cache_salt must be a non-empty string", payload.decode())
+
+
+class ServedLanesTests(HarnessTestCase):
+    def test_a_server_keeps_prompts_for_the_lanes_its_engine_announces(self):
+        # The server sizes the cache by the lanes of its engine's Ready, four
+        # prompts a lane, and /status reports it: 16 for the default's four
+        # lanes and 256 for 64.
+        for lanes, capacity in ((4, 16), (64, 256)):
+            with self.subTest(lanes=lanes):
+                harness = self.harness(lanes=lanes)
+                status, _, payload = harness.request("GET", "/status")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(
+                    json.loads(payload)["tokenizer_cache"]["capacity"], capacity
+                )

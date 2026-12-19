@@ -8,7 +8,7 @@
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
-// prefill tile (prefill) beside them; past 64 a gate/up pair runs as two plans. mix and low are a hyper-connection
+// prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
 // mix's up projection of four streams of columns with the stream average as its epilogue, and its down projection with
 // the low step (LinearEpilogue::HyperMix and HyperLow), on the tiles that apply them, and on each tile followed by the
 // step's own dispatch (+apart).

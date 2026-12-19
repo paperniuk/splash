@@ -20,7 +20,7 @@ constexpr uint64_t kPendingBytes = BLOCK_INDEXER_PENDING * kKeyBytes;
 // BLOCK_INDEXER_SCORE_BLOCKS blocks, at most kScoreSteps, as few as leave the
 // dispatch kScoreGroups threadgroups: the threadgroups of each of `rowTiles`
 // row tiles over `blockTiles` steps (the score kernels' grid x), none for no
-// step. Both are the same on every GPU (e7c6d7ba4): kScoreGroups keeps an
+// step. Both are the same on every GPU (#1088): kScoreGroups keeps an
 // 80-core Ultra fed at 32K tokens, whose history is 256 steps, a step a
 // threadgroup, and a longer history loops up to kScoreSteps steps a
 // threadgroup before the dispatch grows.
@@ -78,6 +78,7 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
                               const LayoutRows &rows) {
   requireLayoutRows(rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
+  requireDefaultEpsilon(queryNorm, "indexer query norm");
   const uint64_t count = rows.rows;
   requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");
   requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");
@@ -111,6 +112,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
                            const IndexerSequence &sequence, bool precise) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   // A sequence's rows complete at most the blocks its last row ends, the
   // first of them reaching back into its pending keys.
   if (blocks.count > completeBlocks(sequence.firstPosition, sequence.rows) -
@@ -198,6 +200,7 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
                                const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
                                const IndexerTreeRows &rows, bool precise) {
   const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows);
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   graph.add(poolPipeline(true, precise),
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
@@ -213,6 +216,8 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
                                       float ropeScale, const IndexerTreeRows &rows, bool precise) {
   const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
+  requireDefaultEpsilon(queryNorm, "indexer query norm");
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   const uint64_t count = rows.rows;
   requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");
   requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");

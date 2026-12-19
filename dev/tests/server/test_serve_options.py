@@ -13,6 +13,7 @@ from server import images, serve_options
 from server import server as api
 from server.chat_format import REASONING_EFFORTS
 from server.origins import ANY_ORIGIN
+from server.videos import MUSE_VIDEO
 
 ROOT = Path(__file__).resolve().parents[3]
 # Each parser, with the arguments it requires.
@@ -501,6 +502,25 @@ class ServeOptionsTests(unittest.TestCase):
             with self.subTest(parser=parse.__module__):
                 self.assertEqual(parse(required).decode_gap, engine)
 
+    def test_the_decode_gaps_floor_is_the_engines(self):
+        # --decode-gap's help, here and in the app, names the fewest rows a
+        # prompt's prefill takes at once beside requests that decode: the
+        # engine's floor (Scheduler::kFloorRows, runtime/engine/Scheduler.hpp),
+        # which neither text reads.
+        source = (ROOT / "runtime/engine/Scheduler.hpp").read_text()
+        floor = re.search(r"kFloorRows = (\d+);", source).group(1)
+        option = next(
+            option
+            for option in serve_options.SERVE_OPTIONS
+            if option.flag == "--decode-gap"
+        )
+        self.assertEqual(re.findall(r"(\d+) rows", option.options["help"]), [floor])
+        app = (ROOT / "app/Sources/Splash/Preferences.swift").read_text()
+        text = re.search(
+            r'flag: "--decode-gap", title: "[^"]*",\s*help: "([^"]*)"', app
+        ).group(1)
+        self.assertEqual(re.findall(r"(\d+) tokens", text), [floor])
+
     def test_queue_size_follows_the_lanes(self):
         # Auto admits twice the lanes, at least 32; a size set stays, and one
         # below the lanes is raised to them, by both parsers.
@@ -770,6 +790,7 @@ class ServeOptionsTests(unittest.TestCase):
                         api.parse_args([*required, *options]),
                         args.model_root,
                         61433 if name.startswith("relaunch") else None,
+                        video_format=MUSE_VIDEO if name.startswith("video") else None,
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )

@@ -26,6 +26,7 @@
 #include <span>
 #include <sstream>
 #include <utility>
+#include <variant>
 
 namespace splash::engine {
 namespace {
@@ -65,8 +66,11 @@ void requireStartupHeadroom(const MemoryGovernor::HostMemoryProvider &hostMemory
 // The format of a persistent cache's files and of what its copies hold. A
 // change to either, such as a fix to a kernel that writes KV or state or a
 // change to the block identities its labels record (blockIdentity), bumps
-// it, so that no start takes back copies of the old one.
-constexpr uint32_t kPersistentCacheFormat = 2;
+// it, so that no start takes back copies of the old one. 3: every key went
+// through the reference implementation's RoPE frequencies
+// (model::rotaryInverseFrequencies), where format 2's went through others up
+// to an ulp apart.
+constexpr uint32_t kPersistentCacheFormat = 3;
 // How long a start waits for the cache directory another process holds: one
 // that is closing has finished its flush, or been stopped by the server, by
 // then (supervision::kStop).
@@ -1722,8 +1726,13 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
   model.simdgroupMma = operators.calibration().simdgroupMma;
-  model.plannedBytes = [layers](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+  // How its FFNs end, as its layout says (QwenTargetDimensions::ffnEndsOnResidual).
+  const ops::AneFfn::End end =
+      std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
+          ? ops::AneFfn::End::Residual
+          : ops::AneFfn::End::PostNorm;
+  model.plannedBytes = [layers, end](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end);
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -1750,8 +1759,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, on](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                                                             bool timeChunks) {
+  model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
+                                                                  bool timeChunks) {
     AneFfnPrepared prepared;
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
       // The chunks are timed on a split of their own, of the same program,
@@ -1759,7 +1768,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
       if (timeChunks)
         prepared.chunks =
             ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
-      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled);
+      prepared.split =
+          std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
       prepared.error = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;

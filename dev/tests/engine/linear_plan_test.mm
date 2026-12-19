@@ -958,6 +958,17 @@ void ggufPlans() {
   rejects([&] { (void)Linear::plan({{5120, 64}, 128, kNone}, {.tile = LinearTile::GgufPrefill, .splits = 4},
                                    FloatOutput::BFloat16); },
           "block prefill splits take whole 32-input groups", "the prefill tile split 64 inputs four ways");
+  // The int8 prefill tile has no gate pass: it takes a SwiGLU's up-with-gate plan, after its gate's own, and no
+  // gate/up pair.
+  const LinearConfig int8Prefill{.tile = LinearTile::GgufPrefillInt8};
+  (void)Linear::plan({{17408, 5120}, kMaximumDecodeTileRows, LinearEpilogue::UpWithGate}, int8Prefill,
+                     FloatOutput::BFloat16);
+  rejects(
+      [&] {
+        (void)Linear::plan({{17408, 5120}, kMaximumDecodeTileRows, LinearEpilogue::GateUp}, int8Prefill,
+                           FloatOutput::BFloat16);
+      },
+      "the int8 prefill tile runs no gate/up pair: it has no gate pass", "a gate/up pair took the int8 prefill tile");
   // No plan spreads its walks: Apple9's staged tile walks in lockstep, and Apple10 and Apple11 run the matrix and
   // prefill tiles.
   const Projection iq = blockProjection(5120, 17408, 1, GGUF_FMT_IQ2XXS);

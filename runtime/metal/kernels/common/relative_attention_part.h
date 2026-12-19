@@ -297,8 +297,8 @@ RELATIVE_INLINE inline void relative_attention_pages(
     // value product orders its reads of the weights before these writes. It
     // stays for macOS 26.5's driver, which miscomputed a step whose products
     // read threadgroup memory (the queries and states above) and whose lanes
-    // then wrote other threadgroup memory (`own`) with no barrier between
-    // (16aba88ae): do not remove it without that driver's stress. The first
+    // then wrote other threadgroup memory (`own`) with no barrier between:
+    // do not remove it without that driver's stress. The first
     // step of a General part, after the staging's barrier, runs without it,
     // as that stress found safe.
     if (!General || !opening) threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -706,8 +706,8 @@ class ServeOption:
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
     # effort turning its reasoning on and off; and thinking_budget, whether
-    # the prompt or the model opens the reasoning a budget caps). None:
-    # every model.
+    # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
+    # None: every model.
     needs: str | None = None
     apple7_or_8_only: bool = False
 
@@ -1400,7 +1400,7 @@ SERVE_OPTIONS = (
             "Q8_0 ones, rotated PQ2_0 decode and attention over the INT8 KV "
             "cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2 and Qwen4-35B-A3B, and auto for "
+            "for Inkling-2, Qwen4-35B-A3B and Muse Glimmer, and auto for "
             "every other model)",
         ),
         engine=EngineArgument("--activations"),

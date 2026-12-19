@@ -73,6 +73,13 @@ public:
   // Bytes [offsetBytes, offsetBytes + lengthBytes) of this view, as
   // MetalBackend::view makes them of its backend's buffers.
   [[nodiscard]] MetalBuffer view(uint64_t offsetBytes, uint64_t lengthBytes) const;
+  // Whether the first `bytes` bytes of this view and of `other` (its first
+  // `otherBytes`) hold a byte in common: views of one allocation whose ranges
+  // intersect, at whatever offsets. Metadata only, as sameView.
+  [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes) const noexcept {
+    return overlaps(other, bytes, bytes);
+  }
+  [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes, uint64_t otherBytes) const noexcept;
 
 private:
   struct Impl;

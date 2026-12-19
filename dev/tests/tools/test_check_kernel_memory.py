@@ -90,17 +90,17 @@ HANDOFF(captured, PLAIN) {
 
 // A matrix product of tensors over device memory, which reads the partials or
 // writes them.
-#define PRODUCT(Name, Left)                                                     \
-  kernel void Name(device float *partials [[buffer(0)]],                        \
-                   device bfloat *weights [[buffer(1)]],                        \
-                   device atomic_uint *counter [[buffer(2)]],                   \
-                   device float *output [[buffer(3)]],                          \
-                   uint group [[threadgroup_position_in_grid]],                 \
-                   uint tid [[thread_index_in_threadgroup]]) {                  \
-    constexpr auto shape = matmul2d_descriptor(                                 \
-        16, 8, 32, false, true, false, matmul2d_descriptor::mode::multiply);    \
-    matmul2d<shape, execution_simdgroup> product;                               \
-    auto left = tensor(Left, extents<int, 32, 16>(), array<int, 2>{1, 32});     \
+#define PRODUCT(Name, Left)                                                     \\
+  kernel void Name(device float *partials [[buffer(0)]],                        \\
+                   device bfloat *weights [[buffer(1)]],                        \\
+                   device atomic_uint *counter [[buffer(2)]],                   \\
+                   device float *output [[buffer(3)]],                          \\
+                   uint group [[threadgroup_position_in_grid]],                 \\
+                   uint tid [[thread_index_in_threadgroup]]) {                  \\
+    constexpr auto shape = matmul2d_descriptor(                                 \\
+        16, 8, 32, false, true, false, matmul2d_descriptor::mode::multiply);    \\
+    matmul2d<shape, execution_simdgroup> product;                               \\
+    auto left = tensor(Left, extents<int, 32, 16>(), array<int, 2>{1, 32});     \\
     auto right = tensor(weights, extents<int, 32, 8>(), array<int, 2>{1, 32});
 PRODUCT(multiplied, reinterpret_cast<device bfloat *>(partials))
   PUBLISH

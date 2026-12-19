@@ -32,6 +32,7 @@ from pathlib import Path
 from dev.benchmarks import abba
 from dev.benchmarks.serving import clients
 from dev.benchmarks.serving.run import (
+    CONVERSATION_SCENARIOS,
     IDLE_SAMPLE_SECONDS,
     SERVER_FAILURES,
     TIMED_SCENARIOS,
@@ -116,9 +117,12 @@ STORE_HORIZON_S = 60
 # has the whole rate. A server from 1.9.0 on holds long prompts to
 # LONG_PROMPT_SHARE (the engine's SchedulerConfig::longPromptShare), which
 # /status does not report. CHUNK_TOKENS is the engine's prefill chunk
-# (SPLASH_PREFILL_TOKEN_BUDGET), and the serving benchmark's tests hold each
-# of these to the engine's source.
+# (SPLASH_PREFILL_TOKEN_BUDGET) and DEFAULT_LANES the lanes it runs unless
+# told otherwise (SPLASH_DEFAULT_LANES), which a run without a /status
+# sample, or one whose server reports no lanes, is judged at; the serving
+# benchmark's tests hold each of these to the engine's source.
 CHUNK_TOKENS = 2048
+DEFAULT_LANES = 4
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
 DECODE_SHARE = 0.5
@@ -137,8 +141,6 @@ LONG_PROMPT_SHARE = 0.35
 # where the work ahead takes under 151 s.
 FIRST_TOKEN_MARGIN = 1.5
 THERMAL_HOT = ("serious", "critical")
-# The scenarios whose runs end in clients.write_summary's summary.
-CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
 # Conversation: a growing turn's request (clients.GROWING_TURNS) finds at
 # least this share cached of the tokens its prompt shares with its
 # conversation's previous one (shared_tokens), of the whole KV pages
@@ -165,8 +167,9 @@ GROWING_TTFT_FLOOR_S = 10
 # check notes it.
 FOREIGN_CPU_PERCENT = 24
 # Soak: a soak's load window in thirds, the first the ramp's and the caches'
-# filling; each of SOAK_MEASURES of its last at most this share worse than
-# of its second.
+# filling; each of SOAK_MEASURES of its last worse than of its second by at
+# most this share of the second's size: its absolute value, as a measure that
+# is a difference, the footprint outside Metal memory, may be below zero.
 SOAK_DRIFT = 0.1
 # A load scorecard's rows (scorecard): a level's output tokens a second, then
 # of all its requests and of each role's, its whole answers and each of
@@ -306,18 +309,14 @@ class Run:
         its servers, as (seconds, seconds into the run at its end): those of
         each request answered, whole or until its client gave up on it, and
         of each unanswered one up to when the client stopped waiting for
-        it."""
+        it (clients.event_gaps)."""
         found = []
         for record in self.events if server is None else self.servers[server]["events"]:
             if record.get("kind") not in ("done", "cut", "unanswered"):
                 continue
-            chunks = record.get("chunks_ms") or []
-            if record["kind"] == "unanswered":
-                chunks = [*chunks, (record["t"] - record["start"]) * 1000]
             found += [
                 ((later - earlier) / 1000, record["start"] + later / 1000)
-                for earlier, later in zip(chunks, chunks[1:])
-                if later - earlier >= clients.TOKEN_EVENT_MS
+                for earlier, later in clients.event_gaps(record)
             ]
         return found
 
@@ -337,7 +336,8 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     DONE for a reason that is not the server's (G8 judges those), it served
     another build, the experts did not stream from the start when they
     were to, or a decode measurement lacks its output token count. check_run
-    adds a conversation run whose turns it cannot judge (unjudged)."""
+    adds a conversation run whose turns it cannot judge (unjudged) and a soak
+    with a measure it cannot judge (soak)."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -719,16 +719,17 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     while it waited, which may take the prefill time its long-prompt share
     leaves while it and the long ones in flight prefill, as far as they had
     work; and what later arrivals' turns may take from it: its server's lanes
-    less one, seven at most, times its own prompt's time at that rate, up to
-    MOST_OVERTAKEN_S, or as many units of its G and the decode those owe where
-    that is longer. The rate is the tokens its answered requests prefilled
-    (prompt less cached) over the time from the first one's send to the last
-    one's end."""
+    (DEFAULT_LANES where the run's first /status sample names none, or the
+    run has no sample) less one, seven at most, times its own prompt's time
+    at that rate, up to MOST_OVERTAKEN_S, or as many units of its G and the
+    decode those owe where that is longer. The rate is the tokens its
+    answered requests prefilled (prompt less cached) over the time from the
+    first one's send to the last one's end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
-    status = run.samples[0]["status"]
-    lanes = value(status, "memory_plan.budget.maximum_batch_width")
+    status = run.samples[0]["status"] if run.samples else {}
+    lanes = value(status, "memory_plan.budget.maximum_batch_width", DEFAULT_LANES)
 
     def prefilled(record):
         return record["prompt"] - (record.get("cached") or 0)
@@ -1159,23 +1160,28 @@ def summarized(events: list[dict], seconds: float, windows: int, samples=()) -> 
     recorded them."""
     totals = clients.LoadSummary(seconds, windows)
     for record in events:
-        if record.get("kind") in clients.SERVED + clients.FAILED + ("refused",):
+        if record.get("kind") in clients.LOAD_OUTCOMES:
             totals.add(record)
     return totals.summary(list(samples))
 
 
-def soak(run: Run) -> tuple[list[str], list[str]]:
+def soak(run: Run) -> tuple[list[str], list[str], list[str]]:
     """Soak, on each level of a load run with --soak: its windows read out
     (its summary's, soak_window), and its load window in thirds, its
     requests and samples summarized again (clients.LoadSummary), each of
-    SOAK_MEASURES of the last at most SOAK_DRIFT worse than of the second.
-    Returns the failures and the notes."""
+    SOAK_MEASURES of the last worse than of the second by at most SOAK_DRIFT
+    of the second's size. A measure that either third has no sample of is
+    not judged, and its level measured nothing: first tokens or decode gaps
+    where no request sent in the third had one, a gauge where no /status
+    sample fell in it. The /status polls that failed (the level's
+    status_error events), which leave a third fewer samples or none, are
+    noted. Returns the invalid reasons, the failures and the notes."""
 
     def measure(third, path):
         found = clients.dig(third, path)
         return found[1] / (1 << 20) if isinstance(found, list) else found
 
-    failures, notes = [], []
+    reasons, failures, notes = [], [], []
     for name, server in run.servers.items():
         events = server["events"]
         start = next((e for e in events if e.get("kind") == "start"), {})
@@ -1183,15 +1189,30 @@ def soak(run: Run) -> tuple[list[str], list[str]]:
         if not start.get("soak") or summary is None:
             continue
         notes += [soak_window(name, row) for row in summary["windows"]]
+        unpolled = [e for e in events if e.get("kind") == "status_error"]
+        if unpolled:
+            notes.append(
+                f"{name} soak: {len(unpolled)} /status polls failed, the first at "
+                f"{unpolled[0]['t']:g} s: {unpolled[0]['error']}"
+            )
         samples = [(s["t"], clients.load_values(s["status"])) for s in server["status"]]
         _, second, last = summarized(events, summary["seconds"], 3, samples)["windows"]
         compared = []
         for label, path, unit, worse in SOAK_MEASURES:
             before, after = measure(second, path), measure(last, path)
-            if before is None or after is None:
+            unsampled = [
+                f"{third} third"
+                for third, found in (("second", before), ("last", after))
+                if found is None
+            ]
+            if unsampled:
+                reasons.append(
+                    f"soak: {name}'s {label} has no sample in its load window's "
+                    + " and ".join(unsampled)
+                )
                 continue
             compared.append(f"{label} {before:,.1f} then {after:,.1f} {unit}")
-            if worse * (after - before) > SOAK_DRIFT * before:
+            if worse * (after - before) > SOAK_DRIFT * abs(before):
                 failures.append(
                     f"Soak: {name}'s {label} went from {before:,.1f} to "
                     f"{after:,.1f} {unit} from its load window's second third to "
@@ -1201,7 +1222,7 @@ def soak(run: Run) -> tuple[list[str], list[str]]:
             f"{name} soak, its load window's second third then its last: "
             + "; ".join(compared)
         )
-    return failures, notes
+    return reasons, failures, notes
 
 
 def check_run(
@@ -1219,7 +1240,7 @@ def check_run(
     (write_notes), a drift run its comparisons too (drift); one whose turns
     cannot be judged (unjudged) is invalid instead. A load
     run's check notes its summaries (load_notes), and judges a soak's drift
-    (soak)."""
+    (soak); a soak with a measure it cannot judge is invalid too."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
@@ -1239,7 +1260,8 @@ def check_run(
         result["notes"] += drift_notes
     if scenario == "load":
         result["notes"] += load_notes(run)
-        soak_failures, soak_notes = soak(run)
+        soak_invalid, soak_failures, soak_notes = soak(run)
+        result["invalid"] += soak_invalid
         result["failures"] += soak_failures
         result["notes"] += soak_notes
     if scenario in TIMED_SCENARIOS:
