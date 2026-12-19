@@ -7,6 +7,7 @@
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MessageGate.h"
 #include "metal/abi/MoE.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
@@ -364,9 +365,14 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
-    if (name.starts_with("block_residual_mix") && name.find("_rows") == std::string_view::npos &&
-        name.find("_sums") == std::string_view::npos && name.find("_chunks") == std::string_view::npos)
+    if (name.starts_with("block_residual_mix"))
         return BLOCK_RESIDUAL_MIX_THREADS;
+    // The gates' whole 16-row tile takes a simdgroup a worker's columns: 768
+    // threads for a 2,304-value row, where the M1 Pro compiles it for 384. The
+    // sliced tiles keep their own limit (576 at F32), which plans' four or six
+    // slices fit; forced to 768, the F32 apply of three gates took 13% longer.
+    if (name == "message_gate_apply_f32_m16" || name == "message_gate_apply_bf16_m16")
+        return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
     return 0;
 }
 
@@ -385,10 +391,19 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
 // (is_function_constant_defined, as kMoeStagedOnly) are not counted. The check
 // reads the function's declarations once per pipeline created, never per
 // dispatch.
+//
+// On Apple7/8 a function with an Apple7/8 instance in the library (`name`
+// plus "_apple7") compiles as that instance under the same pipeline name, so
+// that no op or plan tells the families apart: the block residual mixes'
+// precise scores.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
     NSString *key = checkedNSString(name, "pipeline name");
+    if (apple7Or8) {
+        NSString *apple7 = [key stringByAppendingString:@"_apple7"];
+        if ([source.functionNames containsObject:apple7]) key = apple7;
+    }
     id<MTLFunction> function = nil;
     if (apple7Or8) {
         function = [source newFunctionWithName:key];
