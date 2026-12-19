@@ -136,19 +136,21 @@ inline void load_inputs(device const bfloat *x, uint input_size, uint k0, sgmatr
 }
 
 // load_inputs over `live` rows: the rows past them read row live - 1, so that a tile reads no row past a chunk's.
-// Their sums are not stored (prefill_store). A clamped row costs less than a predicated load on Apple7/8. One pointer
-// a lane and 32-bit row offsets, as load_inputs: a 64-bit address a row took 8 more loads and 10 more integer
-// operations a step.
+// Their sums are not stored (prefill_store). A clamped row costs less than a predicated load on Apple7/8. load_inputs'
+// lane pointer and 32-bit row offsets from it, signed (a lane's rows may all be past live): a 64-bit address a row
+// took 8 more loads and 10 more integer operations a step, and a lane holds one 16-bit value for its clamp, its last
+// live row from its first: with the row and live - 1 apart, this loop set the registers of the Q8_0 and Q4_K kernels.
 template <uint FM>
 inline void load_live_inputs(device const bfloat *x, uint input_size, uint k0, sgmatrix::Lane l, uint live,
                              thread uint2 (&v)[FM][2]) {
   const uint k = k0 + 4 * (l.fm >> 1) + 16 * (l.fm & 1);
-  device const uint2 *first = reinterpret_cast<device const uint2 *>(x + k);
-  const uint row = input_size / 4;  // in uint2s: a row holds whole groups
+  device const uint2 *first = reinterpret_cast<device const uint2 *>(x + (l.fn * input_size + k));
+  const int row = int(input_size / 4);  // in uint2s: a row holds whole groups
+  const short last = short(live) - 1 - short(l.fn);
 #pragma unroll
   for (uint r = 0; r < FM; ++r)
 #pragma unroll
-    for (uint e = 0; e < 2; ++e) v[r][e] = first[min(8 * r + l.fn + e, live - 1) * row];
+    for (uint e = 0; e < 2; ++e) v[r][e] = first[int(min(short(8 * r + e), last)) * row];
 }
 
 // bf16 element j of v0 and of v1 as the B pair. With Lanes the bf16s are taken as 16-bit lanes, alike for every j,
