@@ -918,6 +918,8 @@ void trellisMoeTiles() {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       for (const bool trellis : {false, true}) {
         MoeShape shape = f.moeBlockShape();
+        // Trellis blocks come with one shared slice, as every target of oQh experts has (MoePlan's 16-row passes).
+        if (trellis && shape.sharedSlices != 1) continue;
         shape.trellisExperts = trellis;
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
           for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {

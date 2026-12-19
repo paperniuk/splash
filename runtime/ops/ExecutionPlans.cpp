@@ -199,9 +199,14 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     // Past the decode tiles' rows an oQh projection computes whole halves of the prefill tile (trellisStorageRows) where
     // the staged tile's row groups hold whole 8 rows or 16: a target of such ones prices a class at a half alone.
     const bool halves = kernels.trellis && tile == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows;
+    // Apple7/8 run a step of 57-64 rows on the prefill tile too (decodePassRows): it ends its class at the
+    // decode tiles' rows, as every other device's ends there, where an oQh target's kernels change
+    // (trellisKernelRows).
     const uint32_t tileRows = halves                            ? trellisStorageRows(rows, true)
                               : named                           ? plan.storageRows()
-                              : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
+                              : tile == LinearTile::GgufPrefill ? (rows <= kMaximumDecodeTileRows
+                                                                       ? 0
+                                                                       : (rows + kMaximumStagedRows - 1) / kMaximumStagedRows)
                                                                 : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
     const LinearConfig int8 = kernels.decodeInt8 ? selectProjection(calibration(), decodeLinear_.int8Activations(),
