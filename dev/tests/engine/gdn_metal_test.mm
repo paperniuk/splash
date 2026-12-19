@@ -11,6 +11,7 @@
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/ops/GDN.hpp"
+#include "../../../runtime/ops/KernelCalibration.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
 
@@ -1263,9 +1264,13 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
 
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
-  // Apple9 has no accelerators, whose kernels compute nothing there.
+  // The accelerators' blocks where plans take them (ExecutionPlans::gdnPrefill,
+  // MatmulLanes::Quads): Apple9 has no accelerators, whose kernels compute
+  // nothing there, and Apple7/8 emulate the tensor ops, whose blocks the M1
+  // Pro compiles for 0 threads at bf16 states.
   std::vector<GdnPrefillPlan> blocks{kAluBlocks};
-  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9) blocks.push_back(kAcceleratorBlocks);
+  if (splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes == splash::ops::MatmulLanes::Quads)
+    blocks.push_back(kAcceleratorBlocks);
   std::vector<GdnPrefillPlan> plans{kTokenScan};
   plans.insert(plans.end(), blocks.begin(), blocks.end());
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
