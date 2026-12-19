@@ -104,6 +104,11 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles, c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
+  // Apple7/8's prefill tiles hold one height from 41 rows to 64, where an oQh
+  // projection's kernel changes every 8 rows (trellisKernelRows): a class
+  // starts at each, so warmup creates them all (a few more chunks of <= 64 rows).
+  const bool trellisClasses = calibration().simdgroupMma;
+  uint32_t lastTrellis = 0;
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
@@ -113,11 +118,13 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;
     const uint32_t norm = hyperNorms ? hyperNormGroupRows(rows) : 0u;
     const auto passes = expertPasses(rows);
-    if (height || norm != lastNorm || !warmedPasses.contains(passes)) {
+    const uint32_t trellis = trellisClasses ? trellisKernelRows(rows, trellisStaged(calibration())) : 0;
+    if (height || norm != lastNorm || trellis != lastTrellis || !warmedPasses.contains(passes)) {
       first.push_back(rows);
       warmedPasses.insert(passes);
     }
     lastNorm = norm;
+    lastTrellis = trellis;
   }
   return first;
 }

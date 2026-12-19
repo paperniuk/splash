@@ -1025,7 +1025,8 @@ void postNormed(MetalBackend &backend, const Linear &linear) {
   if (const char *reason = AneFfn::unsupported(model.layers))
     fail(std::string("the split refuses the model: ") + reason);
   const Chunk buffers = chunk(backend, AneFfn::kMaximumRows, kMuseHidden);
-  const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
+  const std::unique_ptr<AneFfn> two = splitOf(backend, model, kShares, pipelinedRows(linear)),
+                                one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
   const uint64_t planned = AneFfn::plannedBytes(model.layers, kShares, AneFfn::End::PostNorm),
                  zeros = uint64_t{AneFfn::kMaximumRows} * kMuseHidden * sizeof(uint16_t),
                  allocated = two->allocatedBytes();

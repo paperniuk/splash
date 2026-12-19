@@ -225,8 +225,11 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(SGF_ATTENTION_SPLITS)
   PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16f, Heads, Group, HeadDim, Window,            \
                                 SplashAttentionTable16F, false)
 #define PAGED_ATTENTION_REDUCE_GATES_AFTER_QUERIES(Suffix, Heads, Group, HeadDim, Window)                     \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, true)         \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, true)
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, 0, true)             \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window,             \
+                                SplashAttentionTable16, true)                                                 \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16f, Heads, Group, HeadDim, Window,            \
+                                SplashAttentionTable16F, true)
 #define PAGED_ATTENTION_REDUCE_SINKS(Suffix, Heads, Group, HeadDim, Window)                                   \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, 0)      \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks_table16, Heads, Group, HeadDim, Window, \
