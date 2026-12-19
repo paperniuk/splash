@@ -131,6 +131,9 @@ struct AttentionVariant final {
   // full history); caps a sparse decode tile's split grid to the splits its
   // selected list can use instead of full committed history.
   uint32_t selectedBlocks = 0;
+  // Whether rotated layers use interleaved RoPE pairs (2i, 2i+1) rather than
+  // half-split NeoX pairs (i, i + RotaryPairs).
+  bool interleavedRope = false;
   bool operator==(const AttentionVariant &) const = default;
 };
 

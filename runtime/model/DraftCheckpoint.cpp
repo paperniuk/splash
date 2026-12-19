@@ -1,9 +1,13 @@
 #include "model/DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/GgufTarget.hpp"
 
+#include <algorithm>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,38 +15,92 @@
 namespace splash::model {
 namespace {
 
-// Whether a tensor's dtype is a quantization's storage: integers, which hold
-// codes (MLX's 4-bit ones eight to a U32), or 8-bit floats (F8_E4M3).
 bool quantizedStorage(const std::string &dtype) {
   return dtype.starts_with('U') || dtype.starts_with('I') || dtype.starts_with("F8");
 }
 
-// Plans one image from the checkpoint's BF16 tensors, which must have the
-// shapes the draft reads.
+enum class DraftStorage { Safetensors, Gguf, GgufWithMask };
+
+DraftStorage draftStorage(const std::filesystem::path &directory) {
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error)) return DraftStorage::Safetensors;
+  bool hasGguf = false, hasMask = false;
+  for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
+    if (!entry.is_regular_file(error) && !entry.is_symlink(error)) continue;
+    const auto ext = entry.path().extension();
+    if (ext == ".gguf") hasGguf = true;
+    else if (entry.path().filename() == "mask_embedding.safetensors") hasMask = true;
+    else if (ext == ".safetensors") return DraftStorage::Safetensors;
+  }
+  if (!hasGguf) return DraftStorage::Safetensors;
+  return hasMask ? DraftStorage::GgufWithMask : DraftStorage::Gguf;
+}
+
+const SourceTensor &requireBf16(const SafetensorsCheckpoint &checkpoint, const std::string &name,
+                                 const std::vector<uint64_t> &shape) {
+  const SourceTensor &tensor = checkpoint.require(name);
+  if (tensor.dtype != "BF16")
+    throw WeightStoreError("a DFlash2 draft loads from BF16 or ModelOpt NVFP4 tensors: " + name + " is " +
+                           tensor.dtype + (quantizedStorage(tensor.dtype)
+                                               ? ", quantized before loading in an unsupported format"
+                                               : ""));
+  if (tensor.shape != shape) throw WeightStoreError("source tensor shape does not match: " + name);
+  return tensor;
+}
+
+gguf::TensorRows storedRows(const SafetensorsCheckpoint &checkpoint, const std::string &name,
+                            const std::vector<uint64_t> &shape) {
+  const SourceTensor &tensor = requireBf16(checkpoint, name, shape);
+  return {name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file};
+}
+
+// Plans one image from a safetensors draft checkpoint: BF16 weights (quantized
+// to af4g64) or ModelOpt NVFP4 weights (packed into native NVFP4 planes).
 class Builder {
 public:
   Builder(const SafetensorsCheckpoint &checkpoint, std::string name, uint32_t layer, uint32_t type)
       : checkpoint_(checkpoint), image_(std::move(name), layer, type) {}
 
-  // A tensor copied as stored: a norm, a convolution's base kernel or a
-  // selector codebook.
   void stored(const std::string &name, const std::vector<uint64_t> &shape) {
-    const SourceTensor &tensor = require(name, shape);
-    image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file});
+    image_.copy(storedRows(checkpoint_, name, shape));
   }
 
-  // A projection of `columns` inputs: its parts' rows in order, af4g64 planes.
   void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
     std::vector<gguf::TensorRows> sources;
     uint64_t rows = 0;
+    uint32_t chosenFormat = GGUF_FMT_COUNT;
     for (const auto &[name, count] : parts) {
-      const SourceTensor &tensor = require(name + ".weight", {count, columns});
-      sources.push_back({name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, tensor.file,
-                         {.bfloat16 = &tensor}});
+      if (const SourceTensor *scales = checkpoint_.find(name + ".weight_scale")) {
+        const uint32_t formatId = columns % 256 == 0 ? GGUF_FMT_NVFP4 : GGUF_FMT_NVFP464;
+        const QuantFormat &format = kQuantFormats[formatId];
+        if (columns % format.block_elements != 0)
+          throw WeightStoreError("NVFP4 draft projection width is not a multiple of block size: " + name);
+        const SourceTensor &weight = requireTyped(name + ".weight", "U8", {count, columns / 2});
+        if (scales->dtype != "F8_E4M3" || scales->shape != std::vector<uint64_t>{count, columns / 16})
+          throw WeightStoreError("source tensor type or shape does not match: " + name + ".weight_scale");
+        const SourceTensor &scale2 = checkpoint_.require(name + ".weight_scale_2");
+        if (scale2.dtype != "F32" || (!scale2.shape.empty() && scale2.shape != std::vector<uint64_t>{1}))
+          throw WeightStoreError("source tensor type or shape does not match: " + name + ".weight_scale_2");
+        if (chosenFormat == GGUF_FMT_COUNT) chosenFormat = formatId;
+        else if (chosenFormat != formatId)
+          throw WeightStoreError("fused draft projection mixes formats: " + name);
+        gguf::TensorRows tr{name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, weight.file,
+                            {.codes = &weight, .scales = scales}};
+        tr.scale = {scale2.file, scale2.offset, scale2.bytes, count, false, false};
+        sources.push_back(std::move(tr));
+      } else {
+        const uint32_t formatId = GGUF_FMT_AF4G64;
+        const QuantFormat &format = kQuantFormats[formatId];
+        const SourceTensor &tensor = requireBf16(checkpoint_, name + ".weight", {count, columns});
+        if (chosenFormat == GGUF_FMT_COUNT) chosenFormat = formatId;
+        else if (chosenFormat != formatId)
+          throw WeightStoreError("fused draft projection mixes formats: " + name);
+        sources.push_back({name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, tensor.file,
+                           {.bfloat16 = &tensor}});
+      }
       rows += count;
     }
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, parts.begin()->first);
+    gguf::Repack repack = image_.planes(chosenFormat, rows, columns, parts.begin()->first);
     repack.sources = std::move(sources);
     image_.repack(std::move(repack));
   }
@@ -50,22 +108,87 @@ public:
   [[nodiscard]] gguf::Image finish() { return image_.finish(); }
 
 private:
-  // A draft loads from its release's BF16 tensors, which it quantizes itself.
-  // Another dtype is refused by name; a quantization's (quantizedStorage) is
-  // a draft quantized before, as an MLX 4-bit conversion of the release
-  // stores its projections (U32 codes beside scales and biases), and holds no
-  // tensor of the release's to read. A norm stored as F32 is only not BF16.
-  const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape) const {
+  const SourceTensor &requireTyped(const std::string &name, std::string_view dtype,
+                                   const std::vector<uint64_t> &shape) const {
     const SourceTensor &tensor = checkpoint_.require(name);
-    if (tensor.dtype != "BF16")
-      throw WeightStoreError("a DFlash2 draft loads from its release's BF16 tensors, which Splash quantizes itself: " +
-                             name + " is " + tensor.dtype +
-                             (quantizedStorage(tensor.dtype) ? ", as a draft quantized before stores it" : ""));
-    if (tensor.shape != shape) throw WeightStoreError("source tensor shape does not match: " + name);
+    if (tensor.dtype != dtype || tensor.shape != shape)
+      throw WeightStoreError("source tensor type or shape does not match: " + name);
     return tensor;
   }
 
   const SafetensorsCheckpoint &checkpoint_;
+  gguf::ImageBuilder image_;
+};
+
+// Plans one image from a GGUF DFlash2 checkpoint (e.g. dflash-*-Q4_K.gguf):
+// quantized projections keep their native GGUF planes, BF16 conv/selector
+// projections pack as Q8_0, F32 norms/conv_base narrow losslessly to BF16.
+class GgufDraftBuilder {
+public:
+  GgufDraftBuilder(const GgufFile &file, std::string name, uint32_t layer, uint32_t type)
+      : file_(file), image_(std::move(name), layer, type) {}
+
+  void maskEmbedding(const SafetensorsCheckpoint &sidecar, uint64_t hidden) {
+    image_.copy(storedRows(sidecar, std::string(kDraftMaskEmbedding), {hidden}));
+  }
+
+  void storedBf16FromFloat(const std::string &name, uint64_t elements) {
+    const GgufTensor &tensor = file_.require(name);
+    if (tensor.elements() != elements) throw WeightStoreError("GGUF draft tensor shape does not match: " + name);
+    if (tensor.type == ggml::kBF16) {
+      image_.copy({name, ggml::kBF16, tensor.offset, 1, elements * 2, {}, &file_.source(tensor.file)});
+    } else if (tensor.type == ggml::kF32) {
+      image_.copy({name, ggml::kF32, tensor.offset, 1, elements * 4, {}, &file_.source(tensor.file)},
+                  gguf::Conversion::NarrowToBfloat16);
+    } else {
+      throw WeightStoreError("GGUF draft norm/base tensor must be F32 or BF16: " + name);
+    }
+  }
+
+  void storedBf16(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor &tensor = file_.require(name);
+    if (tensor.type != ggml::kBF16 || tensor.rows() != rows || tensor.columns() != columns)
+      throw WeightStoreError("GGUF draft BF16 tensor type or shape does not match: " + name);
+    image_.copy({name, ggml::kBF16, tensor.offset, rows, columns * 2, {}, &file_.source(tensor.file)});
+  }
+
+  void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
+    std::vector<gguf::TensorRows> sources;
+    uint64_t rows = 0;
+    uint32_t chosenFormat = GGUF_FMT_COUNT;
+    const gguf::PlanOptions q8Options{.weights = gguf::Float16Weights::Q8_0};
+    for (const auto &[name, count] : parts) {
+      const GgufTensor &tensor = file_.require(name);
+      if (tensor.rows() != count || tensor.columns() != columns)
+        throw WeightStoreError("GGUF draft projection shape does not match: " + name);
+      gguf::TensorRows tr;
+      uint32_t formatId = GGUF_FMT_COUNT;
+      if (tensor.type == ggml::kBF16 || tensor.type == ggml::kF16) {
+        tr = gguf::float16Planes({name, tensor.type, tensor.offset, count, columns * 2, {}, &file_.source(tensor.file)},
+                                 columns, false, q8Options);
+        formatId = gguf_format_of(tr.type);
+      } else {
+        formatId = gguf_format_of(tensor.type);
+        if (formatId >= GGUF_FMT_COUNT)
+          throw WeightStoreError("unsupported GGUF draft tensor type: " + name);
+        const QuantFormat &format = kQuantFormats[formatId];
+        tr = {name, tensor.type, tensor.offset, count, ggufRowBytes(format, columns), {}, &file_.source(tensor.file)};
+      }
+      if (chosenFormat == GGUF_FMT_COUNT) chosenFormat = formatId;
+      else if (chosenFormat != formatId)
+        throw WeightStoreError("fused GGUF draft projection mixes formats: " + name);
+      sources.push_back(std::move(tr));
+      rows += count;
+    }
+    gguf::Repack repack = image_.planes(chosenFormat, rows, columns, parts.begin()->first);
+    repack.sources = std::move(sources);
+    image_.repack(std::move(repack));
+  }
+
+  [[nodiscard]] gguf::Image finish() { return image_.finish(); }
+
+private:
+  const GgufFile &file_;
   gguf::ImageBuilder image_;
 };
 
@@ -107,6 +230,42 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   return b.finish();
 }
 
+gguf::Image ggufLayerImage(const GgufFile &file, const DFlashDraftLayout &layout, uint32_t layer) {
+  GgufDraftBuilder b(file, "layer-" + std::to_string(layer) + ".bin", layer, 0);
+  const std::string p = "blk." + std::to_string(layer) + ".";
+  const uint64_t hidden = layout.hiddenSize, kv = uint64_t{layout.kvHeads} * layout.attentionHeadDimension;
+  const uint64_t convBaseElems = uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * SPLASH_DRAFT_CONVOLUTION_TAPS * hidden;
+  b.storedBf16FromFloat(p + "attn_norm.weight", hidden);
+  b.storedBf16FromFloat(p + "attn_conv_base", convBaseElems);
+  b.projection({{p + "attn_conv_proj.weight", layout.dynamicSize}}, hidden);
+  b.projection({{p + "attn_q.weight", layout.attentionSize}, {p + "attn_k.weight", kv}, {p + "attn_v.weight", kv}},
+               hidden);
+  b.storedBf16FromFloat(p + "attn_q_norm.weight", layout.attentionHeadDimension);
+  b.storedBf16FromFloat(p + "attn_k_norm.weight", layout.attentionHeadDimension);
+  b.projection({{p + "attn_output.weight", hidden}}, layout.attentionSize);
+  b.storedBf16FromFloat(p + "ffn_norm.weight", hidden);
+  b.storedBf16FromFloat(p + "ffn_conv_base", convBaseElems);
+  b.projection({{p + "ffn_conv_proj.weight", layout.dynamicSize}}, hidden);
+  b.projection({{p + "ffn_gate.weight", layout.intermediateSize}}, hidden);
+  b.projection({{p + "ffn_up.weight", layout.intermediateSize}}, hidden);
+  b.projection({{p + "ffn_down.weight", hidden}}, layout.intermediateSize);
+  return b.finish();
+}
+
+gguf::Image ggufModelImage(const GgufFile &file, const DFlashDraftLayout &layout,
+                           const std::optional<SafetensorsCheckpoint> &sidecar) {
+  GgufDraftBuilder b(file, "model.bin", layout.layers, 1);
+  const uint64_t hidden = layout.hiddenSize;
+  b.projection({{"fc.weight", hidden}}, layout.targetHiddenSize());
+  b.storedBf16FromFloat("enc.output_norm.weight", hidden);
+  b.storedBf16FromFloat("output_norm.weight", hidden);
+  b.projection({{"selector_hidden.weight", layout.selectorRank}}, hidden);
+  b.storedBf16("selector_predecessor.weight", layout.vocabularySize, layout.selectorRank);
+  b.storedBf16("selector_successor.weight", layout.vocabularySize, layout.selectorRank);
+  if (sidecar) b.maskEmbedding(*sidecar, hidden);
+  return b.finish();
+}
+
 } // namespace
 
 std::vector<gguf::Image> planDraftImages(const SafetensorsCheckpoint &checkpoint, const DFlashDraftLayout &layout) {
@@ -116,22 +275,42 @@ std::vector<gguf::Image> planDraftImages(const SafetensorsCheckpoint &checkpoint
   return images;
 }
 
+// Writers retain the plan and all sources of its rows across release and restore.
+// A GGUF draft can ship the mask embedding alone as a safetensors shard.
+struct DraftImagePlan {
+  DraftImagePlan(const std::filesystem::path &directory, const DFlashDraftLayout &layout) {
+    const DraftStorage storage = draftStorage(directory);
+    if (storage != DraftStorage::Gguf) checkpoint.emplace(directory);
+    if (storage == DraftStorage::Safetensors) {
+      images = planDraftImages(*checkpoint, layout);
+      return;
+    }
+    const GgufFile &file = weights.emplace(findTargetGgufs(directory)).file();
+    for (uint32_t layer = 0; layer < layout.layers; ++layer) images.push_back(ggufLayerImage(file, layout, layer));
+    images.push_back(ggufModelImage(file, layout, checkpoint));
+  }
+
+  std::optional<OpenGguf> weights;
+  std::optional<SafetensorsCheckpoint> checkpoint;
+  std::vector<gguf::Image> images; // layers, then model.bin
+};
+
 uint64_t draftImageBytes(const std::filesystem::path &directory, const DFlashDraftLayout &layout) {
-  const SafetensorsCheckpoint checkpoint(directory);
+  const DraftImagePlan plan(directory, layout);
   uint64_t bytes = 0;
-  for (const gguf::Image &image : planDraftImages(checkpoint, layout)) bytes += image.bytes;
+  for (const gguf::Image &image : plan.images) bytes += image.bytes;
   return bytes;
 }
 
 DraftCheckpointLoader::DraftCheckpointLoader(metal::MetalBackend &backend, WeightImages &images,
                                              const std::filesystem::path &directory, const DFlashDraftLayout &layout)
-    : backend_(backend), images_(images), planned_(std::make_shared<Planned>(directory)) {
-  planned_->images = planDraftImages(planned_->checkpoint, layout);
-}
+    : backend_(backend), images_(images), planned_(std::make_shared<DraftImagePlan>(directory, layout)) {}
 
 WeightFile DraftCheckpointLoader::open(size_t index) {
-  return loadImage(backend_, images_, "draft/", {planned_, &planned_->images[index]},
-                   [planned = planned_] { planned->checkpoint.checkUnchanged(); });
+  return loadImage(backend_, images_, "draft/", {planned_, &planned_->images[index]}, [planned = planned_] {
+    if (planned->weights) planned->weights->checkUnchanged();
+    if (planned->checkpoint) planned->checkpoint->checkUnchanged();
+  });
 }
 
 WeightFile DraftCheckpointLoader::layer(uint32_t index) {
@@ -142,7 +321,7 @@ WeightFile DraftCheckpointLoader::layer(uint32_t index) {
 WeightFile DraftCheckpointLoader::model() { return open(planned_->images.size() - 1); }
 
 bool DraftCheckpointLoader::hasMaskEmbedding() const noexcept {
-  return planned_->checkpoint.find(kDraftMaskEmbedding) != nullptr;
+  return planned_->checkpoint && planned_->checkpoint->find(kDraftMaskEmbedding) != nullptr;
 }
 
 } // namespace splash::model

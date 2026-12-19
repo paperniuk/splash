@@ -343,6 +343,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
+	runtime/model/MuseGlimmer.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopAdapter.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \

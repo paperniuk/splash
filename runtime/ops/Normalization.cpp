@@ -11,7 +11,7 @@ namespace splash::ops {
 
 std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width) {
   requireBytes(weights.buffer, weights.bytes(width), "norm weight");
-  return std::string(name) + (weights.float32 ? "_f32" : "");
+  return std::string(name) + (weights.eps1e5 ? "_eps1e5" : "") + (weights.float32 ? "_f32" : "");
 }
 
 void Normalization::requireLayer(const LayerNormWeights &weights, uint32_t width, const std::string &name) {
@@ -61,6 +61,18 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
     graph.add(normKernel("norm_rms", weight, width), {std::move(input), weight.buffer, output},
               width, {rows, 1, 1});
   return {};
+}
+
+void Normalization::addRmsResidualEps1e8(metal::CommandGraph &graph, metal::MetalBuffer input,
+                                         const NormWeights &weight, metal::MetalBuffer residual,
+                                         metal::MetalBuffer output, uint32_t width, uint32_t rows) {
+  const uint64_t bytes = uint64_t{rows} * width * 2;
+  requireBytes(input, bytes, "norm residual input");
+  requireBytes(residual, bytes, "norm residual stream");
+  requireBytes(output, bytes, "norm residual output");
+  requireBytes(weight.buffer, weight.bytes(width), "norm residual weight");
+  graph.add(weight.float32 ? "norm_rms_residual_eps1e8_f32" : "norm_rms_residual_eps1e8",
+            {std::move(input), weight.buffer, std::move(residual), std::move(output)}, width, {rows, 1, 1});
 }
 
 } // namespace splash::ops

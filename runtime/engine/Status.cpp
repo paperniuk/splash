@@ -451,9 +451,15 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
   });
 }
 
-void writeKv(json::Writer &w, const CacheSnapshot &resources) {
+void writeKv(json::Writer &w, const CacheSnapshot &resources, const kv::Layout &layout) {
   const KvPoolSnapshot &pool = resources.pool;
   w.object([&] {
+    w.field("format", kv::formatName(layout.format));
+    if (layout.mixed())
+      w.field("full_attention_format", "e4m3fn")
+          .field("window_format", kv::formatName(layout.forAttention(true).format))
+          .field("full_attention_layers", layout.pageSlots())
+          .field("window_layers", layout.attentionLayers - layout.pageSlots());
     w.field("block_tokens", kv::kPageTokens)
         .field("pages_allocated", pool.pagesAllocated)
         .field("pages_active", pool.pagesActive)
@@ -832,32 +838,22 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("current_bytes", currentBytes)
           .field("peak_bytes", peakBytes);
     });
-    w.key("memory_governor");
-    writeMemoryGovernor(w, memoryGovernor);
-    w.key("memory_audit");
-    writeJson(w, start.memoryAudit);
-    w.key("weights");
-    writeWeights(w, sample.weights);
-    w.key("streamed_table");
-    writeStreamedTable(w, sample.streamedTable);
-    w.key("streamed_experts");
-    writeStreamedExperts(w, sample.streamedExperts);
+    writeMemoryGovernor(w.key("memory_governor"), memoryGovernor);
+    writeJson(w.key("memory_audit"), start.memoryAudit);
+    writeWeights(w.key("weights"), sample.weights);
+    writeStreamedTable(w.key("streamed_table"), sample.streamedTable);
+    writeStreamedExperts(w.key("streamed_experts"), sample.streamedExperts);
     if (sample.kvSpill) {
-      w.key("kv_spill");
-      writeKvSpill(w, *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
+      writeKvSpill(w.key("kv_spill"), *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
     }
-    w.key("ane_ffn");
-    writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
-    w.key("kv");
-    writeKv(w, core.resources);
-    w.key("state");
-    writeState(w, core.resources, executorTelemetry);
-    w.key("disk");
-    writeDisk(w, core, sample);
-    w.key("cache");
-    writeCache(w, core);
+    writeAneFfn(w.key("ane_ffn"), sample.aneFfn, executorTelemetry.aneFfnReruns);
+    writeKv(w.key("kv"), core.resources, start.cacheIdentity.kvLayout);
+    writeState(w.key("state"), core.resources, executorTelemetry);
+    writeDisk(w.key("disk"), core, sample);
+    writeCache(w.key("cache"), core);
     w.object("draft_context", [&] {
-      w.field("target_prefill_rows", executorTelemetry.targetPrefillRows)
+      w.field("block_rows", executorTelemetry.draftBlockRows)
+          .field("target_prefill_rows", executorTelemetry.targetPrefillRows)
           .field("prompt_end_rows", executorTelemetry.draftContextRowsActive)
           .field("materialization_rows", executorTelemetry.draftContextRowsMaterialization)
           .field("avoided_rows", executorTelemetry.draftContextRowsAvoided)

@@ -317,7 +317,12 @@ def tokenizer_reasoning(directory, chat_format):
     templates = ChatTemplates(
         tokenizer, opens_own_message=chat_format.opens_own_message
     )
-    return dict(templates.select(None).reasoning)
+    reasoning = dict(templates.select(None).reasoning)
+    if chat_format.recipient_messages:
+        # Muse has no reasoning-off prompt. Keep the installer's metadata in
+        # sync with Frontend.reasoning, even when "none" probed as xhigh.
+        reasoning["thinks"] = True
+    return reasoning
 
 
 class ChatTemplates:

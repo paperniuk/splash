@@ -158,6 +158,19 @@ QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
     gguf_prefill_mma<F, EpResidual>(input, w0 + unread * F::P0, w1 + unread * F::P1,                               \
                                     meta + unread_units * F::MetaBytes, output, aux, p, group, simd_lane,          \
                                     simd_group, stage, tl);                                                        \
+  }                                                                                                                \
+  kernel void gguf_prefill_mma_##f##_a_leading_inputs(GGUF_PREFILL_MMA_BUFFERS(bfloat),                            \
+                                                      constant GgufPrefillLeadingParams &leading [[buffer(5)]],    \
+                                                      GGUF_PREFILL_MMA_THREAD) {                                   \
+    GGUF_PREFILL_MMA_TABLES(F);                                                                                    \
+    constant GgufPrefillParams &p = leading.prefill;                                                               \
+    const ulong before = ulong(group.y * GGUF_TILE_COLUMNS / QUANT_TILE_ROWS) * QUANT_TILE_ROWS;                   \
+    const uint groups = p.input_size / 32, plane_groups = leading.plane_input_size / 32;                           \
+    const ulong unread = before * (plane_groups - groups),                                                         \
+                unread_units = before * (plane_groups / F::MetaGroups - groups / F::MetaGroups);                   \
+    gguf_prefill_mma<F, EpNone>(input, w0 + unread * F::P0, w1 + unread * F::P1,                                   \
+                                meta + unread_units * F::MetaBytes, output, nullptr, p, group, simd_lane,          \
+                                simd_group, stage, tl);                                                            \
   }
 QUANT_FORMATS(GGUF_PREFILL_MMA_LEADING_INPUTS)
 #undef GGUF_PREFILL_MMA_LEADING_INPUTS

@@ -290,9 +290,23 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
+    template = metadata.require("tokenizer.chat_template", str)
+    if not template.strip():
+        raise ModelError("GGUF chat template is empty")
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        if metadata.values.get(key, False) is not False:
-            raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+        if metadata.values.get(key, False) is False:
+            continue
+        # Muse's template explicitly writes its BOS. The tokenizer must
+        # still encode rendered prompts without inserting another one.
+        if (
+            key == "tokenizer.ggml.add_bos_token"
+            and metadata.values[key] is True
+            and metadata.values.get("general.architecture") == "muse-glimmer"
+            and "tokenizer.ggml.bos_token_id" in metadata.values
+            and "{{- bos_token -}}" in template
+        ):
+            continue
+        raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
     try:
         backend = Tokenizer(
             token_models.BPE(
@@ -342,9 +356,6 @@ def tokenizer_files(metadata):
             raise ModelError("invalid GGUF special token: " + key)
         return tokens[index]
 
-    template = metadata.require("tokenizer.chat_template", str)
-    if not template.strip():
-        raise ModelError("GGUF chat template is empty")
     config = {
         "tokenizer_class": "TokenizersBackend",
         "model_max_length": metadata.positive(
@@ -824,6 +835,27 @@ class Architecture:
     flat: bool = False
 
 
+def muse_glimmer_text_config(metadata, arch):
+    """Muse Glimmer 1.5 text_config derived from GGUF metadata."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    theta = real(metadata, arch + ".rope.freq_base")
+    return {
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "final_logit_softcapping": real(metadata, arch + ".final_logit_softcapping"),
+        "output_multiplier": real(metadata, arch + ".logit_scale"),
+        "rope_parameters": {
+            "rope_theta": theta,
+            "rope_type": "default",
+        },
+        "layer_rope_theta": [theta if slides else 0.0 for slides in sliding],
+    }
+
+
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
     "qwen35": Architecture("qwen3_5_text", moe=False),
@@ -841,5 +873,8 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "muse-glimmer": Architecture(
+        "muse_glimmer_text", moe=False, text_config=muse_glimmer_text_config
     ),
 }

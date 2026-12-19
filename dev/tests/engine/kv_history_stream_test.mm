@@ -477,8 +477,10 @@ int main(int argc, const char *argv[]) {
     }
     try {
       MetalBackend backend(argv[1]);
-      for (const kv::FormatFacts &facts : kv::kFormatFacts)
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+        if (!layoutOf(facts.format).valid()) continue; // windowed layouts do not spill
         for (const uint32_t buffers : {1u, 2u}) streams(backend, facts.format, buffers);
+      }
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);
       lifecycle(backend);

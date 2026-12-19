@@ -1,14 +1,16 @@
 #pragma once
 
 #include "metal/kernels/common/paged_attention_tile.h"
+#include "metal/kernels/common/quant_formats.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-// Apple7/8 (M1/M2) register-matrix paged attention over INT8 or BF16 KV (the
+// Apple7/8 (M1/M2) register-matrix paged attention over INT8, FP8 or BF16 KV (the
 // Register tile), for prefill and verify. These GPUs have no bfloat
 // arithmetic, and the MPP tensor path spends most of a long-context prefill
 // chunk or verify cycle here. Operands:
 //   K, V  INT8: the cache as exact half: byte ^ 0x80 is the value plus 128,
 //         0x6400 | v is 1024 + v, and subtracting 1152 leaves the value;
+//         FP8: E4M3FN unpacked in pairs to exact half at 1/256 scale;
 //         BF16: the stored values widened to exact fp32;
 //   Q     bfloat widened to exact fp32;
 //   P     the (value-scaled) probability rounded to bfloat exactly as the MPP
@@ -91,6 +93,13 @@ template <> struct KeyRun<int8_t> {
   }
   half2 step(uint t) const { return int8_pair(words[t >> 1] >> (8 * (t & 1))); }
 };
+template <> struct KeyRun<uchar> {
+  uint4 words;
+  void load(device const uchar *keys) {
+    words = *reinterpret_cast<device const uint4 *>(keys);
+  }
+  half2 step(uint t) const { return quant_e4m3_pair(words[t >> 1] >> (8 * (t & 1))); }
+};
 template <> struct KeyRun<bfloat> {
   uint4 low, high;
   void load(device const bfloat *keys) {
@@ -117,6 +126,15 @@ template <> struct ValueRun<int8_t> {
   }
   half2 step(uint s) const {
     return int8_pair((s < 2 ? words.x : words.y) >> (8 * (s & 1)));
+  }
+};
+template <> struct ValueRun<uchar> {
+  uint2 words;
+  void load(device const uchar *values) {
+    words = *reinterpret_cast<device const uint2 *>(values);
+  }
+  half2 step(uint s) const {
+    return quant_e4m3_pair((s < 2 ? words.x : words.y) >> (8 * (s & 1)));
   }
 };
 template <> struct ValueRun<bfloat> {
@@ -157,6 +175,10 @@ __attribute__((always_inline)) inline void tile(
     uint split, device float *partials, device float *statistics, ulong slot,
     SplashAttentionTree tree, uint sg, uint lane, threadgroup uint *query_stage) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  // quant_e4m3_pair yields x / 256. Restore this power of two once per
+  // dot product before softmax and once per output partial after the
+  // value accumulation, saving a multiply on each pair in both MMA loops.
+  constexpr float kCacheScale = is_same<CacheElement, uchar>::value ? 256.0f : 1.0f;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint M = Rows * G;
   constexpr uint N = SplashKvPageTokens;
@@ -275,7 +297,7 @@ __attribute__((always_inline)) inline void tile(
       float2 score = scores[s];
       if constexpr (Quantized)
         score *= key_scale[s];
-      score *= kScoreScale;
+      score *= kScoreScale * kCacheScale;
       scores[s] = float2(seen[s].x ? score.x : -INFINITY, seen[s].y ? score.y : -INFINITY);
       local_max = max(local_max, scores[s]);
     }
@@ -334,8 +356,8 @@ __attribute__((always_inline)) inline void tile(
   device float *target = partials + slot * M * D;
 #pragma unroll
   for (uint d = 0; d < D / 8; ++d) {
-    target[row * D + 8 * d + fm] = output[d].x;
-    target[(row + 1) * D + 8 * d + fm] = output[d].y;
+    target[row * D + 8 * d + fm] = output[d].x * kCacheScale;
+    target[(row + 1) * D + 8 * d + fm] = output[d].y * kCacheScale;
   }
   if (fm == 0) {
     device float *stat = statistics + (slot * M + row) * 2;

@@ -431,6 +431,8 @@ public:
 
   // A section of `bytes` bytes after the last one, and its offset.
   [[nodiscard]] uint64_t section(uint64_t bytes);
+  // A section initialized from literal bytes (e.g., synthesized constant norm weights).
+  void fillBytes(std::vector<uint8_t> bytes);
   // Rows copied into a section of their own, converted as `conversion` says.
   void copy(TensorRows source, Conversion conversion = Conversion::None);
   // Rows of several sources copied one after another into a section of their

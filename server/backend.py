@@ -503,7 +503,13 @@ class CallbackStreamer:
                     count += inside
                     index += 1
                 elif opening and self.token_ids[index] == opening[0]:
-                    index = self._name_end(index + 1)
+                    # Muse opens with three adjacent tokens. Its first
+                    # token is the common word " to", so scanning for a
+                    # message name here both misses the opening and repeatedly
+                    # decodes stretches of ordinary text.
+                    index += 1
+                    if not chat_format.recipient_messages:
+                        index = self._name_end(index)
                     kind = opening[1:]
                     if tuple(self.token_ids[index : index + len(kind)]) == kind:
                         inside = True

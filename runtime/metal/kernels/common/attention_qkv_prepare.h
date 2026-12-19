@@ -24,7 +24,7 @@
 // the layer's pages store them (splash_store_kv_slot), before any tile of
 // the attention reads them.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor>
+          bool ValuesTokenMajor, bool InterleavedRope, bool Eps1e5>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -60,7 +60,7 @@ inline void full_qkv_storage_phase(
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
   const float inverse = rms_inverse_of_sums<HeadDim / 32>(element * element, HeadDim,
                                                           reductions, thread_index, lane,
-                                                          simd_group);
+                                                          simd_group, Eps1e5 ? 1e-5f : kRmsEpsilon);
   normalized[thread_index] =
       bfloat(element * inverse * float(weight[thread_index]));
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -69,12 +69,14 @@ inline void full_qkv_storage_phase(
   bfloat result = normalized[thread_index];
   if constexpr (RotaryPairs != 0) {
     if (thread_index < 2 * RotaryPairs) {
-      const uint pair = thread_index % RotaryPairs;
-      const float first = float(normalized[pair]), second = float(normalized[pair + RotaryPairs]);
+      const uint pair = InterleavedRope ? (thread_index >> 1) : (thread_index % RotaryPairs);
+      const float first = float(normalized[InterleavedRope ? (2 * pair) : pair]);
+      const float second = float(normalized[InterleavedRope ? (2 * pair + 1) : (pair + RotaryPairs)]);
       const float cosine = rope_cos[packed * RotaryPairs + pair];
       const float sine = rope_sin[packed * RotaryPairs + pair];
-      result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
-                                          : bfloat(second * cosine + first * sine);
+      const bool first_half = InterleavedRope ? ((thread_index & 1) == 0) : (thread_index < RotaryPairs);
+      result = first_half ? bfloat(first * cosine - second * sine)
+                          : bfloat(second * cosine + first * sine);
     }
   }
   if (query) {

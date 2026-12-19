@@ -257,6 +257,8 @@ public:
                         uint64_t{token} * d * 5 + lane * 19) % 255) - 127;
           };
           switch (plan_.shape.format) {
+          case kv::Format::Fp8Full:
+            throw std::invalid_argument("mixed KV needs the windowed page storage fixture");
           case kv::Format::Int8: {
             *scale(lane, SPLASH_KV_KEY_SCALES, head, token) = 0.006f;
             *scale(lane, SPLASH_KV_VALUE_SCALES, head, token) = 0.007f;

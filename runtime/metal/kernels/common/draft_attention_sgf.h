@@ -18,18 +18,17 @@ using q8sgf::mma;
 using q8sgf::page_token;
 using q8sgf::ValueRun;
 
-template <bool Causal, ushort N>
+template <bool Causal, ushort N, uint Rows>
 inline void split_phase_sgf(
     device const bfloat *queries, device const bfloat *keys, device const bfloat *values,
     device const bfloat *query_keys, device const bfloat *query_values,
     device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
     threadgroup uint *query_stage, uint sg, uint lane) {
-  constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS;       // 32 (4 query heads x 8 proposals)
+  constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS;       // 4 heads x 8 or 2 heads x 16
   constexpr uint D = SPLASH_DRAFT_HEAD_DIMENSION;       // 128
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;        // 8
   constexpr uint Window = SPLASH_DRAFT_SLIDING_WINDOW;  // 2048
   constexpr float kScoreScale = 0.08838834765f;         // 1 / sqrt(128)
-  static_assert(M == 32 && D == 128 && Rows == 8 && N == 64,
+  static_assert(M == 32 && D == 128 && (Rows == 8 || Rows == 16) && N == 64,
                 "draft_sgf assumes 32x128 draft attention over 64-key tiles");
 
   const uint common_start = cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
@@ -49,9 +48,10 @@ inline void split_phase_sgf(
 
   const Lane l = lane_map(lane);
   const uint fm = l.fm, fn = l.fn;
-  // Each of the 4 simdgroups owns one query head's 8 proposal rows; fn is even (0, 2, 4, 6).
+  // One simdgroup per eight query rows. Wide heads occupy two simdgroups.
   const uint row = sg * 8 + fn;
-  const uint2 qp(cache_length + fn, cache_length + fn + 1);
+  const uint position = row % Rows;
+  const uint2 qp(cache_length + position, cache_length + position + 1);
   const uint2 row_start(qp.x >= Window - 1 ? qp.x - (Window - 1) : 0,
                         qp.y >= Window - 1 ? qp.y - (Window - 1) : 0);
   const uint2 hidden_prefix = row_start - common_start;
@@ -151,18 +151,20 @@ inline void split_phase_sgf(
     }
   }
 
-  // Last split attends the 8 current proposal rows directly in registers.
-  if (split + 1 == splits) {
+  // The last split includes the complete current block, eight keys
+  // at a time, continuing the same online softmax across both halves.
+  const uint currentRows = split + 1 == splits ? Rows : 0;
+  for (uint first = 0; first < currentRows; first += 8) {
     float2 cur_score(0.0f);
 #pragma unroll
     for (uint b = 0; b < 2; ++b) {
       KeyRun<bfloat> run;
-      run.load(query_keys + ulong(fm) * D + 64 * b + 8 * fn);
+      run.load(query_keys + ulong(first + fm) * D + 64 * b + 8 * fn);
 #pragma unroll
       for (uint t = 0; t < 8; ++t)
         mma(cur_score, run.step(t), bfloat_pair(my_q[(b * 8 + t) * 32 + lane]));
     }
-    const bool2 vis(!Causal || fm <= fn, !Causal || fm <= fn + 1);
+    const bool2 vis(!Causal || first + fm <= position, !Causal || first + fm <= position + 1);
     cur_score = float2(vis.x ? cur_score.x * kScoreScale : -INFINITY,
                        vis.y ? cur_score.y * kScoreScale : -INFINITY);
     float2 local_max = cur_score;
@@ -192,7 +194,7 @@ inline void split_phase_sgf(
 
 #pragma unroll
     for (uint d = 0; d < 16; ++d) {
-      const uint vpair = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + fn);
+      const uint vpair = *reinterpret_cast<device const uint *>(query_values + (8 * d + fm) * Rows + first + fn);
       mma(output[d], bfloat_pair(vpair), prob);
     }
   }

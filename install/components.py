@@ -11,7 +11,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import assembly, hub, models, upstream
+from . import assembly, gguf, hub, models, upstream
 
 INDEX = "model.safetensors.index.json"
 
@@ -118,13 +118,22 @@ def _files(repo, kind, prefix):
         "DFlash2DraftModel"
     ]:
         raise models.ModelError(f"{repo.name} is not a DFlash2 draft")
-    weights = upstream._weight_files(repo)
+    weights = upstream._draft_weight_files(repo)
     if upstream.DRAFT_MASK_EMBEDDING in repo.files:
         weights.add(upstream.DRAFT_MASK_EMBEDDING)
     return config, weights
 
 
-def _check_weights(path, kind):
+def _check_weights(path, kind, config):
+    if kind == "draft" and path.suffix == ".gguf":
+        header = gguf.Metadata(path, tensors=True)
+        # A split GGUF may state its architecture only in the first part.
+        if not header.tensors or (
+            not header.values.get("split.no")
+            and header.values.get("general.architecture") != "dflash"
+        ):
+            raise models.ModelError(f"not a DFlash2 draft: {path.name}")
+        return
     # safe_open checks the header and payload bounds. Inspect only tensor
     # metadata, without materializing the matrices or requiring PyTorch.
     from safetensors import SafetensorError, safe_open
@@ -135,9 +144,28 @@ def _check_weights(path, kind):
             if not names:
                 raise models.ModelError(f"no tensors in {path.name}")
             if kind == "draft":
-                if any(file.get_slice(n).get_dtype() != "BF16" for n in names):
+                quant = models.read_json(config).get("quantization_config")
+                nvfp4 = (
+                    isinstance(quant, dict)
+                    and quant.get("quant_method") == "modelopt"
+                    and quant.get("quant_algo") in ("NVFP4", "W4A16_NVFP4")
+                    and quant.get("group_size", 16) == 16
+                )
+                # The engine checks their shapes and grouping against the
+                # target when it loads the draft (DraftCheckpoint.cpp).
+                packed = {
+                    "weight": "U8",
+                    "weight_scale": "F8_E4M3",
+                    "weight_scale_2": "F32",
+                }
+                for name in names:
+                    dtype = file.get_slice(name).get_dtype()
+                    if dtype == "BF16" or (
+                        nvfp4 and packed.get(name.rsplit(".", 1)[-1]) == dtype
+                    ):
+                        continue
                     raise models.ModelError(
-                        f"a DFlash2 draft needs BF16 weights: {path.name}"
+                        f"a DFlash2 draft needs BF16 or ModelOpt NVFP4 weights: {path.name}"
                     )
             else:
                 for side in ("A", "B"):
@@ -184,7 +212,7 @@ def _cached(repo, kind, prefix, record):
         ):
             raise models.ModelError(f"damaged {path.name}")
         if filename in weights:
-            _check_weights(path, kind)
+            _check_weights(path, kind, repo.file(config))
         record[filename] = entry
     return config, weights
 
@@ -288,7 +316,7 @@ def fetch(kind, source, models_root):
                     f"missing or changed {filename} in {source}; retry"
                 )
         for filename in weights:
-            _check_weights(files[filename], kind)
+            _check_weights(files[filename], kind, files[config])
         # The app keeps this exact directory, not a moving branch. Let the
         # directory itself own the pin: a later version may still be used
         # alongside this one, and removing the Hub snapshot retires its owner.

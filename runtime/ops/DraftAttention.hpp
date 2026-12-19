@@ -24,6 +24,14 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  bool eps1e5 = false;
+  uint32_t blockRows = SPLASH_DRAFT_QUERY_ROWS;
+
+  // The register tile always holds 32 rows. The wide forward assigns
+  // two heads to it instead of four, doubling the number of groups.
+  [[nodiscard]] constexpr uint32_t groups() const noexcept {
+    return draft_query_groups(queryHeads) * (blockRows / SPLASH_DRAFT_QUERY_ROWS);
+  }
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -67,7 +75,7 @@ private:
   friend class DraftAttention;
 };
 
-enum class DraftConvolutionStage : uint8_t { Prepare, Residual };
+enum class DraftConvolutionStage : uint8_t { Prepare, Residual, FinalResidual };
 
 struct DraftConvolutionBuffers final {
   metal::MetalBuffer input;

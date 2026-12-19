@@ -396,6 +396,27 @@ struct Runtime::Impl {
       uint32_t endSelected = 0;
       bool open = true;
       uint32_t startSelected = 0;
+      // Muse shares the third opening token (<|message|>) across every
+      // recipient. Match all three tokens, even across decode cycles. Only
+      // the recipient header may open a block, never text inside a reply.
+      bool recipientMessages = false;
+      bool readingHeader = true;
+
+      void selectRecipient(uint32_t token) noexcept {
+        if (token == budget.end.back()) {
+          readingHeader = true;
+          startSelected = 0;
+        } else if (readingHeader) {
+          if (token == budget.start.back()) {
+            open = startSelected == 2;
+            readingHeader = false;
+            startSelected = 0;
+          } else {
+            startSelected = startSelected == 1 && token == budget.start[1]
+                                ? 2U : uint32_t(token == budget.start.front());
+          }
+        }
+      }
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -840,7 +861,7 @@ struct Runtime::Impl {
         draftHead(withoutLora(targetModel->vocabularyProjection())),
         draftModel(value.model.draft, value.backend, operators,
                    targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                   geometry.target.draftVocabulary, geometry.target.draftLogitFinishValues(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
@@ -1638,8 +1659,14 @@ struct Runtime::Impl {
             budget.tokens,
             std::span(budget.end).subspan(entry.thinking->endSelected),
             budget.alsoEnds, thinkingEndWaits(entry)};
-      else if (!budget.tokens)
-        excludedToken = budget.start.back();
+      else if (!budget.tokens) {
+        // Muse must still be able to open a user or tool message. Only
+        // exclude "=self" immediately after " to" in a recipient header.
+        if (!entry.thinking->recipientMessages)
+          excludedToken = budget.start.back();
+        else if (entry.thinking->startSelected == 1)
+          excludedToken = budget.start[1];
+      }
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
@@ -1660,6 +1687,14 @@ struct Runtime::Impl {
     if (!entry.thinking || (entry.thinking->budget.start.empty() && !thinksStrictly(entry)))
       return {};
     const ThinkingBudget &budget = entry.thinking->budget;
+    if (!entry.thinking->open && entry.thinking->recipientMessages) {
+      if (!entry.thinking->readingHeader)
+        return {budget.end.back(), SPLASH_NO_TOKEN};
+      // End the retained path at " to" so the next cycle can exclude
+      // "=self" once the budget is spent, or at any message opening so
+      // the next cycle runs under that recipient's sampling policy.
+      return {budget.start.back(), budget.tokens ? SPLASH_NO_TOKEN : budget.start.front()};
+    }
     if (!entry.thinking->open)
       return {budget.start.back(), SPLASH_NO_TOKEN};
     return {budget.end.back(), budget.alsoEnds};
@@ -1753,7 +1788,9 @@ struct Runtime::Impl {
       Request::Thinking &thinking = *entry.thinking;
       ThinkingBudget &budget = thinking.budget;
       const bool returns = (entry.flags & RequestThinkingReturns) != 0;
-      if (!thinking.open && returns) {
+      if (!thinking.open && thinking.recipientMessages) {
+        thinking.selectRecipient(token);
+      } else if (!thinking.open && returns) {
         thinking.open = token == budget.start.back();
       } else if (!thinking.open && token == budget.start[thinking.startSelected]) {
         thinking.open = ++thinking.startSelected == budget.start.size();
@@ -1763,6 +1800,7 @@ struct Runtime::Impl {
         if (returns) {
           thinking.open = false;
           thinking.endSelected = 0;
+          thinking.readingHeader = true;
         } else {
           entry.thinking.reset();
         }
@@ -2685,7 +2723,7 @@ struct Runtime::Impl {
         decodeArena->get(lane, DecodeTensor::DraftInputTokens),
         "draft input tokens");
     draftInput[0] = *entry.pendingToken;
-    std::fill(draftInput + 1, draftInput + kDraftRows,
+    std::fill(draftInput + 1, draftInput + geometry.draft.blockRows,
               geometry.target.maskToken);
 
     // The draft's RoPE rows are its verify block's positions, kDecodeRows a
@@ -2857,7 +2895,7 @@ struct Runtime::Impl {
                   {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
                   decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
-                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
+                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * geometry.draft.blockRows);
     draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
   }
 
@@ -3338,7 +3376,8 @@ struct Runtime::Impl {
       std::array<MetalBuffer, kLaneCount> tables;
       for (uint32_t lane = 0; lane < lanes; ++lane)
         tables[lane] = laneTables(entries[lane]->stateLane).pages[page];
-      targetModel->addKvPathCommit(graph, kvPages.layout(), kvPages.layout().usedSlots(page), kvPages.extentPages(),
+      targetModel->addKvPathCommit(graph, kvPages.layout().forAttention(page != 0),
+                                   kvPages.layout().usedSlots(page), kvPages.kernelExtentPages(),
                                    std::span(tables).first(lanes), std::span(committed).first(lanes), step.laneCap,
                                    decodeArena->batchSlice(DecodeTensor::RetainedRows, lanes));
     }
@@ -4034,8 +4073,14 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   // in.
   if (request.thinkingBudget) {
     const std::vector<uint32_t> &start = request.thinkingBudget->start;
+    const bool recipientMessages = (entry.flags & RequestThinkingReturns) && start.size() == 3 &&
+        std::holds_alternative<MuseGlimmerWeights>(impl_->model.target);
+    const bool opened = recipientMessages
+        ? request.prompt.size() >= start.size() &&
+              std::equal(start.rbegin(), start.rend(), request.prompt.rbegin())
+        : start.empty() || request.prompt.back() == start.back();
     entry.thinking = Impl::Request::Thinking{
-        *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
+        .budget = *request.thinkingBudget, .open = opened, .recipientMessages = recipientMessages};
   }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
@@ -5399,6 +5444,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.idleContextWindows = impl_->states.idleWindows();
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
+  result.draftBlockRows = impl_->geometry.draft.blockRows;
   result.verifyBudget = impl_->verifyBudget.has_value();
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);
   for (const auto &[_, held] : impl_->imageRows) {
@@ -5411,6 +5457,8 @@ ModelTelemetry Runtime::telemetry() const noexcept {
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, MuseGlimmerWeights>)
+          return std::vector<ops::SwiGluProjections>{};
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);

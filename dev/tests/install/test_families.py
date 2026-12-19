@@ -15,6 +15,18 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use, as the
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
+    "Muse-Glimmer-1.5-30B": {
+        "--cached-states",
+        "--expert-memory",
+        "--language-only",
+        "--loop-adapter",
+        "--max-image-pixels",
+        "--ple-file-cache",
+        "--ple-memory",
+        "--sparse-kv-memory",
+        "--state-format",
+        "--strict-thinking",
+    },
     "Qwen3.8-27B": {
         "--expert-memory",
         "--ple-memory",
@@ -94,6 +106,7 @@ UNUSABLE = {
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
+    "Muse-Glimmer-1.5-30B": (1048576, 1048576),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -136,23 +149,19 @@ class OptionReportTests(unittest.TestCase):
             },
         )
         # Each family's default --activations, which the app's menu names.
+        bf16_families = {"Inkling-2-Mini", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"}
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
-            {
-                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
-                for name in UNUSABLE
-            },
+            {name: "bf16" if name in bf16_families else "auto" for name in UNUSABLE},
         )
-        # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it.
+        # The --kv-format choices the app offers for each family.
+        special_formats = {
+            "Qwen4-35B-A3B": ["int8", "bf16", "nvfp4"],
+            "Muse-Glimmer-1.5-30B": ["int8", "bf16", "fp8-full"],
+        }
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
-            {
-                name: ["int8", "bf16", "nvfp4"]
-                if name == "Qwen4-35B-A3B"
-                else ["int8", "bf16"]
-                for name in UNUSABLE
-            },
+            {name: special_formats.get(name, ["int8", "bf16"]) for name in UNUSABLE},
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.
@@ -167,6 +176,10 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
+        self.assertEqual(
+            report["Muse-Glimmer-1.5-30B"]["sampling"],
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

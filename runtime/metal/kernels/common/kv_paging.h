@@ -17,7 +17,7 @@ constant uint SplashKvPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
 
 // A page format as the kernels take it (kv::Format, kv::FormatFacts on the
 // host), named by the CacheElement its kernels are compiled for: int8_t
-// (INT8), bfloat (BF16) or SplashKvNvfp4 (NVFP4). Its trait states the
+// (INT8), uchar (E4M3FN), bfloat (BF16) or SplashKvNvfp4 (NVFP4). Its trait states the
 // element its keys' and values' planes store (Stored) and the one an
 // attention stages them as (Staged), the bits a dimension takes (DataBits),
 // and its scales: one fp32 per (KV head, token) of each tensor that the
@@ -43,6 +43,14 @@ template <> struct SplashKvFormat<bfloat> {
   using Staged = bfloat;
   using Scale = float;
   static constexpr constant uint DataBits = 16;
+  static constexpr constant bool TokenScales = false;
+  static constexpr constant uint ScaleBlock = 0;
+};
+template <> struct SplashKvFormat<uchar> {
+  using Stored = uchar;
+  using Staged = bfloat;
+  using Scale = float;
+  static constexpr constant uint DataBits = 8;
   static constexpr constant bool TokenScales = false;
   static constexpr constant uint ScaleBlock = 0;
 };

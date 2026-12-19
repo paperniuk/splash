@@ -52,6 +52,8 @@ model::DFlashDraftLayout draftOf() {
     return test::flintDraft();
   else if constexpr (std::is_same_v<Weights, model::Inkling2LoopWeights>)
     return test::inkling2Draft();
+  else if constexpr (std::is_same_v<Weights, model::MuseGlimmerWeights>)
+    return test::museGlimmerDraft();
   else
     return test::qwen3_8Draft();
 }
@@ -119,7 +121,8 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
         gdn.outputProjection = projection(layout.hiddenSize, layout.attentionWidth);
         layer.mixer = std::move(gdn);
       }
-      if constexpr (std::is_same_v<Weights, model::Qwen3_8Weights>) {
+      if constexpr (std::is_same_v<Weights, model::Qwen3_8Weights> ||
+                    std::is_same_v<Weights, model::MuseGlimmerWeights>) {
         layer.gateProjection = projection(layout.intermediateSize, layout.hiddenSize);
         layer.upProjection = layer.gateProjection;
         layer.downProjection = projection(layout.hiddenSize, layout.intermediateSize);
@@ -343,6 +346,50 @@ void checkDraftGateScratch(const model::LoadedModel &loaded) {
     }
 }
 
+// Five to eight lanes of Muse's 16-row forward exceed the paired GateUp
+// tile. Linear::addSwiGlu writes the gate rows first, then reads them in
+// UpWithGate. The arena must hold both plans at the actual draft dimensions.
+void checkMuseDraftGateScratch() {
+  auto draft = test::museGlimmerDraft();
+  draft.blockRows = 16;
+  const auto loaded = loadedModel<model::MuseGlimmerWeights>({}, draft);
+  const auto projection = [](uint32_t n, uint32_t k) {
+    return ops::Projection(n, k, ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, n, k, {}, {}, {})}});
+  };
+  const auto gate = projection(draft.intermediateSize, draft.hiddenSize);
+  const auto up = gate;
+  const auto down = projection(draft.hiddenSize, draft.intermediateSize);
+  for (uint32_t family : {7U, 8U}) {
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    device.gpuCoreCount = 32;
+    device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
+    const ops::ExecutionPlans plans(device, ops::Int8Activations::Off);
+    const auto &linear = plans.draftLinear();
+    for (uint32_t lanes = 5; lanes <= model::kLaneCount; ++lanes) {
+      const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::BFloat16, ops::GdnStateFormat::Float32,
+                                                         model::StreamedParts::loaded(loaded), lanes);
+      const uint32_t rows = lanes * geometry.draft.blockRows;
+      const auto first = linear.plan(gate, rows);
+      const auto second = linear.plan(up, rows, ops::LinearEpilogue::UpWithGate);
+      const uint64_t held = model::DecodeArena::gateScratchBytes(geometry, plans);
+      require(rows > ops::kMaximumDecodeTileRows &&
+                  linear.swiGluInput({&gate, &up, &down}, rows) == first.input() &&
+                  held >= uint64_t{first.storageRows()} * draft.intermediateSize * sizeof(uint16_t) &&
+                  held >= second.gateScratchBytes(),
+              "Muse draft gate scratch is short at " + std::to_string(rows) + " rows");
+      const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
+      const uint32_t stored = model::draftStepLanes(geometry, plans, lanes) * draft.blockRows;
+      for (const auto &plan : {first, second, linear.plan(down, rows)}) {
+        const auto need = plan.scratchSize();
+        require(stored >= plan.storageRows() && scratch.input >= need.input && scratch.sums >= need.sums &&
+                    scratch.partials >= need.partials && scratch.counters >= need.counters,
+                "Muse draft FFN does not fit the decode arena at " + std::to_string(rows) + " rows");
+      }
+    }
+  }
+}
+
 // The prefill arena holds the int8 prefill tile's codes and scales of a full
 // chunk of the target's widest projection the tile takes, wherever the family
 // runs it with int8 activations on, and none for the draft, which prefills on
@@ -392,16 +439,17 @@ void checkPrefillInt8Scratch() {
 }
 
 // Where a start gives no --activations its model's family gives the default (ModelDescriptor::activations):
-// bf16 for Inkling-2 and Qwen4-35B-A3B, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
-// Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk on the bf16 prefill tile and score
-// no INT8 queries after 32K tokens, --activations auto gives it both as it gives every family, and a Qwen
-// target's default takes both as it did.
+// bf16 for Inkling-2, Muse and Qwen4-35B-A3B, auto's int8 paths for every other family. So on a GPU with
+// int8-activation paths (Apple10, Apple11) Inkling-2's plans by default run an af4g64 projection's
+// 2048-row chunk on the bf16 prefill tile and score no INT8 queries after 32K tokens. With --activations
+// auto it takes both int8 paths, as a Qwen3.8 target does by default.
 void checkFamilyActivations() {
   uint32_t families = 0;
   model::forEachFamily([&](const auto &layout) {
     model::ModelDescriptor descriptor;
     descriptor.target = layout;
     const bool bf16 = std::is_same_v<std::decay_t<decltype(layout)>, model::Inkling2LoopLayout> ||
+                      std::is_same_v<std::decay_t<decltype(layout)>, model::MuseGlimmerLayout> ||
                       std::string_view(layout.family) == std::string_view(model::kQwen4_35BLayout.family);
     require(descriptor.activations() == (bf16 ? ops::Int8Activations::Off : ops::Int8Activations::On),
             std::string(layout.family) + " has another default of --activations than its family's");
@@ -914,6 +962,28 @@ void checkSpilledKvGeometry() {
     }, "invalid model runtime geometry", "the K/V of a target without a block index was let spill");
 }
 
+// Muse rotates only the three sliding layers of each group of four. With
+// fp8-full those layers keep BF16 pages and the global layer reads FP8.
+void checkMuseAttention() {
+  auto loaded = loadedModel<model::MuseGlimmerWeights>();
+  for (const bool interleaved : {false, true}) {
+    std::get<model::MuseGlimmerWeights>(loaded.target).interleavedRope = interleaved;
+    const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Fp8Full, ops::GdnStateFormat::Float32);
+    const auto &target = geometry.target;
+    require(target.kvLayout.attentionLayers == 52 && target.kvLayout.pageSlots() == 13,
+            "Muse's global attention did not get 13 page slots");
+    for (uint32_t layer = 0; layer < 52; ++layer) {
+      const auto variant = target.attentionVariant(layer);
+      const bool sliding = layer % 4 != 3;
+      require(variant.rotated == sliding && variant.windowTokens == (sliding ? 2047U : 0U) &&
+                  (!sliding || variant.interleavedRope == interleaved) &&
+                  target.kvLayout.forAttention(variant.windowTokens != 0).format ==
+                      (sliding ? kv::Format::BFloat16 : kv::Format::Fp8Full),
+              "wrong attention or page format for Muse layer " + std::to_string(layer));
+    }
+  }
+}
+
 // A target without GDN layers (model::GdnStateLayout without layers) has no
 // GDN scratch: its arenas leave out exactly the GDN layers' tensors, the
 // decode tape among them, and a prefill group's scratch cell, whose cell
@@ -1230,9 +1300,11 @@ int main() {
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkDraftGateScratch(loadedModel<model::Qwen4ExpWeights>());
+    checkMuseDraftGateScratch();
     checkYarnGeometry();
     checkIndexTables();
     checkSpilledKvGeometry();
+    checkMuseAttention();
     checkArenasWithoutGdnLayers();
     checkDenseHalves();
     checkPrefillInt8Scratch();
@@ -1261,6 +1333,7 @@ int main() {
     checkTargetArenaTransientAliasing("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>());
     checkTargetArenaTransientAliasing("Flint", loadedModel<model::FlintWeights>());
     checkTargetArenaTransientAliasing("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>());
+    checkTargetArenaTransientAliasing("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>());
     checkDecodeArenaPages(loadedModel<model::Qwen3_8Weights>());
     checkDecodeArenaPages(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_8Weights>());

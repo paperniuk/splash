@@ -14,11 +14,16 @@
 // pair's kernels and the KV suffix those of its context writers, which read
 // the KV heads alone. 32 query heads over 8 KV heads (a q|k|v row of 6144
 // values, an attention row of 4096) and 16 over 2 (2560 and 2048). The
-// attention core runs four query heads of one KV head over the eight query
-// rows together, as 32 attention rows, a query group: a KV head of 32/8 is
-// one group, one of 16/2 two. The first pair is SPLASH_DRAFT_QUERY_HEADS over
+// default 32/8 attention core runs four query heads of one KV head over
+// eight query rows as a group of 32 attention rows. Muse's 16-row variant
+// groups two heads instead. The first pair is SPLASH_DRAFT_QUERY_HEADS over
 // SPLASH_DRAFT_KV_HEADS, a draft's unless its config states others.
 #define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2)
+// Muse's trained noncausal forward spans sixteen rows. Its selector
+// still consumes the first eight, and the verify geometry is independent.
+#define SPLASH_MUSE_BLOCK_ROWS 16u
+static_assert(SPLASH_MUSE_BLOCK_ROWS <= SPLASH_TARGET_VERIFY_ROWS,
+              "the draft's positions must fit a lane's RoPE table");
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
@@ -65,13 +70,15 @@ inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
 struct DraftConvBatchParams {
   uint32_t finish;
   uint32_t hidden;
+  uint32_t rows;
+  uint32_t output_rows;
 };
 
-static_assert(sizeof(DraftConvBatchParams) == 8,
-              "Draft convolution parameters are 8 bytes on both sides");
+static_assert(sizeof(DraftConvBatchParams) == 16,
+              "Draft convolution parameters are 16 bytes on both sides");
 
 // The attention core deals the live ring tiles of one (lane, query group)
-// round-robin to `splits` groups, the last of which also attends the eight
+// round-robin to `splits` groups, the last of which also attends all
 // current rows; a group's partial waits behind the grouped queries for the
 // reduce, which combines the splits in order. The split count is the plan's
 // (ops::DraftAttentionPlan), at most one a ring tile. The rings' slots
@@ -105,13 +112,14 @@ static_assert(sizeof(DraftAttentionBatchParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH
 struct DraftAheadParams {
   uint32_t lanes;
   uint32_t mask_token;
+  uint32_t block_rows;
   uint32_t value_stride;
   uint32_t splits;
   uint32_t output_rows;
   uint32_t position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(DraftAheadParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(DraftAheadParams) == 24 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft ahead parameters are the same size on both sides");
 
 struct DraftContextParams {

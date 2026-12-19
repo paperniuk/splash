@@ -204,6 +204,9 @@ class ChatFormat:
     # reasoning starts again; otherwise only the output's start reasons, and
     # think_open after text is text.
     reasoning_returns: bool = False
+    # Muse appends ' to=RECIPIENT<|message|>' to the assistant prefix.
+    # Later messages in the same turn write that prefix again.
+    recipient_messages: bool = False
     # The texts that open a block of the answer's text, each closed by
     # text_close, which the answer's text leaves out; none for a format whose
     # answer is the text outside other blocks. The first opens an answer.
@@ -399,4 +402,39 @@ INKLING2 = ChatFormat(
     # placeholder one of the image's tokens, which preparation widens to all
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
+)
+
+MUSE_ASSISTANT = "<|start|>assistant"
+MUSE_USER = " to=user<|message|>"
+MUSE_GLIMMER_ATEM = ToolCallSyntax(
+    name_open='<atem:function_calls>\n<atem:invoke name="',
+    name_close='">\n',
+    key_open='<atem:parameter name="',
+    key_close='">',
+    value_open="",
+    value_close="</atem:parameter>\n",
+    arguments_close="</atem:invoke>\n",
+    tags_are_tokens=False,
+    # Only a tool recipient keeps this tag for the call projector. An ATEM
+    # example in a user-facing message is ordinary text.
+    call_tag="<|message|>",
+    call_close="</atem:function_calls>",
+)
+
+MUSE_GLIMMER = ChatFormat(
+    stop_tokens=("<|end_of_text|>", "<|eot|>"),
+    think_open=" to=self<|message|>",
+    think_close="<|eom|>",
+    think_end_id=200007,
+    think_start_ids=(328, 19669, 200023),
+    reasoning_returns=True,
+    recipient_messages=True,
+    call_open_id=200023,
+    call_syntax=MUSE_GLIMMER_ATEM,
+    reasoning_switch=True,
+    calls_end_reasoning=False,
+    visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
+    message_boundary="<|eot|>",
+    turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
+    image_pad="<|patch|>",
 )

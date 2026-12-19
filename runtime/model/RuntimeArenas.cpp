@@ -262,8 +262,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::RetainedRows, sizeof(uint32_t));
   put(DecodeTensor::AcceptedCount, sizeof(uint32_t));
   put(DecodeTensor::LaneLayout, sizeof(ops::LaneRows));
-  // The draft's own rows: its block's, kDraftRows a lane.
-  const uint64_t d = kDraftRows;
+  // The full forward block. The final convolution packs only the
+  // selector's prefix (anchor and proposals) for the vocabulary head.
+  const uint64_t d = geometry.draft.blockRows;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
   put(DecodeTensor::DraftAttentionLengths, sizeof(DraftAttentionBatchParams));
   for (uint32_t index = 0; index < 2; ++index) {
@@ -338,13 +339,14 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize) {
 uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators, uint32_t lanes) {
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
-  const uint32_t rows = lanes * kDraftRows;
+  const uint32_t rows = lanes * d.blockRows;
   uint32_t storage = rows;
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
                                       {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+  uint32_t held = (storage + d.blockRows - 1) / d.blockRows;
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
   for (const ops::ProjectionShape &shape : t.decodeProjections)
@@ -352,8 +354,9 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
         (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
          (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
           shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().storageRows(rows, shape));
-  return (storage + kDraftRows - 1) / kDraftRows;
+      held = std::max(held, (operators.decodeLinear().storageRows(lanes * kDraftRows, shape) +
+                             kDraftRows - 1) / kDraftRows);
+  return held;
 }
 
 uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
@@ -386,12 +389,12 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
-  // The draft's own block, kDraftRows a lane.
+  // The draft's own forward block.
   for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
        {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
        {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
        {d.selectorRank, d.hiddenSize}})
-    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * d.blockRows));
   return result;
 }
 

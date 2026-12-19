@@ -409,6 +409,14 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   require(bf16Status.find("\"format\":\"bf16\"") != std::string::npos &&
               bf16Status.find("\"scale_type\":\"none\"") != std::string::npos,
           "BF16 cache identity advertised INT8 storage");
+  StatusInputs muse = status;
+  muse.identity.kvLayout = kv::Layout{52, 2, 128, kv::Format::Fp8Full, 0, false, 2047, 0x7777777777777ULL};
+  muse.memoryPlan = plan(muse.identity.kvLayout);
+  const std::string museStatus = muse.json();
+  require(museStatus.find("\"kv\":{\"format\":\"fp8-full\",\"full_attention_format\":\"e4m3fn\","
+                          "\"window_format\":\"bf16\",\"full_attention_layers\":13,\"window_layers\":39") !=
+              std::string::npos && museStatus.find("\"kv_page_bytes\":212992") != std::string::npos,
+          "Muse status did not distinguish full attention from window KV storage");
   // Qwen4-35B-A3B's NVFP4 pages: its storage, quantization and E4M3 scales;
   // INT8's and BF16's documents as they were (the golden, above).
   StatusInputs nvfp4 = status;

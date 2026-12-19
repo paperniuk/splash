@@ -23,6 +23,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
@@ -1675,6 +1676,58 @@ void testInkling2(const std::filesystem::path &fixtures) {
           "vision config text_hidden_size mismatch", "a tower projecting into another width was accepted");
 }
 
+// Muse's Model Optimizer target and its 16-token DFlash2 draft. The
+// runtime can draft the first eight rows or opt into the whole block.
+void testMuseGlimmer(const std::filesystem::path &fixtures) {
+  constexpr const char *option = "SPLASH_MUSE_DRAFT_ROWS";
+  const char *saved = std::getenv(option);
+  const std::optional<std::string> previous = saved ? std::optional<std::string>(saved) : std::nullopt;
+  ::unsetenv(option);
+  const SourceModel source = mlxModel(fixtures, "muse-glimmer-1.5-30b");
+  const auto descriptor = inspect(source);
+  const auto *layout = std::get_if<model::MuseGlimmerLayout>(&descriptor.target);
+  require(layout && *layout == model::MuseGlimmerLayout{} && descriptor.family() == "Muse-Glimmer-1.5-30B" &&
+              descriptor.valid() && !descriptor.hasVision() &&
+              descriptor.targetSource == model::TargetSource::Safetensors &&
+              descriptor.capabilities.maximumContextTokens == 1'048'576 &&
+              descriptor.draft == test::museGlimmerDraft() && descriptor.draft.blockRows == 8 &&
+              descriptor.draft.attentionShape().groups() == 8,
+          "Muse Glimmer's released config made another descriptor");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("sliding_window": 2048)", R"("sliding_window": 4096)", "text config sliding_window mismatch"},
+           {R"("full_attention")", R"("sliding_attention")", "text config layer_types 3 must be full_attention"},
+           {"500000.0,\n      0,", "500000.0,\n      500000.0,", "text config layer_rope_theta 3 mismatch"},
+           {R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-06)", "text config rms_norm_eps mismatch"},
+           {R"("post_norm_eps": 1e-08)", R"("post_norm_eps": 1e-05)", "text config post_norm_eps mismatch"},
+           {R"("qk_scale_factor": 3.87)", R"("qk_scale_factor": 1)", "text config qk_scale_factor mismatch"},
+           {R"("output_multiplier": 0.19611613513818404)", R"("output_multiplier": 1)",
+            "text config output_multiplier mismatch"}})
+    refuses(source.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "Muse Glimmer accepted " + std::string(refused.to));
+  refuses(source.with(&SourceModel::draft, R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-06)"),
+          "draft config rms_norm_eps mismatch", "Muse Glimmer accepted a draft with the wrong norm epsilon");
+
+  ::setenv(option, "16", 1);
+  auto expected = test::museGlimmerDraft();
+  expected.blockRows = 16;
+  const auto wide = inspect(source);
+  require(wide.valid() && wide.draft == expected && wide.draft.attentionShape().groups() == 16,
+          "Muse Glimmer's 16-row draft did not double its query groups");
+  refuses(source.with(&SourceModel::draft, R"("block_size": 16)", R"("block_size": 8)"),
+          "block_size is less than the 16 rows", "Muse Glimmer drafted past the trained block");
+  refuses(source.with(&SourceModel::draft, R"("is_causal": false)", R"("is_causal": true)"),
+          "Muse's 16-row forward requires a noncausal", "Muse Glimmer accepted a causal 16-row draft");
+  ::setenv(option, "12", 1);
+  refuses(source, "SPLASH_MUSE_DRAFT_ROWS must be 8 or 16", "Muse Glimmer accepted a 12-row draft");
+  require(inspect(mlxModel(fixtures, "qwen3.8-27b")).draft == test::qwen3_8Draft(),
+          "Muse Glimmer's draft row option affected another family");
+  if (previous) ::setenv(option, previous->c_str(), 1);
+  else ::unsetenv(option);
+}
+
 // RadixArk's Qwen4-35B-A3B draft, as released: 16 query heads over 2 KV
 // heads, causal, the options it leaves unset null (num_target_layers,
 // final_logit_softcapping, projector_type, attention_value_scale, ...),
@@ -1967,12 +2020,13 @@ int main(int argc, char **argv) {
     testYarn(argv[1]);
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testMuseGlimmer(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
-                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads PASS\n";
+                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, Muse Glimmer, the next layer's mix, "
+                 "loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -87,6 +87,7 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
+                           .eps1e5 = heads.eps1e5,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
@@ -286,7 +287,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
     throw std::invalid_argument("invalid draft decode batch");
   }
   const DFlashDraftLayout &layout = weights_.layout;
-  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
+  const uint32_t rows = lanes * layout.blockRows;
   const auto attentionPlan =
       operators_.draftAttention(layout.attentionShape(), lanes);
   const ops::Linear &linear = operators_.draftLinear();
@@ -321,17 +322,29 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
                                                      buffers.persistentValues[layer], buffers.queryKeys,
                                                      buffers.queryValues};
     ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
+    // The final attention has already read every key. Its remaining ops
+    // look only at the current and previous rows. A single lane can drop
+    // its suffix now. For a batch, keep lane strides until the final store.
+    const bool last = layer + 1 == layout.layers;
+    const bool trim = last && lanes == 1 && layout.blockRows > ExecutionLimits::draftQueryRows;
+    auto tail = attentionPlan;
+    if (trim) {
+      auto shape = layout.attentionShape();
+      shape.blockRows = ExecutionLimits::draftQueryRows;
+      tail = operators_.draftAttention(shape, lanes);
+    }
+    const uint32_t tailRows = lanes * tail.shape().blockRows;
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
-               weights.outputProjection, linear.plan(weights.outputProjection, rows));
+               weights.outputProjection, linear.plan(weights.outputProjection, tailRows));
     ops::DraftAttention::addConvolution(
         graph,
         {buffers.projected, buffers.dynamic, weights.attentionConvolution,
          buffers.hidden[current], buffers.residual},
-        attentionPlan, ops::DraftConvolutionStage::Residual);
-    const ops::LinearPlan mlpDynamicPlan = linear.plan(weights.mlpDynamic, rows);
+        tail, ops::DraftConvolutionStage::Residual);
+    const ops::LinearPlan mlpDynamicPlan = linear.plan(weights.mlpDynamic, tailRows);
     const ops::PreparedInput mlpNormalized = ops::Normalization::addRms(
         graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
-        layout.hiddenSize, rows, scratch, mlpDynamicPlan.input());
+        layout.hiddenSize, tailRows, scratch, mlpDynamicPlan.input());
     linear.add(graph,
                {.input = buffers.normalized, .output = buffers.dynamic, .scratch = scratch,
                 .prepared = mlpNormalized},
@@ -340,20 +353,16 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
         graph,
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
-        attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
-    linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
-               weights.downProjection, linear.plan(weights.downProjection, rows));
+        tail, ops::DraftConvolutionStage::Prepare);
+    // A long draft across several lanes can exceed the paired gate/up kernel's row limit.
+    linear.addSwiGlu(graph, {&weights.gateProjection, &weights.upProjection, &weights.downProjection},
+                     {buffers.convolved, buffers.gateScratch, buffers.intermediate, scratch}, {},
+                     buffers.projected, tailRows);
     ops::DraftAttention::addConvolution(
         graph,
         {buffers.projected, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.hidden[next]},
-        attentionPlan, ops::DraftConvolutionStage::Residual);
+        tail, last ? ops::DraftConvolutionStage::FinalResidual : ops::DraftConvolutionStage::Residual);
   }
 }
 
@@ -392,7 +401,7 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
   if (!weights_.maskEmbedding) return;
   ops::Embedding::addDraftMaskRows(graph, weights_.maskEmbedding, std::move(rows), weights_.layout.hiddenSize,
-                                   lanes);
+                                   lanes, weights_.layout.blockRows);
 }
 
 void DFlashDraft::addContextCommit(
@@ -465,6 +474,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
     layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
+    layer.inputNorm.eps1e5 = layout.eps1e5;
     layer.attentionConvolution =
         file.section(convolutionBytes, "attention-convolution");
     layer.attentionDynamic = readBlockProjection(
@@ -479,6 +489,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "attention-output");
     layer.postAttentionNorm =
         readNorm(file, layout.hiddenSize, false, "post-attention-norm");
+    layer.postAttentionNorm.eps1e5 = layout.eps1e5;
     layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
     layer.mlpDynamic = readBlockProjection(
         file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
@@ -499,7 +510,9 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         file, layout.hiddenSize, layout.targetHiddenSize(),
         "context-projection");
     result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
+    result.hiddenNorm.eps1e5 = layout.eps1e5;
     result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
+    result.finalNorm.eps1e5 = layout.eps1e5;
     result.selectorProjection = readBlockProjection(
         file, layout.selectorRank, layout.hiddenSize, "selector");
     const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(

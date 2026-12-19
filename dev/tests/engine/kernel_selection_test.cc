@@ -212,19 +212,23 @@ public:
     });
   }
   // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
-  // stored as F32 or as bf16.
+  // stored as F32 or as bf16, with the family's normalization epsilon.
   void queryKeyNorms(const std::string &where, uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
-                     bool float32) {
+                     bool float32, bool eps1e5) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
-      const ops::NormWeights norms{b, float32};
+      const ops::NormWeights norms{b, float32, eps1e5};
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
       const std::array tables{b};
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
                                     variant.rotated ? b : metal::MetalBuffer{}, b, SplashKvLayer{}, tables, sequences,
                                     {b, kv::kPageTokens}, queryHeads, layout, variant);
       const std::array<uint32_t, 1> committed{0};
-      PagedAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
+      // The first page of this variant's component. A mixed-format layout
+      // commits its window pages using BF16 with fewer slots than its base.
+      const uint32_t page = variant.windowTokens ? 1 : 0;
+      PagedAttention::addPathCommit(graph, layout.forAttention(page != 0), layout.usedSlots(page), 1,
+                                   tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
     });
   }
 
@@ -1021,7 +1025,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
         if (library)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
-                                   family.attentionQueryHeads, layout, v, float32);
+                                   family.attentionQueryHeads, layout, v, float32, family.rmsNormEps == 1e-5);
       }
       workspace.add(fmt + " prefill chunk: " + attempt([&] {
                       return describe(plans.sequenceAttentionWorkspace(family.attentionQueryHeads, layout));

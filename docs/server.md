@@ -224,7 +224,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored (but an F16 checkpoint's: its affine scales and biases, its norms and GDN `conv1d` and `dt_bias` the kernels read as bf16 round to it, and its unquantized routers and gates widen to F32), under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8` | Target KV storage supports `int8`, `bf16`, `nvfp4` for Qwen4-35B-A3B and experimental `fp8-full` for Muse Glimmer. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
@@ -880,6 +880,14 @@ off` loads every expert, as a SIZE that holds them all does.
   (`host_steps`: `pickup_ms`, `work_ms`, `resume_ms`); and the `failure` that
   stopped it.
 
+### Muse Glimmer on M1
+
+Muse uses eight DFlash rows by default. Set `SPLASH_MUSE_DRAFT_ROWS=16`
+before launch to run the trained bidirectional block with one anchor and
+15 masks. Both settings send positions 1 through 7 to the selector.
+`--verify-rows` still controls target verification. Check
+`draft_context.block_rows` and `verify_rows` in `/status` independently.
+
 ### KV cache precision
 
 Select the target KV format when starting the server:
@@ -893,6 +901,13 @@ memory, and can be slower at long contexts. Model weights are unchanged. Restart
 to switch formats. Omit `--kv-format` or use `--kv-format int8` for the default.
 The [SSD cache](#ssd-cache) supports every format, preserving their stored
 bytes without further quantization.
+
+`--kv-format fp8-full` is experimental and specific to Muse Glimmer 1.5 30B.
+It stores keys and values in unscaled E4M3FN for the 13 full-attention layers.
+The 39 sliding-window layers and the DFlash draft keep BF16. Full attention
+uses 6,656 bytes per token, half the BF16 size. Padding in the sliding-window
+pages offsets those savings until tokens leave the window. Check `kv.format`
+in `/status` to confirm the setting. Quantization can change generated text.
 
 `--kv-format nvfp4` stores Qwen4-35B-A3B's KV in the 4-bit format the model was
 trained with (quantization-aware, as vLLM's `--kv-cache-dtype nvfp4` and
@@ -1552,6 +1567,14 @@ Aliases cannot contain whitespace, control characters, `\`, `%`, `?`, `#`,
 or empty, `.` or `..` path segments. This keeps model discovery URLs unambiguous.
 
 ## Default reasoning effort
+
+Muse Glimmer 1.5 supports `low`, `medium`, `high` and `xhigh` (the default).
+Chat also accepts the legacy `reasoning_strength` when `reasoning_effort` is
+absent. Muse's template has no off setting. The server maps `none` and `off`
+to `low`. To exclude self-directed reasoning use `thinking_token_budget: 0`.
+Messages to `self` contribute to reasoning, while tool calls use Muse's ATEM
+syntax and appear as OpenAI tool calls in Chat Completions. The recipient
+names `user`, `self` and `commentary` are reserved in Muse tool declarations.
 
 `--default-reasoning-effort` (or `SPLASH_DEFAULT_REASONING_EFFORT`) sets the
 fallback for Chat `reasoning_effort` and Responses `reasoning.effort` when absent

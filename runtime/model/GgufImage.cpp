@@ -1135,6 +1135,11 @@ uint64_t ImageBuilder::section(uint64_t bytes) {
   return start;
 }
 
+void ImageBuilder::fillBytes(std::vector<uint8_t> bytes) {
+  const uint64_t offset = section(bytes.size());
+  image_.fills.push_back({offset, std::move(bytes)});
+}
+
 void ImageBuilder::copy(TensorRows source, Conversion conversion) {
   const uint64_t bytes = convertedBytes(source, conversion, source.rows * source.imageRowBytes());
   copyAt(section(bytes), std::move(source), conversion);

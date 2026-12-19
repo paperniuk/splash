@@ -3,6 +3,7 @@
 #include "model/DFlashDraft.hpp"
 #include "model/Flint.hpp"
 #include "model/Inkling2Loop.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -62,6 +63,14 @@ namespace splash::test {
   constexpr model::Inkling2LoopLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{5, 23, 41, 48};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6912, 10'000.0F, targetLayers);
+}
+
+// Muse's released draft uses 1e-5 for its norms and reads five sliding layers.
+[[nodiscard]] inline model::DFlashDraftLayout museGlimmerDraft() {
+  constexpr model::MuseGlimmerLayout target;
+  constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers,
+                            {.query = 32, .kv = 8, .eps1e5 = true});
 }
 
 // The vision tower of Qwen3.8-27B, projecting into its hidden width.

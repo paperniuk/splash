@@ -133,8 +133,11 @@ template <> struct HalfGridOf<GGUF_FMT_IQ3XXS> {
 };
 template <class F> using HalfGrid = HalfGridOf<F::Id>;
 // The pair table's entries: a codebook's pairs, an F32 instance's half grid, or none.
+// NVFP4 on Apple7/8 stores each pair again at 16x for the odd pairs of Table16F.
+// Both values fit exactly in half, saving one multiply in each odd fragment's inner loop.
 template <class F, bool F32>
-constant constexpr uint kLutEntries = F::Kind == QuantCodebook ? kQuantPairTableEntries
+constant constexpr uint kLutEntries = F32 && F::Id == GGUF_FMT_NVFP4 ? 2 * kQuantPairTableEntries
+                                      : F::Kind == QuantCodebook ? kQuantPairTableEntries
                                       : F32 && HalfGrid<F>::Entries ? 2 * HalfGrid<F>::Entries
                                                                     : 1;
 // Fills the pair table (quant_pair_table, or the half grid); called by all threads of the threadgroup.
@@ -144,6 +147,13 @@ template <class F, bool F32, class T> inline void lut_table(threadgroup T *lut, 
       const uchar4 m = as_type<uchar4>(HalfGrid<F>::word(e));
       lut[2 * e] = T(half(m[0]), half(m[1]));
       lut[2 * e + 1] = T(half(m[2]), half(m[3]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if constexpr (F32 && F::Id == GGUF_FMT_NVFP4) {
+    for (uint i = thread_index; i < kQuantPairTableEntries; i += threads) {
+      const half2 pair = half2(F::value(i & 15), F::value(i >> 4));
+      lut[i] = pair;
+      lut[i + kQuantPairTableEntries] = pair * half(16);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   } else {
@@ -192,6 +202,8 @@ inline vec<OperandType<F, true>, 2> operand_f32_value(typename F::Chunk ch, uint
 // take the exponent of 16 for it, and operand_f32 one multiply.
 template <class F>
 inline vec<OperandType<F, true>, 2> operand_f32(typename F::Chunk ch, uint f, threadgroup const half2 *lut) {
+  if constexpr (F::Id == GGUF_FMT_NVFP4)
+    return lut[((F::indices(ch) >> (8 * f)) & 0xffu) + (f & 1) * kQuantPairTableEntries];
   const vec<OperandType<F, true>, 2> v = operand_f32_value<F>(ch, f, lut);
   return f & 1 ? v * OperandType<F, true>(16) : v;
 }
@@ -392,6 +404,30 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   else return s;
 }
 
+// One 256-input NVFP4 block per column. Each half of the simdgroup takes eight
+// consecutive E4M3 scales per column, in the order the 16-input chains use them.
+// The scale conversion and FP32 multiplier match FmtNVFP4::coef.
+inline void nvfp4_coefficients(device const uchar *meta, uint plane_tile, uint units, uint u, uint column,
+                               uint lane, threadgroup float *cu) {
+  constexpr uint NC = GGUF_REGISTER_COLUMNS;
+  static_assert(NC == 16 && Shape<FmtNVFP4, true>::J == 16 && Shape<FmtNVFP4, true>::UnitSpans == 4,
+                "two SIMD lanes per column fill its 16 scales in a single 256-input block");
+  const uint first = (lane / NC) * 8;
+  device const uchar *m = meta + ((ulong(plane_tile) * units + u) * QUANT_TILE_ROWS + column) * FmtNVFP4::MetaBytes;
+  // A meta record is 20 bytes, so the two words here have only four-byte alignment.
+  const packed_uint2 bytes = *reinterpret_cast<device const packed_uint2 *>(m + first);
+  const float g = *reinterpret_cast<device const float *>(m + QUANT_NVFP4_G);
+  const float scale = 128.0f * g;
+  const float4 lo = float4(quant_e4m3_word(bytes.x)) * scale;
+  const float4 hi = float4(quant_e4m3_word(bytes.y)) * scale;
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint i = 0; i < 4; ++i) {
+    cu[(first + i) * NC + lane % NC] = lo[i];
+    cu[(first + i + 4) * NC + lane % NC] = hi[i];
+  }
+}
+
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out; F32 widens the
 // operands for Apple7/8.
@@ -512,35 +548,39 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   } else {
   load(cur);
   for (uint u = u0; u < u1; ++u) {
-    // This unit's coefficients for the simdgroup's NC columns, each decoded
-    // once. Every source load is issued before the first decode waits for one,
-    // which takes up to 8% off the zero-point formats of 16-input scales (16
-    // coefficients per column and unit).
-    // The F32 span chains read one coefficient per span, every other one of the unit's, and decode those alone: on an
-    // M2 Max, 2.4-2.8% off MLX 4-bit's 27B projections at one lane and 0.7-1.6% at two to four.
-    constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
-    constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
+    if constexpr (F32 && F::Id == GGUF_FMT_NVFP4) {
+      nvfp4_coefficients(meta, plane_tile, units, u, plane_row + lane % NC, lane, cu);
+    } else {
+      // This unit's coefficients for the simdgroup's NC columns, each decoded
+      // once. Every source load is issued before the first decode waits for one,
+      // which takes up to 8% off the zero-point formats of 16-input scales (16
+      // coefficients per column and unit).
+      // The F32 span chains read one coefficient per span, every other one of the unit's, and decode those alone: on an
+      // M2 Max, 2.4-2.8% off MLX 4-bit's 27B projections at one lane and 0.7-1.6% at two to four.
+      constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
+      constexpr uint I = (NC * S::J / JS + 31) / 32;
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS)
-        src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS)
+          src[i] = coefficient_source<F, F32>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, JS * (e / NC));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
-        // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
-        // three lanes (Q4_K and Q4_0 0.3% more at four).
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        // The centered chains' Scale s.
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
-        else cu[e] = k;
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          // The F32 per-32 nibble chains' epilogue factors, 64 s and m - 64 s (code = 64 (operand - 1)), once per
+          // coefficient rather than per chain: on an M2 Max, 1-2% off Q4_K's, Q4_0's and Q5_K's 27B projections at one to
+          // three lanes (Q4_K and Q4_0 0.3% more at four).
+          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          // The centered chains' Scale s.
+          if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+          if constexpr (F32) cu[JS * (e / NC) * NC + e % NC] = k;
+          else cu[e] = k;
+        }
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -829,30 +869,34 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
   load(cur);
   for (uint u = u0_split; u < u1_split; ++u) {
-    constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
-    constexpr uint I = (NC * S::J / JS + 31) / 32;
-    CoefSource<F> src[I];
+    if constexpr (F32 && F::Id == GGUF_FMT_NVFP4) {
+      nvfp4_coefficients(lane % NC < 8 ? gm : um, plane_tile, units, u, plane_row + lane % 8, lane, cu);
+    } else {
+      constexpr uint JS = F32 && S::SpanChain ? 2 : 1;
+      constexpr uint I = (NC * S::J / JS + 31) / 32;
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        const bool is_up = (e % NC) >= 8;
-        device uchar *mw0 = is_up ? u0 : g0;
-        device uchar *mw1 = is_up ? u1 : g1;
-        device uchar *mm = is_up ? um : gm;
-        const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
-        src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          const bool is_up = (e % NC) >= 8;
+          device uchar *mw0 = is_up ? u0 : g0;
+          device uchar *mw1 = is_up ? u1 : g1;
+          device uchar *mm = is_up ? um : gm;
+          const uint col = plane_row + (is_up ? (e % NC - 8) : (e % NC));
+          src[i] = coefficient_source<F, F32>(mw0, mw1, mm, plane_tile, groups, col, u, JS * (e / NC));
+        }
       }
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J / JS) {
-        C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
-        if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
-        if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
-        cu[JS * (e / NC) * NC + e % NC] = k;
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J / JS) {
+          C k = coefficient<F, F32>(src[i], u, JS * (e / NC));
+          if constexpr (F32 && NibbleChunk<F>::value) k = float2(64 * k.x, fma(64.0f, k.x, k.y));
+          if constexpr (F32 && CenteredChunk<F>::value) k = CenteredChunk<F>::Scale * k;
+          cu[JS * (e / NC) * NC + e % NC] = k;
+        }
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);

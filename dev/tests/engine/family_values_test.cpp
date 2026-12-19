@@ -48,6 +48,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -85,7 +87,7 @@ std::string familyValues() {
     out << '\n';
     // Each KV format the family takes (FamilyFacts::kvFormats); a start of
     // any other stops before anything is planned of it, naming the family
-    // trained with it (model::kvFormatRefusal).
+    // that supports it (model::kvFormatRefusal).
     std::vector<kv::Format> formats;
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       const std::optional<std::string> refusal = model::kvFormatRefusal(model, facts.format);
@@ -94,8 +96,11 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
-                             std::string(family.family) + " takes int8 or bf16",
+      const std::string reason = facts.format == kv::Format::Fp8Full
+                                     ? " requires Muse Glimmer"
+                                     : " is the KV format Qwen4-35B-A3B was trained with";
+      require(refusal == "--kv-format " + std::string(facts.name) + reason + "; " + std::string(family.family) +
+                             " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {

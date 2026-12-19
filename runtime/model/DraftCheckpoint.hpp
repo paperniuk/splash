@@ -1,5 +1,6 @@
 #pragma once
 
+#include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
@@ -11,13 +12,13 @@
 namespace splash::model {
 
 struct DFlashDraftLayout;
+struct DraftImagePlan;
 
-// A DFlash2 checkpoint as its repository releases it, config.json and BF16
-// safetensors -> the draft's block images (DFlashDraft.cpp), laid out as a
-// target's are (model/GgufImage.hpp): every projection quantized into af4g64
-// planes as MLX's affine quantization rounds it, every other tensor copied as
-// stored. The checkpoint is planned once; each image is written into memory
-// when it is opened.
+// A DFlash2 checkpoint as its repository releases it: config.json beside BF16
+// safetensors (quantized into af4g64 planes), ModelOpt NVFP4 safetensors
+// (packed into native NVFP4 planes), or a quantized DFlash2 GGUF (repacked
+// into native GGUF planes). The checkpoint is planned once; each image is
+// written into memory when it is opened.
 class DraftCheckpointLoader final {
 public:
   DraftCheckpointLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
@@ -32,17 +33,11 @@ public:
   [[nodiscard]] bool hasMaskEmbedding() const noexcept;
 
 private:
-  // The checkpoint and its images, which their writers share.
-  struct Planned {
-    explicit Planned(const std::filesystem::path &directory) : checkpoint(directory) {}
-    SafetensorsCheckpoint checkpoint;
-    std::vector<gguf::Image> images; // layers, then model.bin
-  };
   [[nodiscard]] WeightFile open(size_t index);
 
   metal::MetalBackend &backend_;
   WeightImages &images_;
-  std::shared_ptr<Planned> planned_;
+  std::shared_ptr<DraftImagePlan> planned_;
 };
 
 // The BF16 [hidden] embedding of the mask token a draft's checkpoint may ship,

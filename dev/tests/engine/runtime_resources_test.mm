@@ -1192,6 +1192,31 @@ void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
   }
 }
 
+// Prepare the actual draft graphs for 80 to 128 rows on the GPUs that
+// support Muse's 16-row forward. The small fixture uses Muse's draft heads
+// and epsilon. A single GateUp plan in DFlashDraft::addLayers would fail
+// here because the paired tile holds at most 64 rows.
+void testMuseDraftWideBatches(const char *metallibPath) {
+  const auto family = metal::probeDeviceCapabilities().appleGpuFamily;
+  if (family != 7 && family != 8) return;
+  const test::TemporaryDirectory root("splash-wide-draft");
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "wide-draft-test", {.query = 32, .kv = 8, .eps1e5 = true});
+  config.model.draft.blockRows = 16;
+  config.lanes = 8;
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  const auto &budget = resources->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(resources->modelContext()); })),
+          "the wide draft runtime's arenas were refused");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  for (uint32_t width = 5; width <= config.lanes; ++width)
+    static_cast<void>(runtime->prepareDecodeBatch(width));
+}
+
 // A width the start's memory does not afford to warm, which the engine still
 // admits (Bootstrap): with its pipelines created at the start without a step
 // run or a lane of its own (RuntimeModel::prepareDecodeBatch), its cycles
@@ -2776,6 +2801,7 @@ int main(int argc, char **argv) {
       testShardedSelectionOnlyWhereTheContextReachesIt(argv[1]);
       testDenseRuntimeBoundary(argv[1]);
       testRuntimesOfOtherLanesWarm(argv[1]);
+      testMuseDraftWideBatches(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);

@@ -13,6 +13,7 @@
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
@@ -140,6 +141,71 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
         "a mask embedding of another shape is refused by its shape: " + reason);
 }
 
+// A single GGUF layer plus model.bin. The mask shard is the only safetensors
+// file in this directory and must survive the loader via the image writers.
+void checkGgufMaskEmbedding(MetalBackend &backend, model::DFlashDraftLayout layout) {
+  const splash::test::TemporaryDirectory directory("splash-gguf-draft-mask");
+  layout.layers = 1;
+  const uint64_t hidden = layout.hiddenSize, kv = uint64_t{layout.kvHeads} * layout.attentionHeadDimension;
+  std::vector<Tensor> tensors;
+  const auto bf16 = [&](const std::string &name, uint64_t cols, uint64_t rows = 1) {
+    tensors.push_back({name, {cols, rows}, model::ggml::kBF16, std::vector<uint8_t>(cols * rows * 2)});
+  };
+  const auto projection = [&](const std::string &name, uint64_t cols, uint64_t rows) {
+    tensors.push_back({name, {cols, rows}, kQ8_0, std::vector<uint8_t>(cols / 32 * 34 * rows)});
+  };
+  for (const std::string block : {"blk.0.attn", "blk.0.ffn"}) {
+    bf16(block + "_norm.weight", hidden);
+    bf16(block + "_conv_base", hidden * SPLASH_DRAFT_CONVOLUTION_STAGES * SPLASH_DRAFT_CONVOLUTION_TAPS);
+    projection(block + "_conv_proj.weight", hidden, layout.dynamicSize);
+  }
+  bf16("blk.0.attn_q_norm.weight", layout.attentionHeadDimension);
+  bf16("blk.0.attn_k_norm.weight", layout.attentionHeadDimension);
+  projection("blk.0.attn_q.weight", hidden, layout.attentionSize);
+  projection("blk.0.attn_k.weight", hidden, kv);
+  projection("blk.0.attn_v.weight", hidden, kv);
+  projection("blk.0.attn_output.weight", layout.attentionSize, hidden);
+  projection("blk.0.ffn_gate.weight", hidden, layout.intermediateSize);
+  projection("blk.0.ffn_up.weight", hidden, layout.intermediateSize);
+  projection("blk.0.ffn_down.weight", layout.intermediateSize, hidden);
+  projection("fc.weight", layout.targetHiddenSize(), hidden);
+  bf16("enc.output_norm.weight", hidden);
+  bf16("output_norm.weight", hidden);
+  projection("selector_hidden.weight", hidden, layout.selectorRank);
+  bf16("selector_predecessor.weight", layout.selectorRank, layout.vocabularySize);
+  bf16("selector_successor.weight", layout.selectorRank, layout.vocabularySize);
+  splash::test::writeFile(directory.path() / "draft.gguf", test_gguf::file({}, tensors));
+  const uint64_t withoutMask = model::draftImageBytes(directory.path(), layout);
+  const auto path = directory.path() / "mask_embedding.safetensors";
+  const std::vector<uint8_t> mask(hidden * 2, 0x3E);
+  splash::test::writeSyntheticShard(path, {{"mask_embedding", "BF16", {hidden}, mask}});
+  const uint64_t withMask = model::draftImageBytes(directory.path(), layout);
+  model::WeightImages images(backend, "GGUF mask fixture");
+  const auto draft = [&] {
+    model::DraftCheckpointLoader loader(backend, images, directory.path(), layout);
+    check(loader.hasMaskEmbedding(), "a GGUF draft finds its mask sidecar");
+    return model::loadDFlashDraftWeights(backend, loader, layout);
+  }();
+  uint64_t loaded = 0;
+  for (const auto &image : images.contents()) loaded += image.bytes.size();
+  check(withMask > withoutMask && withMask == loaded, "GGUF sizing includes the mask sidecar");
+  images.release();
+  splash::test::restoreWeights(images);
+  check(draft.maskEmbedding && bytesOf(model::contentsOf(draft.maskEmbedding)) == mask,
+        "the GGUF draft restores its mask sidecar after the loader is gone");
+  images.release();
+  std::filesystem::resize_file(path, std::filesystem::file_size(path) + 1);
+  std::string reason;
+  try {
+    splash::test::restoreWeights(images);
+  } catch (const std::exception &error) {
+    reason = error.what();
+  }
+  check(reason.find("weight source was written") != std::string::npos &&
+            reason.find("mask_embedding.safetensors") != std::string::npos,
+        "a changed GGUF mask sidecar is refused on restore: " + reason);
+}
+
 // Why the draft fails to plan once `tensor` replaces the tensor of its name;
 // empty where it plans.
 std::string draftRefusal(const model::DFlashDraftLayout &layout, const splash::test::SyntheticTensor &tensor) {
@@ -158,9 +224,8 @@ std::string draftRefusal(const model::DFlashDraftLayout &layout, const splash::t
 }
 
 // A draft quantized before, as an MLX 4-bit conversion stores a projection
-// (U32 codes, eight to a word), is refused for what it is: the draft loads
-// from its release's BF16 tensors. A norm stored as F32, which a draft copies
-// as stored, is refused by its dtype alone.
+// (U32 codes, eight to a word), is refused as an unsupported quantization.
+// A norm stored as F32 is refused by its dtype alone.
 void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
   const std::string projection = "layers.0.attention_conv.kernel_projection.weight";
   const std::string quantized =
@@ -228,6 +293,7 @@ int main(int argc, char **argv) {
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
+    guarded("GGUF draft mask embedding", [&] { checkGgufMaskEmbedding(backend, layout); });
     guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);
