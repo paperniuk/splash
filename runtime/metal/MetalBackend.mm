@@ -7,6 +7,7 @@
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MessageGate.h"
 #include "metal/abi/MoE.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
@@ -364,9 +365,13 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
-    if (name.starts_with("block_residual_mix") && name.find("_rows") == std::string_view::npos &&
-        name.find("_sums") == std::string_view::npos && name.find("_chunks") == std::string_view::npos)
+    if (name.starts_with("block_residual_mix"))
         return BLOCK_RESIDUAL_MIX_THREADS;
+    // The gates' apply takes a simdgroup a worker's columns of a whole 16-row
+    // tile, and as many of a sliced tile's pieces in three slices: 768 threads
+    // for a 2,304-value row, where the M1 Pro compiles it for 384 and 576.
+    if (name.starts_with("message_gate_apply_f32") || name.starts_with("message_gate_apply_bf16"))
+        return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
     return 0;
 }
 
