@@ -24,7 +24,7 @@ namespace splash::ops {
 //     (gate.rows, up.rows, down.leadingInputs).
 //   - ANE concurrently computes trailing `blocks * blockCols` channels via a
 //     single shared FP16 MIL program using scaled tanh-SiLU:
-//       x = X / sx  in [-1, 1]
+//       x = X / sx  with a peak of 16 to 32 for ordinary rows
 //       g0 = wg @ x, u0 = wu @ x
 //       sd = (0.5 * g0) * (1 + tanh(0.5 * (g0 * sx)))  == silu(W_g X) / sx
 //       h  = sd * u0                                   == silu(W_g X) * (W_u X) / sx^2
@@ -167,7 +167,6 @@ private:
 
   void allocate(std::function<bool()> interrupted = {});
   void clearMemory() noexcept;
-  void addJoin(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst, uint32_t rows);
   void detachWindow() noexcept;
   void queue(const Job &job);
   void warnStopped();

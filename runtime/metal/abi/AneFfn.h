@@ -75,8 +75,8 @@ struct AneFfnJoinParams {
   uint32_t rows;
 };
 
-// The FP16 SwiGLU split scales each token by its peak, rounded once to
-// half for both processors. Keep even the smallest scale well above 2^-14.
+// The smallest peak used for scaling. Dividing its power of two by 16
+// leaves a scale of at least 2^-14, the smallest normal FP16 value.
 #define ANE_SWIGLU_FFN_SCALE_FLOOR 0x1p-10f
 
 struct AneSwiGluFfnRowScaleParams {

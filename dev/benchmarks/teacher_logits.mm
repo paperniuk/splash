@@ -6,6 +6,8 @@
 //                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
 //                  [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
+// Set SPLASH_ANE_SWIGLU=1 for a second run with the same forced tokens.
+// That run requires the split to serve each window.
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
 // chat template. --expert-memory and --ple-memory hold a MoE target's
@@ -54,6 +56,7 @@
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/SsdReaders.hpp"
+#include "ops/AneSwiGluFfn.hpp"
 #include "ops/PageStorage.hpp"
 #include "tools/LoadOptions.hpp"
 
@@ -71,6 +74,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -368,6 +372,15 @@ int main(int argc, char **argv) {
       // Every cycle verifies, and so retains, every row of its block.
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = model::VerifyRows::All;
+      std::unique_ptr<ops::AneSwiGluFfn> split;
+      if (ops::AneSwiGluFfn::configuredEnabled()) {
+        using Split = ops::AneSwiGluFfn;
+        const auto layers = model::aneSwiGluFfnLayers(model);
+        require(backend.capabilities().isApple7Or8() && !layers.empty(), "unsupported SwiGLU split");
+        split = std::make_unique<Split>(backend, layers, Split::configuredBlocks(), Split::configuredBlockCols(),
+                                       Split::configuredMinimumRows(), Split::configuredMaximumRows());
+        context.aneSwiGluFfn = split.get();
+      }
       model::Runtime executor(context);
 
       // Block b's base page is page b, and its window unit's j-th page
@@ -402,9 +415,15 @@ int main(int argc, char **argv) {
         }
       }
       model::RuntimeInstrumentation::replaceCapturedRows(executor, replacedRows);
-      for (size_t index = 0; index < windows.size(); ++index)
+      for (size_t index = 0; index < windows.size(); ++index) {
+        const uint64_t before = split ? split->served().evaluations : 0;
         runWindow(executor, tokens, windows[index], index + 1, pageTable, windowTables, vocabulary, argv[4],
                   captures ? rowWidth : 0, draft);
+        if (split) {
+          require(!split->retired() && split->served().evaluations > before, "window did not run the SwiGLU split");
+          std::cout << "SwiGLU evaluations: " << split->served().evaluations - before << '\n';
+        }
+      }
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "teacher-logits: " << error.what() << '\n';

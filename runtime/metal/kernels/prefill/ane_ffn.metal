@@ -329,7 +329,11 @@ kernel void ane_swiglu_ffn_row_scale(device const bfloat *input [[buffer(0)]],
   if (tid == 0) {
     float row_peak = 0.0f;
     for (uint g = 0; g < simd_groups; ++g) row_peak = max(row_peak, peaks[g]);
-    const half s = half(clamp(row_peak, ANE_SWIGLU_FFN_SCALE_FLOOR, 65000.0f));
+    // Scaling the peak to one loses small FP16 products because both projections
+    // divide by s. Put the peak in [16, 32) for ordinary rows. A power of two
+    // preserves the input mantissa, and the smallest s is a normal half (2^-14).
+    const float bound = clamp(row_peak, ANE_SWIGLU_FFN_SCALE_FLOOR, 65000.0f);
+    const half s = half(as_type<float>(as_type<uint>(bound) & 0x7f800000u) * 0x1p-4f);
     sx_f32[row] = float(s);
     sx_fp16[row] = s;
   }
@@ -358,9 +362,46 @@ kernel void ane_swiglu_ffn_pack(device const bfloat *input [[buffer(0)]],
     packed[ulong(channel + j) * params.stride + row + position.x] = staged[position.x][j];
 }
 
-// Tiled 32x32 transpose-add of channel-major fp16 ANE SwiGLU FFN partial [hidden, src_stride]
-// scaled by per-token (sx_f32[r])^2 into row-major bf16 dst [rows, hidden]:
-// dst[r, c] += float(src[c, r]) * (sx_f32[r] * sx_f32[r]).
+// Transpose channel-major FP16 partials, undo the shared per-token scale and add to the GPU prefix.
+// Sum a pair in FP32 so two contributions below half a BF16 ulp can survive the single BF16 store.
+template <bool Pair>
+inline void ane_swiglu_join(device const half *first, device const half *second, device const float *sx_f32,
+                            device bfloat *dst, device atomic_uint *status, device const uint *permit,
+                            constant AneSwiGluFfnTileParams &params, uint2 tile, uint2 position,
+                            threadgroup half2 *staged) {
+  if (!*permit) return;
+  constexpr uint pitch = ANE_FFN_TILE + 1;
+  const uint row_base = tile.x * ANE_FFN_TILE;
+  const uint chan_base = tile.y * ANE_FFN_TILE;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + position.x;
+    half2 raw = half2(0.0h);
+    if (r < params.rows) {
+      const ulong src = ulong(chan_base + j) * params.stride + r;
+      raw.x = first[src];
+      if constexpr (Pair) raw.y = second[src];
+    }
+    staged[j * pitch + position.x] = raw;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint nonfinite = 0u;
+  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
+    const uint r = row_base + j;
+    if (r >= params.rows) continue;
+    const half2 raw = staged[position.x * pitch + j];
+    if (ane_ffn_not_finite(raw.x) || (Pair && ane_ffn_not_finite(raw.y))) {
+      nonfinite = 1u;
+      continue;
+    }
+    const ulong idx = ulong(r) * params.hidden + chan_base + position.x;
+    const float s = sx_f32[r];
+    const float sum = Pair ? float(raw.x) + float(raw.y) : float(raw.x);
+    dst[idx] = bfloat(float(dst[idx]) + sum * (s * s));
+  }
+  if (simd_any(nonfinite != 0u) && simd_is_first())
+    atomic_store_explicit(status, 1u, memory_order_relaxed);
+}
+
 kernel void ane_swiglu_ffn_join(device const half *src [[buffer(0)]],
                                 device const float *sx_f32 [[buffer(1)]],
                                 device bfloat *dst [[buffer(2)]],
@@ -369,30 +410,19 @@ kernel void ane_swiglu_ffn_join(device const half *src [[buffer(0)]],
                                 constant AneSwiGluFfnTileParams &params [[buffer(5)]],
                                 uint2 tile [[threadgroup_position_in_grid]],
                                 uint2 position [[thread_position_in_threadgroup]]) {
-  threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
-  const bool valid = *permit != 0;
-  const uint row_base = tile.x * ANE_FFN_TILE;
-  const uint chan_base = tile.y * ANE_FFN_TILE;
-  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
-    const uint r = row_base + position.x;
-    staged[j][position.x] =
-        valid && r < params.rows ? src[ulong(chan_base + j) * params.stride + r] : half(0.0h);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint nonfinite = 0u;
-  for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
-    const uint r = row_base + j;
-    if (r < params.rows) {
-      const half raw = staged[position.x][j];
-      const bool invalid = ane_ffn_not_finite(raw);
-      nonfinite |= uint(invalid);
-      const ulong idx = ulong(r) * params.hidden + chan_base + position.x;
-      if (!invalid && valid) {
-        const float s = sx_f32[r];
-        dst[idx] = bfloat(float(dst[idx]) + float(raw) * (s * s));
-      }
-    }
-  }
-  if (simd_any(nonfinite != 0u) && simd_is_first())
-    atomic_store_explicit(status, 1u, memory_order_relaxed);
+  threadgroup half2 staged[ANE_FFN_TILE * (ANE_FFN_TILE + 1)];
+  ane_swiglu_join<false>(src, nullptr, sx_f32, dst, status, permit, params, tile, position, staged);
+}
+
+kernel void ane_swiglu_ffn_join_pair(device const half *first [[buffer(0)]],
+                                     device const half *second [[buffer(1)]],
+                                     device const float *sx_f32 [[buffer(2)]],
+                                     device bfloat *dst [[buffer(3)]],
+                                     device atomic_uint *status [[buffer(4)]],
+                                     device const uint *permit [[buffer(5)]],
+                                     constant AneSwiGluFfnTileParams &params [[buffer(6)]],
+                                     uint2 tile [[threadgroup_position_in_grid]],
+                                     uint2 position [[thread_position_in_threadgroup]]) {
+  threadgroup half2 staged[ANE_FFN_TILE * (ANE_FFN_TILE + 1)];
+  ane_swiglu_join<true>(first, second, sx_f32, dst, status, permit, params, tile, position, staged);
 }

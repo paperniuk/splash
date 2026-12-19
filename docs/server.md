@@ -896,6 +896,12 @@ the engine reloads the weights and rebuilds the surfaces. If it cannot
 restore the split it continues on the GPU. Check `weights.released`,
 `ane_ffn.state`, `ane_ffn.reason` and `ane_ffn.split_commands` in `/status`.
 
+The split runs on eligible prefill chunks of at least 256 rows. With the
+default settings, it takes one block through 768 rows and two above that.
+FP16 intermediate values and the order of sums can change a close token
+choice even at temperature zero. Use `--disable-ane` when comparing
+against a GPU-only baseline.
+
 ### KV cache precision
 
 Select the target KV format when starting the server:

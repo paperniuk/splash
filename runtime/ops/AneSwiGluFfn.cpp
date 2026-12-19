@@ -64,8 +64,8 @@ uint32_t envUint(const char *name, uint32_t fallback, uint32_t lo, uint32_t hi) 
 }
 
 // FP16 SwiGLU MIL program using a scaled tanh to limit intermediate peaks:
-//   x  = X / sx                              in [-1, 1]
-//   g0 = wg @ x, u0 = wu @ x                 O(1)
+//   x  = X / sx                              with a peak of 16 to 32 for ordinary rows
+//   g0 = wg @ x, u0 = wu @ x                 both projections share the scale
 //   gh = 0.5 * (g0 * sx)                     = (W_g X) / 2
 //   sd = (0.5 * g0) * (1 + tanh(gh))         = silu(W_g X) / sx, |sd| <= |g0|
 //   h  = sd * u0                             = silu(W_g X) * (W_u X) / sx^2
@@ -388,25 +388,24 @@ void AneSwiGluFfn::start(metal::CommandGraph &graph, uint32_t layer, const metal
       metal::HostStepGpu::Idle, {memory_.permit});
 }
 
-void AneSwiGluFfn::addJoin(metal::CommandGraph &graph, const ane::Surface &src, const metal::MetalBuffer &dst,
-                           uint32_t rows) {
-  const AneSwiGluFfnTileParams params{
-      hidden_,
-      rows,
-      src.strideBytes / uint32_t{sizeof(_Float16)},
-  };
-  const uint32_t rowTiles = (rows + ANE_FFN_TILE - 1u) / ANE_FFN_TILE;
-  graph.add("ane_swiglu_ffn_join", {src.buffer, memory_.sxF32, dst, memory_.status, memory_.permit}, params,
-            {rowTiles, hidden_ / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
-}
-
 void AneSwiGluFfn::join(metal::CommandGraph &graph, const metal::MetalBuffer &dst) {
   const std::optional<Pending> step = std::exchange(pending_, std::nullopt);
   if (!step) throw std::logic_error("AneSwiGluFfn join() called without matching start()");
   graph.joinHost();
-  const uint32_t firstSlot = blocks_ - step->active;
-  for (uint32_t s = firstSlot; s < blocks_; ++s) {
-    addJoin(graph, memory_.outputs[s], dst, step->rows);
+  // All partials have the same stride. Combine pairs in FP32 before rounding the sum with the GPU prefix.
+  const uint32_t stride = memory_.outputs[0].strideBytes / uint32_t{sizeof(_Float16)};
+  const AneSwiGluFfnTileParams params{hidden_, step->rows, stride};
+  const metal::DispatchSize groups{(step->rows + ANE_FFN_TILE - 1u) / ANE_FFN_TILE, hidden_ / ANE_FFN_TILE, 1};
+  const metal::DispatchSize threads{ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1};
+  for (uint32_t s = blocks_ - step->active; s < blocks_; s += 2) {
+    const auto &first = memory_.outputs[s].buffer;
+    if (s + 1 < blocks_)
+      graph.add("ane_swiglu_ffn_join_pair",
+                {first, memory_.outputs[s + 1].buffer, memory_.sxF32, dst, memory_.status, memory_.permit},
+                params, groups, threads);
+    else
+      graph.add("ane_swiglu_ffn_join", {first, memory_.sxF32, dst, memory_.status, memory_.permit},
+                params, groups, threads);
   }
 }
 

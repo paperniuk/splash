@@ -5,7 +5,8 @@
 //   and MLX's affine ones) into int8 rows at their stride and their scales at theirs, rotated in either block, as a
 //   CPU rotation of their dequantized values does; rows of zeros take a normal scale and codes of 0;
 // - join: ane_ffn_join adds the ANE's channel-major partial rows, scaled in fp32, to the chunk's output rows and to no
-//   others, and flags a value of the chunk's rows that is not finite;
+//   others, and flags a value of the chunk's rows that is not finite. The FP16 SwiGLU join combines two partials in
+//   fp32 before one bf16 write and respects its permit and padded strides.
 // - the split: which layers, units and chunks it takes; for three layers of MLX af4g64 and of mixed GGUF formats,
 //   Metal allocates what plannedBytes plans, and chunks of the fewest rows, of a count between two functions and of the
 //   most rows compute what the GPU computes alone within int8's error, as do quiet rows, whose intermediate values
@@ -378,6 +379,96 @@ void join(MetalBackend &backend) {
     fail("a value past the chunk's rows set the status word");
   section("join: the scaled partial rows of a 70-row chunk added to its output rows and to no others; a value that "
           "is not finite sets the status word");
+}
+
+// A normal FP16 scale for silent rows, exact binary scaling across an exponent
+// boundary, and enough range to keep small products normal after the two projections.
+void swiGluScale(MetalBackend &backend) {
+  constexpr uint32_t hidden = 256, rows = 5, padded = ANE_FFN_TILE;
+  constexpr std::array peaks{0.0f, 0x1p-15f, 1.9921875f, 2.0f, 384.0f};
+  constexpr std::array scales{0x1p-14f, 0x1p-14f, 0.0625f, 0.125f, 16.0f};
+  std::vector<uint16_t> x(rows * hidden);
+  for (uint32_t r = 0; r < rows; ++r) {
+    x[r * hidden] = floatToBf16(-peaks[r]);
+    x[r * hidden + hidden - 1] = floatToBf16(peaks[r] / 64.0f);
+  }
+  const MetalBuffer input = upload(backend, x), permit = upload(backend, std::vector<uint32_t>{1});
+  const MetalBuffer f32 = filled(backend, padded * sizeof(float), 0);
+  const MetalBuffer f16 = filled(backend, padded * sizeof(uint16_t), 0);
+  const MetalBuffer packed = filled(backend, hidden * padded * sizeof(uint16_t), 0xff);
+  CommandGraph graph;
+  graph.add("ane_swiglu_ffn_row_scale", {input, f32, f16, permit}, AneSwiGluFfnRowScaleParams{hidden, rows},
+            {padded, 1, 1}, {256, 1, 1});
+  graph.add("ane_swiglu_ffn_pack", {input, f32, packed, permit}, AneSwiGluFfnTileParams{hidden, rows, padded},
+            {1, hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  run(backend, graph);
+  for (uint32_t r = 0; r < padded; ++r) {
+    const float scale = r < rows ? scales[r] : 1.0f;
+    if (contents<float>(f32)[r] != scale || fromHalf(contents<uint16_t>(f16)[r]) != scale)
+      fail("SwiGLU row scale at " + std::to_string(r));
+    for (uint32_t c = 0; c < hidden; ++c) {
+      const float expected = r < rows ? bf16ToFloat(x[r * hidden + c]) : 0.0f;
+      if (fromHalf(contents<uint16_t>(packed)[c * padded + r]) * scale != expected)
+        fail("SwiGLU packed row " + std::to_string(r) + " channel " + std::to_string(c));
+    }
+  }
+  section("SwiGLU power-of-two scales preserve the rows and zero the padding");
+}
+
+// Two 0.003 contributions to 1.0 each disappear in a separate BF16 store. The next element also distinguishes
+// summing the pair in FP32 from FP16, where 1 + 2^-11 rounds to 1. Poison the source padding beyond the last row.
+void swiGluJoin(MetalBackend &backend) {
+  constexpr uint32_t rows = 35, stride = 96, hidden = 64, padded = 64;
+  const auto halfBits = [](float x) { return std::bit_cast<uint16_t>(_Float16(x)); };
+  std::vector<uint16_t> first(hidden * stride, kHalfNaN), second(hidden * stride, kHalfInfinity);
+  std::vector<float> scale(rows);
+  std::vector<uint16_t> output(padded * hidden, floatToBf16(1.0f));
+  for (uint32_t r = 0; r < rows; ++r) {
+    scale[r] = r % 2 ? 2.0f : 1.0f;
+    for (uint32_t c = 0; c < hidden; ++c) {
+      first[c * stride + r] = halfBits(float(c + 1) / 32);
+      second[c * stride + r] = halfBits(-float(r + 1) / 64);
+    }
+  }
+  first[0] = second[0] = halfBits(0.003f);
+  first[stride] = halfBits(1.0f);
+  second[stride] = halfBits(0x1p-11f);
+  output[1] = floatToBf16(-1.0f);
+  const auto check = [&](bool pair, bool permitted, bool poisoned) {
+    const MetalBuffer result = upload(backend, output), status = filled(backend, sizeof(uint32_t), 0);
+    const MetalBuffer permit = upload(backend, std::vector<uint32_t>{uint32_t(permitted)});
+    const AneSwiGluFfnTileParams params{hidden, rows, stride};
+    const metal::DispatchSize groups{padded / ANE_FFN_TILE, hidden / ANE_FFN_TILE, 1};
+    const metal::DispatchSize threads{ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1};
+    CommandGraph graph;
+    if (pair)
+      graph.add("ane_swiglu_ffn_join_pair", {upload(backend, first), upload(backend, second), upload(backend, scale),
+                                             result, status, permit}, params, groups, threads);
+    else
+      graph.add("ane_swiglu_ffn_join", {upload(backend, first), upload(backend, scale), result, status, permit},
+                params, groups, threads);
+    run(backend, graph);
+    if (*contents<uint32_t>(status) != uint32_t(permitted && poisoned)) fail("SwiGLU join status");
+    for (uint32_t r = 0; r < padded; ++r)
+      for (uint32_t c = 0; c < hidden; ++c) {
+        const uint32_t i = r * hidden + c, src = c * stride + r;
+        uint16_t expected = output[i];
+        if (permitted && r < rows && !(poisoned && r == rows - 1 && c == hidden - 1)) {
+          const float sum = fromHalf(first[src]) + (pair ? fromHalf(second[src]) : 0.0f);
+          expected = floatToBf16(bf16ToFloat(output[i]) + sum * scale[r] * scale[r]);
+        }
+        if (contents<uint16_t>(result)[i] != expected)
+          fail("SwiGLU join row " + std::to_string(r) + " channel " + std::to_string(c));
+      }
+  };
+  check(true, true, false);
+  check(false, true, false);
+  second[(hidden - 1) * stride + rows - 1] = kHalfNaN;
+  check(true, false, true);
+  check(true, true, true);
+  first[(hidden - 1) * stride + rows - 1] = kHalfInfinity;
+  check(false, true, true);
+  section("SwiGLU join combines FP16 partials in FP32, checks permits and ignores padded rows");
 }
 
 // ---------------------------------------------------------------- the split
@@ -1399,6 +1490,8 @@ int main(int argc, char **argv) {
       inputs(backend, signs, sign);
       weights(backend, signs, sign);
       join(backend);
+      swiGluScale(backend);
+      swiGluJoin(backend);
     } else if (mode == "split") {
       split(backend);
     } else if (mode == "faults") {
