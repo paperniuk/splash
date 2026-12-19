@@ -523,16 +523,23 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
             const uint32_t rows = std::min(lanes * laneRows, geometry.target.stepRows());
             if (epilogue == ops::LinearEpilogue::GateUp && rows > ops::kMaximumDecodeTileRows) continue;
             const ops::LinearMatrix planned{planOutputs ? planOutputs : matrix.outputSize, matrix.inputSize};
-            const auto need = ops::Linear::plan({matrix, rows, epilogue},
-                                                plans.decodeLinear().plan({planned, rows, epilogue}).configuration(),
-                                                ops::FloatOutput::BFloat16)
-                                  .scratchSize();
-            require(scratch.input >= need.input && scratch.sums >= need.sums && scratch.partials >= need.partials &&
-                        scratch.counters >= need.counters,
-                    "decode arena scratch of " + std::to_string(runtimeLanes) + " lanes below a lane's plan: Apple" +
-                        std::to_string(family) + ", " + std::to_string(cores) + " cores, N " +
-                        std::to_string(matrix.outputSize) + ", K " + std::to_string(matrix.inputSize) + ", " +
-                        std::to_string(rows) + " rows, epilogue " + std::to_string(unsigned(epilogue)));
+            // Apple7/8 run a decode step of 33 to 56 rows as two passes (decodePassRows), each its own
+            // configuration at its own rows: a 48-row plan is a 32-row register plan and a 16-row one.
+            const auto selected = plans.decodeLinear().plan({planned, rows, epilogue});
+            std::span<const ops::LinearPlan> passes = selected.passes();
+            if (passes.empty()) passes = {&selected, 1};
+            for (const auto &pass : passes) {
+              const auto need = ops::Linear::plan({matrix, pass.workload().rows, epilogue}, pass.configuration(),
+                                                  ops::FloatOutput::BFloat16)
+                                    .scratchSize();
+              require(scratch.input >= need.input && scratch.sums >= need.sums &&
+                          scratch.partials >= need.partials && scratch.counters >= need.counters,
+                      "decode arena scratch of " + std::to_string(runtimeLanes) + " lanes below a lane's plan: Apple" +
+                          std::to_string(family) + ", " + std::to_string(cores) + " cores, N " +
+                          std::to_string(matrix.outputSize) + ", K " + std::to_string(matrix.inputSize) + ", " +
+                          std::to_string(pass.workload().rows) + " of " + std::to_string(rows) +
+                          " rows, epilogue " + std::to_string(unsigned(epilogue)));
+            }
           }
     }
   }

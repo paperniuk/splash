@@ -829,7 +829,7 @@ inline constexpr WaveLaw kApple7AffineRegisterLaw{
 // 64-row MMA prefill tile.
 inline constexpr ProjectionCalibration kApple7Projection{
     .registerSplits = TierLaw{kRegisterTiers},
-    .stagedSplits = TierLaw{kMmaTiers},
+    .stagedSplits = TierLaw{kMmaTiers, 2},
     .decodeRegister = {{{
         {kAlways, kAlways, kAlways, kAlways},
         {kAlways, kAlways, kAlways, kAlways},
