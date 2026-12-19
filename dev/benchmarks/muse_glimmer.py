@@ -2,6 +2,7 @@
 
 Start Muse with --verify-rows all --max-concurrent-requests 1 --kv-format bf16.
 Pass the model's tokenizer.json to this script in Splash's Python environment.
+Compare --disable-ane with SPLASH_ANE_SWIGLU=1 on the same server configuration.
 """
 
 import argparse
@@ -93,6 +94,8 @@ def benchmark(url, tokenizer, length, tokens):
             "decode_ms": delta("decode_wall_ms"),
             "accepted": delta("accepted_draft_tokens"),
             "drafted": delta("drafted_tokens"),
+            "ane_evaluations": delta("evaluations", "ane_ffn"),
+            "ane_reruns": delta("reruns", "ane_ffn"),
             "sha256": hashlib.sha256(reply["choices"][0]["text"].encode()).hexdigest(),
             "thermal": after["thermal_state"],
         }
@@ -104,6 +107,7 @@ def benchmark(url, tokenizer, length, tokens):
     short, long = measured[:-1], measured[-1]
     return {
         "model": model,
+        "ane": status["ane_ffn"]["state"],
         "kv": status["kv"]["format"],
         "draft_rows": status["draft_context"]["block_rows"],
         "verify": status["verify_rows"],

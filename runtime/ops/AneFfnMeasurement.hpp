@@ -7,7 +7,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace splash::ops::ane_ffn {
@@ -67,5 +70,13 @@ private:
   std::function<bool()> interrupted_;
   const Linear linear_;
 };
+
+// Supply either the runtime's prefill buffers or a temporary arena for calibration.
+using UseBuffers = std::function<void(const PrefillFfnBuffers &, const std::array<metal::MetalBuffer, 2> &)>;
+
+[[nodiscard]] SplitModel calibrationModel(
+    metal::MetalBackend &backend, const Linear &linear, std::vector<SwiGluProjections> projections,
+    bool simdgroupMma, std::string_view systemVersion, std::string_view buildId,
+    std::function<bool()> cancelled, std::function<void(const UseBuffers &)> on);
 
 } // namespace splash::ops::ane_ffn

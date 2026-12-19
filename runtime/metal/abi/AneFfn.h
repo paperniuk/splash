@@ -1,7 +1,7 @@
 #pragma once
 
 // Parameter layouts and constants of the GPU side of the ANE FFN split
-// (ops/AneFfn.cpp).
+// (ops/AneFfn.cpp and ops/AneSwiGluFfn.cpp).
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -75,7 +75,38 @@ struct AneFfnJoinParams {
   uint32_t rows;
 };
 
+// The FP16 SwiGLU split scales each token by its peak, rounded once to
+// half for both processors. Keep even the smallest scale well above 2^-14.
+#define ANE_SWIGLU_FFN_SCALE_FLOOR 0x1p-10f
+
+struct AneSwiGluFfnRowScaleParams {
+  uint32_t hidden;
+  uint32_t rows;
+};
+
+// Transpose the normalized inputs or partial outputs, stride halves per channel.
+struct AneSwiGluFfnTileParams {
+  uint32_t hidden;
+  uint32_t rows;
+  uint32_t stride;
+};
+
+// A contiguous slice of gate/up output rows or down input columns. Groups
+// describes the full projection, stride counts halves in the ANE surface.
+struct AneSwiGluFfnWeightParams {
+  uint32_t groups;
+  uint32_t row;
+  uint32_t input;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t format;
+  uint32_t rows;
+};
+
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
 static_assert(sizeof(AneFfnWeightParams) == 32, "ANE FFN weight parameters are 32 bytes");
 static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneSwiGluFfnRowScaleParams) == 8, "ANE SwiGLU row scale parameters are 8 bytes");
+static_assert(sizeof(AneSwiGluFfnTileParams) == 12, "ANE SwiGLU tile parameters are 12 bytes");
+static_assert(sizeof(AneSwiGluFfnWeightParams) == 28, "ANE SwiGLU weight parameters are 28 bytes");

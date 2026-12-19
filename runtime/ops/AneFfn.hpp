@@ -421,4 +421,53 @@ private:
   ane::Handoff handoff_;
 };
 
+namespace ane_ffn {
+
+// The split of a model, prepared: the split, taking the commands it was
+// prepared for; the chunks of its share of one step as timed, if they were;
+// and what AneFfn::verify returned.
+struct Prepared final {
+  std::unique_ptr<AneFfn> split;
+  ChunkTimings chunks;
+  double error = 0.0;
+};
+
+// The model's side of the split, as functions, so that a test can stand in
+// for it.
+struct SplitModel final {
+  // Whether the target's FFN layers are all dense, which the split could
+  // take; a MoE target's are not.
+  bool dense = false;
+  // Why the split does not take them; empty when it does.
+  std::string unsupported;
+  // Why this Mac cannot run the split (ane::unavailable), asked only of a
+  // split that may run; none when it can.
+  std::function<std::optional<std::string>()> unavailable;
+  // The channel units of the split (AneFfn::units), and its FFN layers,
+  // one a layer of the target.
+  uint32_t units = 0, layers = 0;
+  bool simdgroupMma = false;
+  // The split's Metal memory with the ANE taking at most `aneUnits` of them
+  // in either kind of command.
+  std::function<uint64_t(uint32_t aneUnits)> plannedBytes;
+  // Calibration's timings (Measurement::time), all but the
+  // mixer, and the same of the split with the ANE taking `aneUnits`, on the
+  // layers they timed, each beside the GPU alone read right before it.
+  std::function<Timings()> time;
+  std::function<Timing(uint32_t aneUnits)> timeAt;
+  // The split that serves with the ANE taking `shares` in commands of
+  // `rows`, verified, with the chunks of its share of one step timed on its
+  // program first (Measurement::chunks) when `timeChunks`. A
+  // model a test plays prepares no split.
+  std::function<Prepared(AneFfn::Shares shares, AneFfn::Rows rows, bool timeChunks)> prepare;
+  // This Mac's calibration of the split within `maxAneUnits` units, if one
+  // is remembered; and remembering one, true once kept.
+  std::function<std::optional<Calibration>(uint32_t maxAneUnits)> recall;
+  std::function<bool(uint32_t maxAneUnits, const Calibration &calibration)> remember;
+  // Whether the Metal backend still serves.
+  std::function<bool()> healthy;
+};
+
+} // namespace ane_ffn
+
 } // namespace splash::ops

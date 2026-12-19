@@ -8,6 +8,7 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneSwiGluFfn.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Normalization.hpp"
 
@@ -338,10 +339,16 @@ public:
     ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden), rows);
   }
 
+  void setAneSwiGluFfn(ops::AneSwiGluFfn *aneSwiGluFfn) override { aneSwiGluFfn_ = aneSwiGluFfn; }
+
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *) override {
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, nullptr);
+                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
+    if (aneSwiGluFfn_ && !layers.first && layers.end == geometry_.layers && chunks.size() == 1 &&
+        !chunks.front().decode && aneSwiGluFfn_->offloads(chunks.front().rows)) {
+      steps.front().aneSwiGluFfn = aneSwiGluFfn_;
+    }
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);
   }
@@ -375,13 +382,25 @@ private:
     ops::Normalization::addRmsResidualEps1e8(step.graph, b.attentionOutput, layer.postAttentionNorm, input,
                                              b.attentionOutput, geometry_.hiddenSize, step.rows);
 
-    // Pre-FFN RMSNorm(eps=1e-5) -> dense SwiGLU -> post-FFN norm(eps=1e-8) + residual add.
-    const ops::SwiGluProjections ffn{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
+    // Pre-FFN RMSNorm(eps=1e-5) -> dense SwiGLU (no residual, optionally split with FP16 ANE) ->
+    // post-FFN norm(eps=1e-8) + residual add.
+    const uint32_t aneBlocks =
+        (step.aneSwiGluFfn && step.aneSwiGluFfn->offloadsLayer(index))
+            ? step.aneSwiGluFfn->activeBlocks(step.rows)
+            : 0u;
+    const ops::SwiGluProjections ffn =
+        aneBlocks
+            ? ops::SwiGluProjections{&step.aneSwiGluFfn->gpuGate(index, aneBlocks),
+                                     &step.aneSwiGluFfn->gpuUp(index, aneBlocks),
+                                     &step.aneSwiGluFfn->gpuDown(index, aneBlocks)}
+            : ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
     const ops::Linear &lin = linear(step);
     const ops::PreparedInput ffnNorm = ops::Normalization::addRms(
         step.graph, b.attentionOutput, layer.preFfnNorm, b.normalized, geometry_.hiddenSize, step.rows,
         b.linearScratch, lin.swiGluInput(ffn, step.rows, step.rows));
+    if (aneBlocks) step.aneSwiGluFfn->start(step.graph, index, b.normalized, step.rows);
     lin.addSwiGlu(step.graph, ffn, b.ffn(), {}, output, step.rows, step.rows, ffnNorm);
+    if (aneBlocks) step.aneSwiGluFfn->join(step.graph, output);
     ops::Normalization::addRmsResidualEps1e8(step.graph, output, layer.postFfnNorm, b.attentionOutput, output,
                                              geometry_.hiddenSize, step.rows);
   }
@@ -402,6 +421,7 @@ private:
 
   const MuseGlimmerWeights &weights_;
   ops::NormWeights embeddingNormOnes_;
+  ops::AneSwiGluFfn *aneSwiGluFfn_ = nullptr;
 };
 
 } // namespace

@@ -1224,8 +1224,9 @@ int main(int argc, char **argv) {
     // driver and is destroyed before the bootstrap owner/model/shared cache.
     auto *resources = &bootstrap->resources();
     // The Neural Engine split startup calibrated, or the one given.
-    const double ranAneFfnShare = resources->aneFfnShare();
-    const uint32_t ranAneFfnMinimumRows = resources->aneFfnMinimumRows();
+    const auto aneFfn = resources->aneFfnSnapshot();
+    const double ranAneFfnShare = aneFfn.share;
+    const uint32_t ranAneFfnMinimumRows = aneFfn.minimumRows;
     auto *executor = &bootstrap->modelRuntime();
     const auto &cacheIdentity = resources->cacheIdentity();
     json::Writer writer;

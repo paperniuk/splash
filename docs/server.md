@@ -888,6 +888,14 @@ before launch to run the trained bidirectional block with one anchor and
 `--verify-rows` still controls target verification. Check
 `draft_context.block_rows` and `verify_rows` in `/status` independently.
 
+`SPLASH_ANE_SWIGLU=1` enables the FP16 Neural Engine split for prefill on
+Apple GPU families 7 and 8 with supported weights. It adds about 15 GB
+of working memory with two 3,584-channel blocks on the 30B model.
+`POST /v1/memory/release` also drops these surfaces. On the next request
+the engine reloads the weights and rebuilds the surfaces. If it cannot
+restore the split it continues on the GPU. Check `weights.released`,
+`ane_ffn.state`, `ane_ffn.reason` and `ane_ffn.split_commands` in `/status`.
+
 ### KV cache precision
 
 Select the target KV format when starting the server:

@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneSwiGluFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -665,6 +666,7 @@ struct Runtime::Impl {
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
   ops::AneFfn *aneFfn;
+  ops::AneSwiGluFfn *aneSwiGluFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -863,8 +865,10 @@ struct Runtime::Impl {
                    targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinishValues(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
-        aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        aneFfn(value.aneFfn), aneSwiGluFfn(value.aneSwiGluFfn), blockCache(value.blockCache),
+        historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    if (aneSwiGluFfn) targetModel->setAneSwiGluFfn(aneSwiGluFfn);
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -4203,13 +4207,16 @@ Runtime::prefillAsync(const BatchPlan &plan,
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
-  if (impl_->aneFfn) {
+  if (impl_->aneFfn || impl_->aneSwiGluFfn) {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       draws[lane] = impl_->request(items[lane].requestId).rngCounter;
+  }
+  if (impl_->aneFfn) {
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
+  if (impl_->aneSwiGluFfn) impl_->aneSwiGluFfn->begin();
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
   auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
@@ -4247,7 +4254,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the first run could not read. The first ticket was released before
     // this completion runs (DeferredMetalTicket::wait), so the backend takes
     // the rerun's command, whose time counts in the chunk's.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    const bool ffnFailed = impl->aneFfn && !impl->aneFfn->finish(timing);
+    const bool swigluFailed = impl->aneSwiGluFfn && !impl->aneSwiGluFfn->finish(timing);
+    if (ffnFailed || swigluFailed) {
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
       reads->end();
@@ -4435,8 +4444,23 @@ Runtime::prefillAsync(const BatchPlan &plan,
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
                        completion](const CommandTiming &) {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
+    if (impl->aneFfn) return impl->aneFfn->commit(*graph, completion);
+    if (!impl->aneSwiGluFfn || !impl->aneSwiGluFfn->hasJobs())
+      return impl->backend.submitCommandAsync(graph->command(), completion);
+    try {
+      // A partial submission can leave a later producer unencoded forever.
+      // Queue ANE work only after Metal accepted every producer. A host
+      // join that ran ahead waits for the job's report or cancellation.
+      auto ticket = impl->backend.submitCommandAsync(graph->command(), completion);
+      impl->aneSwiGluFfn->enqueuePending();
+      return ticket;
+    } catch (const std::exception &error) {
+      impl->aneSwiGluFfn->cancelPending(std::string("its Metal command was not submitted: ") + error.what());
+      throw;
+    } catch (...) {
+      impl->aneSwiGluFfn->cancelPending("its Metal command was not submitted");
+      throw;
+    }
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -5464,6 +5488,21 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
           if (!dense) return std::vector<ops::SwiGluProjections>{};
           layers.push_back(*dense);
+        }
+        return layers;
+      },
+      model.target);
+}
+
+std::vector<ops::SwiGluProjections> aneSwiGluFfnLayers(const LoadedModel &model) {
+  return std::visit(
+      [](const auto &weights) {
+        std::vector<ops::SwiGluProjections> layers;
+        if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, MuseGlimmerWeights>) {
+          layers.reserve(weights.layers.size());
+          for (const auto &layer : weights.layers) {
+            layers.push_back({&layer.gateProjection, &layer.upProjection, &layer.downProjection});
+          }
         }
         return layers;
       },

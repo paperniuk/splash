@@ -933,8 +933,8 @@ The default assistant comes from
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`. To use a GGUF
 assistant instead, point `--draft-model` at a directory containing the
 assistant's `config.json` and its DFlash GGUF. See
-[Muse Glimmer on M1](server.md#muse-glimmer-on-m1) for draft length
-and KV formats.
+[Muse Glimmer on M1](server.md#muse-glimmer-on-m1) for draft length,
+KV formats and optional Neural Engine prefill.
 
 ## Drafts
 

@@ -47,10 +47,10 @@ void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
   const LinearTile tile = plan.configuration().tile;
-  if (w.epilogue != LinearEpilogue::Residual ||
+  if ((w.epilogue != LinearEpilogue::Residual && w.epilogue != LinearEpilogue::None) ||
       ((tile != LinearTile::GgufPrefill || plan.configuration().splits != 1) && tile != LinearTile::GgufPrefillInt8) ||
       p.rotation)
-    throw std::invalid_argument("a view of leading inputs runs only the quantized prefill residual tiles");
+    throw std::invalid_argument("a view of leading inputs runs only the quantized prefill tiles");
 }
 
 // Throws unless a view of `p`'s leading inputs can stand for it (takesPlaneViews).

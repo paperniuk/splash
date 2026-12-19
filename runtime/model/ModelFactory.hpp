@@ -23,6 +23,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneSwiGluFfn;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -157,6 +158,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // Prefill-only FP16 Neural Engine SwiGLU FFN offload, if active.
+  ops::AneSwiGluFfn *aneSwiGluFfn = nullptr;
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -216,6 +219,9 @@ loadModel(metal::MetalBackend &backend,
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none
 // for another target.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// The dense SwiGLU FFN layers eligible for ops::AneSwiGluFfn (FP16 channel split); empty otherwise.
+[[nodiscard]] std::vector<ops::SwiGluProjections> aneSwiGluFfnLayers(const LoadedModel &model);
+
 // Runs `use` on a prefill arena allocated for the call: on the dense FFN's
 // buffers of a full chunk and the hidden rows layers alternate between.
 void withPrefillArena(

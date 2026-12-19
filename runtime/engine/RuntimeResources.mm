@@ -522,6 +522,62 @@ std::array<uint8_t, 32> parseSha256(std::string_view value) {
   return result;
 }
 
+// Models with the FP16 SwiGLU split use a fixed number of trailing channel
+// blocks. Charge its surfaces to the same budget as the int8 split and
+// preserve the requested context, including on relaunch.
+std::unique_ptr<ops::AneSwiGluFfn>
+startSwiGluFfn(metal::MetalBackend &backend, std::span<const ops::SwiGluProjections> layers,
+               const RuntimeResourcesConfig &config, RequestedContext requested,
+               const std::function<EngineMemoryPlanResult(uint64_t)> &planMemory, AneFfnStart &start) {
+  using Split = ops::AneSwiGluFfn;
+  using Kind = AneFfnOutcome::Kind;
+  if (layers.empty() || start.split || start.outcome.kind == Kind::Pending) return {};
+  const auto skip = [&](Kind kind, std::string why) -> std::unique_ptr<Split> {
+    start.outcome.kind = kind;
+    start.outcome.reason = std::move(why);
+    if (kind == Kind::Unavailable)
+      logWarning("Neural Engine SwiGLU FFN offload disabled: ", start.outcome.reason);
+    else if (kind != Kind::Off)
+      logLine("Neural Engine SwiGLU FFN offload skipped: ", start.outcome.reason);
+    return {};
+  };
+  if (!config.aneFfn.enabled || !Split::configuredEnabled()) return skip(Kind::Off, "disabled");
+  if (!backend.capabilities().isApple7Or8())
+    return skip(Kind::Unsupported, "FP16 SwiGLU requires Apple7 or Apple8");
+  const uint32_t blocks = Split::configuredBlocks(), blockCols = Split::configuredBlockCols();
+  const uint32_t minRows = Split::configuredMinimumRows(), maxRows = Split::configuredMaximumRows();
+  if (const char *why = Split::unsupported(layers, blocks, blockCols)) return skip(Kind::Unsupported, why);
+  if (auto why = ane::unavailable()) return skip(Kind::Unavailable, *why);
+
+  const uint64_t bytes = Split::plannedBytes(layers, blocks, blockCols, maxRows);
+  auto plan = planMemory(bytes).plan;
+  if (!plan || plan->maximumContextTokens() < std::max(1u, requested.tokens))
+    return skip(Kind::Refused, "memory plan cannot hold " + std::to_string(mebibytes(bytes)) +
+                                   " MiB beside required context");
+
+  const auto started = AwakeClock::now();
+  std::unique_ptr<Split> split;
+  try {
+    split = std::make_unique<Split>(backend, layers, blocks, blockCols, minRows, maxRows, config.cancelled);
+  } catch (const ane::Interrupted &) {
+    throw;
+  } catch (const std::exception &error) {
+    if ((config.cancelled && config.cancelled()) || !backend.healthy()) throw;
+    return skip(Kind::Unavailable, error.what());
+  }
+  start.outcome.kind = Kind::Split;
+  start.outcome.reason = "FP16 SwiGLU (" + std::to_string(split->aneChannels()) + "/" +
+                         std::to_string(split->intermediateSize()) + " ch, " + std::to_string(blocks) + "x" +
+                         std::to_string(blockCols) + ")";
+  start.outcome.context = plan->maximumContextTokens();
+  start.outcome.contextSplitBytes = bytes;
+  start.plan = std::move(plan);
+  logLine("Neural Engine SwiGLU FFN offload active: ", start.outcome.reason, ", ", layers.size(),
+          " layers, min rows ", split->minimumRows(), ", ", mebibytes(split->allocatedBytes()),
+          " MiB Metal (", std::fixed, std::setprecision(2), millisecondsSince(started) / 1000.0, " s).");
+  return split;
+}
+
 } // namespace
 
 std::string startMemoryRefusal(std::string_view why) {
@@ -661,7 +717,8 @@ RuntimeResources::RuntimeResources(
     std::unique_ptr<model::QwenStateStorage> stateStorage,
     std::unique_ptr<KvPageTier> kvTier, std::unique_ptr<DiskSpace> diskSpace,
     std::unique_ptr<KvPool> kvPool, std::unique_ptr<engine::Cache> cache,
-    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
+    AneFfnStart aneFfn, std::unique_ptr<ops::AneSwiGluFfn> aneSwiGluFfn,
+    kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
     std::unique_ptr<model::KvBlockCache> blockCache,
     std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
     model::VerifyRows verifyRows)
@@ -675,13 +732,19 @@ RuntimeResources::RuntimeResources(
       stateStorage_(std::move(stateStorage)), kvTier_(std::move(kvTier)),
       diskSpace_(std::move(diskSpace)), kvPool_(std::move(kvPool)),
       cache_(std::move(cache)), aneFfn_(std::move(aneFfn.split)),
+      aneSwiGluFfn_(std::move(aneSwiGluFfn)),
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
       releasableMemory_({model_.images.get(), model_.expertStore()},
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
+                        ReleasableMemory::Split{[this] {
+                                                  if (aneSwiGluFfn_) return aneSwiGluFfn_->release();
+                                                  return aneFfn_ && aneFfn_->release();
+                                                },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();
+                                                  if (aneSwiGluFfn_)
+                                                    aneSwiGluFfn_->restore(memoryGovernor_->allocationAdmission());
                                                 }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(kvFormat), buildId_(std::move(buildId)),
       cancelled_(std::move(cancelled)), spillAlways_(spillAlways), verifyRows_(verifyRows) {
@@ -1288,6 +1351,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
     AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+    auto aneSwiGluFfn =
+        startSwiGluFfn(*backend, model::aneSwiGluFfnLayers(loaded), config, splitContext, planMemory, aneFfn);
     if (aneFfn.plan)
       memoryPlan = std::move(*aneFfn.plan);
     // What this start serves (Bootstrap): a relaunch's or the asked
@@ -1426,8 +1491,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
         std::move(memoryGovernor), startClaim, std::move(startScope), std::move(kvPages), std::move(stateStorage),
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
-        std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
-        std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+        std::move(aneFfn), std::move(aneSwiGluFfn), config.kvFormat, config.buildId, config.cancelled,
+        std::move(blockCache), std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1589,7 +1654,8 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          aneSwiGluFfn_.get()};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1627,6 +1693,14 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
 }
 
 AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
+  if (aneSwiGluFfn_) {
+    const bool stopped = aneSwiGluFfn_->retired();
+    const auto &served = aneSwiGluFfn_->served();
+    const double share = static_cast<double>(aneSwiGluFfn_->aneChannels()) / aneSwiGluFfn_->intermediateSize();
+    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
+            stopped ? aneSwiGluFfn_->reason() : aneFfnOutcome_.reason,
+            share, aneSwiGluFfn_->minimumRows(), served.commands, served.evaluations, served.milliseconds};
+  }
   if (!aneFfn_)
     return {.reason = aneFfnOutcome_.reason};
   const bool stopped = aneFfn_->retired();
@@ -1665,6 +1739,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
   report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  if (aneSwiGluFfn_) report.aneFfnBytes = aneSwiGluFfn_->allocatedBytes();
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // Optional warmup may end with a rolled-back allocation and no subsequent
   // command. Refresh the current counts after that rollback; peaks stay intact.
@@ -1681,73 +1756,16 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
                         AneFfnTiming timing) {
-  auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
-  AneFfnModel model;
-  model.dense = !layers->empty();
-  if (!model.dense) return model;
-  if (const char *reason = ops::AneFfn::unsupported(*layers)) {
-    model.unsupported = reason;
-    return model;
-  }
-  model.unavailable = [] { return ane::unavailable(); };
-  model.units = ops::AneFfn::units(*layers);
-  model.layers = static_cast<uint32_t>(layers->size());
-  model.simdgroupMma = operators.calibration().simdgroupMma;
-  model.plannedBytes = [layers](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
-  };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
       buffers(use);
     else
       model::withPrefillArena(backend, loaded, operators, format, use);
   };
-  const ops::Linear &linear = operators.linear();
-  const std::function<bool()> cancelled = timing.cancelled;
-  // A measurement of the split on the buffers `on` hands it.
-  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
-    on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      ops::ane_ffn::Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
-      measure(measurement);
-    });
-  };
-  model.time = [measured] {
-    ops::ane_ffn::Timings timings;
-    measured([&](ops::ane_ffn::Measurement &measurement) { timings = measurement.time(); });
-    return timings;
-  };
-  model.timeAt = [measured](uint32_t aneUnits) {
-    ops::ane_ffn::Timing timing;
-    measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
-    return timing;
-  };
-  model.prepare = [&backend, &linear, layers, cancelled, on](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                                                             bool timeChunks) {
-    AneFfnPrepared prepared;
-    on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
-      // The chunks are timed on a split of their own, of the same program,
-      // before this one is made, so that no two splits are held at once.
-      if (timeChunks)
-        prepared.chunks =
-            ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
-      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled);
-      prepared.error = prepared.split->verify(*layers, ffn, hidden);
-    });
-    return prepared;
-  };
-  const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
-                          backend.capabilities().deviceName + " macos " +
-                          [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
-                          std::string(buildId) + " most ";
-  model.recall = [key](uint32_t maxAneUnits) -> std::optional<ops::ane_ffn::Calibration> {
-    const std::optional<std::string> line = ane::recall(key + std::to_string(maxAneUnits));
-    return line ? ops::ane_ffn::Calibration::parse(*line) : std::nullopt;
-  };
-  model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
-    return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
-  };
-  model.healthy = [&backend] { return backend.healthy(); };
-  return model;
+  return ops::ane_ffn::calibrationModel(backend, operators.linear(), model::aneFfnLayers(loaded),
+                                       operators.calibration().simdgroupMma,
+                                       [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String,
+                                       buildId, std::move(timing.cancelled), on);
 }
 
 } // namespace splash::engine

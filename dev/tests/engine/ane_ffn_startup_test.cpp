@@ -3,6 +3,7 @@
 // pending until the engine has prefilled a full chunk, the calibration finishAneFfn makes from that prefill or takes
 // again, the line each logs and what a start a command of the split ends reports.
 
+#include "Checked.hpp"
 #include "Supervision.hpp"
 #include "TestChecks.hpp"
 #include "TestModel.hpp"
@@ -11,6 +12,7 @@
 #include "engine/AneFfnStartup.hpp"
 #include "engine/Bootstrap.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneSwiGluFfn.hpp"
 
 #include <algorithm>
 #include <array>
@@ -313,6 +315,36 @@ bool pending(const Fake &fake, const Started &started, uint32_t maxAneUnits) {
          start.outcome.context == start.plan->maximumContextTokens() &&
          start.outcome.context == contextWith(fake.bytes(maxAneUnits)) &&
          start.outcome.contextSplitBytes == fake.bytes(maxAneUnits) && start.outcome.contextWithout == contextWith(0);
+}
+
+// Plan Muse's NVFP4 layers from their shapes alone, before allocating the FP16 surfaces or opening the ANE.
+void testSwiGluPlan() {
+  using ops::AneSwiGluFfn;
+  constexpr uint32_t hidden = 6656, intermediate = 19968, blocks = 2, width = 3584, rows = 512;
+  const auto projection = [](uint32_t outputs, uint32_t inputs) {
+    const auto segment = ops::QuantizedSegment::planes(GGUF_FMT_NVFP4, outputs, inputs, {}, {}, {});
+    return ops::Projection(outputs, inputs, ops::BlockWeights{{segment}});
+  };
+  auto gate = projection(intermediate, hidden), up = projection(intermediate, hidden);
+  auto down = projection(hidden, intermediate);
+  const std::vector<ops::SwiGluProjections> layers(52, {&gate, &up, &down});
+  require(!AneSwiGluFfn::unsupported(layers, blocks, width), "the FP16 split refused Muse's NVFP4 layers");
+  // Three matrices per block per layer, one shared input, one output per block,
+  // and one page each for the FP16 and FP32 scales, status and permits.
+  const uint64_t weights = layers.size() * blocks * 3 * hidden * width * 2;
+  const uint64_t activations = (1 + blocks) * hidden * rows * 2;
+  require(AneSwiGluFfn::plannedBytes(layers, blocks, width, rows) == weights + activations + 4 * kHostPageBytes,
+          "the FP16 split planned the wrong weight or workspace size");
+  rejects([&] { (void)AneSwiGluFfn::plannedBytes(layers, blocks, width - 1, rows); }, "block width",
+          "the FP16 split planned a partial tile");
+  rejects([&] { (void)AneSwiGluFfn::plannedBytes(layers, 6, width, rows); }, "GPU channel remainder",
+          "the FP16 split left the GPU no channels");
+  for (auto *updated : {&gate, &up, &down}) {
+    updated->lora.rank = 32;
+    rejects([&] { (void)AneSwiGluFfn::plannedBytes(layers, blocks, width, rows); }, "FFN LoRA updates",
+            "the FP16 split would drop an FFN adapter");
+    updated->lora.rank = 0;
+  }
 }
 
 // --disable-ane leaves the GPU alone, at the context the plan holds without the split, without asking whether this Mac
@@ -1937,6 +1969,7 @@ void testSharesWithinTheLimitAreUnchanged() {
 
 int main() {
   try {
+    testSwiGluPlan();
     testOff();
     testUnsupported();
     testRefusedContext();

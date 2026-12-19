@@ -27,6 +27,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneSwiGluFfn;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -552,6 +553,7 @@ public:
   // them, and starts reading ahead the rows of the prompt rows after them:
   // the command is submitted once it returns, while no other command
   // reading the target's prefill scratch is in flight.
+  virtual void setAneSwiGluFfn(ops::AneSwiGluFfn *) {}
   [[nodiscard]] virtual std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                                    std::span<const QwenTargetPrefillChunk> chunks,
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -666,6 +668,7 @@ protected:
     // layer's load and its routed work (addPrefillExperts) share.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    ops::AneSwiGluFfn *aneSwiGluFfn = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The rows of the layer being added that something reads, ascending, when
@@ -752,7 +755,9 @@ protected:
         layers.addPrefillExperts(steps[at], index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      // When AneSwiGluFfn runs, its per-layer signal already splits the command buffer.
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end && !steps.front().aneSwiGluFfn)
+        steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;

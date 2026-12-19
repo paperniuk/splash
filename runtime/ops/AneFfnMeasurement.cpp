@@ -175,4 +175,68 @@ ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   return timings;
 }
 
+SplitModel calibrationModel(
+    metal::MetalBackend &backend, const Linear &linear, std::vector<SwiGluProjections> projections,
+    bool simdgroupMma, std::string_view systemVersion, std::string_view buildId,
+    std::function<bool()> cancelled, std::function<void(const UseBuffers &)> on) {
+  auto layers = std::make_shared<const std::vector<SwiGluProjections>>(std::move(projections));
+  SplitModel model;
+  model.dense = !layers->empty();
+  if (!model.dense) return model;
+  if (const char *reason = AneFfn::unsupported(*layers)) {
+    model.unsupported = reason;
+    return model;
+  }
+  model.unavailable = [] { return ane::unavailable(); };
+  model.units = AneFfn::units(*layers);
+  model.layers = static_cast<uint32_t>(layers->size());
+  model.simdgroupMma = simdgroupMma;
+  model.plannedBytes = [layers](uint32_t aneUnits) {
+    return AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+  };
+  // A measurement of the split on the buffers `on` hands it.
+  const auto measured = [&backend, &linear, layers, cancelled, on](const auto &measure) {
+    on([&](const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+      Measurement measurement(backend, linear, *layers, ffn, hidden, cancelled);
+      measure(measurement);
+    });
+  };
+  model.time = [measured] {
+    Timings timings;
+    measured([&](Measurement &measurement) { timings = measurement.time(); });
+    return timings;
+  };
+  model.timeAt = [measured](uint32_t aneUnits) {
+    Timing timing;
+    measured([&](Measurement &measurement) { timing = measurement.time(aneUnits); });
+    return timing;
+  };
+  model.prepare = [&backend, &linear, layers, cancelled, on](AneFfn::Shares shares, AneFfn::Rows rows,
+                                                             bool timeChunks) {
+    Prepared prepared;
+    on([&](const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+      // The chunks are timed on a split of their own, of the same program,
+      // before this one is made, so that no two splits are held at once.
+      if (timeChunks)
+        prepared.chunks =
+            Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
+      prepared.split = std::make_unique<AneFfn>(backend, linear, *layers, shares, rows, cancelled);
+      prepared.error = prepared.split->verify(*layers, ffn, hidden);
+    });
+    return prepared;
+  };
+  const std::string key = AneFfn::calibrationKey(*layers, linear) + " device " +
+                          backend.capabilities().deviceName + " macos " +
+                          std::string(systemVersion) + " build " + std::string(buildId) + " most ";
+  model.recall = [key](uint32_t maxAneUnits) -> std::optional<Calibration> {
+    const std::optional<std::string> line = ane::recall(key + std::to_string(maxAneUnits));
+    return line ? Calibration::parse(*line) : std::nullopt;
+  };
+  model.remember = [key](uint32_t maxAneUnits, const Calibration &calibration) {
+    return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
+  };
+  model.healthy = [&backend] { return backend.healthy(); };
+  return model;
+}
+
 } // namespace splash::ops::ane_ffn
