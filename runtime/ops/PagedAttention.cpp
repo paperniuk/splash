@@ -344,10 +344,12 @@ metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const n
 }
 
 // The register tile runs one simdgroup per eight fused rows of a tile's part
-// (SPLASH_ATTENTION_TILE_PARTS): 32 x G / parts threads.
+// (SPLASH_ATTENTION_TILE_PARTS, or a sparse tile's SPLASH_SPARSE_PARTS): 32 x
+// G / parts threads.
 metal::DispatchSize AttentionPlan::splitThreads() const noexcept {
   if (tile_ != AttentionTile::Register) return {metal::CommandGraph::kDefaultThreads, 1, 1};
-  return {uint64_t{32} * (queryHeads / layout.kvHeads) / denseTileParts(queryHeads, layout), 1, 1};
+  return {uint64_t{32} * (queryHeads / layout.kvHeads) / (sparse ? SPLASH_SPARSE_PARTS : denseTileParts(queryHeads, layout)),
+          1, 1};
 }
 
 metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const noexcept {
@@ -372,11 +374,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool inParts = step == StepKind::Prefill && costs;
   if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
-  // Apple7/8's register tile runs a dense plan's tiles; a sparse plan keeps the
-  // per-part kernels, and a chunk's parts are another family's.
+  // Apple7/8's register tile runs a dense plan's tiles and a sparse plan's
+  // parts, as the MPP tile does; a chunk's parts are another family's.
   if (inParts && tile == AttentionTile::Register)
     throw std::invalid_argument("the register tile runs no prompt chunk in parts");
-  const bool registerTile = tile == AttentionTile::Register && !sparse;
+  const bool registerTile = tile == AttentionTile::Register;
   const uint32_t headGroup = queryHeads / layout.kvHeads;
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
@@ -484,15 +486,16 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   // The register tile has no INT8 query codes: it reads INT8 keys as exact half.
   const bool int8Queries = !sparse && !registerTile && int8Activations == Int8Activations::On &&
                            layout.format == kv::Format::Int8 && splitReads >= calibration.int8QueriesFromPages;
-  // The register tile's kernels are the dense split's names with "_sgf" before
+  // The register tile's kernels are the MPP split's names with "_sgf" before
   // the geometry suffix.
   plan.tile_ = registerTile ? AttentionTile::Register : AttentionTile::Mpp;
+  const std::string sgf = registerTile ? "_sgf" : "";
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
-                                       (sparse ? "_sparse" : inParts ? "" : registerTile ? "_split_sgf" : "_split") +
+                                       (sparse ? "_sparse" + sgf : inParts ? "" : "_split" + sgf) +
                                        (inParts ? "_chunk" : ""),
                                    suffix);
   if (sparse)
-    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
+    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located" + sgf, kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
   if (step == StepKind::Decode && decodeStepSplits(plan.sequenceCount_, layout.reads)) {

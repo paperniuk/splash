@@ -142,7 +142,7 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const std::string format = kernelPrefix(layout) + "_";
   const std::string sgf = gTile == ops::AttentionTile::Register ? "_sgf" : "";
   return "attention_" +
-         (split ? format + (sparse ? std::string("sparse") : "split" + sgf)
+         (split ? format + (sparse ? "sparse" : "split") + sgf
                 : std::string(sparse ? "sparse_reduce" : "reduce")) +
          suffix;
 }
@@ -150,8 +150,9 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
 // The split that reads a sparse layout's listed blocks where their locations
 // name (ops::AttentionBlocks::locations).
 std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
-  return "attention_" + kernelPrefix(layout) + "_sparse_located_kv" +
-         std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
+  return "attention_" + kernelPrefix(layout) + "_sparse_located" +
+         (gTile == ops::AttentionTile::Register ? "_sgf" : "") + "_kv" + std::to_string(layout.kvHeads) + "_g" +
+         std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
 
 // A layout's split or reduce pipeline of a prompt chunk in parts.

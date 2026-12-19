@@ -46,10 +46,10 @@ static_assert(kRows == splash::ops::kNarrowLaneRows, "a lane of the narrow cap's
 // (splash_attention_tile_part). A lane's tile is a verify step's, which the
 // sparse kernels run in SPLASH_SPARSE_PARTS parts, each a threadgroup of its
 // rows over the split's entries of its own list. A dense geometry also runs
-// its INT8-query entries (q8q) on the Mpp tile. The dense register tile
-// (paged_attention_sgf.h), which Apple7/8 run, takes the same bindings, list
-// of splits and grid with 32 threads per eight fused rows of a part; a sparse
-// geometry runs the per-part MPP kernels on every family.
+// its INT8-query entries (q8q) on the Mpp tile. The register tile
+// (paged_attention_sgf.h, sparse_attention_sgf.h), which Apple7/8 run, takes
+// the same bindings, grid and (dense) list of splits with 32 threads per eight
+// fused rows of a part, a sparse tile's SPLASH_SPARSE_PARTS.
 struct Shape {
   uint32_t kvHeads;
   uint32_t queryHeadsPerKvHead;
@@ -73,7 +73,9 @@ struct Shape {
   // The split and reduce entries, as the plans name them.
   std::string split() const { return plan().splitPipeline(); }
   std::string reduce() const { return plan().reducePipeline(); }
-  NSUInteger splitThreads() const { return registerTile ? 32 * queryHeadsPerKvHead / parts() : 256; }
+  NSUInteger splitThreads() const {
+    return registerTile ? 32 * queryHeadsPerKvHead / (sparse() ? SPLASH_SPARSE_PARTS : parts()) : 256;
+  }
 
 private:
   // A plan of a lane's rows, with INT8 queries in every split or none.
@@ -87,12 +89,11 @@ private:
         registerTile ? splash::ops::AttentionTile::Register : splash::ops::AttentionTile::Mpp);
   }
 };
-// Every geometry on the Mpp tile, and every dense one on the register tile.
+// Every geometry on both tiles.
 const std::vector<Shape> kShapes = [] {
   std::vector<Shape> shapes;
   for (const bool registerTile : {false, true})
     for (const splash::test::AttentionGeometry &geometry : splash::test::familyAttentionGeometries()) {
-      if (registerTile && geometry.reads != splash::kv::Reads::EveryPage) continue;
       shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, registerTile});
       if (!registerTile && geometry.reads == splash::kv::Reads::EveryPage)
         shapes.push_back({geometry.kvHeads, geometry.queryHeads / geometry.kvHeads, geometry.reads, false, true});
@@ -1253,7 +1254,7 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
-  // Apple7/8 run the dense register tile, and the sparse per-part MPP tile.
+  // Apple7/8 run the register tile, dense and sparse.
   const bool registerDevice = ![device supportsFamily:MTLGPUFamilyApple9];
   for (const Shape shape : kShapes) {
     // Both tiles and the INT8-query entries share their geometry's reduce,
@@ -1263,8 +1264,8 @@ void run(const char *libraryPath) {
         checkReduce(device, queue, library, shape, splits, kRows);
         checkReduce(device, queue, library, shape, splits, 1);
       }
-    // Apple7/8 run no INT8 queries.
-    if (registerDevice && shape.int8Queries) continue;
+    // Apple7/8 run no INT8 queries, and no sparse tile but the register one.
+    if (registerDevice && (shape.int8Queries || (shape.sparse() && !shape.registerTile))) continue;
     const Pipelines pipelines = makePipelines(device, library, shape);
     invalidParams(device, queue, pipelines, shape);
     for (uint32_t width = 1; width <= 4; ++width)
