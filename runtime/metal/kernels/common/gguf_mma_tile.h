@@ -53,7 +53,7 @@ inline void mma_pair_table(threadgroup half2 *tl, uint thread_index, uint thread
   }
 }
 
-// One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
+// One group of one column as dequant32_chunks hands it to sink(c, lo, hi), each value as dequant_chunk rounds it.
 // A codebook chunk's pair-table entries are dequant_chunk's, found by byte offsets two to a word:
 // (q & 0x00FF00FF) << 2 holds those of index bytes 0 and 2 in its 16-bit halves, (q >> 6) & 0x03FC03FC those of
 // bytes 1 and 3, and the threadgroup loads take the halves as they are. Two operations for two addresses, where each
@@ -62,9 +62,8 @@ inline void mma_pair_table(threadgroup half2 *tl, uint thread_index, uint thread
 // holds nibbles 2b and 2b + 1, element e0 (bytes 0, 1) or e1 (bytes 2, 3) of pairs 2b & 3 and (2b + 1) & 3. Two
 // operations and four loads a chunk, where the nibble pairs and their halves (| 0x6400, - 1024) took 19; each code
 // then takes staged_linear's fp32 fma (or product) and its one rounding to half.
-template <class F, bool Codes = false>
-inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
-                        threadgroup half *dst) {
+template <class F, bool Codes = false, class Sink>
+inline void mma_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
   if constexpr (Codes && kNibbleCodes<F>) {
     const QuantCoef k = F::coef(meta, j);
     threadgroup const uchar *table = reinterpret_cast<threadgroup const uchar *>(tl);
@@ -80,8 +79,7 @@ inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, 
       const half2 b0 = codes(even.x), b2 = codes(even.y), b1 = codes(odd.x), b3 = codes(odd.y);
       const half4 lo = linear(half4(b0.x, b2.x, b0.y, b2.y), k.s.x, k.m.x);
       const half4 hi = linear(half4(b1.x, b3.x, b1.y, b3.y), k.s.y, k.m.y);
-#pragma unroll
-      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+      sink(c, lo, hi);
     }
   } else if constexpr (F::Kind == QuantCodebook) {
     typedef typename F::Scale S;
@@ -97,15 +95,21 @@ inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, 
       const ushort2 even = as_type<ushort2>((q & 0x00FF00FFu) << 2), odd = as_type<ushort2>((q >> 6) & 0x03FC03FCu);
       const half4 lo = half4(entry(even.x, k.s.x), entry(odd.x, k.s.x));
       const half4 hi = half4(entry(even.y, k.s.y), entry(odd.y, k.s.y));
-#pragma unroll
-      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+      sink(c, lo, hi);
     }
   } else {
-    dequant32_chunks<F>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
-#pragma unroll
-      for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
-    });
+    dequant32_chunks<F>(w, meta, j, tl, sink);
   }
+}
+
+// One group of one column in MMA order: chunk c's element t of lo goes to 8 t + 2c, of hi to 8 t + 2c + 1.
+template <class F, bool Codes = false>
+inline void stage_group(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
+                        threadgroup half *dst) {
+  mma_chunks<F, Codes>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) {
+#pragma unroll
+    for (ushort t = 0; t < 4; ++t) *reinterpret_cast<threadgroup half2 *>(dst + 8 * t + 2 * c) = half2(lo[t], hi[t]);
+  });
 }
 
 // Where lane l finds its A elements in a simdgroup's stage: its offset, added once a step, and then that of column
