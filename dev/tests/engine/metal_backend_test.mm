@@ -907,16 +907,18 @@ void pipelinesSetEveryFunctionConstant(const std::string &metallibPath) {
         result.constants = std::move(constants);
         return result;
     };
-    const ComputeDispatch none = dispatch("test_add_constant_u32", {});
-    rejects([&] { (void)backend.submit(none); },
-            "pipeline test_add_constant_u32 sets 0 uint function constants of the function's 1",
-            "a pipeline short of its function's constants was created");
-    const ComputeDispatch extra = dispatch("test_add_constant_u32", {3, 4});
-    rejects([&] { backend.preparePipelines({&extra, 1}); },
-            "pipeline test_add_constant_u32 sets 2 uint function constants of the function's 1",
-            "a pipeline past its function's constants was created");
     const uint32_t count = 1, one = 1;
+    // The backend checks constants on Apple7/8 only; on Apple9 Metal itself
+    // aborts on an unspecialized function, so the refusals are Apple7/8 tests.
     if (backend.capabilities().appleGpuFamily < 9) {
+        const ComputeDispatch none = dispatch("test_add_constant_u32", {});
+        rejects([&] { (void)backend.submit(none); },
+                "pipeline test_add_constant_u32 sets 0 uint function constants of the function's 1",
+                "a pipeline short of its function's constants was created");
+        const ComputeDispatch extra = dispatch("test_add_constant_u32", {3, 4});
+        rejects([&] { backend.preparePipelines({&extra, 1}); },
+                "pipeline test_add_constant_u32 sets 2 uint function constants of the function's 1",
+                "a pipeline past its function's constants was created");
         ComputeDispatch unspecialized = addition(buffer, count, one);
         unspecialized.constants = {3};
         rejects([&] { backend.preparePipelines({&unspecialized, 1}); },
