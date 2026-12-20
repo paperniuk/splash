@@ -1042,8 +1042,11 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   RuntimeBootstrapConfig config;
   config.resources = loadableConfig(metallibPath, root.path(), "start-reserve-test");
   // The process's Metal memory at the last check of the host. Once the start
-  // has given back a lane's state, the host refuses its next two checks, as
-  // macOS would before it counts what Metal freed.
+  // has given back its warmups' idle lanes, the host refuses its next two
+  // checks, as macOS would before it counts what Metal freed. It waits for a
+  // drop of two lanes: the give-back frees three at once, while shader
+  // validation (MTL_SHADER_VALIDATION) frees about one lane as the model
+  // loads, where a refusal would fail the start before any warmup.
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   const uint64_t lane = config.resources.model.stateLayout.laneBytes();
   uint64_t checked = 0;
@@ -1052,7 +1055,7 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   config.resources.hostMemory = [&, host = config.resources.hostMemory] {
     checked = device.currentAllocatedSize;
     peak = std::max(peak, checked);
-    if (checked + lane <= peak && refused < 2) {
+    if (checked + 2 * lane <= peak && refused < 2) {
       ++refused;
       return std::optional<HostMemory>(HostMemory{0, 0});
     }
