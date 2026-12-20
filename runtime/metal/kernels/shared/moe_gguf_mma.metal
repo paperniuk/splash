@@ -120,9 +120,9 @@ template <ushort Rows, uint Count, class Body> inline void moe_mma_grid_column(u
 
 // The column tile of the grid formats (column_dot_rows_independent, Fp4Raw) with each group's values from mma_chunks:
 // a codebook's pair-table entries and, with Codes (after mma_pair_table<F, true>), a nibble-code format's codes found
-// by byte offsets two to a word. The same values in the same chains as gguf_column_tile.h's, where the one-row loops
-// spent 40 instructions a group on IQ4_XS's 16 table addresses and 76 on Q4_K's nibbles and halves. Other formats,
-// whose decode mma_chunks does not change, run gguf_column_tile.h's.
+// by byte offsets two to a word, with Q4_K's header repacked (mma_meta). The same values in the same chains as
+// gguf_column_tile.h's, where the one-row loops spent 40 instructions a group on IQ4_XS's 16 table addresses and 76
+// on Q4_K's nibbles and halves. Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
 template <class F, bool Codes>
 constant constexpr bool kMmaColumnChunks =
     !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>));
@@ -137,10 +137,17 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
-  typename F::Payload w =
-      F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
-  typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  // Groups and units by 32-bit offsets from the column's first (plane_group), where a 64-bit multiply-add a group
+  // formed each address.
+  const auto header = [&](uint u) { return mma_meta<F, Codes>(F::loadMeta(plane_group(tmeta, u, F::MetaBytes))); };
+  typename F::Payload w = F::load(plane_group(tw0, g_begin, F::P0), plane_group(tw1, g_begin, F::P1));
+  MmaMeta<F, Codes> m = header(g_begin / F::MetaGroups);
   for (uint g = g_begin; g < g_end; ++g) {
+    // A header for several groups loads at its unit's first, where the last unit's is dead: loaded with the next
+    // payload, it took the place of the one the group's coefficients still read, and the one-row Q4_K loop held both
+    // (8 registers, 12 movs a group).
+    if constexpr (F::MetaGroups > 1)
+      if (g % F::MetaGroups == 0 && g != g_begin) m = header(g / F::MetaGroups);
     half4 v[8];  // v[i]: elements 4i..4i+3 of the group
     mma_chunks<F, Codes>(w, m, ushort(g % F::MetaGroups), tl,
                          [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
@@ -148,9 +155,8 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
                            v[4 + c] = hi;
                          });
     if (g + 1 < g_end) {
-      w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
-      if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
-        m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+      w = F::load(plane_group(tw0, g + 1, F::P0), plane_group(tw1, g + 1, F::P1));
+      if constexpr (F::MetaGroups == 1) m = header(g + 1);
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {

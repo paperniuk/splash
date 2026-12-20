@@ -39,6 +39,37 @@ static_assert(GGUF_STAGED_STEP == kStep, "decode tiles split K like the staged t
 // pairs of a chunk word (quant_nibble_pairs).
 template <class F> constant constexpr bool kNibbleCodes = F::Kind == QuantLinear && F::P0 == 16 && F::P1 == 0;
 
+// Q4_K's header as the MoE column tiles hold it with Codes: the 6-bit scales and mins of groups 0-3 and 4-7 one to a
+// byte, repacked once a meta unit (mma_meta), where quant_k4_coef found a group's in the block's 12 packed bytes with
+// ~20 operations (11 bit extracts and both halves of its branch). The MMA tiles keep F's: repacked in accumulate, its
+// code moved the other formats' MMA loops too, the 32-row gate/up pass past an occupancy step.
+struct MmaK4Meta {
+  uint d;  // d and dmin: the header's first word
+  uint sc03, sc47, mn03, mn47;
+};
+// Q4_K's uniform header (FmtQ4KUniform) is a pair of coefficients already.
+template <class F, bool Codes> constant constexpr bool kMmaK4Meta = Codes && is_same_v<F, FmtQ4K>;
+template <class F, bool Codes> using MmaMeta = conditional_t<kMmaK4Meta<F, Codes>, MmaK4Meta, typename F::Meta>;
+template <class F, bool Codes> inline MmaMeta<F, Codes> mma_meta(typename F::Meta m) {
+  if constexpr (kMmaK4Meta<F, Codes>) {
+    return {m.x, m.y & 0x3F3F3F3Fu, (m.w & 0x0F0F0F0Fu) | ((m.y >> 2) & 0x30303030u), m.z & 0x3F3F3F3Fu,
+            ((m.w >> 4) & 0x0F0F0F0Fu) | ((m.z >> 2) & 0x30303030u)};
+  } else {
+    return m;
+  }
+}
+// F::coef of group j of a header as mma_meta holds it: quant_k4_coef's values for Q4_K's.
+template <class F, class Meta> inline QuantCoef mma_coef(Meta m, ushort j) {
+  if constexpr (is_same_v<Meta, MmaK4Meta>) {
+    const uint sh = 8u * (j & 3u);
+    const uint sc = ((j < 4 ? m.sc03 : m.sc47) >> sh) & 63u, mn = ((j < 4 ? m.mn03 : m.mn47) >> sh) & 63u;
+    const half d = as_type<half>(ushort(m.d & 0xFFFF)), dmin = as_type<half>(ushort(m.d >> 16));
+    return {float2(float(d) * float(sc)), float2(-float(dmin) * float(mn))};
+  } else {
+    return F::coef(m, j);
+  }
+}
+
 // The pair table of format F, as quant_pair_table, for a pass whose tiles take a nibble-code format's codes from a
 // table (Codes): entry b then holds index byte b's nibbles less Zero, as halves (exact), filled by every thread before
 // one barrier. The table is written only here, so later reads need no other barrier.
@@ -62,10 +93,11 @@ inline void mma_pair_table(threadgroup half2 *tl, uint thread_index, uint thread
 // holds nibbles 2b and 2b + 1, element e0 (bytes 0, 1) or e1 (bytes 2, 3) of pairs 2b & 3 and (2b + 1) & 3. Two
 // operations and four loads a chunk, where the nibble pairs and their halves (| 0x6400, - 1024) took 19; each code
 // then takes staged_linear's fp32 fma (or product) and its one rounding to half.
-template <class F, bool Codes = false, class Sink>
-inline void mma_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
+// The meta is F's, or Q4_K's as mma_meta repacks it.
+template <class F, bool Codes = false, class Meta, class Sink>
+inline void mma_chunks(typename F::Payload w, Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
   if constexpr (Codes && kNibbleCodes<F>) {
-    const QuantCoef k = F::coef(meta, j);
+    const QuantCoef k = mma_coef<F>(meta, j);
     threadgroup const uchar *table = reinterpret_cast<threadgroup const uchar *>(tl);
     const auto codes = [&](ushort offset) { return *reinterpret_cast<threadgroup const half2 *>(table + offset); };
     const auto linear = [&](half4 c, float s, float m) {
