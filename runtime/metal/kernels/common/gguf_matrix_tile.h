@@ -221,3 +221,69 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
     });
   });
 }
+
+// Apple7/8 (TRELLIS_SIMDGROUP_MMA_CONSTANT): the staged oQh tiles' native 8 x 8 path, trellis_strip_sums8.
+constant uint kTrellisSimdgroupMma [[function_constant(3)]];
+
+// A staged strip's sums for up to 8 rows on the native 8 x 8 simdgroup matrices (Apple7/8 have no MPP
+// hardware, where matmul2d's 16-row fragments cost most of an oQh decode step): each unit's weights decoded into the
+// stage as trellis_strip_sums stages them, then per 8-input step one row block of x times the strip's two 8-column
+// blocks, in fp32. Lane `lane` holds row fm, columns fn and fn + 1 of each 8 x 8 matrix. fold(0, elements) as
+// trellis_strip_sums's for the first fragment, rows `rows` and on unwritten.
+template <bool Split, class Fold>
+inline void trellis_strip_sums8(device const bfloat *x, device const bfloat *low, uint input_size,
+                                device const uint *strip, uint code, uint u_begin, uint u_end, uint stride, ushort lane,
+                                uint rows, threadgroup half *stage, Fold fold) {
+  constexpr ushort kUnit = 64, kColumns = 16;
+  const ushort qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f),
+                     acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint words = trellis_words(code);
+  const half centre = trellis_staged_centre(code);
+  const bool live = fm < rows;
+  const ulong row_at = ulong(live ? fm : 0) * input_size + fn;
+  device const bfloat *xr = x + row_at;
+  device const bfloat *lr = low + row_at;
+  for (uint u = u_begin; u < u_end; u += stride) {
+    const auto unit = reinterpret_cast<device const uint4 *>(strip + ulong(u) * 4 * words);
+    const ushort column = lane % kColumns;
+#pragma unroll
+    for (ushort h = 0; h < 2; ++h) {
+      const ushort quad = 2 * (lane / kColumns) + h;
+      const uint4 bytes = trellis_bytes(unit, code, column, quad);
+#pragma unroll
+      for (ushort t = 0; t < 4; ++t)
+        *reinterpret_cast<threadgroup half4 *>(stage + column * kUnit + 16 * t + 4 * quad) =
+            trellis_half4(bytes[t], centre);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (ushort kb = 0; kb < 8; ++kb) {
+      const uint at = u * kUnit + kb * 8;
+      float2 xv = float2(0.0f);
+      if (live) {
+        xv = float2(xr[at], xr[at + 1]);
+        if constexpr (Split) xv += float2(lr[at], lr[at + 1]);
+      }
+      simdgroup_float8x8 a, b0, b1;
+      a.thread_elements()[0] = xv.x;
+      a.thread_elements()[1] = xv.y;
+      const ushort k = kb * 8 + fm;
+      b0.thread_elements()[0] = float(stage[fn * kUnit + k]);
+      b0.thread_elements()[1] = float(stage[(fn + 1) * kUnit + k]);
+      b1.thread_elements()[0] = float(stage[(fn + 8) * kUnit + k]);
+      b1.thread_elements()[1] = float(stage[(fn + 9) * kUnit + k]);
+      simdgroup_multiply_accumulate(acc0, a, b0, acc0);
+      simdgroup_multiply_accumulate(acc1, a, b1, acc1);
+    }
+    // The next unit's decode overwrites the stage the matrices read.
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  fold(ushort(0), [&](auto write) __attribute__((always_inline)) {
+    if (!live) return;
+    write(uint(fm), uint(fn), acc0.thread_elements()[0]);
+    write(uint(fm), uint(fn + 1), acc0.thread_elements()[1]);
+    write(uint(fm), uint(fn + 8), acc1.thread_elements()[0]);
+    write(uint(fm), uint(fn + 9), acc1.thread_elements()[1]);
+  });
+}
