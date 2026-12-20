@@ -197,7 +197,10 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
   // paged attention does).
   if (output.output != AttentionOutput::Every)
     throw std::invalid_argument("relative attention writes every row, not each sequence's last row alone");
-  const bool decode = plan.step == StepKind::Decode, table = output.input != LinearInput::Plain;
+  // The kernel writes a bf16 Table16. Apple7/8's register tile reads an fp32
+  // Table16F, which the projection prepares itself from the plain rows.
+  const bool decode = plan.step == StepKind::Decode,
+             table = output.input != LinearInput::Plain && output.input != LinearInput::Table16F;
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const RelativeAttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
