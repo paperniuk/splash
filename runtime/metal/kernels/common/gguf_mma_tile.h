@@ -388,14 +388,16 @@ inline bool prefill_accumulate_rows(device const bfloat *x, device uchar *w0, de
         if constexpr (F::MetaGroups == 1) hdr = header(step + 1);
       }
     }
+    // Without Live every simdgroup holds rows and requests its activations before the barrier, beside the staging
+    // lanes' next payload: after it, the branch on the rows waited for that payload alone before they were requested
+    // (a branch waits for the loads in flight), and without the branch the sums took other registers across the MMAs
+    // (Q4_K 76 -> 81, past an occupancy step).
+    uint2 v[FM][2];
+    if constexpr (!Live) load_inputs<FM>(x, input_size, step * kStep, l, v);
     // The other buffer's last readers passed this barrier's predecessor, so one barrier per step suffices.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns) {
-      uint2 v[FM][2];
-      if constexpr (Live)
-        load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
-      else
-        load_inputs<FM>(x, input_size, step * kStep, l, v);
+      if constexpr (Live) load_live_inputs<FM>(x, input_size, step * kStep, l, live, v);
       threadgroup const half *mine = buffer + (half_n * kSimdgroupStage + lane_offset(l));
       mma_group<FM, false>(v, [&](uint i, uint j) { return staged(mine, i, j); }, acc);
     }
