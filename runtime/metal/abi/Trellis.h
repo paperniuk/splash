@@ -64,14 +64,12 @@ inline constexpr bool trellis_rotation_block(uint32_t block) {
 inline constexpr uint32_t trellis_tile_parts(bool staged) { return staged ? 1u : 2u; }
 inline constexpr uint32_t trellis_tile_threads(bool staged) { return TRELLIS_TILE_STRIPS * trellis_tile_parts(staged) * 32u; }
 // An oQh expert pass's K parts (kernels/shared/trellis_moe.metal): two on the register tile and on Apple7/8's staged
-// tile (`mma`, KernelCalibration::simdgroupMma), whose sums share the stage's memory; one on other staged families.
-inline constexpr uint32_t trellis_moe_parts(bool staged, bool mma) { return staged && !mma ? 1u : 2u; }
-inline constexpr uint32_t trellis_moe_threads(bool staged, bool mma) {
-  return TRELLIS_TILE_STRIPS * trellis_moe_parts(staged, mma) * 32u;
+// tile (`sgf`, moe_trellis_pass_sm<rows>_sgf, KernelCalibration::simdgroupMma), whose sums share the stage's memory;
+// one on the other staged instances, as trellis_tile_parts.
+inline constexpr uint32_t trellis_moe_parts(bool staged, bool sgf) { return staged && !sgf ? 1u : 2u; }
+inline constexpr uint32_t trellis_moe_threads(bool staged, bool sgf) {
+  return TRELLIS_TILE_STRIPS * trellis_moe_parts(staged, sgf) * 32u;
 }
-// Function constant 3 of the oQh matrix tile and expert passes (gguf_matrix_tile.h kTrellisSimdgroupMma): 1 on
-// Apple7/8, whose staged tiles of up to 8 rows run the native 8 x 8 simdgroup matrices in place of matmul2d.
-#define TRELLIS_SIMDGROUP_MMA_CONSTANT 3
 // The prefill tile's (gguf_prefill_trellis_*): one output block of a
 // TRELLIS_PREFILL_ROWS-row tile, two strips per simdgroup, each staging its
 // strips' weights for every row of the tile.

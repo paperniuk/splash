@@ -375,8 +375,9 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   };
   // A pass of `p` (and `second`, the up beside the gate): its codes, function constants 0-2, each once in ascending
   // order, the last repeated past them.
-  const bool staged = plan.configuration().trellisStaged;
-  const std::string kernel = std::string("moe_trellis_pass_") + (staged ? "s" : "") + "m" + std::to_string(tileRows);
+  const bool staged = plan.configuration().trellisStaged, sgf = plan.configuration().trellisSimdgroupMma;
+  const std::string kernel =
+      std::string("moe_trellis_pass_") + (staged ? "s" : "") + "m" + std::to_string(tileRows) + (sgf ? "_sgf" : "");
   const auto pass = [&](const BlockExpertProjection &p, const BlockExpertProjection &second, uint32_t projection,
                         const metal::MetalBuffer &output, size_t grid) {
     const uint32_t n = p.shared.outputSize, tensors = projection == 0 ? 2 : 1;
@@ -388,11 +389,10 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
-              {trellis_moe_threads(staged, plan.configuration().trellisSimdgroupMma), 1, 1});
+              {trellis_moe_threads(staged, sgf), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
                    high = std::max(p.routed.trellisCode, p.shared.trellisCode);
-    static_assert(TRELLIS_SIMDGROUP_MMA_CONSTANT == 3, "the codes take constants 0-2");
-    graph.specialize(std::array<uint32_t, 4>{low, high, high, plan.configuration().trellisSimdgroupMma ? 1u : 0u});
+    graph.specialize(std::array<uint32_t, 3>{low, high, high});
     graph.addresses(weights.chunks.planes());
   };
   rotate(buffers.input, weights.gate, 0, MOE_TRELLIS_GATHER);

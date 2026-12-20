@@ -739,7 +739,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // of up to 16 rows as one tile.
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
-    config.trellisSimdgroupMma = calibration.simdgroupMma;
+    config.trellisSimdgroupMma = config.trellisStaged && calibration.simdgroupMma;
     config.narrowRows = 0;
     config.int8Passes = false;
     config.chainedPasses = false;

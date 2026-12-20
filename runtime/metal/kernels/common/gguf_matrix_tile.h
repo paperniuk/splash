@@ -222,10 +222,8 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
   });
 }
 
-// Apple7/8 (TRELLIS_SIMDGROUP_MMA_CONSTANT): the staged oQh tiles' native 8 x 8 path, trellis_strip_sums8.
-constant uint kTrellisSimdgroupMma [[function_constant(3)]];
-
-// A staged strip's sums for up to 8 rows on the native 8 x 8 simdgroup matrices (Apple7/8 have no MPP
+// A staged strip's sums for up to 8 rows on the native 8 x 8 simdgroup matrices, in the oQh tiles' `_sgf` instances
+// (Apple7/8, KernelCalibration::simdgroupMma, which have no MPP
 // hardware, where matmul2d's 16-row fragments cost most of an oQh decode step): each unit's weights decoded into the
 // stage as trellis_strip_sums stages them, then per 8-input step one row block of x times the strip's two 8-column
 // blocks, in fp32. Lane `lane` holds row fm, columns fn and fn + 1 of each 8 x 8 matrix. fold(0, elements) as
@@ -287,3 +285,19 @@ inline void trellis_strip_sums8(device const bfloat *x, device const bfloat *low
     write(uint(fm), uint(fn + 9), acc1.thread_elements()[1]);
   });
 }
+
+// A staged strip's sums as trellis_strip_sums takes them, but on Apple7/8's `_sgf` instances (Sgf) a single fragment
+// of up to 8 rows (`rows`) on the native 8 x 8 matrices (trellis_strip_sums8).
+template <ushort Fragments, bool Staged, bool Split, bool Sgf, class Fold>
+inline void trellis_tile_strip_sums(device const bfloat *x, device const bfloat *low, uint input_size,
+                                    device const uint *strip, uint code, uint u_begin, uint u_end, uint stride,
+                                    ushort lane, threadgroup half *stage, uint rows, Fold fold) {
+  if constexpr (Staged && Sgf && Fragments == 1) {
+    if (rows <= 8)
+      return trellis_strip_sums8<Split>(x, low, input_size, strip, code, u_begin, u_end, stride, lane, rows, stage,
+                                        fold);
+  }
+  trellis_strip_sums<Fragments, Staged, Split>(x, low, input_size, strip, code, u_begin, u_end, stride, lane, stage,
+                                               fold);
+}
+

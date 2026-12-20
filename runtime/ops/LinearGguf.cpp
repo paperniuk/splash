@@ -870,7 +870,9 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   const std::string epilogue = residual ? "r" : plan.destination() == FloatOutput::Float32 ? "a_f32" : "a";
   const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
-                                           std::to_string(trellisKernelRows(w.rows));
+                                           std::to_string(trellisKernelRows(w.rows)) +
+                                           // Apple7/8's staged tile: its native 8 x 8 instances.
+                                           (staged && calibration_.simdgroupMma ? "_sgf" : "");
   std::vector<const QuantizedSegment *> order;
   for (const QuantizedSegment &s : p.blocks().segments) order.push_back(&s);
   if (order.empty() || order.size() > kFusedSegments)
@@ -910,13 +912,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   std::sort(codes.begin(), codes.begin() + order.size());
   const auto distinct = std::unique(codes.begin(), codes.begin() + order.size());
   std::fill(distinct, codes.end(), distinct[-1]);
-  static_assert(TRELLIS_SIMDGROUP_MMA_CONSTANT == kFusedSegments, "the codes take constants 0-2");
-  if (prefill) return graph.specialize(codes);
-  // The matrix tile's: the codes, then whether Apple7/8's staged tiles run their native 8 x 8 path.
-  std::array<uint32_t, kFusedSegments + 1> constants{};
-  std::copy(codes.begin(), codes.end(), constants.begin());
-  constants[kFusedSegments] = calibration_.simdgroupMma ? 1u : 0u;
-  graph.specialize(constants);
+  graph.specialize(codes);
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the

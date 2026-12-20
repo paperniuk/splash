@@ -386,7 +386,8 @@ std::vector<uint32_t> checkOnce(metal::MetalBackend &backend, const Block &block
     require(at != steps.end(), label + ": no " + name);
     return *at;
   };
-  const std::string tile = std::string("_") + (config.trellisStaged ? "s" : "") + "m" + std::to_string(plan.tileRows());
+  const std::string tile = std::string("_") + (config.trellisStaged ? "s" : "") + "m" + std::to_string(plan.tileRows()) +
+                           (config.trellisSimdgroupMma ? "_sgf" : "");
   const auto gather = named("moe_trellis_rotate_b" + std::to_string(block.shape.hiddenSize));
   std::vector<metal::ComputeDispatch> passes;
   std::ranges::copy_if(steps, std::back_inserter(passes),
