@@ -99,8 +99,9 @@ the MLX checkpoint of the same model instead.
 
 Everything here was measured on a 64 GB Mac. The memory column for the 27B
 and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
-embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro
-[UD-IQ4_XS ran at 32 to 35 tok/s](https://github.com/paperniuk/splash/pull/119).
+embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro with
+`iogpu.wired_limit_mb=28000`, UD-IQ4_XS on 1.8.2-m1.1
+[ran at 95 to 101 tok/s on short prompts and 43 to 56 tok/s at 58K to 90K tokens](https://github.com/paperniuk/splash/issues/189).
 1.7.7-m1.1 fixes decode that slowed several times over on 32 GB Macs under
 memory pressure ([#128](https://github.com/paperniuk/splash/issues/128)).
 Flash-Next fits a 64 GB Mac because
