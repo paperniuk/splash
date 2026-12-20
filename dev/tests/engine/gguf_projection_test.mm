@@ -1817,11 +1817,16 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       checkValues(out, within(products({&w}, w.N, x, rows), true), within(products({&g}, w.N, x, rows), true), aux,
                   pair, rows, w.N, label);
     }
+    // The fused chunk below is its own case, skipped where shader validation cannot compile its tile
+    // (test::unlessUnvalidatable); the epilogues above are left to the test's own leftToPlainRun.
+    const std::string at = ", K " + std::to_string(K);
     const Tensor b = tensor(backend, formats[(i + 3) % formats.size()], 256, K),
                  c = tensor(backend, formats[(i + 5) % formats.size()], 256, K);
     const std::vector<const Tensor *> parts{&w, &b, &c};
-    chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None,
-           std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
+    const std::string fused = std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format);
+    test::unlessUnvalidatable(fused + at, [&] {
+      chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, fused);
+    });
   }
   section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/gate-up/up-with-gate and fused segments, the prefill tile over 200-, 168- and 136-row chunks and "
@@ -3344,6 +3349,7 @@ int main(int argc, char **argv) {
     }
     try {
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
       fp32RegisterTable = backend.capabilities().appleGpuFamily < 9;
       if (fp32RegisterTable) stagedLanes = splash::ops::kMaximumMmaStagedRows / kLaneRows;
@@ -3507,8 +3513,8 @@ int main(int argc, char **argv) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;
     }
-    std::cout << "gguf-projection: " << (failures ? "FAIL (" + std::to_string(failures) + " failures)" : "PASS")
-              << '\n';
+    std::cout << "gguf-projection: "
+              << (failures ? "FAIL (" + std::to_string(failures) + " failures)" : splash::test::passed()) << '\n';
     return failures ? 1 : 0;
   }
 }

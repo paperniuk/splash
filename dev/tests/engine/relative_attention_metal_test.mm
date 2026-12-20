@@ -680,32 +680,35 @@ std::string describe(const Case &data, std::string_view phase) {
 void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                   ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows,
                   std::vector<uint32_t> split = {}, std::vector<uint32_t> splits = {}) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
-  const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
-  double largest = 0;
-  split.insert(split.begin(), rows);
-  splits.insert(splits.begin(), 0);
-  for (const uint32_t chunk : split)
-    for (uint32_t first = 0; first < rows; first += chunk) {
-      const uint32_t chunkRows = std::min(chunk, rows - first);
-      const Step step =
-          makeStep(backend, data, first, chunkRows, (chunkRows + kPageTokens - 1) / kPageTokens * kPageTokens);
-      for (const uint32_t forced : splits) {
-        run(backend, data, step,
-            planOf(backend, data, step, ops::StepKind::Prefill, forced ? std::optional(forced) : std::nullopt));
-        checkStore(data, step, what);
-        largest = std::max(largest, checkOutput(data, step, what + " in chunks of " + std::to_string(chunk) +
-                                                                " at " + std::to_string(forced) + " splits"));
+  // A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+  test::unlessUnvalidatable("checkPrefill", [&] {
+    const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
+    const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
+    double largest = 0;
+    split.insert(split.begin(), rows);
+    splits.insert(splits.begin(), 0);
+    for (const uint32_t chunk : split)
+      for (uint32_t first = 0; first < rows; first += chunk) {
+        const uint32_t chunkRows = std::min(chunk, rows - first);
+        const Step step =
+            makeStep(backend, data, first, chunkRows, (chunkRows + kPageTokens - 1) / kPageTokens * kPageTokens);
+        for (const uint32_t forced : splits) {
+          run(backend, data, step,
+              planOf(backend, data, step, ops::StepKind::Prefill, forced ? std::optional(forced) : std::nullopt));
+          checkStore(data, step, what);
+          largest = std::max(largest, checkOutput(data, step, what + " in chunks of " + std::to_string(chunk) +
+                                                                  " at " + std::to_string(forced) + " splits"));
+        }
       }
-    }
-  std::cout << what << (split.size() > 1 ? " and in chunks" : "") << ": " << data.poisoned
-            << " table entries of NaNs below the window, largest error " << largest << " of its bound PASS\n";
+    std::cout << what << (split.size() > 1 ? " and in chunks" : "") << ": " << data.poisoned
+              << " table entries of NaNs below the window, largest error " << largest << " of its bound PASS\n";
+  });
 }
 
 // Chunks whose parts read their histories in passes of four pages, a dispatch
 // each: one of two passes at their edge and a token to each side of it, two of
 // more, and two sequences in a command, of eight passes and of one.
-void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+void checkPassesCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
   constexpr uint32_t kPassPages = 4, kRows = 37;
   double largest = 0;
   for (const std::vector<uint32_t> &histories :
@@ -728,6 +731,11 @@ void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queri
   }
   std::cout << "prefill in passes of " << kPassPages << " pages " << label(format, int8Queries) << ": largest error "
             << largest << " of its bound PASS\n";
+}
+
+// A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  test::unlessUnvalidatable("checkPasses", [&] { checkPassesCase(backend, format, int8Queries); });
 }
 
 // Lanes' blocks of `rows` rows as trees, lane by lane in turn: a chain, a
@@ -757,32 +765,35 @@ void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queri
                  ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories, uint32_t bound,
                  std::span<const uint32_t> laneRows, bool trees, std::vector<uint32_t> splits = {},
                  bool fineBias = false) {
-  const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, bound, {histories.begin(), histories.end()},
-                             fineBias);
-  const Step step = makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(count, bound) : std::vector<Tree>{},
-                             std::vector<uint32_t>(laneRows.begin(), laneRows.end()));
-  std::string what = describe(data, trees ? "tree decode" : "decode") + (fineBias ? " of an F32 bias" : "") + " rows";
-  for (const uint32_t rows : laneRows) what += " " + std::to_string(rows);
-  what += " of " + std::to_string(bound);
-  double largest = 0;
-  splits.insert(splits.begin(), 0);
-  for (const uint32_t forced : splits) {
-    std::memset(step.output.contents(), 0, step.output.sizeBytes());
-    run(backend, data, step,
-        planOf(backend, data, step, ops::StepKind::Decode, forced ? std::optional(forced) : std::nullopt));
-    const std::string at = what + " at " + std::to_string(forced) + " splits";
-    checkStore(data, step, at);
-    largest = std::max(largest, checkOutput(data, step, at));
-    for (uint32_t lane = 0; lane < count; ++lane)
-      for (uint32_t row = step.laneRows[lane]; row < bound; ++row)
-        for (uint32_t head = 0; head < kQueryHeads; ++head)
-          for (uint32_t d = 0; d < kHeadDimension; ++d)
-            require(!contents<uint16_t>(step.output)[step.outputIndex(lane, head, row, d)],
-                    at + ": a row past its lane's rows was written");
-  }
-  std::cout << what << (splits.size() > 1 ? " at " + std::to_string(splits.size()) + " split counts" : "")
-            << ": largest error " << largest << " of its bound PASS\n";
+  // A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+  test::unlessUnvalidatable("checkDecode", [&] {
+    const auto count = uint32_t(histories.size());
+    const Case data = makeCase(backend, format, int8Queries, variant, count, bound, {histories.begin(), histories.end()},
+                               fineBias);
+    const Step step = makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(count, bound) : std::vector<Tree>{},
+                               std::vector<uint32_t>(laneRows.begin(), laneRows.end()));
+    std::string what = describe(data, trees ? "tree decode" : "decode") + (fineBias ? " of an F32 bias" : "") + " rows";
+    for (const uint32_t rows : laneRows) what += " " + std::to_string(rows);
+    what += " of " + std::to_string(bound);
+    double largest = 0;
+    splits.insert(splits.begin(), 0);
+    for (const uint32_t forced : splits) {
+      std::memset(step.output.contents(), 0, step.output.sizeBytes());
+      run(backend, data, step,
+          planOf(backend, data, step, ops::StepKind::Decode, forced ? std::optional(forced) : std::nullopt));
+      const std::string at = what + " at " + std::to_string(forced) + " splits";
+      checkStore(data, step, at);
+      largest = std::max(largest, checkOutput(data, step, at));
+      for (uint32_t lane = 0; lane < count; ++lane)
+        for (uint32_t row = step.laneRows[lane]; row < bound; ++row)
+          for (uint32_t head = 0; head < kQueryHeads; ++head)
+            for (uint32_t d = 0; d < kHeadDimension; ++d)
+              require(!contents<uint16_t>(step.output)[step.outputIndex(lane, head, row, d)],
+                      at + ": a row past its lane's rows was written");
+    }
+    std::cout << what << (splits.size() > 1 ? " at " + std::to_string(splits.size()) + " split counts" : "")
+              << ": largest error " << largest << " of its bound PASS\n";
+  });
 }
 
 // A sliding layer whose window holds a step's whole history attends as a full
@@ -792,36 +803,39 @@ void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queri
 // chunks of 600 rows from position 0 and of 24 after 900, all within the
 // window and short of the positions a full layer scales.
 void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
-  constexpr uint32_t kSplits = 2;
-  const auto outputs = [&](ops::RelativeAttentionVariant variant, ops::StepKind kind, std::vector<uint32_t> histories,
-                           uint32_t rows, bool trees) {
-    const auto lanes = uint32_t(histories.size());
-    const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, std::move(histories));
-    const Step step =
-        makeStep(backend, data, 0, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
-                 trees ? treesOf(lanes, rows) : std::vector<Tree>{});
-    run(backend, data, step, planOf(backend, data, step, kind, kSplits));
-    const auto *begin = contents<uint16_t>(step.output);
-    return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
-  };
-  const auto same = [&](ops::StepKind kind, std::vector<uint32_t> histories, uint32_t rows, bool trees) {
-    return outputs(kSliding, kind, histories, rows, trees) == outputs(kFull, kind, histories, rows, trees);
-  };
-  const std::vector<uint32_t> within{0, 31, 500, 1015, 1, 300, 700, 1008};
-  require(same(ops::StepKind::Decode, within, kLaneRows, false),
-          "a sliding layer's decode within its window differs from a full layer's");
-  require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
-          "a sliding layer's tree decode within its window differs from a full layer's");
-  require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
-          "a sliding layer's prefill within its window differs from a full layer's");
-  std::cout << "windows within the history " << label(format, int8Queries)
-            << ": bit for bit a full layer's PASS\n";
+  // A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+  test::unlessUnvalidatable("checkWindowWithinHistory", [&] {
+    constexpr uint32_t kSplits = 2;
+    const auto outputs = [&](ops::RelativeAttentionVariant variant, ops::StepKind kind, std::vector<uint32_t> histories,
+                             uint32_t rows, bool trees) {
+      const auto lanes = uint32_t(histories.size());
+      const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, std::move(histories));
+      const Step step =
+          makeStep(backend, data, 0, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
+                   trees ? treesOf(lanes, rows) : std::vector<Tree>{});
+      run(backend, data, step, planOf(backend, data, step, kind, kSplits));
+      const auto *begin = contents<uint16_t>(step.output);
+      return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
+    };
+    const auto same = [&](ops::StepKind kind, std::vector<uint32_t> histories, uint32_t rows, bool trees) {
+      return outputs(kSliding, kind, histories, rows, trees) == outputs(kFull, kind, histories, rows, trees);
+    };
+    const std::vector<uint32_t> within{0, 31, 500, 1015, 1, 300, 700, 1008};
+    require(same(ops::StepKind::Decode, within, kLaneRows, false),
+            "a sliding layer's decode within its window differs from a full layer's");
+    require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
+            "a sliding layer's tree decode within its window differs from a full layer's");
+    require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
+            "a sliding layer's prefill within its window differs from a full layer's");
+    std::cout << "windows within the history " << label(format, int8Queries)
+              << ": bit for bit a full layer's PASS\n";
+  });
 }
 
 // A row's bits are its own: each lane's output in a step of lanes of unequal
 // rows, whatever rows its neighbours take, at one split count.
-void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                     ops::RelativeAttentionVariant variant) {
+void checkNeighboursCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
+                         ops::RelativeAttentionVariant variant) {
   constexpr std::array<uint32_t, 4> kHistories{3, 1015, 2000, 8190};
   const auto outputs = [&](std::vector<uint32_t> laneRows) {
     const Case data = makeCase(backend, format, int8Queries, variant, 4, SPLASH_TARGET_VERIFY_ROWS,
@@ -838,9 +852,15 @@ void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Q
             << (variant.windowTokens ? " window" : " whole history") << ": the same bits PASS\n";
 }
 
+// A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
+                     ops::RelativeAttentionVariant variant) {
+  test::unlessUnvalidatable("checkNeighbours", [&] { checkNeighboursCase(backend, format, int8Queries, variant); });
+}
+
 // The out-projection's Table16 of a decode step's rows and its sums, those
 // the preparation of a plain input makes of the rows it wrote.
-void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
+void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
   constexpr uint32_t kLanes = 3, kWidthOut = kQueryHeads * kHeadDimension;
   const Case data = makeCase(backend, format, false, kSliding, kLanes, bound, {40, 1015, 2000});
   const Step step = makeStep(backend, data, 0, bound, kPageTokens);
@@ -865,6 +885,11 @@ void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound,
             "a decode step's table sums are not its rows'");
   }
   std::cout << "Table16 of lanes of " << bound << " rows " << label(format, false) << " PASS\n";
+}
+
+// A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
+void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
+  test::unlessUnvalidatable("checkTable", [&] { checkTableCase(backend, format, bound, splits); });
 }
 
 // The plans: their kernels, parts, splits and dispatches on this device, and
@@ -977,6 +1002,7 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: relative-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPlans(backend);
     const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
@@ -1041,7 +1067,7 @@ int main(int argc, char **argv) {
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
         checkTable(backend, format, cap, {1, 4});
-    std::cout << "relative attention PASS\n";
+    std::cout << "relative attention " << splash::test::passed() << "\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "relative attention FAIL: " << error.what() << "\n";

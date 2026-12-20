@@ -362,10 +362,10 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
 // staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile), and with an
 // `expertTile` on it, its strips of 32 columns where `wide` (MoeConfig::trellisWide): its dispatches, and its stages
-// against the reference (checkStages). Returns the step's expert tiles' live rows.
-std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
-                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt,
-                            bool wide = false) {
+// against the reference (checkStages). Returns the step's expert tiles' live rows. The skip wrapper `check` below
+// holds the defaults.
+std::vector<uint32_t> checkOnce(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
+                                bool staged, std::optional<MoeExpertTile> expertTile, bool wide) {
   const auto calibration = KernelCalibration::of(backend.capabilities());
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
@@ -588,12 +588,29 @@ void checkRefusals(metal::MetalBackend &backend) {
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
 }
+
+// checkOnce's step, or no tiles where shader validation cannot compile them (test::unlessUnvalidatable); `skipped`
+// counts those steps.
+int skipped = 0;
+std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
+                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt,
+                            bool wide = false) {
+  std::vector<uint32_t> live;
+  if (!test::unlessUnvalidatable("R" + std::to_string(rows) + (staged ? " staged" : ""),
+                                 [&] {
+                                   live = checkOnce(backend, block, rows, verified, staged, expertTile, wide);
+                                 }))
+    ++skipped;
+  return live;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: trellis-moe METALLIB");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
@@ -615,7 +632,7 @@ int main(int argc, char **argv) {
       for (const uint32_t rows : {129u, 420u})
         for (const uint32_t live : check(backend, small, rows, false, false, MoeExpertTile::M32))
           ++fragments[(live + 15) / 16];
-      require(fragments[1] && fragments[2], "the steps ran tiles of one and two fragments");
+      require(skipped || (fragments[1] && fragments[2]), "the steps ran tiles of one and two fragments");
       // 32-row tiles on strips of 32 columns in every code, whatever the calibration picks.
       for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
                                         std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
@@ -631,12 +648,13 @@ int main(int argc, char **argv) {
           std::tuple{&fine, 129u, false}, std::tuple{&coarse, 2u, false}, std::tuple{&coarse, 100u, false}})
       for (const uint32_t live : check(backend, *block, rows, verified, true))
         ++staged[live <= GGUF_COLUMN_ROWS ? 0 : (live + 7) / 8];
-    require(std::ranges::all_of(staged, [](uint32_t tiles) { return tiles != 0; }),
+    require(skipped || std::ranges::all_of(staged, [](uint32_t tiles) { return tiles != 0; }),
             "the staged steps ran tiles on column sums and of each 8 rows up to 32");
     std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2]
               << " tiles of 1-2 fragments on the device's plans, " << staged[0]
               << "/" << staged[1] << "/" << staged[2] << "/" << staged[3] << "/" << staged[4]
-              << " staged ones on column sums and of 8, 16, 24 and 32 rows PASS, the largest error "
+              << " staged ones on column sums and of 8, 16, 24 and 32 rows " << splash::test::passed()
+              << ", the largest error "
               << std::setprecision(2) << std::max({small.worst, wide.worst, coarse.worst, fine.worst})
               << " of its fp32 accumulation bound\n";
     return 0;

@@ -166,7 +166,8 @@ makePipeline(id<MTLDevice> device, id<MTLLibrary> library,
   id<MTLComputePipelineState> result =
       [device newComputePipelineStateWithFunction:function error:&error];
   if (!result)
-    throw std::runtime_error(error.localizedDescription.UTF8String);
+    throw std::runtime_error("unable to create Metal pipeline " + name + ": " +
+                             error.localizedDescription.UTF8String);
   return result;
 }
 
@@ -1245,6 +1246,8 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
 void run(const char *libraryPath) {
   testContract();
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  splash::test::skipUnvalidatableOn([device supportsFamily:MTLGPUFamilyApple7] &&
+                                    ![device supportsFamily:MTLGPUFamilyApple9]);
   if (!device)
     throw std::runtime_error("Metal device unavailable");
   NSError *error = nil;
@@ -1266,90 +1269,94 @@ void run(const char *libraryPath) {
       }
     // Apple7/8 run no INT8 queries, and no sparse tile but the register one.
     if (registerDevice && (shape.int8Queries || (shape.sparse() && !shape.registerTile))) continue;
-    const Pipelines pipelines = makePipelines(device, library, shape);
-    invalidParams(device, queue, pipelines, shape);
-    for (uint32_t width = 1; width <= 4; ++width)
-      runCase(device, queue, pipelines, shape, 127, 8, width);
-    runCase(device, queue, pipelines, shape, 0, 8, 4);
-    for (uint32_t activeRows = 1; activeRows < kRows; ++activeRows)
-      runCase(device, queue, pipelines, shape, 127, activeRows, 1);
-    runCase(device, queue, pipelines, shape, 129, 8, 4);
-    runCase(device, queue, pipelines, shape, 421, 3, 1);
-    runCase(device, queue, pipelines, shape, 421, 3, 4);
-    // Several pages per split, a partially filled last page, and a history
-    // that leaves some splits empty.
-    runCase(device, queue, pipelines, shape, 1'100, 8, 2, false);
-    runCase(device, queue, pipelines, shape, 4'093, 5, 1, false);
-    // History-scaled partitions: every split count the plan can produce must
-    // agree with the reference through the same store/split/reduce path,
-    // including counts that leave a ragged last split.
-    runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, 64);
-    runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65);
-    runCase(device, queue, pipelines, shape, 4'093, 8, 2, false,
-            kAttentionMaximumSplits);
-    runCase(device, queue, pipelines, shape, 1'100, 8, 1, false, 1);
-    runCase(device, queue, pipelines, shape, 8'192, 5, 1, false);
-    runCase(device, queue, pipelines, shape, 32'768, 7, 1, false);
-    runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65);
-    // Rows whose maxima grow on later pages (growingMaxima): one split of
-    // 128 pages, three of 43 and 32 of four, of eight rows and of three.
-    for (const uint32_t splits : {1U, 3U, 32U}) {
-      runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, splits, false, false, growingMaxima);
-      runCase(device, queue, pipelines, shape, 4'093, 3, 2, false, splits, false, false, growingMaxima);
-    }
-    // A tile of at most four rows over several pages a split.
-    runCase(device, queue, pipelines, shape, 4'093, 4, 1, false);
-    runCase(device, queue, pipelines, shape, 4'093, 2, 2, false, 65);
-    runCase(device, queue, pipelines, shape, 32'768, 3, 1, false, 65);
-    // Tree rows: each sees only its path's rows of the block, over a short
-    // history and a long one, a lane alone and four.
-    runCase(device, queue, pipelines, shape, 0, 8, 1, true, 32, false, true);
-    runCase(device, queue, pipelines, shape, 127, 8, 4, true, 32, false, true);
-    runCase(device, queue, pipelines, shape, 4'093, 7, 2, false, 65, false, true);
-    // Tree rows of lanes of 16, 5, 9 and 12 rows packed by their first rows,
-    // over no history, one past a page, and a long one at which a 16-row
-    // lane's second tile reads a page more than its first (129 and 128), over
-    // 65 splits of two pages each, or of the dense split, whose dispatch lists
-    // 256, 32 of five and of four, so that the split and the reduce of each
-    // tile partition its own pages (Flint's geometry alone had 16-row trees
-    // over long histories, attention_variants_metal_test).
-    raggedTrees(device, queue, pipelines, shape, 0, 32, true);
-    raggedTrees(device, queue, pipelines, shape, 127, 32, true);
-    raggedTrees(device, queue, pipelines, shape, 4'083, shape.sparse() ? 65 : 32, false);
-    // A block whose first eight rows end a page: its lanes' second tiles
-    // read that page whole below their first rows, off their paths' rows
-    // too.
-    raggedTrees(device, queue, pipelines, shape, 120, 32, true);
-    if (shape.sparse()) {
-      // Tree rows through QSA lists and row masks, causal and sparse, and
-      // against their paths as chains.
-      runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);
-      runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true, true);
-      treeAgainstChains(device, queue, pipelines, shape, 162, 32, true);
-      treeAgainstChains(device, queue, pipelines, shape, 4'094, 65, false);
-      // QSA masks: a tile attends only the blocks its list names. Causal
-      // rows only; tiles crossing from causal to sparse rows (complete
-      // blocks 40 to 42, and only the last row past 40); sparse rows over
-      // several units per split, ragged and empty splits.
-      runCase(device, queue, pipelines, shape, 127, 8, 1, true, 32, true);
-      runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true);
-      runCase(device, queue, pipelines, shape, 158, 6, 1, true, 32, true);
-      runCase(device, queue, pipelines, shape, 1'100, 8, 2, false, 32, true);
-      runCase(device, queue, pipelines, shape, 1'100, 8, 1, false, 1, true);
-      runCase(device, queue, pipelines, shape, 4'093, 5, 1, false, 32, true);
-      runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true);
-      runCase(device, queue, pipelines, shape, 32'768, 7, 1, false, 32, true);
-      runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65, true);
-      // At a long history the sparse kernels agree with the reference
-      // through a list, whose count sets a split's share, and without one,
-      // over every block as the page loop attends them (past 64K tokens of
-      // full attention the bf16 probabilities' rounding alone moves the
-      // output past the cosine bound).
-      runCase(device, queue, pipelines, shape, 131'072, 8, 2, false, kAttentionMaximumSplits, true);
-      runCase(device, queue, pipelines, shape, 65'536, 8, 1, false, kAttentionMaximumSplits);
-    }
+    // A shape whose pipelines shader validation cannot compile is skipped
+    // (splash::test::unlessUnvalidatable).
+    splash::test::unlessUnvalidatable(shape.split(), [&] {
+      const Pipelines pipelines = makePipelines(device, library, shape);
+      invalidParams(device, queue, pipelines, shape);
+      for (uint32_t width = 1; width <= 4; ++width)
+        runCase(device, queue, pipelines, shape, 127, 8, width);
+      runCase(device, queue, pipelines, shape, 0, 8, 4);
+      for (uint32_t activeRows = 1; activeRows < kRows; ++activeRows)
+        runCase(device, queue, pipelines, shape, 127, activeRows, 1);
+      runCase(device, queue, pipelines, shape, 129, 8, 4);
+      runCase(device, queue, pipelines, shape, 421, 3, 1);
+      runCase(device, queue, pipelines, shape, 421, 3, 4);
+      // Several pages per split, a partially filled last page, and a history
+      // that leaves some splits empty.
+      runCase(device, queue, pipelines, shape, 1'100, 8, 2, false);
+      runCase(device, queue, pipelines, shape, 4'093, 5, 1, false);
+      // History-scaled partitions: every split count the plan can produce must
+      // agree with the reference through the same store/split/reduce path,
+      // including counts that leave a ragged last split.
+      runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, 64);
+      runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65);
+      runCase(device, queue, pipelines, shape, 4'093, 8, 2, false,
+              kAttentionMaximumSplits);
+      runCase(device, queue, pipelines, shape, 1'100, 8, 1, false, 1);
+      runCase(device, queue, pipelines, shape, 8'192, 5, 1, false);
+      runCase(device, queue, pipelines, shape, 32'768, 7, 1, false);
+      runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65);
+      // Rows whose maxima grow on later pages (growingMaxima): one split of
+      // 128 pages, three of 43 and 32 of four, of eight rows and of three.
+      for (const uint32_t splits : {1U, 3U, 32U}) {
+        runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, splits, false, false, growingMaxima);
+        runCase(device, queue, pipelines, shape, 4'093, 3, 2, false, splits, false, false, growingMaxima);
+      }
+      // A tile of at most four rows over several pages a split.
+      runCase(device, queue, pipelines, shape, 4'093, 4, 1, false);
+      runCase(device, queue, pipelines, shape, 4'093, 2, 2, false, 65);
+      runCase(device, queue, pipelines, shape, 32'768, 3, 1, false, 65);
+      // Tree rows: each sees only its path's rows of the block, over a short
+      // history and a long one, a lane alone and four.
+      runCase(device, queue, pipelines, shape, 0, 8, 1, true, 32, false, true);
+      runCase(device, queue, pipelines, shape, 127, 8, 4, true, 32, false, true);
+      runCase(device, queue, pipelines, shape, 4'093, 7, 2, false, 65, false, true);
+      // Tree rows of lanes of 16, 5, 9 and 12 rows packed by their first rows,
+      // over no history, one past a page, and a long one at which a 16-row
+      // lane's second tile reads a page more than its first (129 and 128), over
+      // 65 splits of two pages each, or of the dense split, whose dispatch lists
+      // 256, 32 of five and of four, so that the split and the reduce of each
+      // tile partition its own pages (Flint's geometry alone had 16-row trees
+      // over long histories, attention_variants_metal_test).
+      raggedTrees(device, queue, pipelines, shape, 0, 32, true);
+      raggedTrees(device, queue, pipelines, shape, 127, 32, true);
+      raggedTrees(device, queue, pipelines, shape, 4'083, shape.sparse() ? 65 : 32, false);
+      // A block whose first eight rows end a page: its lanes' second tiles
+      // read that page whole below their first rows, off their paths' rows
+      // too.
+      raggedTrees(device, queue, pipelines, shape, 120, 32, true);
+      if (shape.sparse()) {
+        // Tree rows through QSA lists and row masks, causal and sparse, and
+        // against their paths as chains.
+        runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);
+        runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true, true);
+        treeAgainstChains(device, queue, pipelines, shape, 162, 32, true);
+        treeAgainstChains(device, queue, pipelines, shape, 4'094, 65, false);
+        // QSA masks: a tile attends only the blocks its list names. Causal
+        // rows only; tiles crossing from causal to sparse rows (complete
+        // blocks 40 to 42, and only the last row past 40); sparse rows over
+        // several units per split, ragged and empty splits.
+        runCase(device, queue, pipelines, shape, 127, 8, 1, true, 32, true);
+        runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true);
+        runCase(device, queue, pipelines, shape, 158, 6, 1, true, 32, true);
+        runCase(device, queue, pipelines, shape, 1'100, 8, 2, false, 32, true);
+        runCase(device, queue, pipelines, shape, 1'100, 8, 1, false, 1, true);
+        runCase(device, queue, pipelines, shape, 4'093, 5, 1, false, 32, true);
+        runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true);
+        runCase(device, queue, pipelines, shape, 32'768, 7, 1, false, 32, true);
+        runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65, true);
+        // At a long history the sparse kernels agree with the reference
+        // through a list, whose count sets a split's share, and without one,
+        // over every block as the page loop attends them (past 64K tokens of
+        // full attention the bf16 probabilities' rounding alone moves the
+        // output past the cosine bound).
+        runCase(device, queue, pipelines, shape, 131'072, 8, 2, false, kAttentionMaximumSplits, true);
+        runCase(device, queue, pipelines, shape, 65'536, 8, 1, false, kAttentionMaximumSplits);
+      }
+    });
   }
-  std::cout << "q8_flash_attention_metal_test: ok\n";
+  std::cout << "q8_flash_attention_metal_test: " << splash::test::passed("ok") << "\n";
 }
 
 } // namespace
