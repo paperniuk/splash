@@ -1272,6 +1272,7 @@ int main(int argc, char **argv) {
     if (argc < 2 || argc > 3)
       throw std::invalid_argument("usage: draft-attention METALLIB [UPSTREAM_METALLIB]");
     MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     const ExecutionPlans plans(backend.capabilities(), Int8Activations::Off);
     const auto boundaryPlan = plans.draftAttention(kShapes[0], kLanes);
     const auto tile = boundaryPlan.tile();
@@ -1280,26 +1281,43 @@ int main(int argc, char **argv) {
     const std::array<uint32_t, 6> splitCounts{1, 3, kSplits, 7, 8, DraftAttention::maximumSplits(tile)};
     planGeometry(tile, splitCounts);
     const std::array<uint32_t, kLanes> boundaries{63, 64, 65, 127, 128, 129, 2047, 2049};
-    const auto boundaryOutput = runCase(backend, boundaryPlan, boundaries);
-    if (argc == 3) {
-      MetalBackend upstream(argv[2]);
-      require(boundaryOutput == runCase(upstream, boundaryPlan, boundaries),
-              "draft attention output bits differ from upstream at a tile boundary");
-      std::cout << "draft attention tile boundaries match upstream bitwise\n";
-    }
+    // A case whose pipeline shader validation cannot compile is skipped (splash::test::unlessUnvalidatable).
+    splash::test::unlessUnvalidatable("tile boundaries", [&] {
+      const auto boundaryOutput = runCase(backend, boundaryPlan, boundaries);
+      if (argc == 3) {
+        MetalBackend upstream(argv[2]);
+        require(boundaryOutput == runCase(upstream, boundaryPlan, boundaries),
+                "draft attention output bits differ from upstream at a tile boundary");
+        std::cout << "draft attention tile boundaries match upstream bitwise\n";
+      }
+    });
+    // Each check of a shape is its own case, skipped where shader validation cannot compile its pipeline
+    // (splash::test::unlessUnvalidatable).
     for (const auto shape : kShapes) {
-      hostLengths(backend, shape, tile, splitCounts);
-      bufferExtents(backend, shape, plans);
+      const std::string hidden = "hidden size " + std::to_string(shape.hiddenSize);
+      const auto check = [&](const std::string &what, auto run) {
+        splash::test::unlessUnvalidatable(hidden + ", " + what, run);
+      };
+      check("host lengths", [&] { hostLengths(backend, shape, tile, splitCounts); });
+      check("buffer extents", [&] { bufferExtents(backend, shape, plans); });
       for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
-        surroundingPhases(backend, shape, lanes);
-      contextWriters(backend, shape);
-      packedContextCommit(backend, shape);
-      contextWindow(backend, shape.hiddenSize);
-      contextWindowCapturedInside(backend, shape.hiddenSize);
-      contextWindowCommit(backend, shape.hiddenSize);
+        check("surrounding phases, " + std::to_string(lanes) + " lanes",
+              [&] { surroundingPhases(backend, shape, lanes); });
+      check("context writers", [&] { contextWriters(backend, shape); });
+      check("packed context commit", [&] { packedContextCommit(backend, shape); });
+      check("context window", [&] { contextWindow(backend, shape.hiddenSize); });
+      check("context window captured inside", [&] { contextWindowCapturedInside(backend, shape.hiddenSize); });
+      check("context window commit", [&] { contextWindowCommit(backend, shape.hiddenSize); });
       for (const uint32_t splits : splitCounts) {
+        const std::string at = ", " + std::to_string(splits) + " splits";
         const auto run = [&](uint32_t lanes, const std::array<uint32_t, kLanes> &lengths) {
-          runCase(backend, DraftAttention::plan(shape, lanes, splits, tile), lengths);
+          check(std::to_string(lanes) + " lanes" + at,
+                [&] { runCase(backend, DraftAttention::plan(shape, lanes, splits, tile), lengths); });
+        };
+        const auto ahead = [&](uint32_t lanes, const std::array<uint32_t, kLanes> &lengths,
+                               const std::array<uint32_t, kLanes> &rows) {
+          check(std::to_string(lanes) + " lanes ahead" + at,
+                [&] { aheadCase(backend, lanes, shape, lengths, rows, splits, tile); });
         };
         run(1, {0, 0, 0, 0});
         run(2, {2048, 2047, 0, 0});
@@ -1309,14 +1327,13 @@ int main(int argc, char **argv) {
         run(4, {2046, 2049, 4095, 4096});
         run(2, {8191, 262144, 0, 0});
         run(kLanes, {262137, 4094, 500, 6143, 512, 2049, 0, 8191});
-        aheadCase(backend, 1, shape, {0}, {1}, splits, tile);
-        aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits, tile);
-        aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits, tile);
-        aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
-                  splits, tile);
+        ahead(1, {0}, {1});
+        ahead(2, {2040, 4090, 0, 0}, {16, 7, 0, 0});
+        ahead(3, {262120, 2047, 9, 0}, {3, 0, 16, 0});
+        ahead(kLanes, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16});
       }
     }
-    std::cout << "draft_attention_metal_test: PASS\n";
+    std::cout << "draft_attention_metal_test: " << splash::test::passed() << "\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "draft_attention_metal_test: FAIL: " << error.what() << '\n';
