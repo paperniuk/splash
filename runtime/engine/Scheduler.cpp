@@ -9,6 +9,10 @@
 namespace splash::engine {
 namespace {
 
+bool awaitingAdmission(Phase phase) noexcept {
+  return phase == Phase::Queued || phase == Phase::WaitingResources || phase == Phase::WaitingPrefix;
+}
+
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 // The most rows past a multiple of the tail alignment that a prompt's last
 // command leaves to one of their own: the decode tiles' rows, unless that
@@ -159,9 +163,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
 
 void Scheduler::resourcesReady(uint64_t id, uint32_t processed) {
   Request &request = get(id);
-  if (request.phase != Phase::Queued &&
-      request.phase != Phase::WaitingResources &&
-      request.phase != Phase::WaitingPrefix) {
+  if (!awaitingAdmission(request.phase)) {
     throw std::logic_error("only queued work can be admitted");
   }
   if (processed > request.spec.prefillTokens) {
@@ -211,19 +213,14 @@ void Scheduler::resumeFromResources(uint64_t id, uint32_t processed,
 
 void Scheduler::deferAdmission(uint64_t id) {
   Request &request = get(id);
-  if (request.suspended ||
-      (request.phase != Phase::Queued &&
-       request.phase != Phase::WaitingResources &&
-       request.phase != Phase::WaitingPrefix))
+  if (request.suspended || !awaitingAdmission(request.phase))
     throw std::logic_error("only unstarted work can wait for scheduling");
   request.phase = Phase::Queued;
 }
 
 void Scheduler::waitForResources(uint64_t id) {
   Request &request = get(id);
-  if (request.phase != Phase::Queued &&
-      request.phase != Phase::WaitingResources &&
-      request.phase != Phase::WaitingPrefix) {
+  if (!awaitingAdmission(request.phase)) {
     throw std::logic_error("resident request cannot wait before admission");
   }
   request.phase = Phase::WaitingResources;
@@ -231,10 +228,7 @@ void Scheduler::waitForResources(uint64_t id) {
 
 void Scheduler::waitForPrefix(uint64_t id) {
   Request &request = get(id);
-  if (request.suspended ||
-      (request.phase != Phase::Queued &&
-       request.phase != Phase::WaitingResources &&
-       request.phase != Phase::WaitingPrefix)) {
+  if (request.suspended || !awaitingAdmission(request.phase)) {
     throw std::logic_error("only unstarted requests can wait for a prefix");
   }
   request.phase = Phase::WaitingPrefix;
@@ -285,13 +279,13 @@ std::vector<uint64_t> Scheduler::admissionOrder() const {
   std::vector<const Request *> ready;
   ready.reserve(requests_.size());
   for (const auto &[_, request] : requests_) {
-    if (request.phase == Phase::Queued ||
-        request.phase == Phase::WaitingResources ||
-        request.phase == Phase::WaitingPrefix) {
+    if (awaitingAdmission(request.phase)) {
       ready.push_back(&request);
     }
   }
-  std::sort(ready.begin(), ready.end(), byPriorityThenOrder);
+  std::ranges::sort(ready, {}, [](const Request *request) {
+    return std::tie(request->spec.priority, request->order);
+  });
   std::vector<uint64_t> result;
   result.reserve(ready.size());
   for (const Request *request : ready)
@@ -304,10 +298,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
   // A request admission has not started, from the tokens it starts at.
   const auto unstarted = [&](const PrefillAdmission &entry) {
     const Request &value = get(entry.requestId);
-    if (value.suspended ||
-        (value.phase != Phase::Queued && value.phase != Phase::WaitingResources &&
-         value.phase != Phase::WaitingPrefix) ||
-        entry.cachedTokens >= value.spec.prefillTokens)
+    if (value.suspended || !awaitingAdmission(value.phase) || entry.cachedTokens >= value.spec.prefillTokens)
       throw std::logic_error("invalid pending prefill admission");
     return lane(value, entry.cachedTokens, in);
   };
@@ -508,8 +499,7 @@ std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
 }
 
 LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
-  const auto found =
-      std::ranges::find_if(in.shapes, [id](const LaneShape &shape) { return shape.requestId == id; });
+  const auto found = std::ranges::find(in.shapes, id, &LaneShape::requestId);
   return found == in.shapes.end() ? LaneShape{.requestId = id} : *found;
 }
 
@@ -643,7 +633,7 @@ void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) no
 }
 
 PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {
-  const bool faster = rows >= limits_.minimumUnitRows;
+  const bool faster = split(rows);
   const std::optional<PrefillCost::Line> own = costs_[faster].line(), other = costs_[!faster].line();
   const uint32_t floor = config_.contendedFloorRows ? config_.contendedFloorRows : kFloorRows;
   return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / floor};
@@ -857,12 +847,8 @@ std::optional<BatchPlan> Scheduler::nextDecode(std::span<const uint64_t> exclude
   }
   if (ready.empty())
     return std::nullopt;
-  std::sort(ready.begin(), ready.end(), [](const Request *a, const Request *b) {
-    if (a->spec.priority != b->spec.priority)
-      return a->spec.priority < b->spec.priority;
-    if (a->lastDecodeDispatch != b->lastDecodeDispatch)
-      return a->lastDecodeDispatch < b->lastDecodeDispatch;
-    return a->order < b->order;
+  std::ranges::sort(ready, {}, [](const Request *request) {
+    return std::tie(request->spec.priority, request->lastDecodeDispatch, request->order);
   });
   const DecodeStage decodeStage = ready.front()->decodeStage;
   const RequestPriority selectedPriority = ready.front()->spec.priority;
@@ -1017,7 +1003,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       measured_ = command_;
       PrefillCost &cost = unit_.cause == UnitCause::GroupPass
                               ? groupCost_
-                              : costs_[command_.rows >= limits_.minimumUnitRows];
+                              : costs_[split(command_.rows)];
       cost.observe(command_.rows, command_.attentionPairs, command_.milliseconds);
     }
     // Whether or not it sizes anything, a command whose rows took a finite
@@ -1211,15 +1197,7 @@ bool Scheduler::terminal(Phase phase) noexcept {
 }
 
 bool Scheduler::waitsToPrefill(const Request &request) noexcept {
-  return request.phase == Phase::Queued || request.phase == Phase::WaitingResources ||
-         request.phase == Phase::WaitingPrefix || request.phase == Phase::Prefill;
-}
-
-bool Scheduler::byPriorityThenOrder(const Request *a,
-                                    const Request *b) noexcept {
-  if (a->spec.priority != b->spec.priority)
-    return a->spec.priority < b->spec.priority;
-  return a->order < b->order;
+  return awaitingAdmission(request.phase) || request.phase == Phase::Prefill;
 }
 
 bool Scheduler::leadsBefore(const Lane &a, const Lane &b) noexcept {

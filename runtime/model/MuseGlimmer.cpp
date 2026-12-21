@@ -20,6 +20,9 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
                                           const QwenTargetFiles &files) {
   return loadQwenTarget<MuseGlimmerWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        // Apple7/8's own decode and prefill tiles take Q4_K as stored: the
+        // compact uniform form is 1.9.1's for its own kernels.
+        if (!backend.capabilities().isApple7Or8()) loader.tryUniformQ4K();
         const uint32_t hidden = layout.hiddenSize;
         MuseGlimmerWeights result;
         result.layout = layout;

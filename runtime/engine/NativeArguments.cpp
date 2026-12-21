@@ -157,6 +157,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+    const auto enabled = [&] {
+      if (value != "on" && value != "off") throw UsageError(std::string(option) + " requires on or off");
+      return value == "on";
+    };
     if (option == "--kv-format") {
       const std::optional<kv::Format> format = kv::parseFormat(value);
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
@@ -180,9 +184,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       if (!parsePositive(value, result.maxVideoBytes))
         throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
-      if (value != "on" && value != "off")
-        throw UsageError("--persistent-cache requires on or off");
-      result.persistentCache = value == "on";
+      result.persistentCache = enabled();
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
@@ -211,6 +213,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
                                               : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--expert-file-cache") {
+      result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -221,9 +225,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
     } else if (option == "--ane") {
-      if (value != "on" && value != "off")
-        throw UsageError("--ane requires on or off");
-      result.neuralEngine = value == "on";
+      result.neuralEngine = enabled();
     } else if (apple7Or8 && option == "--ane-ffn-share") {
       result.aneFfnShare = parseAneFfnShare(value);
     } else if (apple7Or8 && option == "--ane-ffn-minimum-rows") {

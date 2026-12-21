@@ -655,13 +655,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself, the effort of every request and the
-        # PLE table's file cache, off until its memory gate is proven, which
-        # it leaves to the command line, from one table (LaunchOption.all,
-        # docs/package.md): a flag it keeps that serve no longer takes would
-        # fail every start, and a new option would never show. It lists the
-        # M1/M2 options too, which serve and the app both hide on other Macs
-        # (LaunchOption.options), so the help is that of an M1/M2 on every Mac.
+        # model, those it sets itself and the effort of every request.
+        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
+        # A removed flag would fail every start, and a new one would never show.
+        # It lists the M1/M2 options too, which serve and the app both hide on
+        # other Macs (LaunchOption.options), so the help is that of an M1/M2 on
+        # every Mac.
         with (
             mock.patch.object(serve_options, "apple7_or_8", lambda: True),
             mock.patch("sys.stdout", io.StringIO()) as output,
@@ -680,7 +679,6 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
