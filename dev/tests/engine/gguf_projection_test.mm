@@ -3573,7 +3573,14 @@ int main(int argc, char **argv) {
         for (const uint32_t K : {384u, 640u, 896u})
           decodeTile(backend, linear, LinearTile::GgufMatrix, false, K, groups128);
       }
-      if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
+      // Apple7/8 load Q4_K as stored (MuseGlimmer.cpp tries no compaction
+      // there): their register, staged and prefill tiles have no q4ku form.
+      if (wants("uniform") && testedFormat(Q4K)) {
+        if (backend.capabilities().isApple7Or8())
+          std::cout << "uniform Q4_K: skipped, Apple7/8 load Q4_K as stored\n";
+        else
+          uniformQ4K(backend, linear);
+      }
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);
