@@ -68,8 +68,9 @@ struct ModelDescriptor final {
   // capabilities states beyond the layout's native one.
   RopeScaling ropeScaling;
   // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
-  // target's layout runs.
+  // target's layout runs, and the recurrence its manifest names there.
   std::optional<std::filesystem::path> loopAdapter;
+  ops::LoopRecurrence loopRecurrence;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.

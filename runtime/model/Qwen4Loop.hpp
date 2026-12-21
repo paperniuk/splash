@@ -22,6 +22,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightStore.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
@@ -68,6 +69,9 @@ struct Qwen4LoopWeights final {
   std::vector<Qwen4LoopPass> passes;
   // The projections' rank, the rows between their two halves.
   uint32_t rank = 0;
+  // The recurrence its manifest names (withLoopAdapter): the release's own,
+  // unless the sidecar says otherwise.
+  ops::LoopRecurrence recurrence;
 };
 
 // The adapter in `directory` for a looped `layout`, planned once; its image
@@ -75,8 +79,10 @@ struct Qwen4LoopWeights final {
 class Qwen4LoopFiles final {
 public:
   Qwen4LoopFiles(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
-                 const Qwen4ExpLayout &layout);
+                 const Qwen4ExpLayout &layout, ops::LoopRecurrence recurrence);
   [[nodiscard]] WeightFile open();
+  // The recurrence the adapter's manifest names (withLoopAdapter).
+  [[nodiscard]] ops::LoopRecurrence recurrence() const noexcept { return recurrence_; }
 
 private:
   struct Planned {
@@ -86,11 +92,14 @@ private:
   };
   metal::MetalBackend &backend_;
   WeightImages &images_;
+  const ops::LoopRecurrence recurrence_;
   std::shared_ptr<Planned> planned_;
 };
 
-// The weights of the adapter's opened image, in the order planned.
-[[nodiscard]] Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout);
+// The weights of the adapter's opened image, in the order planned, running
+// the recurrence `recurrence` its manifest names.
+[[nodiscard]] Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout,
+                                             ops::LoopRecurrence recurrence);
 // The bytes of the adapter's image (ModelSizing).
 [[nodiscard]] uint64_t qwen4LoopImageBytes(const std::filesystem::path &directory, const Qwen4ExpLayout &layout);
 
