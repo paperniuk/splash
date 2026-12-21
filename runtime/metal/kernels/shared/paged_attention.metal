@@ -143,6 +143,8 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
     constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group);                                                \
     constexpr uint Simdgroups = Group / Parts;                                                                \
     threadgroup uint query_stage[Simdgroups * 32 * (HeadDim / 8)];                                            \
+    constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
+    alignas(16) threadgroup bfloat kv_stage[packed ? SplashKvPageTokens * HeadDim : 1];                       \
     const uint split = splash_attention_split_index(splits, group.y);                                         \
     const uint kv_head = group.x;                                                                             \
     const uint s = splits.sequence[group.y], part = splits.part[group.y], split_count = splits.split_count[s];\
@@ -159,16 +161,18 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
         queries + tile.offset, splash_attention_page_table(page_tables, params, s), params.kv, kv_head,       \
         tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,                      \
         tile.first_slot + split, splash_attention_tree(params, sequence, rows, tree, tile.first_position),    \
-        sg, lane, query_stage);                                                                               \
+        sg, lane, query_stage, kv_stage);                                                                     \
   }
 
 // Each dense geometry's register splits (SPLASH_ATTENTION_DENSE_GEOMETRIES),
-// INT8 and BF16 pages: the MPP splits' names with _sgf after _split.
+// INT8 and BF16 pages, and Q4 for Muse Glimmer's full layers: the MPP splits'
+// names with _sgf after _split.
 #define SGF_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                   \
   SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t)                  \
   SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(SGF_ATTENTION_SPLITS)
 #undef SGF_ATTENTION_SPLITS
+SGF_ATTENTION_SPLIT(attention_q4_split_sgf_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4)
 #undef SGF_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a
