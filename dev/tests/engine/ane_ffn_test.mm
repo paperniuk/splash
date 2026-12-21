@@ -810,8 +810,11 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   const bool mma = linear.calibration().simdgroupMma;
   const AneFfn::Rows bothRows = pipelinedRows(linear);
   const uint32_t crossover = bothRows.twoSteps;
+  // The halves' split takes one step from the family's least function rows:
+  // Apple7/8's crossover halves (384 and 385 rows) are below kOneStep's 512,
+  // where a split of kOneStep would run them on the GPU alone.
   const std::unique_ptr<AneFfn> two = splitOf(backend, model, kShares, bothRows),
-                                one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
+                                one = splitOf(backend, model, {kAneUnits, 0}, {AneFfn::minimumFunctionRows(mma), 0});
   if (two->firstStepRows(AneFfn::kMaximumRows) != AneFfn::kMaximumRows / 2 ||
       two->firstStepRows(1100) != (mma ? 512u : 550u) ||
       two->firstStepRows(crossover - 1) != crossover - 1 || two->firstStepRows(crossover) != (mma ? 384u : 512u))
@@ -819,6 +822,8 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   fillRows(chunk, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   for (const uint32_t rows : {AneFfn::kMaximumRows, 1100u, crossover}) {
     const uint32_t first = two->firstStepRows(rows);
+    if (!one->splits(first) || !one->splits(rows - first))
+      fail(model.name + ", " + std::to_string(rows) + " rows: a half would run on the GPU alone");
     const Forward twoSteps = forward(backend, linear, model, two.get(), chunk, rows);
     Forward halves = forward(backend, linear, model, one.get(), chunk, first);
     const Forward second = forward(backend, linear, model, one.get(), rowsFrom(backend, chunk, first), rows - first);
