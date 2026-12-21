@@ -373,6 +373,20 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
     // slices fit; forced to 768, the F32 apply of three gates took 13% longer.
     if (name == "message_gate_apply_f32_m16" || name == "message_gate_apply_bf16_m16")
         return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
+    // The sliced applies take a row's 32-column pieces in four or six slices:
+    // 18 simdgroups at four of a 2,304-value row, where an M1 Max compiles the
+    // eight-row apply for 384 threads.
+    if (name.starts_with("message_gate_apply") && name.ends_with("_split"))
+        return 32 * (MESSAGE_GATE_WORKER_COLUMNS * MESSAGE_GATE_MAXIMUM_WORKERS / MESSAGE_GATE_PIECE_COLUMNS / 4);
+    // A verify step's tree rows and the draft's rows ahead take a thread each
+    // in one threadgroup, 16 a lane: 1,024 at 64 lanes, where an M1 Max
+    // compiles draft_ahead for 832 and the M1 Pro draft_verify_rows for 640.
+    if (name == "draft_verify_rows" || name == "draft_ahead")
+        return SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+    // The convolutions' threadgroups take up to 1,024 threads, one a run of
+    // channels (ShortConvolution.cpp), where an M1 Max compiles them for 448.
+    if (name.starts_with("short_convolution"))
+        return 1024;
     return 0;
 }
 

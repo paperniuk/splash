@@ -47,6 +47,8 @@ struct Row {
 // [rows][hidden] as 1.7.4 ran it: each state's inverse RMS, a pass and a
 // reduction, then the query's dot with each normalized state, another, each
 // total a thread's in simdgroup order, and thread 0's softmax. Grid: rows.
+// Declared at its 1,024 threads, which Apple7/8 otherwise compile it below.
+[[max_total_threads_per_threadgroup(precision_test::kThreads)]]
 kernel void mix_precision_test(device const bfloat *stack [[buffer(0)]], device const float *current [[buffer(1)]],
                                device const float *query [[buffer(2)]], device float *output [[buffer(3)]],
                                constant BlockResidualMixParams &p [[buffer(4)]],
