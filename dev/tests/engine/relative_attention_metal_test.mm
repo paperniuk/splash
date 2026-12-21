@@ -25,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -367,6 +368,11 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
   return step;
 }
 
+// Overrides AttentionCalibration::registerRelative for cases when set, so
+// both the upstream 1.9.0 decode kernels and the Apple7/8 register decode
+// kernels are exercised against the fp64 reference.
+std::optional<bool> gRegisterRelative;
+
 // A step's plan on this device, or at `splits` a part, in the workspaces the
 // runtime holds for it: a decode step's its lanes' own
 // (Inkling2LoopTarget's), in which the plan caps a lane's splits, or two
@@ -379,6 +385,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
                                   uint32_t passPages = 0) {
   ops::AttentionCalibration calibration = ops::KernelCalibration::of(backend.capabilities()).attention;
   calibration.int8QueriesFromPages = data.int8Queries ? 1 : ops::kNever;
+  if (gRegisterRelative) calibration.registerRelative = *gRegisterRelative;
   if (passPages) {
     calibration.cores = 1;
     calibration.chunkPassBytes = passPages * 2 * kPageTokens * data.layout.dataBytesPerTokenHead();
@@ -396,7 +403,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
 // A step as the runtime encodes it, its attention after the store of its K/V
 // where the plan's sequences do not store their own, on a poisoned workspace
 // and zero counters, which it leaves zero; `output` its rows, with their
-// Table16 where it asks.
+// Table16 or Table16F where it asks.
 ops::PreparedInput run(metal::MetalBackend &backend, const Case &data, const Step &step,
                        const ops::RelativeAttentionPlan &plan, const ops::AttentionOutputRows &output,
                        uint32_t packedRows = 0) {
@@ -407,7 +414,8 @@ ops::PreparedInput run(metal::MetalBackend &backend, const Case &data, const Ste
   const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
   const ops::AttentionRows rows{step.layout, packedRows ? packedRows : data.lanes * step.rows, step.tree};
   const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
-  const auto expected = output.input == ops::LinearInput::Table16F ? ops::LinearInput::Plain : output.input;
+  const auto expected =
+      output.input == ops::LinearInput::Table16F && !plan.registerTile() ? ops::LinearInput::Plain : output.input;
   const auto encode = [&](metal::CommandGraph &graph) {
     if (plan.storesApart())
       RelativeAttention::addStore(graph, step.inputs, data.layer, data.tables, sequences, rows, data.layout);
@@ -430,7 +438,8 @@ ops::PreparedInput run(metal::MetalBackend &backend, const Case &data, const Ste
     dispatches += passes;
   }
   require(graph.dispatches().size() == dispatches &&
-              graph.dispatches().back().pipelineName == plan.pipeline(),
+              graph.dispatches().back().pipelineName == plan.pipeline() &&
+              graph.dispatches().back().threadsPerThreadgroup.x == plan.threads(),
           "an attention runs other dispatches than its plan's");
   require(start.dispatches().back().pipelineName == (plan.alternate().empty() ? plan.pipeline() : plan.alternate()),
           "a start's graph does not name the kernel of the other queries' format");
@@ -670,7 +679,8 @@ double checkOutput(const Case &data, const Step &step, const std::string &what) 
 }
 
 std::string label(kv::Format format, bool int8Queries) {
-  return std::string(kv::formatName(format)) + (int8Queries ? " with INT8 queries" : "");
+  return std::string(kv::formatName(format)) + (int8Queries ? " with INT8 queries" : "") +
+         (gRegisterRelative.value_or(false) ? " on the register tile" : "");
 }
 std::string describe(const Case &data, std::string_view phase) {
   std::string text = std::string(phase) + " " + label(data.layout.format, data.int8Queries) +
@@ -832,8 +842,9 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
             "a sliding layer's decode within its window differs from a full layer's");
     require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
             "a sliding layer's tree decode within its window differs from a full layer's");
-    require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
-            "a sliding layer's prefill within its window differs from a full layer's");
+    if (!gRegisterRelative.value_or(false))
+      require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
+              "a sliding layer's prefill within its window differs from a full layer's");
     std::cout << "windows within the history " << label(format, int8Queries)
               << ": bit for bit a full layer's PASS\n";
   });
@@ -865,15 +876,16 @@ void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Q
   test::unlessUnvalidatable("checkNeighbours", [&] { checkNeighboursCase(backend, format, int8Queries, variant); });
 }
 
-// The out-projection's Table16 and sums match preparation from the plain rows.
-void checkTableBits(metal::MetalBackend &backend, const Step &step, const ops::LinearScratch &written, uint32_t rows) {
+// The out-projection's Table16 or Table16F and sums match preparation from the plain rows.
+void checkTableBits(metal::MetalBackend &backend, const Step &step, const ops::LinearScratch &written, uint32_t rows,
+                    ops::LinearInput layout = ops::LinearInput::Table16) {
   constexpr uint32_t width = kQueryHeads * kHeadDimension;
-  const uint64_t tableBytes = ops::tableBytes(width, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS),
-                 sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, width, rows);
+  const uint64_t tableBytes = ops::tableBytes(width, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS, layout),
+                 sumsBytes = ops::tableSumsBytes(layout, width, rows);
   const ops::LinearScratch expected{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
   metal::CommandGraph graph;
-  test::addReferencePreparation(graph, ops::LinearInput::Table16, step.output, expected.input, expected.sums,
-                                width, ops::tableTiles(rows));
+  test::addReferencePreparation(graph, layout, step.output, expected.input, expected.sums, width,
+                                ops::tableTiles(rows));
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes),
           "a decode step's table is not its rows'");
@@ -883,29 +895,35 @@ void checkTableBits(metal::MetalBackend &backend, const Step &step, const ops::L
           "a decode step's table sums are not its rows'");
 }
 
-void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
+void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits,
+                    ops::LinearInput layout = ops::LinearInput::Table16) {
   constexpr uint32_t kLanes = 3, kWidthOut = kQueryHeads * kHeadDimension;
   const Case data = makeCase(backend, format, false, kSliding, kLanes, bound, {40, 1015, 2000});
   const Step step = makeStep(backend, data, 0, bound, kPageTokens);
   const uint32_t rows = kLanes * bound;
-  const uint64_t tableBytes = ops::tableBytes(kWidthOut, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS),
-                 sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, kWidthOut, rows);
+  const uint64_t tableBytes = ops::tableBytes(kWidthOut, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS, layout),
+                 sumsBytes = ops::tableSumsBytes(layout, kWidthOut, rows);
   for (const uint32_t forced : splits) {
     const ops::LinearScratch written{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
     run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, forced),
-        {step.inputs.projection, step.output, ops::AttentionOutput::Every, written, ops::LinearInput::Table16});
-    checkTableBits(backend, step, written, rows);
+        {step.inputs.projection, step.output, ops::AttentionOutput::Every, written, layout});
+    checkTableBits(backend, step, written, rows, layout);
   }
-  std::cout << "Table16 of lanes of " << bound << " rows " << label(format, false) << " PASS\n";
+  std::cout << (layout == ops::LinearInput::Table16F ? "Table16F" : "Table16") << " of lanes of " << bound << " rows "
+            << label(format, false) << " PASS\n";
 }
 
 // A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
-void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
-  test::unlessUnvalidatable("checkTable", [&] { checkTableCase(backend, format, bound, splits); });
+void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits,
+                ops::LinearInput layout = ops::LinearInput::Table16) {
+  test::unlessUnvalidatable("checkTable", [&] { checkTableCase(backend, format, bound, splits, layout); });
 }
 
-// The Apple7/8 register tile prepares Table16F from the attention's plain
-// rows. Newer families' register tile consumes the Table16 the attention wrote.
+// Apple7/8's register decode tile (INT8 KV with bf16 queries) writes Table16F
+// directly so the out-projection skips decode_linear_gguf_prepare_f; non-register
+// Apple7/8 paths (e.g. BF16 KV) write plain rows and let the projection prepare
+// its own Table16F (eea38de6). Newer families consume the Table16 written by
+// upstream's kernels.
 void checkOutProjection(metal::MetalBackend &backend) {
   constexpr uint32_t width = kQueryHeads * kHeadDimension, columns = GGUF_TILE_COLUMNS, maxRows = 32;
   // Sample a distinct attention input at each output column for a direct fp32 reference.
@@ -929,59 +947,148 @@ void checkOutProjection(metal::MetalBackend &backend) {
   const auto layout = fp32Table ? ops::LinearInput::Table16F : ops::LinearInput::Table16;
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   constexpr uint32_t laneCap = SPLASH_TARGET_VERIFY_ROWS;
-  const Case oneLane = makeCase(backend, kv::Format::Int8, false, kSliding, 1, laneCap, {40});
-  const Case twoLanes = makeCase(backend, kv::Format::Int8, false, kSliding, 2, laneCap, {40, 49});
-  for (uint32_t rows = 3; rows <= maxRows; ++rows) {
-    const std::string what = std::string(fp32Table ? "Table16F" : "Table16") + " out-projection, " +
-                             std::to_string(rows) + " rows";
-    const auto check = [&] {
-      // Force the register tile on newer families whose policy may choose another tile.
-      const auto plan = fp32Table ? linear.plan(out, rows)
-                                  : ops::Linear::plan({{columns, width}, rows}, {.tile = ops::LinearTile::GgufRegister},
-                                                      out.destination);
-      require(plan.input() == layout, what + " selected a different input layout");
-      const uint32_t storage = plan.storageRows();
-      // A lane holds at most one verify block. Pack the remaining rows in a second lane.
-      const Case &data = rows <= laneCap ? oneLane : twoLanes;
-      const uint32_t bound = std::min(laneCap, rows);
-      const auto live = data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
-      Step step = makeStep(backend, data, 0, bound, kPageTokens, {}, live);
-      step.output = zeroed(backend, uint64_t{storage} * width * sizeof(uint16_t));
-      const auto size = plan.scratchSize();
-      const ops::LinearScratch scratch{zeroed(backend, size.input), zeroed(backend, size.sums),
-                                       poisoned(backend, size.partials), zeroed(backend, size.counters)};
-      const auto prepared = run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, 1),
-                                {step.inputs.projection, step.output, ops::AttentionOutput::Every, scratch, layout}, rows);
-      if (fp32Table) {
-        for (const auto &buffer : {scratch.input, scratch.sums}) {
-          const auto *bytes = contents<uint8_t>(buffer);
-          require(std::all_of(bytes, bytes + buffer.sizeBytes(), [](uint8_t byte) { return byte == 0; }),
-                  what + " attention wrote to the projection's table scratch");
+  for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    const Case oneLane = makeCase(backend, format, false, kSliding, 1, laneCap, {40});
+    const Case twoLanes = makeCase(backend, format, false, kSliding, 2, laneCap, {40, 49});
+    for (uint32_t rows = 3; rows <= maxRows; ++rows) {
+      const std::string what = std::string(fp32Table ? "Table16F " : "Table16 ") + std::string(kv::formatName(format)) +
+                               " out-projection, " + std::to_string(rows) + " rows";
+      const auto check = [&] {
+        // Force the register tile on newer families whose policy may choose another tile.
+        const auto plan = fp32Table
+                              ? linear.plan(out, rows)
+                              : ops::Linear::plan({{columns, width}, rows}, {.tile = ops::LinearTile::GgufRegister},
+                                                  out.destination);
+        require(plan.input() == layout, what + " selected a different input layout");
+        const uint32_t storage = plan.storageRows();
+        // A lane holds at most one verify block. Pack the remaining rows in a second lane.
+        const Case &data = rows <= laneCap ? oneLane : twoLanes;
+        const uint32_t bound = std::min(laneCap, rows);
+        const auto live = data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
+        Step step = makeStep(backend, data, 0, bound, kPageTokens, {}, live);
+        step.output = zeroed(backend, uint64_t{storage} * width * sizeof(uint16_t));
+        const auto size = plan.scratchSize();
+        const ops::LinearScratch scratch{zeroed(backend, size.input), zeroed(backend, size.sums),
+                                         poisoned(backend, size.partials), zeroed(backend, size.counters)};
+        const ops::RelativeAttentionPlan attention = planOf(backend, data, step, ops::StepKind::Decode, 1);
+        const bool fusedTable = !fp32Table || attention.registerTile();
+        const auto prepared = run(backend, data, step, attention,
+                                  {step.inputs.projection, step.output, ops::AttentionOutput::Every, scratch, layout},
+                                  rows);
+        if (!fusedTable) {
+          for (const auto &buffer : {scratch.input, scratch.sums}) {
+            const auto *bytes = contents<uint8_t>(buffer);
+            require(std::all_of(bytes, bytes + buffer.sizeBytes(), [](uint8_t byte) { return byte == 0; }),
+                    what + " attention wrote to the projection's table scratch");
+          }
+        } else {
+          checkTableBits(backend, step, scratch, rows, layout);
         }
-      } else {
-        checkTableBits(backend, step, scratch, rows);
-      }
-      checkOutput(data, step, what + " attention");
+        checkOutput(data, step, what + " attention");
 
-      const auto projected = poisoned(backend, uint64_t{storage} * columns * sizeof(float));
-      metal::CommandGraph graph;
-      linear.add(graph, {.input = step.output, .output = projected, .scratch = scratch, .prepared = prepared},
-                 out, plan);
-      require(graph.dispatches().size() == (fp32Table ? 2U : 1U) &&
-                  (!fp32Table || graph.dispatches().front().pipelineName == "decode_linear_gguf_prepare_f"),
-              what + " did not use the expected table preparation");
-      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-      const auto *hidden = contents<uint16_t>(step.output);
-      const auto *actual = contents<float>(projected);
-      for (uint32_t row = 0; row < rows; ++row)
-        for (uint32_t column = 0; column < columns; ++column) {
-          const float expected = weight * bf16ToFloat(hidden[uint64_t{row} * width + inputColumn(column)]);
-          near(actual[uint64_t{row} * columns + column], expected,
-               what + " row " + std::to_string(row) + " column " + std::to_string(column));
-        }
-    };
-    if (test::unlessUnvalidatable(what, check)) std::cout << what << " PASS\n";
+        const auto projected = poisoned(backend, uint64_t{storage} * columns * sizeof(float));
+        metal::CommandGraph graph;
+        linear.add(graph, {.input = step.output, .output = projected, .scratch = scratch, .prepared = prepared},
+                   out, plan);
+        require(graph.dispatches().size() == (fusedTable ? 1U : 2U) &&
+                    (fusedTable || graph.dispatches().front().pipelineName == "decode_linear_gguf_prepare_f"),
+                what + " did not use the expected table preparation");
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        const auto *hidden = contents<uint16_t>(step.output);
+        const auto *actual = contents<float>(projected);
+        for (uint32_t row = 0; row < rows; ++row)
+          for (uint32_t column = 0; column < columns; ++column) {
+            const float expected = weight * bf16ToFloat(hidden[uint64_t{row} * width + inputColumn(column)]);
+            near(actual[uint64_t{row} * columns + column], expected,
+                 what + " row " + std::to_string(row) + " column " + std::to_string(column));
+          }
+      };
+      if (test::unlessUnvalidatable(what, check)) std::cout << what << " PASS\n";
+    }
   }
+}
+
+// Exercises Apple7/8's register decode kernels directly across every row count
+// 1..32 (1..16 on one lane covering SG=3 narrow, SG=4 1-part fused store at
+// 9..10 rows, and SG=4 2-part storesApart at 11..16 rows; 17..32 across two
+// lanes), chains and trees, full (log-scaled past 8192) and w1023 sliding
+// windows, single-split and multi-split combine, BF16 and F32 bias tables, and
+// Table16F output, against the fp64 reference.
+void checkRegisterDecode(metal::MetalBackend &backend) {
+  const auto previous = gRegisterRelative;
+  gRegisterRelative = true;
+  try {
+    constexpr uint32_t kWide = SPLASH_TARGET_VERIFY_ROWS;
+    double largest = 0;
+    for (const auto variant : {kSliding, kFull}) {
+      const std::string window = variant.windowTokens ? "_w1023" : "";
+      const std::vector<uint32_t> oneHistory{variant.windowTokens ? 1056U : 8200U};
+      const std::vector<uint32_t> twoHistories{variant.windowTokens ? 1015U : 1010U,
+                                               variant.windowTokens ? 2000U : 8200U};
+      const Case oneLane = makeCase(backend, kv::Format::Int8, false, variant, 1, kWide, oneHistory);
+      const Case twoLanes = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories);
+      for (const bool trees : {false, true}) {
+        for (uint32_t rows = 1; rows <= 32; ++rows) {
+          const Case &data = rows <= kWide ? oneLane : twoLanes;
+          const uint32_t bound = std::min(kWide, rows);
+          const std::vector<uint32_t> live =
+              data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
+          const Step step =
+              makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(data.lanes, bound) : std::vector<Tree>{},
+                       live);
+          const std::string expectedKernel =
+              std::string("relative_attention_q8_register") + (bound > kLaneRows ? "_r16" : "") + "_lanes" + window;
+          for (const uint32_t splits : {1U, 4U}) {
+            std::memset(step.output.contents(), 0, step.output.sizeBytes());
+            const ops::RelativeAttentionPlan plan = planOf(backend, data, step, ops::StepKind::Decode, splits);
+            require(plan.registerTile() && plan.pipeline() == expectedKernel &&
+                        plan.threads() == (bound <= kLaneRows ? 96U : kHeadDimension),
+                    "register decode did not select the expected kernel or threads for " + std::to_string(rows) +
+                        " rows");
+            run(backend, data, step, plan);
+            const std::string at = "register decode " + std::string(variant.windowTokens ? "w1023 " : "full ") +
+                                   (trees ? "tree " : "chain ") + std::to_string(rows) + " rows splits " +
+                                   std::to_string(splits);
+            checkStore(data, step, at);
+            largest = std::max(largest, checkOutput(data, step, at));
+            for (uint32_t lane = 0; lane < data.lanes; ++lane)
+              for (uint32_t row = step.laneRows[lane]; row < bound; ++row)
+                for (uint32_t head = 0; head < kQueryHeads; ++head)
+                  for (uint32_t d = 0; d < kHeadDimension; ++d)
+                    require(!contents<uint16_t>(step.output)[step.outputIndex(lane, head, row, d)],
+                            at + ": wrote past live lane rows");
+          }
+        }
+      }
+      // Fine F32 bias table (low_table == 1) on single-split and multi-split, narrow and wide, chain and tree.
+      const Case fine = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories, true);
+      for (const uint32_t bound : {kLaneRows, kWide})
+        for (const bool trees : {false, true}) {
+          const Step step = makeStep(backend, fine, 0, bound, kPageTokens,
+                                     trees ? treesOf(2, bound) : std::vector<Tree>{}, {bound, bound - 1});
+          for (const uint32_t splits : {1U, 4U}) {
+            std::memset(step.output.contents(), 0, step.output.sizeBytes());
+            const ops::RelativeAttentionPlan plan = planOf(backend, fine, step, ops::StepKind::Decode, splits);
+            require(plan.registerTile(), "fine-bias register decode missed the register tile");
+            run(backend, fine, step, plan);
+            const std::string at = "register decode fine bias " + std::to_string(bound) + " splits " +
+                                   std::to_string(splits);
+            checkStore(fine, step, at);
+            largest = std::max(largest, checkOutput(fine, step, at));
+          }
+        }
+    }
+    std::cout << "register decode rows 1..32, chains/trees, full/w1023, splits 1 & 4, F32 bias: largest error "
+              << largest << " of its bound PASS\n";
+    for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
+      checkTable(backend, kv::Format::Int8, cap, {1, 4}, ops::LinearInput::Table16);
+      checkTable(backend, kv::Format::Int8, cap, {1, 4}, ops::LinearInput::Table16F);
+    }
+  } catch (...) {
+    gRegisterRelative = previous;
+    throw;
+  }
+  gRegisterRelative = previous;
 }
 
 // The plans: their kernels, parts, splits and dispatches on this device, and
@@ -1016,10 +1123,12 @@ void checkPlans(const metal::MetalBackend &backend) {
         return RelativeAttention::plan(sequences, layout, row(int8From), ops::Int8Activations::On, workspace, variant,
                                        step, splits);
       };
-      // 300 rows are 900 fused rows, 29 parts a KV head.
+      // 300 rows are 900 fused rows, 29 parts a KV head. Prefill never takes
+      // the register decode tile.
       const ops::RelativeAttentionPlan chunks = of(prompt, ops::kNever, ops::StepKind::Prefill);
-      require(chunks.pipeline() == "relative_attention_" + name + pairs + window &&
-                  chunks.parts(chunks.sequences()[0]) == 29 && chunks.dispatches().size() == 1 &&
+      require(chunks.pipeline() == "relative_attention_" + name + pairs + window && !chunks.registerTile() &&
+                  chunks.threads() == kHeadDimension && chunks.parts(chunks.sequences()[0]) == 29 &&
+                  chunks.dispatches().size() == 1 &&
                   chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
               "a prompt chunk's plan is not its parts'");
       // INT8 queries score INT8 pages alone, in the quads layout alone: a row
@@ -1034,11 +1143,17 @@ void checkPlans(const metal::MetalBackend &backend) {
                 "a row of pairs planned INT8 queries, which no kernel of its lanes scores");
       require(of(few, ops::kNever, ops::StepKind::Prefill).sequences()[0].splits >= chunks.sequences()[0].splits,
               "fewer rows take fewer splits of one history");
+      const bool registerDecode = device.registerRelative && format == kv::Format::Int8;
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
         const std::array lanes{chunk(5000, cap), chunk(70, cap)};
         const ops::RelativeAttentionPlan step = of(lanes, ops::kNever, ops::StepKind::Decode);
         // 16 rows are 48 fused rows, two parts a KV head, which a dispatch before them stores the K/V of.
-        require(step.pipeline() == "relative_attention_" + name + pairs + "_lanes" + window &&
+        const std::string expected =
+            registerDecode
+                ? std::string("relative_attention_q8_register") + (cap > kLaneRows ? "_r16" : "") + "_lanes" + window
+                : "relative_attention_" + name + pairs + "_lanes" + window;
+        require(step.pipeline() == expected && step.registerTile() == registerDecode &&
+                    step.threads() == (registerDecode && cap <= kLaneRows ? 96U : kHeadDimension) &&
                     step.parts(step.sequences()[0]) == (cap > kLaneRows ? 2 : 1) &&
                     step.storesApart() == (cap > kLaneRows) && step.dispatches().size() == 1,
                 "a decode step's plan is not its lanes' parts'");
@@ -1052,6 +1167,39 @@ void checkPlans(const metal::MetalBackend &backend) {
         require(of(lanes, ops::kNever, ops::StepKind::Decode, 2).sequences()[0].splits == 2,
                 "a forced split count gave way");
       }
+    }
+  }
+  // Synthetic Apple7/8 calibration (registerRelative = true): INT8 decode alone
+  // takes the register kernels (96 threads narrow, 128 threads wide); prefill
+  // and BF16 decode stay on 1.9.0's kernels.
+  {
+    ops::AttentionCalibration reg = device;
+    reg.int8QueriesFromPages = ops::kNever;
+    reg.matmulLanes = ops::MatmulLanes::Pairs;
+    reg.registerRelative = true;
+    const kv::Layout int8Layout = layoutOf(kv::Format::Int8), bf16Layout = layoutOf(kv::Format::BFloat16);
+    const std::array narrowLanes{chunk(5000, kLaneRows), chunk(70, kLaneRows)};
+    const std::array wideLanes{chunk(5000, SPLASH_TARGET_VERIFY_ROWS), chunk(70, SPLASH_TARGET_VERIFY_ROWS)};
+    for (const auto variant : {kSliding, kFull}) {
+      const std::string window = variant.windowTokens ? "_w1023" : "";
+      const auto p = RelativeAttention::plan(prompt, int8Layout, reg, ops::Int8Activations::On,
+                                             RelativeAttention::sequenceWorkspace(int8Layout), variant,
+                                             ops::StepKind::Prefill);
+      const auto n = RelativeAttention::plan(narrowLanes, int8Layout, reg, ops::Int8Activations::On,
+                                             RelativeAttention::stepWorkspace(int8Layout, 2), variant,
+                                             ops::StepKind::Decode);
+      const auto w = RelativeAttention::plan(wideLanes, int8Layout, reg, ops::Int8Activations::On,
+                                             RelativeAttention::stepWorkspace(int8Layout, 2), variant,
+                                             ops::StepKind::Decode);
+      const auto b = RelativeAttention::plan(narrowLanes, bf16Layout, reg, ops::Int8Activations::On,
+                                             RelativeAttention::stepWorkspace(bf16Layout, 2), variant,
+                                             ops::StepKind::Decode);
+      require(!p.registerTile() && p.pipeline() == "relative_attention_q8_pairs" + window && p.threads() == kHeadDimension &&
+                  n.registerTile() && n.pipeline() == "relative_attention_q8_register_lanes" + window && n.threads() == 96 &&
+                  w.registerTile() && w.pipeline() == "relative_attention_q8_register_r16_lanes" + window &&
+                  w.threads() == kHeadDimension && !b.registerTile() &&
+                  b.pipeline() == "relative_attention_bf16_pairs_lanes" + window && b.threads() == kHeadDimension,
+              "registerRelative policy did not pick the expected kernels");
     }
   }
   const kv::Layout layout = layoutOf(kv::Format::Int8);
@@ -1097,28 +1245,33 @@ int main(int argc, char **argv) {
     splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPlans(backend);
     checkOutProjection(backend);
+    checkRegisterDecode(backend);
     const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
-    for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
-                                              std::pair{kv::Format::BFloat16, false}}) {
+    for (const auto &[format, int8Queries, registerTile] :
+         {std::tuple{kv::Format::Int8, false, false}, std::tuple{kv::Format::Int8, false, true},
+          std::tuple{kv::Format::Int8, true, false}, std::tuple{kv::Format::BFloat16, false, false}}) {
       // INT8 queries run in the quads layout alone (no Apple9 GPU scores them).
       if (int8Queries && !int8) continue;
-      // Sliding layers: prompt chunks from position 0 and after cached
-      // prefixes on either side of the window (its start's page entries of
-      // NaNs), whose windows and extents coincide; a chunk again as several,
-      // and few rows at more splits than one.
-      checkPrefill(backend, format, int8Queries, kSliding, 0, 2048);
-      for (const uint32_t history : {31U, 1000U, 1023U, 1024U, 1025U, 1056U})
-        for (const uint32_t rows : {1U, 5U, 8U, 33U})
-          checkPrefill(backend, format, int8Queries, kSliding, history, rows, {}, {1, 2, 5});
-      checkPrefill(backend, format, int8Queries, kSliding, 4103, 1100, {509});
-      checkPrefill(backend, format, int8Queries, kSliding, 1000, 13, {1, 3}, {3});
-      // Full layers: from position 0 past the extent, after prefixes that
-      // straddle it, and past 8192 positions, where the log scale grows.
-      checkPrefill(backend, format, int8Queries, kFull, 0, 1300, {257});
-      checkPrefill(backend, format, int8Queries, kFull, 1010, 40, {7}, {2, 7});
-      checkPrefill(backend, format, int8Queries, kFull, 8180, 100, {31}, {3});
-      checkPrefill(backend, format, int8Queries, kFull, 20000, 17, {}, {1, 4, 32});
-      checkPasses(backend, format, int8Queries);
+      gRegisterRelative = registerTile;
+      if (!registerTile) {
+        // Sliding layers: prompt chunks from position 0 and after cached
+        // prefixes on either side of the window (its start's page entries of
+        // NaNs), whose windows and extents coincide; a chunk again as several,
+        // and few rows at more splits than one.
+        checkPrefill(backend, format, int8Queries, kSliding, 0, 2048);
+        for (const uint32_t history : {31U, 1000U, 1023U, 1024U, 1025U, 1056U})
+          for (const uint32_t rows : {1U, 5U, 8U, 33U})
+            checkPrefill(backend, format, int8Queries, kSliding, history, rows, {}, {1, 2, 5});
+        checkPrefill(backend, format, int8Queries, kSliding, 4103, 1100, {509});
+        checkPrefill(backend, format, int8Queries, kSliding, 1000, 13, {1, 3}, {3});
+        // Full layers: from position 0 past the extent, after prefixes that
+        // straddle it, and past 8192 positions, where the log scale grows.
+        checkPrefill(backend, format, int8Queries, kFull, 0, 1300, {257});
+        checkPrefill(backend, format, int8Queries, kFull, 1010, 40, {7}, {2, 7});
+        checkPrefill(backend, format, int8Queries, kFull, 8180, 100, {31}, {3});
+        checkPrefill(backend, format, int8Queries, kFull, 20000, 17, {}, {1, 4, 32});
+        checkPasses(backend, format, int8Queries);
+      }
       // Decode steps, before, at and past the window and the extent, and past
       // 8192: chains of one to four lanes of the narrow cap's rows, and of a
       // row a lane (a cycle without a draft); trees of the narrow cap and of a
@@ -1157,6 +1310,7 @@ int main(int argc, char **argv) {
       }
       checkWindowWithinHistory(backend, format, int8Queries);
     }
+    gRegisterRelative = std::nullopt;
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
         checkTable(backend, format, cap, {1, 4});

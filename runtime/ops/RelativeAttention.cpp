@@ -18,8 +18,6 @@ namespace {
 
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES;
 static_assert(SPLASH_RELATIVE_ATTENTION_PARTS(kNarrowLaneRows) == 1, "a lane of the narrow cap's rows is one part");
-// The grid's threads: a simdgroup per 32 of a head's dimensions.
-constexpr metal::DispatchSize kPartThreads{RelativeAttention::kHeadDimension, 1, 1};
 constexpr uint32_t kStepPages = SPLASH_RELATIVE_ATTENTION_STEP_PAGES;
 
 void requireLayout(kv::Layout layout) {
@@ -139,13 +137,26 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     sequence.splits = static_cast<uint32_t>(std::min<uint64_t>(sequence.splits, pages[s]));
     reads = std::max(reads, (pages[s] + sequence.splits - 1) / sequence.splits);
   }
+  const bool narrow = decode && sequences.front().chunk_tokens <= kNarrowLaneRows;
+  const auto usesRegister = [&](bool int8Queries) {
+    return decode && calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
+  };
   const auto kernel = [&](bool int8Queries) {
+    if (usesRegister(int8Queries))
+      return std::string("relative_attention_q8_register") + (narrow ? "" : "_r16") + "_lanes" +
+             (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
     return "relative_attention_" + (int8Queries ? std::string("q8q") : kernelFormat(layout)) +
            (calibration.matmulLanes == MatmulLanes::Pairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
            (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
   };
-  plan.pipeline_ = kernel(reads >= int8FromPages);
-  if (int8FromPages != kNever) plan.alternate_ = kernel(reads < int8FromPages);
+  const bool int8Queries = reads >= int8FromPages;
+  plan.registerTile_ = usesRegister(int8Queries);
+  // Narrow register decode holds at most 24 fused rows (3 simdgroups = 96
+  // threads), fitting 3 threadgroups per Apple7/8 core; wide parts hold up to
+  // 32 fused rows (4 simdgroups = 128 threads).
+  plan.threads_ = plan.registerTile_ && narrow ? 96 : kHeadDimension;
+  plan.pipeline_ = kernel(int8Queries);
+  if (int8FromPages != kNever) plan.alternate_ = kernel(!int8Queries);
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) {
     const uint32_t threadgroups = plan.threadgroups(plan.sequences_[s]);
     if (threadgroups > slots) throw std::invalid_argument("the attention workspace holds no sequence's splits");
@@ -197,10 +208,15 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
   // paged attention does).
   if (output.output != AttentionOutput::Every)
     throw std::invalid_argument("relative attention writes every row, not each sequence's last row alone");
-  // The kernel writes a bf16 Table16. Apple7/8's register tile reads an fp32
-  // Table16F, which the projection prepares itself from the plain rows.
+  // Upstream 1.9.0 kernels write a bf16 Table16; on Apple7/8 non-register plans
+  // write plain rows when the out-projection reads an fp32 Table16F so the
+  // projection prepares its own table (eea38de6). The Apple7/8 register decode
+  // kernel writes Table16F directly (writes_table == 2) and also writes Table16
+  // (writes_table == 1).
   const bool decode = plan.step == StepKind::Decode,
-             table = output.input != LinearInput::Plain && output.input != LinearInput::Table16F;
+             table = output.input == LinearInput::Table16 ||
+                     (plan.registerTile() && output.input == LinearInput::Table16F);
+  const uint32_t writesTable = !table ? 0U : output.input == LinearInput::Table16F ? 2U : 1U;
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const RelativeAttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -259,7 +275,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                                          .kv = layer,
                                                          .sequence = {},
                                                          .tile_sequence = {}},
-                                           .writes_table = table ? 1U : 0U,
+                                           .writes_table = writesTable,
                                            .low_table = weights.bias.low ? 1U : 0U,
                                            .pass = 0,
                                            .pass_pages = plan.passPages(),
@@ -280,7 +296,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
         slots += tiles * kKvHeads;
       }
       for (; params.pass < most; ++params.pass) {
-        graph.add(plan.pipeline(), metal::BufferList(bindings), params, {slots, 1, 1}, kPartThreads);
+        graph.add(plan.pipeline(), metal::BufferList(bindings), params, {slots, 1, 1}, {plan.threads(), 1, 1});
         graph.addresses(pageTables);
         if (!plan.alternate().empty()) graph.alternate(plan.alternate());
       }
