@@ -331,6 +331,11 @@ struct AttentionCalibration final {
   // the attention plans take the row alone, so KernelCalibration::of gives it
   // here as it gives `cores`. A row no device made has Apple10's.
   MatmulLanes matmulLanes = MatmulLanes::Quads;
+  // Apple7/8 (M1, M2): decode steps of relative attention over INT8 pages with
+  // bf16 queries run the register tile
+  // (metal/kernels/decode/relative_attention_register.metal) rather than the
+  // emulated matmul2d kernels.
+  bool registerRelative = false;
 };
 
 // The MoE expert passes' tiles (selectMoe).
@@ -1191,11 +1196,13 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
   // Apple7/8 (M1, M2): the MMA register and staged tiles (kApple7Projection),
-  // Apple9's attention, and no accelerators (MatmulLanes::Pairs).
+  // Apple9's attention with relative attention's register decode tile, and no
+  // accelerators (MatmulLanes::Pairs).
   if (gpu == GpuClass::Apple7) {
     attention = kApple9Attention;
     attention.cores = cores;
     attention.matmulLanes = lanes;
+    attention.registerRelative = true;
     return {cores, lanes, kApple7Projection, kApple9FloatTile, kApple9DenseTile, attention,
             device.appleGpuFamily == 7 ? kApple7Moe : moe, kApple10Draft, kApple7Gdn, kHyperNorm,
             kApple9MessageGate, device.memoryBytesPerSecond, true};

@@ -115,6 +115,10 @@ public:
   // creates it too (CommandGraph::alternate). Empty elsewhere.
   [[nodiscard]] const std::string &alternate() const noexcept { return alternate_; }
   [[nodiscard]] uint32_t passPages() const noexcept { return passPages_; }
+  // Whether this decode plan runs the Apple7/8 register tile, which also writes
+  // the out-projection's fp32 Table16F directly, and its threadgroup size.
+  [[nodiscard]] bool registerTile() const noexcept { return registerTile_; }
+  [[nodiscard]] uint32_t threads() const noexcept { return threads_; }
   // The workspace its largest dispatch writes.
   [[nodiscard]] AttentionWorkspace workspace() const noexcept;
   // Whether RelativeAttention::addStore stores its sequences' K/V before it: a
@@ -137,6 +141,8 @@ private:
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
   uint32_t passPages_ = 0;
+  bool registerTile_ = false;
+  uint32_t threads_ = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
   std::string pipeline_, alternate_;
 };
 

@@ -772,7 +772,7 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
   const kv::Layout layout{.attentionLayers = 1, .kvHeads = RelativeAttention::kKvHeads,
                           .headDimension = RelativeAttention::kHeadDimension, .format = kv::Format::Int8};
   uint32_t apart = 0;
-  for (const uint32_t family : {9U, 10U, 11U})
+  for (const uint32_t family : {7U, 8U, 9U, 10U, 11U})
     for (uint32_t cores = 1; cores <= 80; ++cores) {
       DeviceCapabilities capabilities = device(family);
       capabilities.gpuCoreCount = cores;
@@ -791,9 +791,10 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
             {.windowTokens = window}, StepKind::Decode,
             forced ? std::optional(forced) : std::nullopt);
         require(!plan.storesApart(), "a decode step of one part a KV head stores its K/V in a dispatch of its own");
-        const std::string end = std::string(family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
+        const std::string end =
+            std::string(family < 9 ? "_register" : family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
         require(std::set{plan.pipeline(), plan.alternate()} ==
-                    std::set{"relative_attention_q8" + end, family == 9 ? "" : "relative_attention_q8q" + end},
+                    std::set{"relative_attention_q8" + end, family <= 9 ? "" : "relative_attention_q8q" + end},
                 "a decode step picks a kernel that a start after another history does not create");
         for (uint32_t lane = 0; lane < lanes; ++lane) {
           const RelativeAttentionPlan::Sequence &sequence = plan.sequences()[lane];
