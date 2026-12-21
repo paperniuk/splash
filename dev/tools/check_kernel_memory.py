@@ -106,7 +106,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup reads back the row it wrote",
     ),
     (
-        "block_indexer_select block_indexer_select_tree",
+        "block_indexer_select block_indexer_select_tree block_indexer_select_tree_apple7",
         "mask",
         "a threadgroup has its row's bitmap to itself",
     ),

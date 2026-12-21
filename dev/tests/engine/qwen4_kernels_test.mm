@@ -54,6 +54,7 @@
 #include "ops/Linear.hpp"
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #include <algorithm>
 #include <array>
@@ -2664,6 +2665,409 @@ void qsaShardedRankTest(MetalBackend &backend) {
   });
 }
 
+// Runs upstream block_indexer_select / block_indexer_select_tree and their
+// _apple7 variants directly from the metallib (bypassing MetalBackend's
+// automatic _apple7 swap so both kernels execute on Apple7/8 as well as
+// Apple9+) on the same inputs and checks bit-for-bit identical bitmaps,
+// selected block lists, and row masks across histories (incl. 2045, 8192,
+// 30720 blocks), top counts (incl. 512), heavy ties, candidate-count
+// boundaries, subnormals, -0.0f, unaligned strides, and sharded >32K rows.
+void qsaSelectApple7ParityTest(MetalBackend &backend, const std::string &metallibPath) {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  if (!device) throw std::runtime_error("no Metal device for _apple7 parity test");
+  NSError *error = nil;
+  NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]];
+  id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+  if (!library) throw std::runtime_error("unable to load metallib for _apple7 parity test");
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  if (!queue) throw std::runtime_error("unable to create Metal command queue");
+  const bool apple7Or8 = backend.capabilities().isApple7Or8();
+  const auto makePipeline = [&](const char *fnName, bool requestSelectThreads) -> id<MTLComputePipelineState> {
+    id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:fnName]];
+    if (!fn) throw std::runtime_error(std::string("missing Metal function: ") + fnName);
+    NSError *psoError = nil;
+    id<MTLComputePipelineState> pso = nil;
+    if (apple7Or8 && requestSelectThreads) {
+      MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+      desc.computeFunction = fn;
+      desc.maxTotalThreadsPerThreadgroup = BLOCK_INDEXER_SELECT_THREADS;
+      pso = [device newComputePipelineStateWithDescriptor:desc
+                                                  options:MTLPipelineOptionNone
+                                               reflection:nil
+                                                    error:&psoError];
+    } else {
+      pso = [device newComputePipelineStateWithFunction:fn error:&psoError];
+    }
+    if (!pso) throw std::runtime_error(std::string("unable to create Metal pipeline ") + fnName);
+    return pso;
+  };
+  id<MTLComputePipelineState> psoSelectUp = makePipeline("block_indexer_select", true);
+  id<MTLComputePipelineState> psoSelectA7 = makePipeline("block_indexer_select_apple7", true);
+  id<MTLComputePipelineState> psoTreeUp = makePipeline("block_indexer_select_tree", true);
+  id<MTLComputePipelineState> psoTreeA7 = makePipeline("block_indexer_select_tree_apple7", true);
+  id<MTLComputePipelineState> psoHist = makePipeline("block_indexer_select_hist_tree", false);
+  id<MTLComputePipelineState> psoThresh = makePipeline("block_indexer_select_thresh_tree", false);
+  id<MTLComputePipelineState> psoGather = makePipeline("block_indexer_select_gather_tree", false);
+
+  const auto makeBuf = [&](const void *src, size_t bytes) -> id<MTLBuffer> {
+    const size_t alloc = std::max<size_t>(bytes, 16);
+    id<MTLBuffer> buf = [device newBufferWithLength:alloc options:MTLResourceStorageModeShared];
+    if (!buf) throw std::runtime_error("unable to allocate Metal test buffer");
+    if (src && bytes) std::memcpy(buf.contents, src, bytes);
+    return buf;
+  };
+  const auto selectedList = [](const uint32_t *bits, uint32_t words) {
+    std::vector<uint32_t> blocks;
+    for (uint32_t w = 0; w < words; ++w) {
+      uint32_t word = bits[w];
+      while (word) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(word));
+        blocks.push_back(w * 32u + bit);
+        word &= word - 1u;
+      }
+    }
+    return blocks;
+  };
+  const auto cpuSelected = [](const float *s, uint32_t complete, uint32_t top) {
+    std::vector<uint32_t> out;
+    if (complete <= top) {
+      out.resize(complete + 1);
+      std::iota(out.begin(), out.end(), 0u);
+      return out;
+    }
+    std::vector<uint32_t> order(complete);
+    std::iota(order.begin(), order.end(), 0u);
+    const auto key = [&](uint32_t idx) {
+      uint32_t raw = 0;
+      std::memcpy(&raw, &s[idx], sizeof(raw));
+      return raw & 0x7FFFFFFFu;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return key(a) > key(b); });
+    out.assign(order.begin(), order.begin() + top);
+    out.push_back(complete);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  // Fills row `pattern % 8` with diverse distributions covering distinct
+  // scores, heavy ties, -0.0f, 3000/4096/4097 Pass-1 candidate counts,
+  // all-zeros, and subnormals.
+  std::mt19937 rng(202607);
+  const auto fillRow = [&](uint32_t pattern, uint32_t top, std::vector<float> &v) {
+    const uint32_t n = static_cast<uint32_t>(v.size());
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    switch (pattern % 8u) {
+      case 0:
+        for (float &x : v) x = dist(rng);
+        break;
+      case 1:
+        // Heavy ties: 24 discrete score levels plus ~35% +0.0f / -0.0f.
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t r = rng() % 100u;
+          if (r < 20u) v[i] = 0.0f;
+          else if (r < 35u) v[i] = -0.0f;
+          else v[i] = float((rng() % 24u) + 1u) * 0.125f;
+        }
+        break;
+      case 2: {
+        // Exact threshold tie run: ~top/2 strictly above, many equal at 1.0f.
+        std::fill(v.begin(), v.end(), 0.0f);
+        const uint32_t above = std::min(n, top / 2u);
+        for (uint32_t i = 0; i < above; ++i)
+          v[(uint64_t{i} * 131u + 7u) % n] = 2.0f + float(i % 64u) * 0.015625f;
+        const uint32_t ties = std::min(n, std::max(top, 1000u));
+        for (uint32_t i = 0; i < ties; ++i) {
+          const uint32_t idx = static_cast<uint32_t>((uint64_t{i} * n) / ties);
+          if (v[idx] == 0.0f) v[idx] = 1.0f;
+        }
+        for (uint32_t i = 0; i < n; i += 11u)
+          if (v[i] == 0.0f) v[i] = -0.0f;
+        break;
+      }
+      case 3:
+      case 4:
+      case 5: {
+        // Targeted Pass-1 threshold-bin populations:
+        //   case 3: ~3000 (upstream fallback >1920, _apple7 gathers <=4096)
+        //   case 4: exactly 4096 (exact _apple7 candidate-buffer capacity)
+        //   case 5: 4097 (triggers _apple7 multi-pass fallback)
+        const uint32_t target = (pattern % 8u) == 3u ? 3000u : (pattern % 8u) == 4u ? 4096u : 4097u;
+        for (float &x : v) x = dist(rng) * 0.5f;
+        const uint32_t above = std::min(n / 4u, top / 2u);
+        for (uint32_t i = 0; i < above; ++i) v[i] = 4.0f + float(i % 32u) * 0.0625f;
+        const uint32_t avail = n > above ? n - above : 0u;
+        const uint32_t cands = std::min(avail, target);
+        for (uint32_t i = 0; i < cands; ++i) {
+          const uint32_t idx = above + static_cast<uint32_t>((uint64_t{i} * avail) / cands);
+          // All share top 11 bits (1.0f + [0, 2^-12)), with repeated ties.
+          v[idx] = 1.0f + float(i % 257u) * 0x1p-20f;
+        }
+        break;
+      }
+      case 6:
+        for (uint32_t i = 0; i < n; ++i) v[i] = (i & 1u) ? -0.0f : 0.0f;
+        break;
+      default:
+        // Subnormals and zeros sharing bin 0.
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t r = rng() % 10u;
+          const uint32_t bits = r < 3u ? 0u : r < 5u ? 0x80000000u : (rng() % 1024u) + 1u;
+          std::memcpy(&v[i], &bits, sizeof(bits));
+        }
+        break;
+    }
+  };
+
+  // Non-sharded cases covering histories 512 (dense/sparse boundary), 2045,
+  // 8192 (32K decode), and 30720 (near sharded threshold), several top counts
+  // incl. 512, and aligned + unaligned score strides.
+  struct CaseSpec final {
+    uint32_t historyBlocks;
+    uint32_t anchorRem;
+    uint32_t topBlocks;
+    uint32_t extraStride; // 0 => aligned multiple of 32; 1 => odd (unaligned uint4 fallback)
+  };
+  const std::array<CaseSpec, 10> cases{{
+      {512, 0, 512, 0},
+      {2045, 1, 1, 0},
+      {2045, 3, 17, 1},
+      {2045, 2, 512, 0},
+      {2045, 0, 2048, 0},
+      {8192, 0, 128, 0},
+      {8192, 2, 512, 0},
+      {8192, 1, 512, 1},
+      {30720, 0, 512, 0},
+      {30720, 3, 2048, 0},
+  }};
+
+  const std::vector<ops::TreeRow> branchTree = qsaTree(std::vector<int>{-1, 0, 1, 2, 3, 1, 5, 0});
+  constexpr uint32_t kRows = 8;
+
+  bool selectOk = true;
+  bool treeOk = true;
+  bool cpuOk = true;
+  for (const CaseSpec &c : cases) {
+    const uint32_t firstPos = c.historyBlocks * 4u + c.anchorRem;
+    const uint32_t maxComplete = (firstPos + kRows) / 4u;
+    const uint32_t words = (maxComplete + BLOCK_INDEXER_TILE_SLACK) / 32u + 2u;
+    const uint32_t stride = words * 32u + c.extraStride;
+
+    std::vector<uint32_t> scoreWords(uint64_t{kRows} * stride, kQsaPoison);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      const uint32_t compSeq = (firstPos + r + 1u) / 4u;
+      std::vector<float> vals(compSeq);
+      fillRow(r, c.topBlocks, vals);
+      std::memcpy(scoreWords.data() + uint64_t{r} * stride, vals.data(), vals.size() * sizeof(float));
+    }
+    id<MTLBuffer> scoreBuf = makeBuf(scoreWords.data(), scoreWords.size() * sizeof(uint32_t));
+
+    // 1) block_indexer_select vs block_indexer_select_apple7
+    {
+      BlockIndexerSequenceParams seqParams{};
+      seqParams.first_position = firstPos;
+      seqParams.rows = kRows;
+      seqParams.row_offset = 0;
+      seqParams.top_blocks = c.topBlocks;
+      seqParams.mask_words = words;
+      seqParams.score_stride = stride;
+
+      const std::vector<uint32_t> poisonMask(uint64_t{kRows} * words, kQsaPoison);
+      id<MTLBuffer> maskUp = makeBuf(poisonMask.data(), poisonMask.size() * sizeof(uint32_t));
+      id<MTLBuffer> maskA7 = makeBuf(poisonMask.data(), poisonMask.size() * sizeof(uint32_t));
+
+      id<MTLCommandBuffer> cmd = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      const auto dispatchSeq = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> outMask) {
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:scoreBuf offset:0 atIndex:0];
+        [enc setBuffer:outMask offset:0 atIndex:1];
+        [enc setBytes:&seqParams length:sizeof(seqParams) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(kRows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_THREADS, 1, 1)];
+      };
+      dispatchSeq(psoSelectUp, maskUp);
+      dispatchSeq(psoSelectA7, maskA7);
+      [enc endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if (cmd.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("block_indexer_select parity command failed");
+
+      const auto *upPtr = static_cast<const uint32_t *>(maskUp.contents);
+      const auto *a7Ptr = static_cast<const uint32_t *>(maskA7.contents);
+      selectOk &= std::memcmp(upPtr, a7Ptr, poisonMask.size() * sizeof(uint32_t)) == 0;
+      for (uint32_t r = 0; r < kRows; ++r) {
+        const uint32_t comp = (firstPos + r + 1u) / 4u;
+        const uint32_t usedWords = std::min(words, (comp + BLOCK_INDEXER_TILE_SLACK) / 32u + 1u);
+        const auto upList = selectedList(upPtr + uint64_t{r} * words, usedWords);
+        const auto a7List = selectedList(a7Ptr + uint64_t{r} * words, usedWords);
+        selectOk &= upList == a7List;
+        if (c.historyBlocks <= 8192u || r < 4u) {
+          const float *rowScores = reinterpret_cast<const float *>(scoreWords.data() + uint64_t{r} * stride);
+          cpuOk &= a7List == cpuSelected(rowScores, comp, c.topBlocks);
+        }
+      }
+    }
+
+    // 2) block_indexer_select_tree vs block_indexer_select_tree_apple7 (branching tree)
+    {
+      const std::array<ops::LaneRows, 1> laneRows{{{0, kRows}}};
+      id<MTLBuffer> treeBuf = makeBuf(branchTree.data(), branchTree.size() * sizeof(ops::TreeRow));
+      id<MTLBuffer> laneBuf = makeBuf(laneRows.data(), laneRows.size() * sizeof(ops::LaneRows));
+
+      BlockIndexerTreeParams treeP{};
+      treeP.lanes = 1;
+      treeP.first_position[0] = firstPos;
+      treeP.top_blocks = c.topBlocks;
+      treeP.mask_words = words;
+      treeP.score_stride = stride;
+      treeP.select_shards = 1;
+
+      const std::vector<uint32_t> poisonMask(uint64_t{kRows} * words, kQsaPoison);
+      const std::vector<uint32_t> poisonRowMasks(kRows, kQsaPoison);
+      id<MTLBuffer> maskUp = makeBuf(poisonMask.data(), poisonMask.size() * sizeof(uint32_t));
+      id<MTLBuffer> maskA7 = makeBuf(poisonMask.data(), poisonMask.size() * sizeof(uint32_t));
+      id<MTLBuffer> rowMasksUp = makeBuf(poisonRowMasks.data(), poisonRowMasks.size() * sizeof(uint32_t));
+      id<MTLBuffer> rowMasksA7 = makeBuf(poisonRowMasks.data(), poisonRowMasks.size() * sizeof(uint32_t));
+
+      id<MTLCommandBuffer> cmd = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      const auto dispatchTree = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> outMask, id<MTLBuffer> outRowMasks) {
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:scoreBuf offset:0 atIndex:0];
+        [enc setBuffer:treeBuf offset:0 atIndex:1];
+        [enc setBuffer:laneBuf offset:0 atIndex:2];
+        [enc setBuffer:outMask offset:0 atIndex:3];
+        [enc setBuffer:outRowMasks offset:0 atIndex:4];
+        [enc setBuffer:scoreBuf offset:0 atIndex:5];
+        [enc setBytes:&treeP length:sizeof(treeP) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(kRows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_THREADS, 1, 1)];
+      };
+      dispatchTree(psoTreeUp, maskUp, rowMasksUp);
+      dispatchTree(psoTreeA7, maskA7, rowMasksA7);
+      [enc endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if (cmd.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("block_indexer_select_tree parity command failed");
+
+      const auto *upPtr = static_cast<const uint32_t *>(maskUp.contents);
+      const auto *a7Ptr = static_cast<const uint32_t *>(maskA7.contents);
+      treeOk &= std::memcmp(upPtr, a7Ptr, poisonMask.size() * sizeof(uint32_t)) == 0;
+      treeOk &= std::memcmp(rowMasksUp.contents, rowMasksA7.contents, poisonRowMasks.size() * sizeof(uint32_t)) == 0;
+      for (uint32_t r = 0; r < kRows; ++r) {
+        const uint32_t slot = firstPos + r;
+        const uint32_t usedWords = std::min(words, ((slot + 1u) / 4u + BLOCK_INDEXER_TILE_SLACK) / 32u + 1u);
+        treeOk &= selectedList(upPtr + uint64_t{r} * words, usedWords) ==
+                  selectedList(a7Ptr + uint64_t{r} * words, usedWords);
+      }
+    }
+  }
+
+  // 3) Sharded (>32,768 blocks, 256T) select_tree parity: covers both the
+  // <=8192 gathered candidate path (with ties) and >8192 overflow fallback.
+  bool shardedOk = true;
+  {
+    constexpr uint32_t kShardHistory = 40003u, kShardTop = 512u, kShards = 4u;
+    const uint32_t firstPos = kShardHistory * 4u + 1u;
+    const uint32_t maxComplete = (firstPos + kRows) / 4u;
+    const uint32_t words = (maxComplete + BLOCK_INDEXER_TILE_SLACK) / 32u + 2u;
+    const uint32_t stride = words * 32u;
+    std::vector<uint32_t> scoreWords(uint64_t{kRows} * stride, kQsaPoison);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      const uint32_t comp = (firstPos + branchTree[r].depth + 1u) / 4u;
+      std::vector<float> vals(comp);
+      if (r == 0) {
+        // >8192 candidates in Pass-1 bin (overflows sharded gather -> 256T fallback).
+        for (float &x : vals) x = std::uniform_real_distribution<float>(0.0f, 0.5f)(rng);
+        for (uint32_t i = 0; i < 100u; ++i) vals[i] = 4.0f + float(i % 32u) * 0.0625f;
+        for (uint32_t i = 0; i < 8500u; ++i)
+          vals[100u + static_cast<uint32_t>((uint64_t{i} * (comp - 200u)) / 8500u)] =
+              1.0f + float(i % 257u) * 0x1p-20f;
+      } else {
+        fillRow(r, kShardTop, vals);
+      }
+      std::memcpy(scoreWords.data() + uint64_t{r} * stride, vals.data(), vals.size() * sizeof(float));
+    }
+    const std::array<ops::LaneRows, 1> laneRows{{{0, kRows}}};
+    id<MTLBuffer> scoreBuf = makeBuf(scoreWords.data(), scoreWords.size() * sizeof(uint32_t));
+    id<MTLBuffer> treeBuf = makeBuf(branchTree.data(), branchTree.size() * sizeof(ops::TreeRow));
+    id<MTLBuffer> laneBuf = makeBuf(laneRows.data(), laneRows.size() * sizeof(ops::LaneRows));
+    id<MTLBuffer> scratchBuf = makeBuf(nullptr, uint64_t{kRows} * ops::BlockIndexer::selectScratchRowBytes());
+
+    BlockIndexerTreeParams treeP{};
+    treeP.lanes = 1;
+    treeP.first_position[0] = firstPos;
+    treeP.top_blocks = kShardTop;
+    treeP.mask_words = words;
+    treeP.score_stride = stride;
+    treeP.select_shards = kShards;
+
+    const auto runSharded = [&](id<MTLComputePipelineState> psoFinal) {
+      const std::vector<uint32_t> poisonMask(uint64_t{kRows} * words, kQsaPoison);
+      const std::vector<uint32_t> poisonRowMasks(kRows, kQsaPoison);
+      id<MTLBuffer> maskBuf = makeBuf(poisonMask.data(), poisonMask.size() * sizeof(uint32_t));
+      id<MTLBuffer> rowMasksBuf = makeBuf(poisonRowMasks.data(), poisonRowMasks.size() * sizeof(uint32_t));
+      id<MTLCommandBuffer> cmd = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+      [enc setComputePipelineState:psoHist];
+      [enc setBuffer:scoreBuf offset:0 atIndex:0];
+      [enc setBuffer:treeBuf offset:0 atIndex:1];
+      [enc setBuffer:laneBuf offset:0 atIndex:2];
+      [enc setBuffer:scratchBuf offset:0 atIndex:3];
+      [enc setBytes:&treeP length:sizeof(treeP) atIndex:4];
+      [enc dispatchThreadgroups:MTLSizeMake(kShards, kRows, 1)
+          threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1)];
+      [enc setComputePipelineState:psoThresh];
+      [enc setBuffer:treeBuf offset:0 atIndex:0];
+      [enc setBuffer:laneBuf offset:0 atIndex:1];
+      [enc setBuffer:scratchBuf offset:0 atIndex:2];
+      [enc setBytes:&treeP length:sizeof(treeP) atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake(kRows, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1)];
+      [enc setComputePipelineState:psoGather];
+      [enc setBuffer:scoreBuf offset:0 atIndex:0];
+      [enc setBuffer:treeBuf offset:0 atIndex:1];
+      [enc setBuffer:laneBuf offset:0 atIndex:2];
+      [enc setBuffer:maskBuf offset:0 atIndex:3];
+      [enc setBuffer:scratchBuf offset:0 atIndex:4];
+      [enc setBytes:&treeP length:sizeof(treeP) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake(kShards, kRows, 1)
+          threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1)];
+      [enc setComputePipelineState:psoFinal];
+      [enc setBuffer:scoreBuf offset:0 atIndex:0];
+      [enc setBuffer:treeBuf offset:0 atIndex:1];
+      [enc setBuffer:laneBuf offset:0 atIndex:2];
+      [enc setBuffer:maskBuf offset:0 atIndex:3];
+      [enc setBuffer:rowMasksBuf offset:0 atIndex:4];
+      [enc setBuffer:scratchBuf offset:0 atIndex:5];
+      [enc setBytes:&treeP length:sizeof(treeP) atIndex:6];
+      [enc dispatchThreadgroups:MTLSizeMake(kRows, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1)];
+      [enc endEncoding];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      if (cmd.status != MTLCommandBufferStatusCompleted)
+        throw std::runtime_error("sharded block_indexer_select_tree parity command failed");
+      std::pair<std::vector<uint32_t>, std::vector<uint32_t>> out;
+      out.first.resize(poisonMask.size());
+      out.second.resize(poisonRowMasks.size());
+      std::memcpy(out.first.data(), maskBuf.contents, poisonMask.size() * sizeof(uint32_t));
+      std::memcpy(out.second.data(), rowMasksBuf.contents, poisonRowMasks.size() * sizeof(uint32_t));
+      return out;
+    };
+    const auto up = runSharded(psoTreeUp);
+    const auto a7 = runSharded(psoTreeA7);
+    shardedOk = (up.first == a7.first) && (up.second == a7.second);
+  }
+
+  check(selectOk && cpuOk,
+        "QSA select _apple7 parity: identical bitmaps and selected lists vs upstream and CPU (512..30720 blocks)");
+  check(treeOk && shardedOk,
+        "QSA select_tree _apple7 parity: identical bitmaps, lists, and row masks vs upstream (single and sharded)");
+}
+
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
 // mean, bf16 rounded once from its fp32 sum, in its capture slot of wider
 // rows from a later row, the rest of those rows as they were.
@@ -3249,6 +3653,7 @@ int main(int argc, const char *argv[]) {
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
         qsaShardedRankTest(backend);
+        qsaSelectApple7ParityTest(backend, argv[1]);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);
