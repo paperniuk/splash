@@ -1,3 +1,4 @@
+#include "GgufFormatReference.hpp"
 #include "HostKvExtents.hpp"
 #include "LinearInputReference.hpp"
 #include "LinearNumerics.hpp"
@@ -396,24 +397,29 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
 // where the plan's sequences do not store their own, on a poisoned workspace
 // and zero counters, which it leaves zero; `output` its rows, with their
 // Table16 where it asks.
-void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan,
-         const ops::AttentionOutputRows &output) {
+ops::PreparedInput run(metal::MetalBackend &backend, const Case &data, const Step &step,
+                       const ops::RelativeAttentionPlan &plan, const ops::AttentionOutputRows &output,
+                       uint32_t packedRows = 0) {
   const ops::AttentionWorkspace bytes = plan.workspace();
   const ops::RelativeAttentionWorkspace workspace{poisoned(backend, bytes.partialsBytes),
                                                   poisoned(backend, bytes.statisticsBytes),
                                                   zeroed(backend, RelativeAttention::kCountersBytes)};
   const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
-  const ops::AttentionRows rows{step.layout, data.lanes * step.rows, step.tree};
+  const ops::AttentionRows rows{step.layout, packedRows ? packedRows : data.lanes * step.rows, step.tree};
   const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
+  const auto expected = output.input == ops::LinearInput::Table16F ? ops::LinearInput::Plain : output.input;
   const auto encode = [&](metal::CommandGraph &graph) {
     if (plan.storesApart())
       RelativeAttention::addStore(graph, step.inputs, data.layer, data.tables, sequences, rows, data.layout);
     const ops::PreparedInput prepared = RelativeAttention::addAttention(
         graph, plan, step.inputs, data.weights, workspace, sequences, data.tables, histories, rows, output);
-    require(prepared.layout == output.input, "an attention describes another input than it writes");
+    require(prepared.layout == expected &&
+                (expected == ops::LinearInput::Plain ? !prepared.source : prepared.source.sameView(output.hidden)),
+            "an attention describes another input than it writes");
+    return prepared;
   };
   metal::CommandGraph graph, start;
-  encode(graph);
+  const ops::PreparedInput prepared = encode(graph);
   start.prepareAlternates();
   encode(start);
   size_t dispatches = plan.storesApart();
@@ -432,6 +438,7 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   const auto *counters = contents<uint32_t>(workspace.counters);
   require(std::all_of(counters, counters + RelativeAttention::kCountersBytes / 4, [](uint32_t c) { return !c; }),
           "an attention left a counter it arrived at");
+  return prepared;
 }
 void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan) {
   run(backend, data, step, plan, {step.inputs.projection, step.output});
@@ -858,8 +865,24 @@ void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Q
   test::unlessUnvalidatable("checkNeighbours", [&] { checkNeighboursCase(backend, format, int8Queries, variant); });
 }
 
-// The out-projection's Table16 of a decode step's rows and its sums, those
-// the preparation of a plain input makes of the rows it wrote.
+// The out-projection's Table16 and sums match preparation from the plain rows.
+void checkTableBits(metal::MetalBackend &backend, const Step &step, const ops::LinearScratch &written, uint32_t rows) {
+  constexpr uint32_t width = kQueryHeads * kHeadDimension;
+  const uint64_t tableBytes = ops::tableBytes(width, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS),
+                 sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, width, rows);
+  const ops::LinearScratch expected{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
+  metal::CommandGraph graph;
+  test::addReferencePreparation(graph, ops::LinearInput::Table16, step.output, expected.input, expected.sums,
+                                width, ops::tableTiles(rows));
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes),
+          "a decode step's table is not its rows'");
+  // The standalone preparation's seeds for padding rows are -0.
+  const auto *sums = contents<float>(written.sums);
+  require(std::equal(sums, sums + sumsBytes / sizeof(float), contents<float>(expected.sums)),
+          "a decode step's table sums are not its rows'");
+}
+
 void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
   constexpr uint32_t kLanes = 3, kWidthOut = kQueryHeads * kHeadDimension;
   const Case data = makeCase(backend, format, false, kSliding, kLanes, bound, {40, 1015, 2000});
@@ -868,21 +891,10 @@ void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bo
   const uint64_t tableBytes = ops::tableBytes(kWidthOut, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS),
                  sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, kWidthOut, rows);
   for (const uint32_t forced : splits) {
-    const ops::LinearScratch written{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}},
-        expected{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
+    const ops::LinearScratch written{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
     run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, forced),
         {step.inputs.projection, step.output, ops::AttentionOutput::Every, written, ops::LinearInput::Table16});
-    metal::CommandGraph graph;
-    test::addReferencePreparation(graph, ops::LinearInput::Table16, step.output, expected.input, expected.sums,
-                                  kWidthOut, ops::tableTiles(rows));
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes),
-            "a decode step's table is not its rows'");
-    // As values: the preparation's seed of a padding row, past the step's in
-    // their last tile, is -0, where no producer writes.
-    const auto *sums = contents<float>(written.sums);
-    require(std::equal(sums, sums + sumsBytes / sizeof(float), contents<float>(expected.sums)),
-            "a decode step's table sums are not its rows'");
+    checkTableBits(backend, step, written, rows);
   }
   std::cout << "Table16 of lanes of " << bound << " rows " << label(format, false) << " PASS\n";
 }
@@ -890,6 +902,86 @@ void checkTableCase(metal::MetalBackend &backend, kv::Format format, uint32_t bo
 // A case whose pipeline shader validation cannot compile is skipped (test::unlessUnvalidatable).
 void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
   test::unlessUnvalidatable("checkTable", [&] { checkTableCase(backend, format, bound, splits); });
+}
+
+// The Apple7/8 register tile prepares Table16F from the attention's plain
+// rows. Newer families' register tile consumes the Table16 the attention wrote.
+void checkOutProjection(metal::MetalBackend &backend) {
+  constexpr uint32_t width = kQueryHeads * kHeadDimension, columns = GGUF_TILE_COLUMNS, maxRows = 32;
+  // Sample a distinct attention input at each output column for a direct fp32 reference.
+  constexpr float weight = 127.0f / 128.0f; // exactly representable in Q8_0
+  const auto inputColumn = [](uint32_t column) { return column * 47; };
+  std::vector<float> weights(uint64_t{columns} * width);
+  for (uint32_t column = 0; column < columns; ++column)
+    weights[uint64_t{column} * width + inputColumn(column)] = weight;
+  const auto planes = gguf_reference::repack(gguf_reference::Q80, gguf_reference::quantizeQ8_0(weights),
+                                             columns, width, nullptr);
+  const auto upload = [&](const std::vector<uint8_t> &bytes) {
+    auto buffer = test::sharedBuffer(backend, bytes.size());
+    std::memcpy(buffer.contents(), bytes.data(), bytes.size());
+    return buffer;
+  };
+  const auto segment = ops::QuantizedSegment::planes(gguf_reference::Q80, columns, width,
+                                                     upload(planes.w0), {}, upload(planes.meta));
+  ops::Projection out(columns, width, {{segment}});
+  out.destination = ops::FloatOutput::Float32;
+  const bool fp32Table = backend.capabilities().isApple7Or8();
+  const auto layout = fp32Table ? ops::LinearInput::Table16F : ops::LinearInput::Table16;
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  constexpr uint32_t laneCap = SPLASH_TARGET_VERIFY_ROWS;
+  const Case oneLane = makeCase(backend, kv::Format::Int8, false, kSliding, 1, laneCap, {40});
+  const Case twoLanes = makeCase(backend, kv::Format::Int8, false, kSliding, 2, laneCap, {40, 49});
+  for (uint32_t rows = 3; rows <= maxRows; ++rows) {
+    const std::string what = std::string(fp32Table ? "Table16F" : "Table16") + " out-projection, " +
+                             std::to_string(rows) + " rows";
+    const auto check = [&] {
+      // Force the register tile on newer families whose policy may choose another tile.
+      const auto plan = fp32Table ? linear.plan(out, rows)
+                                  : ops::Linear::plan({{columns, width}, rows}, {.tile = ops::LinearTile::GgufRegister},
+                                                      out.destination);
+      require(plan.input() == layout, what + " selected a different input layout");
+      const uint32_t storage = plan.storageRows();
+      // A lane holds at most one verify block. Pack the remaining rows in a second lane.
+      const Case &data = rows <= laneCap ? oneLane : twoLanes;
+      const uint32_t bound = std::min(laneCap, rows);
+      const auto live = data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
+      Step step = makeStep(backend, data, 0, bound, kPageTokens, {}, live);
+      step.output = zeroed(backend, uint64_t{storage} * width * sizeof(uint16_t));
+      const auto size = plan.scratchSize();
+      const ops::LinearScratch scratch{zeroed(backend, size.input), zeroed(backend, size.sums),
+                                       poisoned(backend, size.partials), zeroed(backend, size.counters)};
+      const auto prepared = run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, 1),
+                                {step.inputs.projection, step.output, ops::AttentionOutput::Every, scratch, layout}, rows);
+      if (fp32Table) {
+        for (const auto &buffer : {scratch.input, scratch.sums}) {
+          const auto *bytes = contents<uint8_t>(buffer);
+          require(std::all_of(bytes, bytes + buffer.sizeBytes(), [](uint8_t byte) { return byte == 0; }),
+                  what + " attention wrote to the projection's table scratch");
+        }
+      } else {
+        checkTableBits(backend, step, scratch, rows);
+      }
+      checkOutput(data, step, what + " attention");
+
+      const auto projected = poisoned(backend, uint64_t{storage} * columns * sizeof(float));
+      metal::CommandGraph graph;
+      linear.add(graph, {.input = step.output, .output = projected, .scratch = scratch, .prepared = prepared},
+                 out, plan);
+      require(graph.dispatches().size() == (fp32Table ? 2U : 1U) &&
+                  (!fp32Table || graph.dispatches().front().pipelineName == "decode_linear_gguf_prepare_f"),
+              what + " did not use the expected table preparation");
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *hidden = contents<uint16_t>(step.output);
+      const auto *actual = contents<float>(projected);
+      for (uint32_t row = 0; row < rows; ++row)
+        for (uint32_t column = 0; column < columns; ++column) {
+          const float expected = weight * bf16ToFloat(hidden[uint64_t{row} * width + inputColumn(column)]);
+          near(actual[uint64_t{row} * columns + column], expected,
+               what + " row " + std::to_string(row) + " column " + std::to_string(column));
+        }
+    };
+    if (test::unlessUnvalidatable(what, check)) std::cout << what << " PASS\n";
+  }
 }
 
 // The plans: their kernels, parts, splits and dispatches on this device, and
@@ -1004,6 +1096,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPlans(backend);
+    checkOutProjection(backend);
     const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
