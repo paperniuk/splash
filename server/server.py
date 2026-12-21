@@ -1454,7 +1454,9 @@ def _native_command(
     return command
 
 
-def _shorter_prefill_after_display_stall(args, model_root, gpu_share=lambda: None, video_format=None):
+def _shorter_prefill_after_display_stall(
+    args, model_root, gpu_share=lambda: None, video_format=None
+):
     """Relaunch command policy: macOS aborts a GPU command that holds the
     GPU while the display needs it, and how long it tolerates depends on
     the Mac and display load. Some Macs abort a long command however it is
