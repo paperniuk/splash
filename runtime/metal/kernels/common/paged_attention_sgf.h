@@ -235,7 +235,8 @@ __attribute__((always_inline)) inline void tile(
 
   for (uint page = page_begin; page < page_end; ++page) {
     const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page]);
-    const uint token_start = page * N;
+    device const auto *keys = tensors.keys;
+    device const auto *values = tensors.values;
     float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if constexpr (Quantized) {
@@ -272,7 +273,7 @@ __attribute__((always_inline)) inline void tile(
             mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
         } else {
           KeyRun<CacheElement> run;
-          run.load(tensors.keys + page_token(fm, s) * D + 64 * b + 8 * fn);
+          run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
           for (uint t = 0; t < 8; ++t)
             mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
@@ -283,6 +284,7 @@ __attribute__((always_inline)) inline void tile(
     // 1/sqrt(D); masked tokens never contribute, whatever their cache holds.
     // 1/sqrt(D): 0.0625 = 2^-4 (D of 256); 0.08838834764831845 = 2^-3.5 (128).
     constexpr float kScoreScale = D == 256 ? 0.0625f : 0.08838834764831845f;
+    const uint token_start = page * N;
     bool2 seen[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
@@ -359,7 +361,7 @@ __attribute__((always_inline)) inline void tile(
       if (page + 1 < page_end)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-      device const CacheElement *value_row = tensors.values + fm * N + 4 * fn;
+      device const CacheElement *value_row = values + fm * N + 4 * fn;
 #pragma unroll
       for (uint d = 0; d < D / 8; ++d) {
         ValueRun<CacheElement> run;

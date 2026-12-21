@@ -127,7 +127,13 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
 // (32 x Group / Parts threads). Slots, partials and statistics are the MPP
 // tile's, so the reduces below combine them unchanged. There are no INT8
 // query codes: the register tile reads INT8 keys as exact half already.
-#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement)                                 \
+// A Q4 split (Staged 1) expands each page into a threadgroup bfloat stage
+// that its simdgroups share; the INT8 and BF16 splits read their pages as is.
+#define SGF_KV_STAGE_0(HeadDim)
+#define SGF_KV_STAGE_1(HeadDim) alignas(16) threadgroup bfloat kv_stage[SplashKvPageTokens * HeadDim];
+#define SGF_KV_STAGE_ARGUMENT_0
+#define SGF_KV_STAGE_ARGUMENT_1 , kv_stage
+#define SGF_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Staged)                         \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
@@ -143,8 +149,7 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
     constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(Group);                                                \
     constexpr uint Simdgroups = Group / Parts;                                                                \
     threadgroup uint query_stage[Simdgroups * 32 * (HeadDim / 8)];                                            \
-    constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
-    alignas(16) threadgroup bfloat kv_stage[packed ? SplashKvPageTokens * HeadDim : 1];                       \
+    SGF_KV_STAGE_##Staged(HeadDim)                                                                            \
     const uint split = splash_attention_split_index(splits, group.y);                                         \
     const uint kv_head = group.x;                                                                             \
     const uint s = splits.sequence[group.y], part = splits.part[group.y], split_count = splits.split_count[s];\
@@ -161,19 +166,23 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
         queries + tile.offset, splash_attention_page_table(page_tables, params, s), params.kv, kv_head,       \
         tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,                      \
         tile.first_slot + split, splash_attention_tree(params, sequence, rows, tree, tile.first_position),    \
-        sg, lane, query_stage, kv_stage);                                                                     \
+        sg, lane, query_stage SGF_KV_STAGE_ARGUMENT_##Staged);                                                \
   }
 
 // Each dense geometry's register splits (SPLASH_ATTENTION_DENSE_GEOMETRIES),
 // INT8 and BF16 pages, and Q4 for Muse Glimmer's full layers: the MPP splits'
 // names with _sgf after _split.
 #define SGF_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                   \
-  SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t)                  \
-  SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat)
+  SGF_ATTENTION_SPLIT(attention_q8_split_sgf##Suffix, Heads, Group, HeadDim, Window, int8_t, 0)               \
+  SGF_ATTENTION_SPLIT(attention_bf16_split_sgf##Suffix, Heads, Group, HeadDim, Window, bfloat, 0)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(SGF_ATTENTION_SPLITS)
 #undef SGF_ATTENTION_SPLITS
-SGF_ATTENTION_SPLIT(attention_q4_split_sgf_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4)
+SGF_ATTENTION_SPLIT(attention_q4_split_sgf_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, 1)
 #undef SGF_ATTENTION_SPLIT
+#undef SGF_KV_STAGE_0
+#undef SGF_KV_STAGE_1
+#undef SGF_KV_STAGE_ARGUMENT_0
+#undef SGF_KV_STAGE_ARGUMENT_1
 
 // Bindings: the partials and statistics, the projection's packed rows (a
 // gated geometry's gates, another buffer of the dispatch for an ungated one),
