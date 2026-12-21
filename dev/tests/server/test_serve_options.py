@@ -936,6 +936,13 @@ class ServeOptionsTests(unittest.TestCase):
             for share in (75, 50):
                 command = relaunch()
                 self.assertEqual(command[command.index("--gpu-share") + 1], str(share))
+            # A family that takes video keeps its video bytes in the next engine.
+            video = mock.Mock(max_pixel_bytes=123456)
+            command = api._shorter_prefill_after_display_stall(
+                parsed, parsed.model_root, video_format=video
+            )(stall)()
+            self.assertEqual(command[command.index("--max-video-bytes") + 1], "123456")
+            self.assertNotIn("--max-video-bytes", relaunch())
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
         """A relaunch after POST /v1/gpu-share starts with the share it

@@ -1454,13 +1454,14 @@ def _native_command(
     return command
 
 
-def _shorter_prefill_after_display_stall(args, model_root, gpu_share=lambda: None):
+def _shorter_prefill_after_display_stall(args, model_root, gpu_share=lambda: None, video_format=None):
     """Relaunch command policy: macOS aborts a GPU command that holds the
     GPU while the display needs it, and how long it tolerates depends on
     the Mac and display load. Some Macs abort a long command however it is
     split into command buffers, so the first such abort bounds whole
     commands instead; each later one halves the bound for the next engine.
-    `gpu_share` gives the share POST /v1/gpu-share set last, if any."""
+    `gpu_share` gives the share POST /v1/gpu-share set last, if any;
+    `video_format` is the first engine's, which the next one keeps."""
     bound = _prefill_bound(args)
     scope = _prefill_bound_scope(args)
 
@@ -1485,6 +1486,7 @@ def _shorter_prefill_after_display_stall(args, model_root, gpu_share=lambda: Non
             model_root,
             context,
             gpu_share(),
+            video_format,
             prefill_bound_ms=bound,
             prefill_bound_scope=scope,
         )
@@ -1744,7 +1746,7 @@ def main():
         runtime.on_warming = warming
         if serve_options.apple7_or_8():
             runtime.command_after_failure = _shorter_prefill_after_display_stall(
-                args, model_root, lambda: runtime.gpu_share
+                args, model_root, lambda: runtime.gpu_share, video_format
             )
         runtime.start()
         # Loaded here, while the engine loads: importing transformers takes
