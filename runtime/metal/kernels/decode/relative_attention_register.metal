@@ -298,7 +298,7 @@ inline void relative_attention_register_decode(
           float2 c(0.0f);
 #pragma unroll
           for (uint step = 0; step < 2; ++step) q8sgf::mma(c, bias_a[step], operand[tile][step]);
-          *reinterpret_cast<threadgroup half2 *>(bias_rows + fm * BiasSpan + tile * 8 + fn) = half2(c * SplashLog2E);
+          *reinterpret_cast<threadgroup half2 *>(bias_rows + fm * BiasSpan + tile * 8 + fn) = half2(c);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
       }
@@ -317,7 +317,7 @@ inline void relative_attention_register_decode(
 #pragma unroll
           for (uint r = 0; r < 2; ++r)
             added[r] = !in_tree || token < block
-                           ? float(bias_rows[lean_index[r] - tok])
+                           ? float(bias_rows[lean_index[r] - tok]) * SplashLog2E
                            : tree_rows[(fn + r) * TreeKeys + min(token - block, TreeKeys - 1)];
         }
         const float2 score = fma(scores[k], key_scale[k] * ScoreScale, added);

@@ -1020,25 +1020,27 @@ void checkRegisterDecode(metal::MetalBackend &backend) {
   try {
     constexpr uint32_t kWide = SPLASH_TARGET_VERIFY_ROWS;
     double largest = 0;
-    for (const auto variant : {kSliding, kFull}) {
-      const std::string window = variant.windowTokens ? "_w1023" : "";
-      const std::vector<uint32_t> oneHistory{variant.windowTokens ? 1056U : 8200U};
-      const std::vector<uint32_t> twoHistories{variant.windowTokens ? 1015U : 1010U,
-                                               variant.windowTokens ? 2000U : 8200U};
-      const Case oneLane = makeCase(backend, kv::Format::Int8, false, variant, 1, kWide, oneHistory);
-      const Case twoLanes = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories);
-      for (const bool trees : {false, true}) {
-        for (uint32_t rows = 1; rows <= 32; ++rows) {
-          const Case &data = rows <= kWide ? oneLane : twoLanes;
-          const uint32_t bound = std::min(kWide, rows);
-          const std::vector<uint32_t> live =
-              data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
-          const Step step =
-              makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(data.lanes, bound) : std::vector<Tree>{},
-                       live);
-          const std::string expectedKernel =
-              std::string("relative_attention_q8_register") + (bound > kLaneRows ? "_r16" : "") + "_lanes" + window;
-          for (const uint32_t splits : {1U, 4U}) {
+    // Each split count on pages of its own: a run of one split stores the
+    // step's entries, which a later run that failed to store would pass on.
+    for (const uint32_t splits : {1U, 4U}) {
+      for (const auto variant : {kSliding, kFull}) {
+        const std::string window = variant.windowTokens ? "_w1023" : "";
+        const std::vector<uint32_t> oneHistory{variant.windowTokens ? 1056U : 8200U};
+        const std::vector<uint32_t> twoHistories{variant.windowTokens ? 1015U : 1010U,
+                                                 variant.windowTokens ? 2000U : 8200U};
+        const Case oneLane = makeCase(backend, kv::Format::Int8, false, variant, 1, kWide, oneHistory);
+        const Case twoLanes = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories);
+        for (const bool trees : {false, true}) {
+          for (uint32_t rows = 1; rows <= 32; ++rows) {
+            const Case &data = rows <= kWide ? oneLane : twoLanes;
+            const uint32_t bound = std::min(kWide, rows);
+            const std::vector<uint32_t> live =
+                data.lanes == 1 ? std::vector<uint32_t>{rows} : std::vector<uint32_t>{bound, rows - bound};
+            const Step step =
+                makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(data.lanes, bound) : std::vector<Tree>{},
+                         live);
+            const std::string expectedKernel =
+                std::string("relative_attention_q8_register") + (bound > kLaneRows ? "_r16" : "") + "_lanes" + window;
             std::memset(step.output.contents(), 0, step.output.sizeBytes());
             const ops::RelativeAttentionPlan plan = planOf(backend, data, step, ops::StepKind::Decode, splits);
             require(plan.registerTile() && plan.pipeline() == expectedKernel &&
@@ -1059,14 +1061,12 @@ void checkRegisterDecode(metal::MetalBackend &backend) {
                             at + ": wrote past live lane rows");
           }
         }
-      }
-      // Fine F32 bias table (low_table == 1) on single-split and multi-split, narrow and wide, chain and tree.
-      const Case fine = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories, true);
-      for (const uint32_t bound : {kLaneRows, kWide})
-        for (const bool trees : {false, true}) {
-          const Step step = makeStep(backend, fine, 0, bound, kPageTokens,
-                                     trees ? treesOf(2, bound) : std::vector<Tree>{}, {bound, bound - 1});
-          for (const uint32_t splits : {1U, 4U}) {
+        // Fine F32 bias table (low_table == 1) on single-split and multi-split, narrow and wide, chain and tree.
+        const Case fine = makeCase(backend, kv::Format::Int8, false, variant, 2, kWide, twoHistories, true);
+        for (const uint32_t bound : {kLaneRows, kWide})
+          for (const bool trees : {false, true}) {
+            const Step step = makeStep(backend, fine, 0, bound, kPageTokens,
+                                       trees ? treesOf(2, bound) : std::vector<Tree>{}, {bound, bound - 1});
             std::memset(step.output.contents(), 0, step.output.sizeBytes());
             const ops::RelativeAttentionPlan plan = planOf(backend, fine, step, ops::StepKind::Decode, splits);
             require(plan.registerTile(), "fine-bias register decode missed the register tile");
@@ -1076,7 +1076,7 @@ void checkRegisterDecode(metal::MetalBackend &backend) {
             checkStore(fine, step, at);
             largest = std::max(largest, checkOutput(fine, step, at));
           }
-        }
+      }
     }
     std::cout << "register decode rows 1..32, chains/trees, full/w1023, splits 1 & 4, F32 bias: largest error "
               << largest << " of its bound PASS\n";
