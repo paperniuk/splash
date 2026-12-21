@@ -270,6 +270,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
+	runtime/ops/LoopedQwen.cpp \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
@@ -335,6 +336,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/LookupProposals.cpp \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
+	runtime/model/LoopedQwen3_8.cpp \
+	runtime/model/LoopedQwen3_8Target.cpp \
+	runtime/model/LoopedQwen4Exp.cpp \
+	runtime/model/LoopedQwen4ExpTarget.cpp \
 	runtime/model/Qwen4Exp.cpp \
 	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \

@@ -282,7 +282,7 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
     ops::HyperConnection::addLoopEntry(step.graph,
                                        {h.streams, h.loopExit, h.loopAnchor, h.loopDelta, adapter.exitNorm,
                                         gates.entry.first, gates.entry.second},
-                                       hs, rows);
+                                       hs, rows, adapter.recurrence);
   }
   const auto mixer = std::ranges::find(adapter.mixers, layer, &Qwen4LoopMixer::layer);
   if (mixer == adapter.mixers.end()) return;
@@ -290,7 +290,7 @@ void Qwen4ExpTarget::addLoop(PrefillStep &step, uint32_t index) const {
   ops::HyperConnection::addNorm(step.graph, h.loopExit, mixer->norm, {}, h.normalized, {}, hs, rows);
   addLoopProjection(step, h.normalized, mixer->down, mixer->up);
   ops::HyperConnection::addLoopMixer(step.graph, h.streams, h.loopDelta, mixerGates.first, mixerGates.second, hs,
-                                     rows);
+                                     rows, adapter.recurrence);
 }
 
 void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
