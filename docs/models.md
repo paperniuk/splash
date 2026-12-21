@@ -987,10 +987,14 @@ gives the base model's tokens exactly, three passes and all. The adapter's files
 count in the model's identity, so neither the base model nor another adapter
 reuses its cached prefixes.
 
-Splash runs the release's open-channel recurrence alone: a manifest with
-`loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than `core_exit`,
-`s_hat_mode` other than `rms_match`, `delta_rms_match` false, `sushi_compat`
-true (the release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
+Splash runs the release's open-channel recurrence in both modes its manifest
+names: `s_hat_mode` `rms_match` (the pass's norm scaled to the anchor's RMS
+over its own, the release's) or `mul_ref_rms` (by the anchor's alone, as the
+`mlx_sidecar.py` reference also computes it), and `delta_rms_match` true (the
+deltas scaled to their reference's RMS) or false (as projected). A manifest
+with `loop_cd_omega` other than 0 (LoopCD), `mixer_source` other than
+`core_exit`, `coda_lora_layers` other than 0, `sushi_compat` true (the
+release's `sushi` folders), LoRA layers or DFlash bridges, or a loop that is not whole periods of the attention layers
 after the PLE layer, is refused, as is any tensor the steps do not read and a
 target of another family. Without `--loop-adapter` nothing of the loop runs or
 is allocated: Qwen4-35B-A3B serves as before.

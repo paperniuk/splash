@@ -55,6 +55,21 @@ struct HyperConnectionParams {
 static_assert(sizeof(HyperConnectionParams) == 20,
               "hyper-connection parameters are 20 bytes on both sides");
 
+// A loop adapter's entry and mixer (kernels/shared/loop_adapter.metal), over
+// the mix they run: the recurrence the adapter's manifest names
+// (model/Qwen4Loop.hpp). `mulRefState` selects the entry's state term, the
+// pass's norm scaled to the anchor's RMS: by the norm's own RMS too
+// ("rms_match", 0), or by the anchor's alone ("mul_ref_rms", 1).
+// `scaledDelta` is the manifest's delta_rms_match: the deltas scaled to their
+// reference's RMS (1) or added as projected (0).
+struct LoopAdapterParams {
+  HyperConnectionParams connection;
+  uint32_t mulRefState;
+  uint32_t scaledDelta;
+};
+
+static_assert(sizeof(LoopAdapterParams) == 28, "loop adapter parameters are 28 bytes on both sides");
+
 // The mean of each of `rows` rows of `streams` streams of `hidden` fp32
 // values (hyper_connection_stream_mean), written as bf16 at column `column`
 // of row `row` + r of rows of `stride` values.
