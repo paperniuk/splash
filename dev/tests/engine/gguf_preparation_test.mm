@@ -1171,8 +1171,13 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     model::SafetensorsTargetLoader files(backend, images, root, model::safetensorsTargetPlan(g));
     const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
     const auto &head = weights.logitsProjection.blocks().segments.front();
-    check(head.uniformQ4K == (form == MuseGlimmerForm::Int4), "only Muse's INT4 projections have uniform coefficients");
-    if (form == MuseGlimmerForm::Int4) {
+    // Apple7/8 load Q4_K as stored (MuseGlimmer.cpp tries no compaction
+    // there): their tiles have no q4ku form.
+    const bool compacts = !backend.capabilities().isApple7Or8();
+    check(head.uniformQ4K == (compacts && form == MuseGlimmerForm::Int4),
+          compacts ? "only Muse's INT4 projections have uniform coefficients"
+                   : "Apple7/8 keep Muse's projections as stored (uniform Q4_K checks skipped)");
+    if (form == MuseGlimmerForm::Int4 && compacts) {
       model::WeightImages converted(backend, "fixture");
       model::GgufTargetLoader input(backend, converted, {path}, model::ggufTargetPlan(g));
       const auto gguf = model::loadMuseGlimmerWeights(backend, g, input);
