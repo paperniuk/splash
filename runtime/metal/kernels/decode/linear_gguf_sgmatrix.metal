@@ -1224,7 +1224,7 @@ GGUF_SG_FUSED(4)
     device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
     const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};                               \
     const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                              \
-    gguf_sg::decode<F, L, true>(table, sums, w0, w1, meta, out, partials, counters, out, q, GGUF_DECODE_PLAIN,   \
+    gguf_sg::decode<F, L, true>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, \
                                 local, tid, sg, lane, lut, coefs, &arrival);                                      \
   }
 #define GGUF_SGF_FUSED(F, f)                                                                                      \
