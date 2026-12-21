@@ -1003,14 +1003,15 @@ void run(const char *libraryPath) {
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLComputePipelineState> store =
       makePipeline(device, library, kChunkedPrefillStorePipeline.data());
-  const AttentionPipelines attention{
-      makePipeline(device, library, kPrefillAttentionSplitPipeline.data()),
-      makePipeline(device, library, kPrefillAttentionReducePipeline.data())};
   id<MTLCommandQueue> queue = [device newCommandQueue];
   testContract();
   // An Apple9's chunk attends in the decode lanes' tiles, which
-  // paged-attention-plan checks.
+  // paged-attention-plan checks. The chunk pipelines are built only where they
+  // run: on Apple7/8, shader validation cannot compile their matmul2d.
   if ([device supportsFamily:MTLGPUFamilyApple10]) {
+    const AttentionPipelines attention{
+        makePipeline(device, library, kPrefillAttentionSplitPipeline.data()),
+        makePipeline(device, library, kPrefillAttentionReducePipeline.data())};
     testAttentionAndDirectStore(device, queue, store, attention);
     testAttentionGeometries(device, queue, store, attention);
     testChunkReference(device, queue, store, attention);

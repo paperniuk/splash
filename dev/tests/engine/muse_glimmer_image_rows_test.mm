@@ -329,6 +329,7 @@ int main(int argc, char **argv) {
       const model::ModelDescriptor descriptor = writeModel(root.path());
       require(descriptor.valid(), "the small Muse Glimmer's descriptor is not valid");
       metal::MetalBackend backend(argv[1]);
+      test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       model::LoadedModel model = model::loadModel(backend, root.path(), descriptor);
       const uint32_t hidden = descriptor.vision.outputHiddenSize;
       const uint32_t reads = descriptor.draft.targetLayerCount;
@@ -422,6 +423,12 @@ int main(int argc, char **argv) {
       std::printf(failures ? "muse-glimmer-image-rows: %d failures\n" : "muse-glimmer-image-rows: passed\n", failures);
       return failures ? 1 : 0;
     } catch (const std::exception &error) {
+      // One case: on Apple7/8, shader validation cannot compile the model's
+      // matmul2d prefill, so the whole test is skipped there.
+      if (test::unvalidatable(error)) {
+        test::noteUnvalidatable("muse-glimmer-image-rows", error);
+        return 0;
+      }
       std::cerr << "muse-glimmer-image-rows: " << error.what() << '\n';
       return 1;
     }
