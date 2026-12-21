@@ -1440,3 +1440,354 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     bits[block / 32] |= 1u << (block % 32);
   }
 }
+
+// Apple7/8 (_apple7) variants of block_indexer_select and
+// block_indexer_select_tree, picked automatically on Apple7/8 by
+// MetalBackend's createPipeline and kept separate from upstream's functions
+// so Apple9+ AIR is unchanged. Uses an 11-bit Pass-1 histogram (2,048 bins,
+// 8 KiB) + 4,096 uint score candidates (16 KiB) = 24,724 B TGEM, zero-array
+// threshold reduction (no uint run[16] register spilling under 1,024T),
+// coalesced uint4 Pass-1 loads with warp-batched zero counts, warp-aggregated
+// candidate gather, 10-bit 1-bin/thread TGEM candidate passes, and a plain
+// coalesced bitmap emit with zero device atomics and one mem_device barrier.
+constant constexpr uint kSelectBitsApple7 = 11;
+constant constexpr uint kCandidatesApple7 = 4096;
+
+struct IndexerSelectScratchApple7 {
+  atomic_uint histogram[1u << kSelectBitsApple7];
+  uint candidates[kCandidatesApple7];
+  atomic_uint candidate_count;
+  uint simd_counts[kSelectThreads / 32];
+  IndexerThreshold threshold;
+};
+static_assert(sizeof(IndexerSelectScratchApple7) <= 32768,
+              "Apple7/8 select scratch fits a threadgroup's threadgroup memory");
+
+// Spill-free threshold reduction over `bins` (power of 2, <= 2048) histogram
+// bins across `threads` (256 or 1024): sums each thread's contiguous run into
+// a scalar, reduces simdgroup totals with one TGEM load + simd_sum (no serial
+// loop over 32 simdgroups), and has only the single winning thread re-read
+// its run to publish `out`.
+inline void indexer_threshold_apple7(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
+                                     threadgroup IndexerThreshold &out, uint bins, uint wanted, uint threads, uint tid,
+                                     uint lane, uint sg) {
+  const uint thread_shift = threads >= 1024u ? 10u : 8u;
+  const uint run = bins > threads ? (bins >> thread_shift) : 1u;
+  uint local = 0;
+  for (uint j = 0; j < run; ++j) {
+    const uint below = tid * run + j;
+    local += below < bins ? atomic_load_explicit(&hist[bins - 1 - below], memory_order_relaxed) : 0u;
+  }
+  const uint inclusive = simd_prefix_inclusive_sum(local);
+  if (lane == 31) simd_counts[sg] = inclusive;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint above = (inclusive - local) + simd_sum(lane < sg ? simd_counts[lane] : 0u);
+  if (above < wanted && above + local >= wanted) {
+    for (uint j = 0; j < run; ++j) {
+      const uint below = tid * run + j;
+      const uint cnt = below < bins ? atomic_load_explicit(&hist[bins - 1 - below], memory_order_relaxed) : 0u;
+      if (above + cnt >= wanted) {
+        out = {bins - 1 - below, wanted - above, cnt == wanted - above, cnt};
+        break;
+      }
+      above += cnt;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Fast 1-bin-per-thread threshold reduction over `bins <= threads` histogram
+// bins, using one TGEM load + simd_sum across simdgroup totals.
+inline void indexer_fast_threshold_apple7(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
+                                          threadgroup IndexerThreshold &out, uint bins, uint wanted, uint tid,
+                                          uint lane, uint sg) {
+  const uint cnt = tid < bins ? atomic_load_explicit(&hist[bins - 1 - tid], memory_order_relaxed) : 0u;
+  const uint inclusive = simd_prefix_inclusive_sum(cnt);
+  if (lane == 31) simd_counts[sg] = inclusive;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint above = (inclusive - cnt) + simd_sum(lane < sg ? simd_counts[lane] : 0u);
+  if (above < wanted && above + cnt >= wanted) out = {bins - 1 - tid, wanted - above, cnt == wanted - above, cnt};
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Sharded candidate passes (256 threads, 8 bits/pass) over device uint2(score,
+// block) candidates written by block_indexer_select_gather_tree.
+template <bool Ties>
+inline void indexer_shard_candidate_passes_apple7(device const uint2 *candidates, uint count, int high, uint equal,
+                                                  uint equal_mask, thread uint &prefix, thread uint &prefix_mask,
+                                                  thread uint &wanted, thread bool &all,
+                                                  threadgroup IndexerSelectScratchApple7 &x, uint tid, uint lane,
+                                                  uint sg) {
+  constexpr uint kBits = 8u;
+  for (; high >= 0 && !all; high -= int(kBits)) {
+    const uint width = min(kBits, uint(high) + 1), shift = uint(high) + 1 - width;
+    const uint bins = 1u << width;
+    if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < count; i += kShardThreads) {
+      const uint2 candidate = candidates[i];
+      const uint key = Ties ? 0x7fffffffu - candidate.y : candidate.x;
+      if ((candidate.x & equal_mask) == equal && (key & prefix_mask) == prefix)
+        atomic_fetch_add_explicit(&x.histogram[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    indexer_fast_threshold_apple7(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefix_mask |= (bins - 1) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0;
+  }
+}
+
+inline void indexer_select_shard_candidates_apple7(device const uint2 *candidates, uint count, int high, uint prefix,
+                                                   uint prefix_mask, uint wanted, device uint *bits,
+                                                   threadgroup IndexerSelectScratchApple7 &x, uint tid, uint lane,
+                                                   uint sg) {
+  bool all = false;
+  indexer_shard_candidate_passes_apple7<false>(candidates, count, high, 0u, 0u, prefix, prefix_mask, wanted, all, x,
+                                               tid, lane, sg);
+  uint earliest = 0, earliest_mask = 0;
+  if (!all)
+    indexer_shard_candidate_passes_apple7<true>(candidates, count, 30, prefix, prefix_mask, earliest, earliest_mask,
+                                                wanted, all, x, tid, lane, sg);
+  device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
+  for (uint i = tid; i < count; i += kShardThreads) {
+    const uint2 candidate = candidates[i];
+    const uint v = candidate.x & prefix_mask;
+    if (v > prefix || (v == prefix && ((0x7fffffffu - candidate.y) & earliest_mask) >= earliest))
+      atomic_fetch_or_explicit(&atomic_bits[candidate.y / 32], 1u << (candidate.y % 32), memory_order_relaxed);
+  }
+}
+
+// Single-threadgroup row selection for Apple7/8 (`threads` is 1024 for single-
+// pass selection or 256 for the sharded overflow fallback). Bit-for-bit
+// identical to indexer_select_row for all inputs, including -0.0f, subnormals,
+// NaNs, ties, and arbitrary complete/top_blocks counts.
+inline void indexer_select_row_apple7(device const float *s, uint complete, uint words, device uint *bits,
+                                      uint top_blocks, threadgroup IndexerSelectScratchApple7 &x, uint threads,
+                                      uint tid, uint lane, uint sg) {
+  constexpr uint kBins = 1u << kSelectBitsApple7;
+  constexpr uint kShift0 = 31 - kSelectBitsApple7;
+  if (complete <= top_blocks) {
+    for (uint w = tid; w < words; w += threads) {
+      const uint first = w * 32;
+      const uint end = complete + 1;
+      bits[w] = first >= end ? 0u : (end - first >= 32 ? ~0u : (1u << (end - first)) - 1u);
+    }
+    return;
+  }
+  // Pass 1: 11-bit histogram (2,048 bins) with coalesced uint4 loads when
+  // 16-byte aligned and warp-batched zero counting.
+  for (uint i = tid; i < kBins; i += threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint zeros = 0;
+  if ((reinterpret_cast<ulong>(s) & 15u) == 0) {
+    const uint quads = complete / 4;
+    device const uint4 *s4 = reinterpret_cast<device const uint4 *>(s);
+    for (uint q = tid; q < quads; q += threads) {
+      const uint4 vals = s4[q];
+#pragma unroll
+      for (uint c = 0; c < 4; ++c) {
+        const uint v = vals[c] & 0x7FFFFFFFu;
+        if (v == 0u) ++zeros;
+        else atomic_fetch_add_explicit(&x.histogram[v >> kShift0], 1u, memory_order_relaxed);
+      }
+    }
+    const uint tail = quads * 4 + tid;
+    if (tail < complete) {
+      const uint v = as_type<uint>(s[tail]) & 0x7FFFFFFFu;
+      if (v == 0u) ++zeros;
+      else atomic_fetch_add_explicit(&x.histogram[v >> kShift0], 1u, memory_order_relaxed);
+    }
+  } else {
+    for (uint b = tid; b < complete; b += threads) {
+      const uint v = as_type<uint>(s[b]) & 0x7FFFFFFFu;
+      if (v == 0u) ++zeros;
+      else atomic_fetch_add_explicit(&x.histogram[v >> kShift0], 1u, memory_order_relaxed);
+    }
+  }
+  zeros = simd_sum(zeros);
+  if (lane == 0 && zeros) atomic_fetch_add_explicit(&x.histogram[0], zeros, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  indexer_threshold_apple7(x.histogram, x.simd_counts, x.threshold, kBins, top_blocks, threads, tid, lane, sg);
+  const IndexerThreshold threshold = x.threshold;
+  const uint bin0 = threshold.bin;
+  uint prefix = bin0 << kShift0;
+  uint prefix_mask = (kBins - 1) << kShift0;
+  uint wanted = threshold.wanted;
+  bool all = threshold.all != 0;
+  if (!all) {
+    if (threshold.count <= kCandidatesApple7) {
+      // Gather the threshold bin's 4-byte scores with warp-aggregated TGEM
+      // atomics, then refine the remaining 20 bits in TGEM (2 x 10-bit passes
+      // at 1,024T or 8+8+4 at 256T).
+      if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint base_b = 0; base_b < complete; base_b += threads) {
+        const uint b = base_b + tid;
+        const uint v = b < complete ? (as_type<uint>(s[b]) & 0x7FFFFFFFu) : 0u;
+        const bool match = b < complete && (v >> kShift0) == bin0;
+        const uint match_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(match)));
+        if (match_mask) {
+          uint pos_base = 0;
+          if (lane == 0)
+            pos_base = atomic_fetch_add_explicit(&x.candidate_count, popcount(match_mask), memory_order_relaxed);
+          pos_base = simd_broadcast_first(pos_base);
+          if (match) x.candidates[pos_base + popcount(match_mask & ((1u << lane) - 1u))] = v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint count = threshold.count;
+      const uint fast_bits = threads >= 1024u ? 10u : 8u;
+      for (int high = 30 - int(kSelectBitsApple7); high >= 0 && !all; high -= int(fast_bits)) {
+        const uint width = min(fast_bits, uint(high) + 1), shift = uint(high) + 1 - width;
+        const uint bins = 1u << width;
+        if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < count; i += threads) {
+          const uint v = x.candidates[i];
+          if ((v & prefix_mask) == prefix)
+            atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        indexer_fast_threshold_apple7(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
+        prefix |= x.threshold.bin << shift;
+        prefix_mask |= (bins - 1) << shift;
+        wanted = x.threshold.wanted;
+        all = x.threshold.all != 0;
+      }
+    } else {
+      // More than kCandidatesApple7 scores in Pass 1's threshold bin: refine
+      // the remaining 20 bits directly over `s` (11 + 9 bits).
+      for (int high = 30 - int(kSelectBitsApple7); high >= 0 && !all; high -= int(kSelectBitsApple7)) {
+        const uint width = min(kSelectBitsApple7, uint(high) + 1), shift = uint(high) + 1 - width;
+        const uint bins = 1u << width;
+        for (uint i = tid; i < bins; i += threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint pass_zeros = 0;
+        for (uint b = tid; b < complete; b += threads) {
+          const uint v = as_type<uint>(s[b]) & 0x7FFFFFFFu;
+          if ((v & prefix_mask) == prefix) {
+            if (v == 0u) ++pass_zeros;
+            else atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+          }
+        }
+        pass_zeros = simd_sum(pass_zeros);
+        if (lane == 0 && pass_zeros) atomic_fetch_add_explicit(&x.histogram[0], pass_zeros, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        indexer_threshold_apple7(x.histogram, x.simd_counts, x.threshold, bins, wanted, threads, tid, lane, sg);
+        prefix |= x.threshold.bin << shift;
+        prefix_mask |= (bins - 1) << shift;
+        wanted = x.threshold.wanted;
+        all = x.threshold.all != 0;
+      }
+    }
+  }
+  // Plain coalesced bitmap emit: zero device atomics, resolving any ties
+  // towards the lowest block index in one simdgroup prefix pass.
+  const uint sg_shift = threads >= 1024u ? 5u : 3u;
+  const uint simdgroups = 1u << sg_shift;
+  const uint per = (words + simdgroups - 1) >> sg_shift;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  uint before = 0;
+  if (!all) {
+    uint equal = 0;
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32 + lane;
+      equal += b < complete && (as_type<uint>(s[b]) & prefix_mask) == prefix ? 1u : 0u;
+    }
+    equal = simd_sum(equal);
+    if (lane == 0) x.simd_counts[sg] = equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    before = simd_sum(lane < sg ? x.simd_counts[lane] : 0u);
+  }
+  for (uint w = w0; w < w1; ++w) {
+    const uint b = w * 32 + lane;
+    const uint v = b < complete ? (as_type<uint>(s[b]) & prefix_mask) : 0u;
+    const bool equal = b < complete && v == prefix;
+    const uint equals = uint(static_cast<simd_vote::vote_t>(simd_ballot(equal)));
+    const bool take =
+        (b < complete && v > prefix) || (equal && (all || before + popcount(equals & ((1u << lane) - 1u)) < wanted));
+    uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (w == complete / 32) word |= 1u << (complete % 32);
+    if (lane == 0) bits[w] = word;
+    before += popcount(equals);
+  }
+}
+
+kernel void block_indexer_select_apple7(device const float *scores [[buffer(0)]],
+                                        device uint *mask [[buffer(1)]],
+                                        constant BlockIndexerSequenceParams &p [[buffer(2)]],
+                                        uint row [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerSelectScratchApple7 scratch;
+  if (row >= p.rows) return;
+  const uint complete = (p.first_position + p.row_offset + row + 1) / kBlock;
+  indexer_select_row_apple7(scores + ulong(row) * p.score_stride, complete,
+                            min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
+                            mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, kSelectThreads,
+                            tid, lane, sg);
+}
+
+kernel void block_indexer_select_tree_apple7(device const float *scores [[buffer(0)]],
+                                             device const SplashTreeRow *tree [[buffer(1)]],
+                                             device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                             device uint *mask [[buffer(3)]],
+                                             device uint *row_masks [[buffer(4)]],
+                                             device uchar *select_scratch [[buffer(5)]],
+                                             constant BlockIndexerTreeParams &p [[buffer(6)]],
+                                             uint2 group [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerSelectScratchApple7 scratch;
+  const uint batch = group.y;
+  if (!indexer_lane(batch, p.lanes)) return;
+  const SplashLaneRows rows = lane_rows[batch];
+  if (group.x >= rows.rows) return;
+  const uint row = rows.first + group.x, anchor = p.first_position[batch], slot = anchor + group.x;
+  const SplashTreeRow place = tree[row];
+  const uint complete = (anchor + place.depth + 1) / kBlock;
+  const uint words = min(p.mask_words, ((slot + 1) / kBlock + BLOCK_INDEXER_TILE_SLACK) / 32 + 1);
+  device uint *bits = mask + ulong(row) * p.mask_words;
+  bool done = false;
+  if (p.select_shards > 1) {
+    done = complete <= p.top_blocks;
+    if (!done) {
+      device uchar *row_scratch = indexer_select_row_scratch(select_scratch, row);
+      const IndexerThreshold threshold =
+          *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+      if (threshold.all) {
+        done = true;
+      } else if (threshold.count <= kShardMaxCands) {
+        device atomic_uint *count =
+            reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
+        indexer_select_shard_candidates_apple7(
+            reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET),
+            atomic_load_explicit(count, memory_order_relaxed), int(kShardShift) - 1, threshold.bin << kShardShift,
+            (kShardBins - 1) << kShardShift, threshold.wanted, bits, scratch, tid, lane, sg);
+        done = true;
+      }
+    }
+  }
+  if (!done)
+    indexer_select_row_apple7(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks, scratch,
+                              p.select_shards > 1 ? kShardThreads : kSelectThreads, tid, lane, sg);
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid) return;
+  uint attended = 0, depth = 0;
+  for (uint rest = place.ancestors; rest; rest &= rest - 1, ++depth) {
+    const uint block = (anchor + depth) / kBlock;
+    if ((bits[block / 32] >> (block % 32)) & 1u) attended |= 1u << ctz(rest);
+  }
+  row_masks[row] = attended;
+  const uint first = anchor / kBlock;
+  for (uint w = first / 32; w < min(words, (slot + 1) / kBlock / 32 + 1); ++w)
+    bits[w] &= w == first / 32 ? (1u << (first % 32)) - 1u : 0u;
+  for (uint rest = attended; rest; rest &= rest - 1) {
+    const uint block = (anchor + ctz(rest)) / kBlock;
+    bits[block / 32] |= 1u << (block % 32);
+  }
+}
