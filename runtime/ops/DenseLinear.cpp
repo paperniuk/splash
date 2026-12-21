@@ -129,7 +129,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
       if (&t == &kMma && inputSize == 1024 && outputSize == 4096 && epilogue == DenseEpilogue::GeluErf)
         return std::string("dense_linear_mma_inkling_ffn_up");
       if (&t == &kMmaWide && inputSize == 4096 && outputSize == 1024 && scaled)
-        return std::string("dense_linear_mma_inkling_ffn_down");
+        return std::string("dense_linear_mma_inkling_ffn_down_scaled_residual");
       return std::string(t.name) + epilogueSuffix(epilogue);
     };
     graph.add(pipelineOf(tile), std::move(buffers),
