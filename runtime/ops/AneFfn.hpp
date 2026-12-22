@@ -172,7 +172,22 @@ public:
   // choose among them (setRows), so every split of the same shares runs the
   // one program, which the ANE's service compiles once: calibration times
   // the program that serves.
-  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares, bool mma = false);
+  // On Apple7/8 (`mma`), whose programs hold functions of fewer rows too, a
+  // split over `hidden` inputs that takes two steps from `twoSteps` rows
+  // gives up functions until its program binds at most kMostProgramSurfaces:
+  // the halves no such command runs first, then those whose chunks pad least
+  // on the next. No `hidden` counts no surfaces.
+  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares, bool mma = false,
+                                                                        uint32_t hidden = 0, uint32_t twoSteps = 0);
+  // The most inputs and outputs the functions of one program bind in all. An
+  // M1 Max's compiler (macOS 26.7) takes 255 and refuses 256, whatever the
+  // functions' rows and channels, with an error that names no reason; macOS
+  // 27.3's refuses the same programs (#195).
+  static constexpr uint32_t kMostProgramSurfaces = 255;
+  // What the program of `shares` over `hidden` inputs with functions of
+  // `rows` binds: programInputs() and the output of each.
+  [[nodiscard]] static uint32_t programSurfaces(Shares shares, uint32_t hidden,
+                                                const std::array<std::vector<uint32_t>, 2> &rows);
   // What tells this Mac's calibrations of a split of `layers` apart for one
   // macOS version, engine build and most units its plan holds: the layers'
   // shapes and formats, and the Int8Activations of `linear`, whose plans run

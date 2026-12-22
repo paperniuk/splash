@@ -539,16 +539,54 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks, End end)
     : AneFfn(backend, linear, layers, shares, std::move(interrupted),
-             programRows(shares, linear.calibration().simdgroupMma), blocks, end) {
+             programRows(shares, linear.calibration().simdgroupMma, shapeOf(layers, shares.most()).hidden,
+                         rows.twoSteps),
+             blocks, end) {
   setRows(rows);
 }
 
-std::array<std::vector<uint32_t>, 2> AneFfn::programRows(Shares shares, bool mma) {
+uint32_t AneFfn::programSurfaces(Shares shares, uint32_t hidden, const std::array<std::vector<uint32_t>, 2> &rows) {
+  // Each input segment's rows and its gate and up weights, each down
+  // segment's weights, the token scales, the three row scales and the output.
+  const auto surfaces = [&](uint32_t units) {
+    return static_cast<uint32_t>(3 * segments(hidden).size() + segments(units * kChannelUnit).size() + 5);
+  };
+  const auto &[one, two] = rows;
+  // Shares of the same channels share the functions of the same rows.
+  const auto shared = shares.oneStep == shares.twoSteps
+                          ? std::ranges::count_if(two, [&](uint32_t row) { return std::ranges::count(one, row) != 0; })
+                          : 0;
+  return static_cast<uint32_t>(one.size()) * surfaces(shares.oneStep) +
+         static_cast<uint32_t>(two.size() - shared) * surfaces(shares.twoSteps);
+}
+
+std::array<std::vector<uint32_t>, 2> AneFfn::programRows(Shares shares, bool mma, uint32_t hidden,
+                                                         uint32_t twoSteps) {
   const uint32_t least = minimumFunctionRows(mma);
   const uint32_t lastSingle = (twoStepRows(mma) + kProgramStep - 2) / kProgramStep * kProgramStep;
-  return {shares.oneStep ? functionRows(least, shares.twoSteps ? lastSingle : kMaximumRows)
-                         : std::vector<uint32_t>{},
-          shares.twoSteps ? functionRows(least, kMaximumRows / 2) : std::vector<uint32_t>{}};
+  std::array<std::vector<uint32_t>, 2> rows{
+      shares.oneStep ? functionRows(least, shares.twoSteps ? lastSingle : kMaximumRows) : std::vector<uint32_t>{},
+      shares.twoSteps ? functionRows(least, kMaximumRows / 2) : std::vector<uint32_t>{}};
+  if (!mma || !hidden) return rows;
+  const auto over = [&] { return programSurfaces(shares, hidden, rows) > kMostProgramSurfaces; };
+  if (over()) std::erase_if(rows[1], [&](uint32_t row) { return row + kProgramStep <= twoSteps / 2; });
+  while (over()) {
+    // The function, but each kind's least and most, whose rows the next runs
+    // for the least of its own.
+    std::vector<uint32_t> *from = nullptr;
+    size_t index = 0;
+    double lost = 1.0;
+    for (std::vector<uint32_t> &kind : rows)
+      for (size_t i = 1; i + 1 < kind.size(); ++i)
+        if (const double padding = 1.0 - static_cast<double>(kind[i]) / kind[i + 1]; padding < lost) {
+          from = &kind;
+          index = i;
+          lost = padding;
+        }
+    if (!from) break;
+    from->erase(from->begin() + static_cast<std::ptrdiff_t>(index));
+  }
+  return rows;
 }
 
 void AneFfn::setRows(Rows rows) {

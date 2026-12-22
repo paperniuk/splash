@@ -159,7 +159,10 @@ Timing Measurement::time(uint32_t aneUnits) {
 // of 544 to 640 rows 5-12% slower on the GPU alone.
 ChunkTimings Measurement::chunks(AneFfn::Shares shares) {
   const std::vector<SwiGluProjections> layers = sampled();
-  const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(shares, linear_.calibration().simdgroupMma);
+  // The program that serves (engine::finishAneFfn), whose two steps start there.
+  const bool mma = linear_.calibration().simdgroupMma;
+  const std::array<std::vector<uint32_t>, 2> functionRows = AneFfn::programRows(
+      shares, mma, layers_.front().gate->inputSize, shares.twoSteps ? AneFfn::twoStepRows(mma) : 0);
   const std::vector<uint32_t> &rows = functionRows[static_cast<size_t>(AneFfn::Steps::One)];
   if (rows.empty()) throw std::invalid_argument("ANE FFN chunks timed of a split without one step's share");
   AneFfn split(backend_, linear_, layers, shares, interrupted_, functionRows);
