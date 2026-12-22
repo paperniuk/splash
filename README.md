@@ -7,9 +7,9 @@
 An unofficial port of [Inco's Splash](https://github.com/incoai/splash) to
 Macs with an M1 or M2 chip. Splash is a local inference engine that serves
 Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Flint,
-Inkling-2-Mini and Ternary Bonsai 2.5 to
+Inkling-2-Mini, Ternary Bonsai 2.5 and Muse Glimmer 1.5 30B to
 coding agents and to any OpenAI or Anthropic compatible client. Official Splash needs an M3 or
-newer; this fork runs the same engine, version 1.8.2, on M1 and M2.
+newer; this fork runs the same engine, version 1.9.1, on M1 and M2.
 
 **On an M3 or newer, use official Splash:** `brew install incoai/tap/splash`.
 Nothing here is faster there.
@@ -90,6 +90,7 @@ there to free its space.
 | 36 GB or more | Qwen3.8-27B, dense | `mlx-community/Qwen3.8-27B-4bit` | 15 GB |
 | 36 GB or more | Qwen3.6-35B-A3B, MoE | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20 GB |
 | 36 GB or more | Inkling-2-Mini, MoE, reads images | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 17 GB |
+| 32 GB or more | Muse Glimmer 1.5 30B, reads images and video | `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 16 GB |
 | 36 GB or more | Qwen3.8-27B as GGUF, other quants | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` | 17 GB |
 | 24 GB | a smaller GGUF quant | `unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS` | |
 | 16 GB | Ternary Bonsai 2, a 27B in 7 GB | `prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0` | 7 GB |
@@ -97,8 +98,9 @@ there to free its space.
 The old `incoai/...-Splash` packages no longer load since Splash 1.3; serve
 the MLX checkpoint of the same model instead.
 
-Everything here was measured on a 64 GB Mac. The memory column for the 27B
-and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
+Everything here was measured on a 64 GB Mac. On 32 GB, Muse Glimmer was run
+with `--language-only` ([by a user, on an M2 Max](https://github.com/paperniuk/splash/pull/192)).
+The memory column for the 27B and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
 embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro with
 `iogpu.wired_limit_mb=28000`, UD-IQ4_XS on 1.8.2-m1.1
 [ran at 95 to 101 tok/s on short prompts and 43 to 56 tok/s at 58K to 90K tokens](https://github.com/paperniuk/splash/issues/189).
@@ -120,22 +122,23 @@ splash-m1 serve --model prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0 --language-only
 
 ## Speed on an M1 Max
 
-M1 Max, 32-core GPU, 64 GB, release 1.8.2-m1 unless noted below, temperature 0,
+M1 Max, 32-core GPU, 64 GB, release 1.9.1-m1 unless noted below, temperature 0,
 up to 400 tokens on a short prompt. Decode in tok/s, one request / two at once:
 
 | Model | 1 request | 2 requests |
 |---|---:|---:|
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 132 | 176 |
-| `mlx-community/Qwen4-35B-A3B-4bit` | 131 | 188 |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 86 | 99 |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 146 | 186 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 143 | 197 |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 87 | 111 |
 | `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
 | `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
-| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 50 | 65 |
-| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 65 | 87 |
+| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 51 | 64 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 68 | 93 |
+| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 48 | 60 |
 
 Prose is slower than code because the draft model guesses fewer tokens.
 Flint was measured on 1.5.0-m1 with its fork pull request and the 27B MLX on
-1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes 22 to 23 s.
+1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes 19 to 20 s.
 `--kv-format nvfp4` (4-bit KV) holds about 71% more Qwen4
 tokens in the same memory and decodes at the same speed on M1.
 `--gpu-share 60` limits GPU use and decodes Qwen4 at about half the speed.
@@ -211,14 +214,14 @@ feed-forward layers cost 16 to 18% of the decode speed on Qwen4-35B-A3B and
 6 to 11% on Qwen3.8-27B. On the 27B, an adapter that changes the feed-forward
 layers also keeps long prompts off the Neural Engine, so they are read more
 slowly. Inkling-2-Mini takes a GGUF attention adapter instead, set up by hand
-as in the [1.8.0-m1.1 notes](https://github.com/paperniuk/splash/releases/tag/1.8.0-m1.1). [Supported layers](https://github.com/paperniuk/splash/blob/apple7-m1-1.8.2/docs/models.md#lora-adapters).
+as in the [1.8.0-m1.1 notes](https://github.com/paperniuk/splash/releases/tag/1.8.0-m1.1). [Supported layers](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.1/docs/models.md#lora-adapters).
 
 ## API and settings
 
 The API is upstream's: OpenAI Chat Completions, OpenAI Responses and
 Anthropic Messages on `127.0.0.1:8000`, with streaming, tool calls, images
 and PDFs. `splash-m1 serve --help` lists the options. For the rest, read
-[the README of the 1.8.2 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.8.2/README.md)
+[the README of the 1.9.1 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.1/README.md)
 with `splash-m1` in place of `splash`. Since 1.4, `--max-context` can go past
 a model's native window with YaRN (`--yarn-factor`).
 
@@ -229,25 +232,26 @@ Reasoning is turned off per request with `"reasoning_effort": "none"`.
 Needs Xcode with the Metal Toolchain.
 
 ```bash
-git clone -b apple7-m1-1.8.2 https://github.com/paperniuk/splash.git
+git clone -b apple7-m1-1.9.1 https://github.com/paperniuk/splash.git
 cd splash
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
-Branch `apple7-m1-1.8.2` is upstream 1.8.2 plus the M1/M2 commits. `main`
+Branch `apple7-m1-1.9.1` is upstream 1.9.1 plus the M1/M2 commits. `main`
 follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.8.2-m1.1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.8.2 plus the M1/M2 work. New in 1.8.2-m1.1: a fix for large
-  models that hung at start or decoded at 2 to 3 tok/s (#177), and long
-  prompts read 6 to 14% faster. Thanks to @sady4850, @yeli19950109 and
-  @alexborshak for #182, #176, #166 and #178, and to @tvillaluz for finding
-  the cause of #177.
+- Stable: [1.9.1-m1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.9.1 plus the M1/M2 work. New in 1.9.1-m1: Muse Glimmer 1.5 30B
+  now runs (text, images, video and DFlash2 draft). A 4-bit KV cache for it
+  is opt-in with `--kv-format q4_gs32_zpf16`. Up to 64 requests run at once
+  (was 8); the default stays 4. The persistent cache starts cold once after
+  the update and refills by itself; weights are not downloaded again. The
+  port to 1.9.0 is by @CarloArpini (#192).
 - Known gap: this release was tested on a 64 GB M1 Max only, not on smaller
-  Macs or an M2.
+  Macs or an M2, and Muse Glimmer only with text.
 
 Problems on M1/M2 belong in [this fork's issues](https://github.com/paperniuk/splash/issues),
 not upstream's.

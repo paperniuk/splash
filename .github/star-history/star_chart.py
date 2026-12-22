@@ -18,10 +18,11 @@ LABELS = {
     "1.7.3-m1": "Inkling-2-Mini",
     "1.7.6-m1": "Qwen4-35B-A3B",
     "1.8.1-m1": "LoRA adapters",
+    "1.9.1-m1": "Muse Glimmer 1.5",
 }
 # Labels kept left of their dot, raised above any label there: to the right
 # they would reach into the next month and read as a later release.
-LEFT_OF_DOT = {"1.7.3-m1"}
+LEFT_OF_DOT = {"1.7.3-m1", "1.9.1-m1"}
 WIDTH, HEIGHT = 900, 420
 LEFT, RIGHT, TOP, BOTTOM = 60, 30, 40, 50
 
