@@ -436,7 +436,7 @@ inline void sparse_store_int8_values(threadgroup SparseScratch<int8_t> &scratch,
 template <bool StepOrder>
 __attribute__((always_inline)) inline void sparse_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low,
                                                                thread uint4 &high) {
-  const float scale = splash_nvfp4_scale_of(scale_byte) * 16384.0f;
+  const float scale = splash_nvfp4_scaled_of(scale_byte);
   const uint nan = scale_byte == SplashNvfp4NanScale ? 0x7E007E00u : 0u;
   uint words[8];
 #pragma unroll
@@ -623,16 +623,18 @@ inline void sparse_store_nvfp4_values(threadgroup SparseScratch<SplashKvNvfp4> &
   }
 }
 
-// One tile of eight query rows x G heads over its split's run of its block
-// list (`list`, `count` entries), or with a null list over its history's
-// blocks, as splash_sparse_attention_tile, a tree's rows (`tree`) each
-// masked to its path's rows of its block and, through a list, to those its
-// row mask holds (`attended`). Takes 32 x G threads; every thread reaches
-// each barrier.
-template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, bool Located = false>
+// One part of a tile, Rows query rows x G heads from row first_row of the
+// tile on, over its split's run of its part's block list (`list`, `count`
+// entries), or with a null list over its history's blocks, as
+// splash_sparse_attention_tile, a tree's rows (`tree`) each masked to its
+// path's rows of its block and, through a list, to those its row mask holds
+// (`attended`), into its rows of the tile's partial slot. Takes 4 x Rows x G
+// threads; every thread reaches each barrier.
+template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, bool Located = false,
+          uint Rows = SPLASH_ATTENTION_TILE_ROWS>
 __attribute__((always_inline)) inline void sparse_tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table, SplashKvLayer kv, uint kv_head,
-    uint first_position, uint active_rows, device const uint *list, uint count, device const uint *locations,
+    uint first_position, uint first_row, uint active_rows, device const uint *list, uint count, device const uint *locations,
     device const SplashKvPage *location_pages, uint splits, uint split, device float *partials,
     device float *statistics, ulong slot, threadgroup SparseScratch<CacheElement> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint sg, uint lane) {
@@ -648,14 +650,16 @@ __attribute__((always_inline)) inline void sparse_tile(
   // 16 KiB more.
   constexpr bool StagedKeys = is_same<CacheElement, int8_t>::value;
   constexpr uint G = QueryHeadsPerKVHead;
-  // G8's INT8 stages its keys, then after QK its values, as exact half.
-  constexpr bool HalfStage = StagedKeys && G <= 8;
-  static_assert(!HalfStage || G == 8, "256 threads take the 16 x 16 pairs of tokens and chunks");
+  constexpr uint Threads = 4 * Rows * G;
+  static_assert((Rows * G) % 8 == 0, "a part is whole simdgroups of eight fused rows");
+  // G8's INT8 stages its keys, then after QK its values, as exact half, when
+  // its 256 threads take the 16 x 16 pairs of tokens and chunks (a whole tile).
+  constexpr bool HalfStage = StagedKeys && G == 8 && Threads == 256;
   // G12's BF16 entries hold its slots' first key rows (SparseScratch).
-  constexpr bool SlotRows = sparse_slot_rows<CacheElement, 32 * G>();
+  constexpr bool SlotRows = sparse_slot_rows<CacheElement, Threads>();
   // Other BF16 tiles and G12's INT8 hold their slots as records, and that
   // BF16's lanes decode the key rows in pairs (below).
-  constexpr bool Records = sparse_slot_records<CacheElement, 32 * G>();
+  constexpr bool Records = sparse_slot_records<CacheElement, Threads>();
   constexpr bool SharedRows = Records && is_same<CacheElement, bfloat>::value;
   constexpr uint M = 8 * G;
   constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
@@ -664,8 +668,9 @@ __attribute__((always_inline)) inline void sparse_tile(
   constexpr uint AllRows = (1u << 8) - 1u;
   using Bytes = SplashKvPageBytes<KVHeads, D, CacheElement>;
   static_assert(D == 256, "fragment maps assume D = 256");
-  static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && SPLASH_ATTENTION_BLOCK_ROW_BITS == 8,
-                "one simdgroup per G fused rows of an eight-row tile");
+  static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && SPLASH_ATTENTION_BLOCK_ROW_BITS == 8 &&
+                    SPLASH_ATTENTION_TILE_ROWS % Rows == 0,
+                "simdgroups of eight fused rows of a part of an eight-row tile");
   const uint per_split = splash_sparse_split_entries(count, splits);
   const uint begin = split * per_split;
   if (begin >= count)
@@ -759,13 +764,13 @@ __attribute__((always_inline)) inline void sparse_tile(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Packed) {
-      sparse_gather_nvfp4<KVHeads, 32 * G>(scratch, addressing, thread_index);
+      sparse_gather_nvfp4<KVHeads, Threads>(scratch, addressing, thread_index);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
       if constexpr (HalfStage)
         sparse_gather_int8_keys<KVHeads>(scratch, addressing, thread_index);
       else
-        sparse_gather_values<KVHeads, CacheElement, 32 * G>(scratch, addressing, thread_index);
+        sparse_gather_values<KVHeads, CacheElement, Threads>(scratch, addressing, thread_index);
       // INT8's QK reads the keys gathered above.
       if constexpr (StagedKeys)
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -969,7 +974,7 @@ __attribute__((always_inline)) inline void sparse_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (Packed) {
       // Every lane's QK reads of the keys end at the barrier above.
-      sparse_store_nvfp4_values<32 * G>(scratch, thread_index);
+      sparse_store_nvfp4_values<Threads>(scratch, thread_index);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if constexpr (HalfStage) {
@@ -977,7 +982,7 @@ __attribute__((always_inline)) inline void sparse_tile(
       sparse_store_int8_values(scratch, thread_index, value_chunks);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    constexpr bool StepWords = sparse_bf16_step_words<CacheElement, 32 * G>();
+    constexpr bool StepWords = sparse_bf16_step_words<CacheElement, Threads>();
     if constexpr (HalfStage || StepWords) {
       // G8's INT8 and BF16 take two dimensions at a time, so that consecutive
       // MMAs accumulate into different outputs instead of a chain of four into
@@ -1038,14 +1043,16 @@ __attribute__((always_inline)) inline void sparse_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  // The part's fused rows sit first_row x G rows into the tile's slot.
+  const uint slot_row = first_row * G + row;
   device float *target = partials + slot * M * D;
 #pragma unroll
   for (uint d = 0; d < 32; ++d) {
-    target[row * D + 8 * d + fm] = output[d].x;
-    target[(row + 1) * D + 8 * d + fm] = output[d].y;
+    target[slot_row * D + 8 * d + fm] = output[d].x;
+    target[(slot_row + 1) * D + 8 * d + fm] = output[d].y;
   }
   if (fm == 0) {
-    device float *stat = statistics + (slot * M + row) * 2;
+    device float *stat = statistics + (slot * M + slot_row) * 2;
     stat[0] = row_max.x;
     stat[1] = row_sum.x;
     stat[2] = row_max.y;

@@ -2,7 +2,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/kv_extent.h"
-#include "metal/kernels/common/lane_bindings.h"
+#include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/target_rope.h"
@@ -42,7 +42,13 @@ constant constexpr uint kPageBlocks = kPageTokens / kBlock;
 
 // Lane `lane` of a dispatch of `lanes`, none past a batch.
 inline bool indexer_lane(uint lane, uint lanes) {
-  return lane < min(lanes, SPLASH_MAXIMUM_BATCH_WIDTH);
+  return lane < lanes;
+}
+
+// Lane `lane`'s pending keys of a layer, `offset` bytes into its state, its
+// buffer of set `set` of the dispatch's lane table of `sets` sets.
+inline device bfloat *indexer_pending(constant ulong *lanes, uint lane, uint sets, uint set, uint offset) {
+  return reinterpret_cast<device bfloat *>(splash_lane_buffer<uchar>(lanes, lane, sets, set) + offset);
 }
 
 // The pooled key of block `block` of a lane's index, its index table's entry
@@ -213,67 +219,62 @@ BLOCK_INDEXER_POOL(block_indexer_pool_precise, indexer_pool_store_precise)
 // anchor's block on). Every other row pools nothing.
 // Row `row` of lane `batch`'s pool (block_indexer_pool_tree), of its rows'
 // raw keys `keys` as bf16: the projection's, or the fp32 keys it rounds.
-// _precise: Apple7/8's RoPE (target_rope_pair).
-#define INDEXER_POOL_TREE_ROW(Name, Store) \
-template <typename Key>                                                                                                 \
-inline void Name(device const BlockIndexerBlock *blocks, device const Key *keys,                                        \
-                                  device const SplashTreeRow *tree, device const SplashLaneRows *lane_rows,             \
-                                  device const bfloat *pending, device const float *key_norm,                           \
-                                  device const float *inverse_frequencies, device bfloat *block_keys,                   \
-                                  constant BlockIndexerTreeParams &p, uint row, uint batch, threadgroup float *scratch, \
-                                  threadgroup float *rotated, threadgroup float *cosine, threadgroup float *sine,       \
-                                  uint tid, uint lane, uint sg) {                                                       \
-  if (!indexer_lane(batch, p.lanes)) return;                                                                            \
-  const SplashLaneRows rows = lane_rows[batch];                                                                         \
-  if (row >= rows.rows) return;                                                                                         \
-  const uint anchor = p.first_position[batch], last = anchor + tree[rows.first + row].depth;                            \
-  const uint index = last / kBlock - anchor / kBlock;                                                                   \
-  if (last % kBlock != kBlock - 1 || index >= p.counts[batch]) return;                                                  \
-  const BlockIndexerBlock block = blocks[ulong(batch) * p.lane_records + index];                                        \
-  /* The rows of the block's tokens from the anchor on: the row at its last, */                                         \
-  /* each parent one token before its child. */                                                                         \
-  uint path[kBlock] = {};                                                                                               \
-  uint at = row;                                                                                                        \
-  for (uint t = kBlock; t-- > 0 && block.position + t >= anchor;) {                                                     \
-    path[t] = at;                                                                                                       \
-    if (block.position + t > anchor) at = tree[rows.first + at].parent;                                                 \
-  }                                                                                                                     \
-  float sum = 0.0f;                                                                                                     \
-  for (uint t = 0; t < kBlock; ++t)                                                                                     \
-    sum += float(block.position + t >= anchor ? bfloat(keys[(ulong(rows.first) + path[t]) * kDimension + tid])          \
-                                              : pending[t * kDimension + tid]);                                         \
-  Store(sum, block, key_norm, inverse_frequencies, p.rope_scale,                                                        \
-                     block_keys + (ulong(rows.first) + row) * kDimension, scratch, rotated, cosine, sine, tid, lane,    \
-                     sg);                                                                                               \
+// `lanes` holds each lane's state, its pending keys of the layer
+// p.pending_offset bytes in. _precise: Apple7/8's RoPE (target_rope_pair).
+#define INDEXER_POOL_TREE_ROW(Name, Store)                                                                         \
+template <typename Key>                                                                                            \
+inline void Name(device const BlockIndexerBlock *blocks, device const Key *keys, device const SplashTreeRow *tree, \
+                 device const SplashLaneRows *lane_rows, constant ulong *lanes, device const float *key_norm,      \
+                 device const float *inverse_frequencies, device bfloat *block_keys,                               \
+                 constant BlockIndexerTreeParams &p, uint row, uint batch, threadgroup float *scratch,             \
+                 threadgroup float *rotated, threadgroup float *cosine, threadgroup float *sine, uint tid,         \
+                 uint lane, uint sg) {                                                                             \
+  if (!indexer_lane(batch, p.lanes)) return;                                                                       \
+  const SplashLaneRows rows = lane_rows[batch];                                                                    \
+  if (row >= rows.rows) return;                                                                                    \
+  const uint anchor = p.first_position[batch], last = anchor + tree[rows.first + row].depth;                       \
+  const uint index = last / kBlock - anchor / kBlock;                                                              \
+  if (last % kBlock != kBlock - 1 || index >= p.counts[batch]) return;                                             \
+  const BlockIndexerBlock block = blocks[ulong(batch) * p.lane_records + index];                                   \
+  device const bfloat *pending = indexer_pending(lanes, batch, 1, 0, p.pending_offset);                            \
+  /* The rows of the block's tokens from the anchor on: the row at its last, */                                    \
+  /* each parent one token before its child. */                                                                    \
+  uint path[kBlock] = {};                                                                                          \
+  uint at = row;                                                                                                   \
+  for (uint t = kBlock; t-- > 0 && block.position + t >= anchor;) {                                                \
+    path[t] = at;                                                                                                  \
+    if (block.position + t > anchor) at = tree[rows.first + at].parent;                                            \
+  }                                                                                                                \
+  float sum = 0.0f;                                                                                                \
+  for (uint t = 0; t < kBlock; ++t)                                                                                \
+    sum += float(block.position + t >= anchor ? bfloat(keys[(ulong(rows.first) + path[t]) * kDimension + tid])     \
+                                              : pending[t * kDimension + tid]);                                    \
+  Store(sum, block, key_norm, inverse_frequencies, p.rope_scale,                                                   \
+        block_keys + (ulong(rows.first) + row) * kDimension, scratch, rotated, cosine, sine, tid, lane, sg);       \
 }
 INDEXER_POOL_TREE_ROW(indexer_pool_tree_row, indexer_pool_store)
 INDEXER_POOL_TREE_ROW(indexer_pool_tree_row_precise, indexer_pool_store_precise)
 #undef INDEXER_POOL_TREE_ROW
 
-#define BLOCK_INDEXER_POOL_TREE(Name, Row) \
-kernel void Name(device const BlockIndexerBlock *blocks [[buffer(0)]], \
-                                    device const bfloat *keys [[buffer(1)]], \
-                                    device const SplashTreeRow *tree [[buffer(2)]], \
-                                    device const SplashLaneRows *lane_rows [[buffer(3)]], \
-                                    device const bfloat *pending0 [[buffer(4)]], \
-                                    device const bfloat *pending1 [[buffer(5)]], \
-                                    device const bfloat *pending2 [[buffer(6)]], \
-                                    device const bfloat *pending3 [[buffer(7)]], device const bfloat *pending4 [[buffer(8)]], device const bfloat *pending5 [[buffer(9)]], device const bfloat *pending6 [[buffer(10)]], device const bfloat *pending7 [[buffer(11)]], \
-                                    device const float *key_norm [[buffer(12)]], \
-                                    device const float *inverse_frequencies [[buffer(13)]], \
-                                    device bfloat *block_keys [[buffer(14)]], \
-                                    constant BlockIndexerTreeParams &p [[buffer(15)]], \
-                                    uint2 group [[threadgroup_position_in_grid]], \
-                                    uint tid [[thread_index_in_threadgroup]], \
-                                    uint lane [[thread_index_in_simdgroup]], \
-                                    uint sg [[simdgroup_index_in_threadgroup]]) { \
-  threadgroup float scratch[kDimension / 32]; \
-  threadgroup float rotated[kDimension]; \
-  threadgroup float cosine[kPairs], sine[kPairs]; \
-  Row(blocks, keys, tree, lane_rows, \
-                        SPLASH_LANE_BINDING(group.y, pending0, pending1, pending2, pending3, pending4, pending5, pending6, pending7), \
-                        key_norm, inverse_frequencies, block_keys, p, group.x, group.y, scratch, rotated, cosine, \
-                        sine, tid, lane, sg); \
+#define BLOCK_INDEXER_POOL_TREE(Name, Row)                                                                           \
+kernel void Name(device const BlockIndexerBlock *blocks [[buffer(0)]],                                               \
+                 device const bfloat *keys [[buffer(1)]],                                                            \
+                 device const SplashTreeRow *tree [[buffer(2)]],                                                     \
+                 device const SplashLaneRows *lane_rows [[buffer(3)]],                                               \
+                 device const float *key_norm [[buffer(4)]],                                                         \
+                 device const float *inverse_frequencies [[buffer(5)]],                                              \
+                 device bfloat *block_keys [[buffer(6)]],                                                            \
+                 constant BlockIndexerTreeParams &p [[buffer(7)]],                                                   \
+                 constant ulong *lanes [[buffer(8)]],                                                                \
+                 uint2 group [[threadgroup_position_in_grid]],                                                       \
+                 uint tid [[thread_index_in_threadgroup]],                                                           \
+                 uint lane [[thread_index_in_simdgroup]],                                                            \
+                 uint sg [[simdgroup_index_in_threadgroup]]) {                                                       \
+  threadgroup float scratch[kDimension / 32];                                                                        \
+  threadgroup float rotated[kDimension];                                                                             \
+  threadgroup float cosine[kPairs], sine[kPairs];                                                                    \
+  Row(blocks, keys, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p, group.x, group.y, scratch, \
+      rotated, cosine, sine, tid, lane, sg);                                                                         \
 }
 BLOCK_INDEXER_POOL_TREE(block_indexer_pool_tree, indexer_pool_tree_row)
 BLOCK_INDEXER_POOL_TREE(block_indexer_pool_tree_precise, indexer_pool_tree_row_precise)
@@ -285,41 +286,36 @@ BLOCK_INDEXER_POOL_TREE(block_indexer_pool_tree_precise, indexer_pool_tree_row_p
 // keys rounded to the bf16 the projection writes, so that the pool waits for
 // no other threadgroup. Its bindings: the projection's (block_indexer_project,
 // the lanes' rows for its layout), then the pool's after its keys.
-#define BLOCK_INDEXER_PROJECT_POOL_TREE(Name, Row) \
-kernel void Name(device const float *query [[buffer(0)]], \
-                                            device const float *key [[buffer(1)]], \
-                                            device const float *query_norm [[buffer(2)]], \
-                                            device const float *rope_cos [[buffer(3)]], \
-                                            device const float *rope_sin [[buffer(4)]], \
-                                            device bfloat *queries [[buffer(5)]], \
-                                            device bfloat *keys [[buffer(6)]], \
-                                            device const SplashLaneRows *lane_rows [[buffer(7)]], \
-                                            device const BlockIndexerBlock *blocks [[buffer(8)]], \
-                                            device const SplashTreeRow *tree [[buffer(9)]], \
-                                            device const bfloat *pending0 [[buffer(10)]], \
-                                            device const bfloat *pending1 [[buffer(11)]], \
-                                            device const bfloat *pending2 [[buffer(12)]], \
-                                            device const bfloat *pending3 [[buffer(13)]], device const bfloat *pending4 [[buffer(14)]], device const bfloat *pending5 [[buffer(15)]], device const bfloat *pending6 [[buffer(16)]], device const bfloat *pending7 [[buffer(17)]], \
-                                            device const float *key_norm [[buffer(18)]], \
-                                            device const float *inverse_frequencies [[buffer(19)]], \
-                                            device bfloat *block_keys [[buffer(20)]], \
-                                            constant BlockIndexerTreeProjectParams &p [[buffer(21)]], \
-                                            uint3 group [[threadgroup_position_in_grid]], \
-                                            uint tid [[thread_index_in_threadgroup]], \
-                                            uint lane [[thread_index_in_simdgroup]], \
-                                            uint sg [[simdgroup_index_in_threadgroup]]) { \
-  threadgroup float scratch[kDimension / 32]; \
-  threadgroup float rotated[kDimension]; \
-  threadgroup float cosine[kPairs], sine[kPairs]; \
-  if (group.y <= kHeads) { \
+#define BLOCK_INDEXER_PROJECT_POOL_TREE(Name, Row)                                                                  \
+kernel void Name(device const float *query [[buffer(0)]],                                                           \
+                 device const float *key [[buffer(1)]],                                                             \
+                 device const float *query_norm [[buffer(2)]],                                                      \
+                 device const float *rope_cos [[buffer(3)]],                                                        \
+                 device const float *rope_sin [[buffer(4)]],                                                        \
+                 device bfloat *queries [[buffer(5)]],                                                              \
+                 device bfloat *keys [[buffer(6)]],                                                                 \
+                 device const SplashLaneRows *lane_rows [[buffer(7)]],                                              \
+                 device const BlockIndexerBlock *blocks [[buffer(8)]],                                              \
+                 device const SplashTreeRow *tree [[buffer(9)]],                                                    \
+                 device const float *key_norm [[buffer(10)]],                                                       \
+                 device const float *inverse_frequencies [[buffer(11)]],                                            \
+                 device bfloat *block_keys [[buffer(12)]],                                                          \
+                 constant BlockIndexerTreeProjectParams &p [[buffer(13)]],                                          \
+                 constant ulong *lanes [[buffer(14)]],                                                              \
+                 uint3 group [[threadgroup_position_in_grid]],                                                      \
+                 uint tid [[thread_index_in_threadgroup]],                                                          \
+                 uint lane [[thread_index_in_simdgroup]],                                                           \
+                 uint sg [[simdgroup_index_in_threadgroup]]) {                                                      \
+  threadgroup float scratch[kDimension / 32];                                                                       \
+  threadgroup float rotated[kDimension];                                                                            \
+  threadgroup float cosine[kPairs], sine[kPairs];                                                                   \
+  if (group.y <= kHeads) {                                                                                          \
     indexer_project_row(query, key, query_norm, rope_cos, rope_sin, queries, keys, lane_rows, p.tree.lanes, p.rows, \
-                        group, scratch, rotated, tid, lane, sg); \
-    return; \
-  } \
-  Row(blocks, key, tree, lane_rows, \
-                        SPLASH_LANE_BINDING(group.z, pending0, pending1, pending2, pending3, pending4, pending5, pending6, pending7), \
-                        key_norm, inverse_frequencies, block_keys, p.tree, group.x, group.z, scratch, rotated, \
-                        cosine, sine, tid, lane, sg); \
+                        group, scratch, rotated, tid, lane, sg);                                                    \
+    return;                                                                                                         \
+  }                                                                                                                 \
+  Row(blocks, key, tree, lane_rows, lanes, key_norm, inverse_frequencies, block_keys, p.tree, group.x, group.z,     \
+      scratch, rotated, cosine, sine, tid, lane, sg);                                                               \
 }
 BLOCK_INDEXER_PROJECT_POOL_TREE(block_indexer_project_pool_tree, indexer_pool_tree_row)
 BLOCK_INDEXER_PROJECT_POOL_TREE(block_indexer_project_pool_tree_precise, indexer_pool_tree_row_precise)
@@ -367,24 +363,16 @@ kernel void block_indexer_pending(device const bfloat *keys [[buffer(0)]],
 // every layer follow each other. A fold (p.fold_rows) takes the path's first
 // p.fold_rows rows alone and writes their pending keys alone, those the
 // commit writes where the lane retained exactly those rows: the index is the
-// lane's commit's. A path of fewer leaves its pending_out as it was.
+// lane's commit's. A path of fewer leaves its pending_out as it was. `lanes`
+// holds each lane's state before the step, then its state after it, its
+// pending keys of the layers p.pending_offset bytes into each, then, but in a
+// fold, its index table.
 kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
                                  device const bfloat *block_keys [[buffer(1)]],
                                  device const uint *paths [[buffer(2)]],
                                  device const SplashLaneRows *lane_rows [[buffer(3)]],
-                                 device const bfloat *pending_in0 [[buffer(4)]],
-                                 device const bfloat *pending_in1 [[buffer(5)]],
-                                 device const bfloat *pending_in2 [[buffer(6)]],
-                                 device const bfloat *pending_in3 [[buffer(7)]], device const bfloat *pending_in4 [[buffer(8)]], device const bfloat *pending_in5 [[buffer(9)]], device const bfloat *pending_in6 [[buffer(10)]], device const bfloat *pending_in7 [[buffer(11)]],
-                                 device bfloat *pending_out0 [[buffer(12)]],
-                                 device bfloat *pending_out1 [[buffer(13)]],
-                                 device bfloat *pending_out2 [[buffer(14)]],
-                                 device bfloat *pending_out3 [[buffer(15)]], device bfloat *pending_out4 [[buffer(16)]], device bfloat *pending_out5 [[buffer(17)]], device bfloat *pending_out6 [[buffer(18)]], device bfloat *pending_out7 [[buffer(19)]],
-                                 device const SplashKvPage *index_table0 [[buffer(20)]],
-                                 device const SplashKvPage *index_table1 [[buffer(21)]],
-                                 device const SplashKvPage *index_table2 [[buffer(22)]],
-                                 device const SplashKvPage *index_table3 [[buffer(23)]], device const SplashKvPage *index_table4 [[buffer(24)]], device const SplashKvPage *index_table5 [[buffer(25)]], device const SplashKvPage *index_table6 [[buffer(26)]], device const SplashKvPage *index_table7 [[buffer(27)]],
-                                 constant BlockIndexerCommitParams &p [[buffer(28)]],
+                                 constant BlockIndexerCommitParams &p [[buffer(4)]],
+                                 constant ulong *lanes [[buffer(5)]],
                                  uint2 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   const uint layer = group.x, batch = group.y;
@@ -394,10 +382,10 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
   if (taken > retained) return;
   const uint end = anchor + taken;
   const ulong first = ulong(layer) * p.layer_rows + lane_rows[batch].first;
+  const uint sets = p.fold_rows ? 2 : 3;
   // The path's rows by depth, the anchor's first.
   if (!p.fold_rows) {
-    device const SplashKvPage *index_table =
-        SPLASH_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3, index_table4, index_table5, index_table6, index_table7);
+    device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(lanes, batch, sets, 2);
     uint depth = 0;
     for (uint rest = path; rest; rest &= rest - 1, ++depth)
       if ((anchor + depth) % kBlock == kBlock - 1)
@@ -409,93 +397,92 @@ kernel void block_indexer_commit(device const bfloat *keys [[buffer(0)]],
   uint rows[kPending] = {};
   for (uint position = max(open, anchor); position < end; ++position)
     rows[position - open] = splash_path_row(path, position - anchor);
-  const ulong pending = ulong(layer) * kPending * kDimension;
-  indexer_store_pending(keys + first * kDimension, rows,
-                        SPLASH_LANE_BINDING(batch, pending_in0, pending_in1, pending_in2, pending_in3, pending_in4, pending_in5, pending_in6, pending_in7) + pending,
-                        SPLASH_LANE_BINDING(batch, pending_out0, pending_out1, pending_out2, pending_out3, pending_out4, pending_out5, pending_out6, pending_out7) + pending,
-                        anchor, end, tid);
+  const uint pending = p.pending_offset + layer * uint(kPending * kDimension * sizeof(bfloat));
+  indexer_store_pending(keys + first * kDimension, rows, indexer_pending(lanes, batch, sets, 0, pending),
+                        indexer_pending(lanes, batch, sets, 1, pending), anchor, end, tid);
 }
 
-// The score kernels' tiles: kScoreRows rows of a lane by kScoreBlocks blocks,
-// a threadgroup of kScoreThreads threads each. The tile's query heads and its
-// blocks' pooled keys are gathered into threadgroup memory, every head's dot
-// product of the tile is one MPP product, and a row's score of a block sums
-// its heads' relu over sqrt(dimension).
+// The score kernels' tiles (metal/abi/BlockIndexer.h): a prompt batch's rows
+// in tiles of kPrefillScoreRows, two products of kPrefillHalfRows rows each,
+// and the rows past its whole ones in tiles of kScoreRows; a verify lane's in
+// one tile of its lane cap's rows. A tile's threadgroup loops over a run of
+// steps of kScoreBlocks blocks: it gathers a step's pooled keys into
+// threadgroup memory, every head's dot product of the tile's rows and the
+// step's keys is one MPP product, and a row's score of a block sums its
+// heads' relu over sqrt(dimension).
 constant constexpr uint kScoreRows = BLOCK_INDEXER_SCORE_ROWS;
+constant constexpr uint kPrefillHalfRows = BLOCK_INDEXER_PREFILL_ROWS / 2;
+constant constexpr uint kPrefillScoreRows = BLOCK_INDEXER_PREFILL_ROWS;
 constant constexpr uint kScoreBlocks = BLOCK_INDEXER_SCORE_BLOCKS;
 constant constexpr uint kScoreThreads = BLOCK_INDEXER_SCORE_THREADS;
 // 16-byte chunks of a head's (or a key's) row.
 constant constexpr uint kScoreChunks = kDimension * sizeof(bfloat) / sizeof(uint4);
+static_assert((kScoreBlocks * kScoreChunks) % kScoreThreads == 0, "whole 16-byte key chunks per thread");
+static_assert(kScoreBlocks % kPageBlocks == 0, "a score step spans whole KV pages");
+static_assert((kPageBlocks * kScoreChunks) % 32 == 0, "each simdgroup reads one KV page per key chunk pass");
+static_assert(kPrefillHalfRows * 2 == kPrefillScoreRows, "prefill tile runs two 32-row halves");
 
-// The scratch of a score tile: `products` aliases `k` once the MPP dot product
-// finishes reading `k`, keeping the tile at 16 KiB (2 threadgroups/core).
-struct IndexerScoreTile {
-  alignas(16) bfloat q[kScoreRows * kHeads * kDimension];
+// The scratch of a prompt tile (24 KiB): a step's keys and a half's products.
+// Its queries stay in device memory.
+struct IndexerPrefillScoreTile {
+  alignas(16) bfloat k[kScoreBlocks * kDimension];
+  alignas(16) float products[kPrefillHalfRows * kHeads * kScoreBlocks];
+};
+
+// The scratch of a tile of Rows rows that stages its queries, 8 rows' (16
+// KiB) or 16's (24 KiB): `products` aliases `k` once the MPP product finishes
+// reading `k`.
+template <uint Rows> struct IndexerStagedScoreTile {
+  alignas(16) bfloat q[Rows * kHeads * kDimension];
   union {
     alignas(16) bfloat k[kScoreBlocks * kDimension];
-    alignas(16) float products[kScoreRows * kHeads * kScoreBlocks];
+    alignas(16) float products[Rows * kHeads * kScoreBlocks];
   };
 };
 
-// The tile's query heads: `rows` rows from `queries` (the first's heads),
-// zero past them.
-inline void indexer_load_queries(threadgroup IndexerScoreTile &tile, device const bfloat *queries, uint rows,
-                                 uint tid) {
+// Stages `rows` (<= Rows) query rows into `dst`, zero-padded past `rows`.
+template <uint Rows>
+inline void indexer_load_queries(threadgroup bfloat *dst, device const bfloat *queries, uint rows, uint tid) {
   device const uint4 *source = reinterpret_cast<device const uint4 *>(queries);
-  for (uint chunk = tid; chunk < kScoreRows * kHeads * kScoreChunks; chunk += kScoreThreads)
-    reinterpret_cast<threadgroup uint4 *>(tile.q)[chunk] =
+  for (uint chunk = tid; chunk < Rows * kHeads * kScoreChunks; chunk += kScoreThreads)
+    reinterpret_cast<threadgroup uint4 *>(dst)[chunk] =
         chunk / (kHeads * kScoreChunks) < rows ? source[chunk] : uint4(0);
 }
 
-// A bfloat in threadgroup memory widened to exact fp32.
-inline float indexer_widen(threadgroup const bfloat *value) {
-  return as_type<float>(uint(*reinterpret_cast<threadgroup const ushort *>(value)) << 16);
-}
-
-// Apple7/8 (M1/M2) register product of indexer_tile_products, which never
-// runs MPP tensor ops there: the product on 8x8 simdgroup matrices. These
-// GPUs have no bfloat arithmetic, so the bf16 heads and keys widen to exact
-// fp32: every product is exact and only the summation order differs.
-// Simdgroup g takes the 8 head rows 8 (g / 2) on and the 16 blocks 16 (g % 2)
-// on, two 8x8 output tiles.
-inline void indexer_tile_products_sgf(threadgroup IndexerScoreTile &tile, uint sg, uint lane) {
-  constexpr uint M = kScoreRows * kHeads, N = kScoreBlocks, D = kDimension;
-  static_assert(M == 32 && N == 32 && kScoreThreads == 256 && D % 8 == 0,
-                "eight simdgroups of two 8x8 output tiles each");
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // C[m][n] = sum_d Q[m][d] K[n][d]: A = Q[m0 + fm][d0 + fn, + 1] and B =
-  // K^T[d0 + fm][n0 + fn, + 1].
-  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  const uint m0 = 8 * (sg / 2), n0 = 16 * (sg % 2);
-  threadgroup const bfloat *a = tile.q + (m0 + l.fm) * D + l.fn;
-  threadgroup const bfloat *b0 = tile.k + (n0 + l.fn) * D + l.fm;
-  threadgroup const bfloat *b1 = b0 + 8 * D;
-  float2 c0(0.0f), c1(0.0f);
-  for (uint d0 = 0; d0 < D; d0 += 8) {
-    const float2 a_pair(indexer_widen(a + d0), indexer_widen(a + d0 + 1));
-    sgmatrix::mma_acc<float>(c0, a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
-    sgmatrix::mma_acc<float>(c1, a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
+// Loads kScoreBlocks pooled keys from `block0` into `tile_k`. Because each
+// 8-block page holds 128 uint4 chunks (four full simdgroups), every simdgroup
+// resolves one uniform index_table entry with no extra threadgroup barrier.
+inline void indexer_load_index(threadgroup bfloat *tile_k, device const SplashKvPage *index_table, uint offset,
+                               uint block0, uint blocks, uint tid) {
+#pragma unroll
+  for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
+    const uint b_local = chunk / kScoreChunks;
+    const uint page_block = block0 + (b_local / kPageBlocks) * kPageBlocks;
+    uint4 data = uint4(0);
+    if (page_block < blocks) {
+      const SplashKvPage entry = index_table[page_block / kPageBlocks];
+      if (block0 + b_local < blocks) {
+        const uint index = splash_kv_page_index(entry);
+        device const bfloat *key = reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, index) + offset) +
+                                   (ulong(index) * kPageBlocks + b_local % kPageBlocks) * kDimension;
+        data = reinterpret_cast<device const uint4 *>(key)[chunk % kScoreChunks];
+      }
+    }
+    reinterpret_cast<threadgroup uint4 *>(tile_k)[chunk] = data;
   }
-  // `products` aliases `k` (IndexerScoreTile, #992): every simdgroup reads
-  // its keys before any writes its products, as indexer_tile_products
-  // stores its dots only after a barrier.
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float *row = tile.products + (m0 + l.fm) * N + n0 + l.fn;
-  row[0] = c0.x;
-  row[1] = c0.y;
-  row[8] = c1.x;
-  row[9] = c1.y;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Every head's dot product of the tile's rows and keys, once both are loaded:
-// products[(row * kHeads + head) * kScoreBlocks + key].
-inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
-  constexpr ushort M = kScoreRows * kHeads, N = kScoreBlocks, D = kDimension;
+// Every head's dot product of `Rows` rows' query heads from `queries`, in
+// device or threadgroup memory, and kScoreBlocks staged keys:
+// products[(row * kHeads + head) * kScoreBlocks + key]. When `Aliased`, a
+// barrier separates reading `tile_k` from storing into the aliased `products`.
+template <uint Rows, bool Aliased, typename Queries>
+inline void indexer_tile_products(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products) {
+  constexpr ushort M = Rows * kHeads, N = kScoreBlocks, D = kDimension;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  auto qt = tensor(tile.q, dextents<int, 2>{D, M}, array<int, 2>{1, D});
-  auto kt = tensor(tile.k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-  auto pt = tensor(tile.products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+  auto kt = tensor(tile_k, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+  auto pt = tensor(products, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto q0 = qt.template slice<D, M>(0, 0);
   auto k0 = kt.template slice<D, N>(0, 0);
   constexpr auto descriptor =
@@ -503,160 +490,286 @@ inline void indexer_tile_products(threadgroup IndexerScoreTile &tile) {
   matmul2d<descriptor, execution_simdgroups<kScoreThreads / 32>> product;
   auto dots = product.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
   product.run(q0, k0, dots);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Aliased) threadgroup_barrier(mem_flags::mem_threadgroup);
   dots.store(pt.template slice<N, M>(0, 0));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// A bfloat widened to exact fp32, in threadgroup or device memory.
+inline float indexer_widen(threadgroup const bfloat *value) {
+  return as_type<float>(uint(*reinterpret_cast<threadgroup const ushort *>(value)) << 16);
+}
+inline float indexer_widen(device const bfloat *value) {
+  return as_type<float>(uint(*reinterpret_cast<device const ushort *>(value)) << 16);
+}
+
+// Apple7/8 (M1/M2) register product of indexer_tile_products, which never
+// runs MPP tensor ops there: the product on 8x8 simdgroup matrices. These
+// GPUs have no bfloat arithmetic, so the bf16 heads and keys widen to exact
+// fp32: every product is exact and only the summation order differs. The
+// output's 8-row by 16-block pieces go to the eight simdgroups in turn, piece
+// t's rows 8 (t / 2) on and blocks 16 (t % 2) on, two 8x8 tiles each (one
+// piece a simdgroup at 8 rows' 32 fused rows). Every simdgroup reads its keys
+// before any writes its products, which may alias them (`products` over `k`,
+// IndexerStagedScoreTile), as indexer_tile_products stores its dots only
+// after a barrier when Aliased.
+template <uint Rows, typename Queries>
+inline void indexer_tile_products_sgf(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products,
+                                      uint sg, uint lane) {
+  constexpr uint M = Rows * kHeads, N = kScoreBlocks, D = kDimension;
+  constexpr uint Simdgroups = kScoreThreads / 32, Pieces = M / 8 * (N / 16), Turns = Pieces / Simdgroups;
+  static_assert(N == 32 && M % 8 == 0 && D % 8 == 0 && Pieces % Simdgroups == 0,
+                "whole turns of 8-row by 16-block pieces over the eight simdgroups");
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // C[m][n] = sum_d Q[m][d] K[n][d]: A = Q[m0 + fm][d0 + fn, + 1] and B =
+  // K^T[d0 + fm][n0 + fn, + 1].
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  float2 c[Turns][2];
+#pragma unroll
+  for (uint turn = 0; turn < Turns; ++turn) {
+    const uint piece = turn * Simdgroups + sg, m0 = 8 * (piece / 2), n0 = 16 * (piece % 2);
+    const auto a = queries + (m0 + l.fm) * D + l.fn;
+    threadgroup const bfloat *b0 = tile_k + (n0 + l.fn) * D + l.fm;
+    threadgroup const bfloat *b1 = b0 + 8 * D;
+    c[turn][0] = float2(0.0f);
+    c[turn][1] = float2(0.0f);
+    for (uint d0 = 0; d0 < D; d0 += 8) {
+      const float2 a_pair(indexer_widen(a + d0), indexer_widen(a + d0 + 1));
+      sgmatrix::mma_acc<float>(c[turn][0], a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
+      sgmatrix::mma_acc<float>(c[turn][1], a_pair, float2(indexer_widen(b1 + d0), indexer_widen(b1 + D + d0)));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint turn = 0; turn < Turns; ++turn) {
+    const uint piece = turn * Simdgroups + sg, m0 = 8 * (piece / 2), n0 = 16 * (piece % 2);
+    threadgroup float *row = products + (m0 + l.fm) * N + n0 + l.fn;
+    row[0] = c[turn][0].x;
+    row[1] = c[turn][0].y;
+    row[8] = c[turn][1].x;
+    row[9] = c[turn][1].y;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// The product of a tile's kernel: Apple7/8's register product (Register, the
+// _sgf kernels) or the MPP product.
+template <uint Rows, bool Aliased, bool Register, typename Queries>
+inline void indexer_products(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products, uint tid) {
+  if constexpr (Register)
+    indexer_tile_products_sgf<Rows>(queries, tile_k, products, tid / 32, tid % 32);
+  else
+    indexer_tile_products<Rows, Aliased>(queries, tile_k, products);
+}
+
+// Reduces the 4 heads' relu(q_h . k_b) / sqrt(kDimension) in float4 chunks and
+// stores `active_rows` rows of blocks [block0, min(limit, block0 + kScoreBlocks)).
+template <uint Rows>
+inline void indexer_store_scores(threadgroup const float *products, device float *scores, uint row_offset,
+                                 uint active_rows, uint score_stride, uint block0, uint limit, uint tid) {
+  constexpr uint GroupsPerRow = kScoreBlocks / 4;
+  constexpr uint TotalGroups = Rows * GroupsPerRow;
+  static_assert(TotalGroups <= kScoreThreads, "at most one float4 score group per thread");
+  if (tid >= TotalGroups) return;
+  const uint r = tid / GroupsPerRow, g = tid % GroupsPerRow, b = g * 4;
+  if (r >= active_rows || block0 + b >= limit) return;
+  threadgroup const float4 *p4 = reinterpret_cast<threadgroup const float4 *>(products);
+  float4 acc = max(p4[(r * kHeads + 0) * GroupsPerRow + g], 0.0f) +
+               max(p4[(r * kHeads + 1) * GroupsPerRow + g], 0.0f) +
+               max(p4[(r * kHeads + 2) * GroupsPerRow + g], 0.0f) +
+               max(p4[(r * kHeads + 3) * GroupsPerRow + g], 0.0f);
+  acc /= sqrt(float(kDimension));
+  device float *dst = scores + ulong(row_offset + r) * score_stride + block0 + b;
+  if ((score_stride & 3u) == 0 && block0 + b + 4 <= limit) {
+    *reinterpret_cast<device float4 *>(dst) = acc;
+  } else {
+    dst[0] = acc.x;
+    if (block0 + b + 1 < limit) dst[1] = acc.y;
+    if (block0 + b + 2 < limit) dst[2] = acc.z;
+    if (block0 + b + 3 < limit) dst[3] = acc.w;
+  }
+}
+
 // The tile's row `row`'s score of its key `key`.
-inline float indexer_tile_score(threadgroup const IndexerScoreTile &tile, uint row, uint key) {
+inline float indexer_tile_score(threadgroup const float *products, uint row, uint key) {
   float score = 0.0f;
-  for (uint h = 0; h < kHeads; ++h) score += max(tile.products[(row * kHeads + h) * kScoreBlocks + key], 0.0f);
+  for (uint h = 0; h < kHeads; ++h) score += max(products[(row * kHeads + h) * kScoreBlocks + key], 0.0f);
   return score / sqrt(float(kDimension));
 }
 
-// Key `key` of the tile, blocks of the index from block0: zero past `blocks`.
-inline void indexer_load_index(threadgroup IndexerScoreTile &tile, device const SplashKvPage *index_table,
-                               uint offset, uint block0, uint blocks, uint tid) {
-  for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
-    const uint block = block0 + chunk / kScoreChunks;
-    uint4 data = 0;
-    if (block < blocks)
-      data = reinterpret_cast<device const uint4 *>(indexer_block_key(index_table, offset, block))[chunk % kScoreChunks];
-    reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
+// Each of a verify lane's `rows` rows' scores of the blocks its path
+// completes, its rows by depth from the anchor's, from the products of the
+// tile whose keys are the lane's rows' block keys.
+inline void indexer_emit_own_scores(device const SplashTreeRow *tree, device float *scores,
+                                    threadgroup const float *products, uint lane_first, uint rows, uint anchor,
+                                    uint score_stride, uint tid) {
+  if (tid >= rows) return;
+  uint depth = 0;
+  for (uint rest = tree[lane_first + tid].ancestors; rest; rest &= rest - 1, ++depth)
+    if ((anchor + depth) % kBlock == kBlock - 1)
+      scores[ulong(lane_first + tid) * score_stride + (anchor + depth) / kBlock] =
+          indexer_tile_score(products, tid, ctz(rest));
+}
+
+// The run of steps of threadgroup `group` of `groups` that share out `steps`
+// steps, [x, y): empty past them.
+inline uint2 indexer_step_run(uint steps, uint group, uint groups) {
+  const uint per = (steps + groups - 1) / groups;
+  return uint2(min(steps, group * per), min(steps, group * per + per));
+}
+
+// The scores of `rows` rows of a tile, from row `row0` of the score scratch,
+// of the index's blocks below `blocks` in the steps of `run`: a step's keys,
+// staged once, for each of Parts products of Rows rows from `queries` (a
+// tile of more than one part is whole). Unless `Aliased`, the next step's
+// keys go to memory no row's scores read. An aliased tile has one part: a
+// part's products overwrite the keys the next part's product would read.
+template <uint Rows, uint Parts, bool Aliased, bool Register, typename Queries>
+inline void indexer_score_steps(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products,
+                                device const SplashKvPage *index_table, uint index_offset, device float *scores,
+                                uint row0, uint rows, uint score_stride, uint2 run, uint blocks, uint tid) {
+  static_assert(!Aliased || Parts == 1, "a part's products overwrite the keys the next part reads");
+  for (uint s = run.x; s < run.y; ++s) {
+    const uint block0 = s * kScoreBlocks;
+    indexer_load_index(tile_k, index_table, index_offset, block0, blocks, tid);
+    for (uint part = 0; part < Parts; ++part) {
+      indexer_products<Rows, Aliased, Register>(queries + part * Rows * kHeads * kDimension, tile_k, products, tid);
+      indexer_store_scores<Rows>(products, scores, row0 + part * Rows, rows - part * Rows, score_stride, block0,
+                                 blocks, tid);
+    }
+    if (Aliased && s + 1 < run.y) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-// Threadgroup per tile of kScoreRows rows of a prompt sequence's batch by
-// kScoreBlocks blocks: each row's scores of the tile's complete blocks, in
-// the score scratch's rows from the batch's first; a tile past the batch's
-// rows has none.
-#define INDEXER_SCORE(Products) \
-  threadgroup IndexerScoreTile tile;                                                                                    \
-  const uint row0 = group.y * kScoreRows, block0 = group.x * kScoreBlocks;                                              \
-  if (row0 >= p.rows) return;                                                                                           \
-  const uint last = min(p.rows, row0 + kScoreRows);                                                                     \
-  /* Rows attend sparsely past top_blocks complete blocks; complete blocks */                                           \
-  /* grow with the row. */                                                                                              \
-  const uint complete = (p.first_position + p.row_offset + last) / kBlock;                                              \
-  if (block0 >= complete || complete <= p.top_blocks) return;                                                           \
-  indexer_load_queries(tile, queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, last - row0, tid);           \
-  indexer_load_index(tile, index_table, p.index_offset, block0, complete, tid);                                         \
-  Products;                                                                                                             \
-  for (uint index = tid; index < kScoreRows * kScoreBlocks; index += kScoreThreads) {                                   \
-    const uint r = index / kScoreBlocks, b = index % kScoreBlocks;                                                      \
-    if (row0 + r >= p.rows || block0 + b >= complete) continue;                                                         \
-    scores[ulong(row0 + r) * p.score_stride + block0 + b] = indexer_tile_score(tile, r, b);                             \
+// Threadgroup per whole tile of kPrefillScoreRows rows of a prompt
+// sequence's batch, over a run of the steps of the blocks its last row
+// completes: each row's scores of them, in the score scratch's rows from the
+// batch's first. A tile none of whose rows attends sparsely scores nothing.
+#define INDEXER_SCORE_KERNEL(Name, Register)                                                                                        \
+kernel void Name(device bfloat *queries [[buffer(0)]],                                                  \
+                                device const SplashKvPage *index_table [[buffer(1)]],                   \
+                                device float *scores [[buffer(2)]],                                     \
+                                constant BlockIndexerSequenceParams &p [[buffer(3)]],                   \
+                                uint2 group [[threadgroup_position_in_grid]],                           \
+                                uint2 groups [[threadgroups_per_grid]],                                 \
+                                uint tid [[thread_index_in_threadgroup]]) {                             \
+  threadgroup IndexerPrefillScoreTile tile;                                                             \
+  const uint row0 = group.y * kPrefillScoreRows;                                                        \
+  if (row0 + kPrefillScoreRows > p.rows) return;                                                        \
+  const uint complete = (p.first_position + p.row_offset + row0 + kPrefillScoreRows) / kBlock;          \
+  const uint2 run = indexer_step_run((complete + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x);  \
+  if (complete <= p.top_blocks || run.x == run.y) return;                                               \
+  indexer_score_steps<kPrefillHalfRows, kPrefillScoreRows / kPrefillHalfRows, false, Register>(         \
+      queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, tile.k, tile.products, index_table, \
+      p.index_offset, scores, row0, kPrefillScoreRows, p.score_stride, run, complete, tid);             \
+}
+INDEXER_SCORE_KERNEL(block_indexer_score, false)
+// Apple7/8's register product.
+INDEXER_SCORE_KERNEL(block_indexer_score_sgf, true)
+#undef INDEXER_SCORE_KERNEL
+
+// The same over the batch's rows past its whole tiles of kPrefillScoreRows,
+// in tiles of kScoreRows rows, which stage their queries; a tile past the
+// batch's rows has none.
+#define INDEXER_SCORE_SMALL_KERNEL(Name, Register)                                                                                                               \
+kernel void Name(device bfloat *queries [[buffer(0)]],                                                                         \
+                                      device const SplashKvPage *index_table [[buffer(1)]],                                    \
+                                      device float *scores [[buffer(2)]],                                                      \
+                                      constant BlockIndexerSequenceParams &p [[buffer(3)]],                                    \
+                                      uint2 group [[threadgroup_position_in_grid]],                                            \
+                                      uint2 groups [[threadgroups_per_grid]],                                                  \
+                                      uint tid [[thread_index_in_threadgroup]]) {                                              \
+  threadgroup IndexerStagedScoreTile<kScoreRows> tile;                                                                         \
+  const uint row0 = p.rows / kPrefillScoreRows * kPrefillScoreRows + group.y * kScoreRows;                                     \
+  if (row0 >= p.rows) return;                                                                                                  \
+  const uint rows = min(kScoreRows, p.rows - row0);                                                                            \
+  const uint complete = (p.first_position + p.row_offset + row0 + rows) / kBlock;                                              \
+  const uint2 run = indexer_step_run((complete + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x);                         \
+  if (complete <= p.top_blocks || run.x == run.y) return;                                                                      \
+  indexer_load_queries<kScoreRows>(tile.q, queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, rows, tid);           \
+  indexer_score_steps<kScoreRows, 1, true, Register>(tile.q, tile.k, tile.products, index_table, p.index_offset, scores, row0, \
+                                           rows, p.score_stride, run, complete, tid);                                          \
+}
+INDEXER_SCORE_SMALL_KERNEL(block_indexer_score_small, false)
+INDEXER_SCORE_SMALL_KERNEL(block_indexer_score_small_sgf, true)
+#undef INDEXER_SCORE_SMALL_KERNEL
+
+// Threadgroups of a verify lane's rows on the device, in one tile of TileRows
+// rows; a row's scores sit at its row of the step. The grid's last
+// threadgroup takes the lane's rows' block keys as its keys (zero for a row
+// that completes no block) and scores, for each of its rows, every block the
+// row's path completes from the key of the path's row at the block's last
+// token; the ones before it score runs of the steps of the blocks complete
+// before the lane's anchor from the index. A lane none of whose rows can
+// attend sparsely (its last row's position bounds theirs) scores nothing. A
+// lane of TileRows rows reads its queries in device memory; a shorter one
+// stages them, zero past its rows. `lanes` holds each lane's index table.
+template <uint TileRows, bool Register>
+inline void indexer_score_tree_body(
+    device bfloat *queries, device const bfloat *block_keys, device const SplashTreeRow *tree,
+    device const SplashLaneRows *lane_rows, device float *scores, constant BlockIndexerTreeParams &p,
+    constant ulong *lanes, uint3 group, uint3 groups, uint tid, threadgroup IndexerStagedScoreTile<TileRows> &tile) {
+  const uint batch = group.z;
+  if (!indexer_lane(batch, p.lanes)) return;
+  const SplashLaneRows lane = lane_rows[batch];
+  if (!lane.rows) return;
+  const uint rows = min(TileRows, lane.rows), anchor = p.first_position[batch], history = anchor / kBlock;
+  if ((anchor + rows) / kBlock <= p.top_blocks) return;
+  const bool own = group.x + 1 == groups.x;
+  const uint2 run =
+      own ? uint2(0) : indexer_step_run((history + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x - 1);
+  if (!own && run.x == run.y) return;
+  if (own)
+    for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
+      const uint row = chunk / kScoreChunks;
+      uint4 data = 0;
+      if (row < rows && (anchor + tree[lane.first + row].depth) % kBlock == kBlock - 1)
+        data = reinterpret_cast<device const uint4 *>(block_keys +
+                                                      (ulong(lane.first) + row) * kDimension)[chunk % kScoreChunks];
+      reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
+    }
+  threadgroup bfloat *tile_k = tile.k;
+  threadgroup float *products = tile.products;
+  device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(lanes, batch);
+  const uint index_offset = p.index_offset, score_stride = p.score_stride;
+  const auto score = [&](auto lane_queries) {
+    if (own) {
+      indexer_products<TileRows, true, Register>(lane_queries, tile_k, products, tid);
+      indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
+    } else {
+      indexer_score_steps<TileRows, 1, true, Register>(lane_queries, tile_k, products, index_table, index_offset, scores,
+                                             lane.first, rows, score_stride, run, history, tid);
+    }
+  };
+  device bfloat *lane_queries = queries + ulong(lane.first) * kHeads * kDimension;
+  if (rows == TileRows) {
+    score(lane_queries);
+  } else {
+    indexer_load_queries<TileRows>(tile.q, lane_queries, rows, tid);
+    score(tile.q);
   }
-
-kernel void block_indexer_score(device const bfloat *queries [[buffer(0)]],
-                                device const SplashKvPage *index_table [[buffer(1)]],
-                                device float *scores [[buffer(2)]],
-                                constant BlockIndexerSequenceParams &p [[buffer(3)]],
-                                uint2 group [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
-  INDEXER_SCORE(indexer_tile_products(tile))
 }
 
-kernel void block_indexer_score_sgf(device const bfloat *queries [[buffer(0)]],
-                                device const SplashKvPage *index_table [[buffer(1)]],
-                                device float *scores [[buffer(2)]],
-                                constant BlockIndexerSequenceParams &p [[buffer(3)]],
-                                uint2 group [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]],
-                                    uint sg [[simdgroup_index_in_threadgroup]],
-                                    uint simd_lane [[thread_index_in_simdgroup]]) {
-  INDEXER_SCORE(indexer_tile_products_sgf(tile, sg, simd_lane))
-}
-#undef INDEXER_SCORE
-
-// Threadgroup per tile of kScoreRows rows of a verify lane's rows on the
-// device by kScoreBlocks blocks; a row's scores sit at its row of the step.
-// The grid's last tile of a row of tiles takes the lane's rows' block keys
-// as its keys (zero for a row that completes no block) and scores, for each
-// of its rows, every block the row's path completes from the key of the
-// path's row at the block's last token; the tiles before it score the blocks
-// complete before the lane's anchor from the index. A tile none of whose
-// rows can attend sparsely (its last row's position bounds theirs) scores
-// nothing.
+// The verify score kernels of a lane cap of up to kScoreRows rows and of up
+// to a verify block's.
 static_assert(SPLASH_TARGET_VERIFY_ROWS <= kScoreBlocks, "the last tile holds a key for each of a lane's rows");
-#define INDEXER_SCORE_TREE(Products) \
-  threadgroup IndexerScoreTile tile;                                                                                    \
-  const uint row0 = group.y * kScoreRows, batch = group.z;                                                              \
-  if (!indexer_lane(batch, p.lanes)) return;                                                                            \
-  const SplashLaneRows lane = lane_rows[batch];                                                                         \
-  if (row0 >= lane.rows) return;                                                                                        \
-  const uint rows = min(kScoreRows, lane.rows - row0), anchor = p.first_position[batch];                                \
-  const uint history = anchor / kBlock, block0 = group.x * kScoreBlocks;                                                \
-  const bool own = group.x + 1 == groups.x;                                                                             \
-  if ((anchor + row0 + rows) / kBlock <= p.top_blocks || (!own && block0 >= history)) return;                           \
-  const uint first = lane.first + row0;                                                                                 \
-  indexer_load_queries(tile, queries + ulong(first) * kHeads * kDimension, rows, tid);                                  \
-  if (own) {                                                                                                            \
-    for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {                               \
-      const uint row = chunk / kScoreChunks;                                                                            \
-      uint4 data = 0;                                                                                                   \
-      if (row < lane.rows && (anchor + tree[lane.first + row].depth) % kBlock == kBlock - 1)                            \
-        data = reinterpret_cast<device const uint4 *>(block_keys +                                                      \
-                                                      (ulong(lane.first) + row) * kDimension)[chunk % kScoreChunks];    \
-      reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;                                                      \
-    }                                                                                                                   \
-  } else {                                                                                                              \
-    indexer_load_index(tile, SPLASH_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3, index_table4, index_table5, index_table6, index_table7), \
-                       p.index_offset, block0, history, tid);                                                           \
-  }                                                                                                                     \
-  Products;                                                                                                             \
-  if (own) {                                                                                                            \
-    /* A row's path, its rows by depth from the anchor's. */                                                            \
-    if (tid < rows) {                                                                                                   \
-      uint depth = 0;                                                                                                   \
-      for (uint rest = tree[first + tid].ancestors; rest; rest &= rest - 1, ++depth)                                    \
-        if ((anchor + depth) % kBlock == kBlock - 1)                                                                    \
-          scores[ulong(first + tid) * p.score_stride + (anchor + depth) / kBlock] =                                     \
-              indexer_tile_score(tile, tid, ctz(rest));                                                                 \
-    }                                                                                                                   \
-    return;                                                                                                             \
-  }                                                                                                                     \
-  for (uint index = tid; index < kScoreRows * kScoreBlocks; index += kScoreThreads) {                                   \
-    const uint r = index / kScoreBlocks, b = index % kScoreBlocks;                                                      \
-    if (r >= rows || block0 + b >= history) continue;                                                                   \
-    scores[ulong(first + r) * p.score_stride + block0 + b] = indexer_tile_score(tile, r, b);                            \
+#define INDEXER_SCORE_TREE_KERNEL(Name, TileRows, Reg)                                                           \
+  kernel void Name(device bfloat *queries [[buffer(0)]], device const bfloat *block_keys [[buffer(1)]],          \
+                   device const SplashTreeRow *tree [[buffer(2)]],                                               \
+                   device const SplashLaneRows *lane_rows [[buffer(3)]], device float *scores [[buffer(4)]],     \
+                   constant BlockIndexerTreeParams &p [[buffer(5)]], constant ulong *lanes [[buffer(6)]],        \
+                   uint3 group [[threadgroup_position_in_grid]], uint3 groups [[threadgroups_per_grid]],         \
+                   uint tid [[thread_index_in_threadgroup]]) {                                                   \
+    threadgroup IndexerStagedScoreTile<TileRows> tile;                                                           \
+    indexer_score_tree_body<TileRows, Reg>(queries, block_keys, tree, lane_rows, scores, p, lanes, group, groups,     \
+                                      tid, tile);                                                                \
   }
-
-kernel void block_indexer_score_tree(device const bfloat *queries [[buffer(0)]],
-                                     device const bfloat *block_keys [[buffer(1)]],
-                                     device const SplashTreeRow *tree [[buffer(2)]],
-                                     device const SplashLaneRows *lane_rows [[buffer(3)]],
-                                     device const SplashKvPage *index_table0 [[buffer(4)]],
-                                     device const SplashKvPage *index_table1 [[buffer(5)]],
-                                     device const SplashKvPage *index_table2 [[buffer(6)]],
-                                     device const SplashKvPage *index_table3 [[buffer(7)]], device const SplashKvPage *index_table4 [[buffer(8)]], device const SplashKvPage *index_table5 [[buffer(9)]], device const SplashKvPage *index_table6 [[buffer(10)]], device const SplashKvPage *index_table7 [[buffer(11)]],
-                                     device float *scores [[buffer(12)]],
-                                     constant BlockIndexerTreeParams &p [[buffer(13)]],
-                                     uint3 group [[threadgroup_position_in_grid]],
-                                     uint3 groups [[threadgroups_per_grid]],
-                                     uint tid [[thread_index_in_threadgroup]]) {
-  INDEXER_SCORE_TREE(indexer_tile_products(tile))
-}
-
-kernel void block_indexer_score_tree_sgf(device const bfloat *queries [[buffer(0)]],
-                                     device const bfloat *block_keys [[buffer(1)]],
-                                     device const SplashTreeRow *tree [[buffer(2)]],
-                                     device const SplashLaneRows *lane_rows [[buffer(3)]],
-                                     device const SplashKvPage *index_table0 [[buffer(4)]],
-                                     device const SplashKvPage *index_table1 [[buffer(5)]],
-                                     device const SplashKvPage *index_table2 [[buffer(6)]],
-                                     device const SplashKvPage *index_table3 [[buffer(7)]], device const SplashKvPage *index_table4 [[buffer(8)]], device const SplashKvPage *index_table5 [[buffer(9)]], device const SplashKvPage *index_table6 [[buffer(10)]], device const SplashKvPage *index_table7 [[buffer(11)]],
-                                     device float *scores [[buffer(12)]],
-                                     constant BlockIndexerTreeParams &p [[buffer(13)]],
-                                     uint3 group [[threadgroup_position_in_grid]],
-                                     uint3 groups [[threadgroups_per_grid]],
-                                     uint tid [[thread_index_in_threadgroup]],
-                                         uint sg [[simdgroup_index_in_threadgroup]],
-                                         uint simd_lane [[thread_index_in_simdgroup]]) {
-  INDEXER_SCORE_TREE(indexer_tile_products_sgf(tile, sg, simd_lane))
-}
-#undef INDEXER_SCORE_TREE
+INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree, kScoreRows, false)
+INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS, false)
+// Apple7/8's register product.
+INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree_sgf, kScoreRows, true)
+INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16_sgf, SPLASH_TARGET_VERIFY_ROWS, true)
+#undef INDEXER_SCORE_TREE_KERNEL
 
 // A row's bitmap of attended blocks, a threadgroup per row. A row with at
 // most top_blocks complete blocks attends causally to all of them; past
@@ -664,35 +777,55 @@ kernel void block_indexer_score_tree_sgf(device const bfloat *queries [[buffer(0
 // towards the earlier block). In both cases it also attends to the block
 // after its complete ones (the tail), which holds its tokens past them, if
 // any. The top blocks come from a radix select of the top_blocks-th highest
-// score over its bits below the sign (a score is never negative),
-// kSelectBits a pass from the highest: every thread sums a run of the pass's
-// histogram from its top, and the runs' prefix sums find the bin of the
-// threshold. The first pass reads the row; its threshold bin's scores, a few
-// hundred of a long row, then go to threadgroup memory, where the later
-// passes run, unless more than kCandidates fall in it, when they read the
-// row again. Once a pass's bin holds just the scores still wanted, all of
-// them are taken and the select ends. Each simdgroup then writes a run of the
-// bitmap's words from ballots of 32 consecutive scores: those above the
-// threshold are taken, and of those equal to it the earliest still wanted. A row
-// writes the words the tiles that hold it list from (attention_block_lists:
-// up to their last row's tail, at most BLOCK_INDEXER_TILE_SLACK blocks past
-// its own).
-constant constexpr uint kSelectBits = 11;
+// score over its bits below the sign (a score is never negative; a pass's
+// bins take those bits alone, so a -0 or a NaN stays inside its histogram),
+// from the highest: every thread sums a run of a pass's histogram from its
+// top, and the runs' prefix sums find the bin of the threshold. The first
+// pass reads the row, kSelectBits bits. Unless more than kCandidates scores
+// fall in its bin, a second read of the row writes the bitmap, each
+// simdgroup a run of its words from ballots of 32 consecutive scores, those
+// above the bin taken, and gathers the bin's scores and their blocks into
+// threadgroup memory, where the later passes run (indexer_select_candidates,
+// as the sharded select's do over the candidates its gather wrote). With
+// more in the first bin, the later passes read the row again, kSelectBits
+// bits a pass, and a last read of the row writes the bitmap: those above the
+// threshold are taken, and of those equal to it (the same bits to the last)
+// the earliest still wanted. A row writes the words the tiles that hold it
+// list from (attention_block_lists: up to their last row's tail, at most
+// BLOCK_INDEXER_TILE_SLACK blocks past its own).
+constant constexpr uint kSelectBits = 12;
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
-constant constexpr uint kCandidates = 4096;
+// The most of the first pass's threshold bin's scores the select gathers:
+// as many, in a multiple of 128, as keep its scratch (IndexerSelectScratch)
+// within the 32 KiB of threadgroup memory a threadgroup has; 2,048 would take
+// it to 32,920 bytes.
+constant constexpr uint kCandidates = 1920;
 
-// The scratch of a select.
-struct IndexerSelectScratch {
-  atomic_uint histogram[1u << kSelectBits];
-  uint candidates[kCandidates];
-  atomic_uint candidate_count;
-  uint simd_counts[kSelectThreads / 32];
-  uint threshold[3];
+// A pass's threshold over its histogram: the bin of the `wanted`-th highest
+// value, how many of the bin's values are wanted, whether that is all of
+// them, and how many it holds. The sharded select keeps its first pass's in
+// each row's scratch (BLOCK_INDEXER_SELECT_META_OFFSET).
+struct IndexerThreshold {
+  uint bin;
+  uint wanted;
+  uint all;
+  uint count;
 };
 
-// A pass's threshold over its histogram of `bins` bins: the bin of the
-// `wanted`-th highest value and how many of it are wanted, in threshold[0]
-// and [1], and in threshold[2] whether that is all of it.
+// The scratch of a select (31,896 bytes): the histogram, and the first
+// pass's threshold bin's gathered scores and their blocks, uint2(score,
+// block).
+struct IndexerSelectScratch {
+  atomic_uint histogram[1u << kSelectBits];
+  uint2 candidates[kCandidates];
+  atomic_uint candidate_count;
+  uint simd_counts[kSelectThreads / 32];
+  IndexerThreshold threshold;
+};
+static_assert(sizeof(IndexerSelectScratch) <= 32768, "a select's scratch fits a threadgroup's threadgroup memory");
+
+// A pass's threshold over its histogram of `bins` bins, in x.threshold, which
+// holds the bin's count apart from the histogram that the next pass clears.
 template <uint Threads>
 inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, uint wanted, uint tid, uint lane,
                               uint sg) {
@@ -714,9 +847,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
   if (above < wanted && above + local >= wanted)
     for (uint j = 0; j < kRun; ++j) {
       if (above + run[j] >= wanted) {
-        x.threshold[0] = bins - 1 - (tid * kRun + j);
-        x.threshold[1] = wanted - above;
-        x.threshold[2] = run[j] == wanted - above;
+        x.threshold = {bins - 1 - (tid * kRun + j), wanted - above, run[j] == wanted - above, run[j]};
         break;
       }
       above += run[j];
@@ -724,21 +855,81 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Fast 256-thread threshold over <=256 bins (1 bin per thread, zero loop).
+// The same over at most the threadgroup's threads' bins, a bin a thread.
 inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
-                                   threadgroup uint *out, uint bins, uint wanted, uint tid, uint lane, uint sg) {
+                                   threadgroup IndexerThreshold &out, uint bins, uint wanted, uint tid, uint lane,
+                                   uint sg) {
   const uint cnt = tid < bins ? atomic_load_explicit(&hist[bins - 1 - tid], memory_order_relaxed) : 0u;
   const uint inclusive = simd_prefix_inclusive_sum(cnt);
   if (lane == 31) simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint above = inclusive - cnt;
   for (uint g = 0; g < sg; ++g) above += simd_counts[g];
-  if (above < wanted && above + cnt >= wanted) {
-    out[0] = bins - 1 - tid;
-    out[1] = wanted - above;
-    out[2] = cnt == wanted - above;
-  }
+  if (above < wanted && above + cnt >= wanted) out = {bins - 1 - tid, wanted - above, cnt == wanted - above, cnt};
   threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// The passes of a radix select over `count` gathered candidates,
+// uint2(score, block): of those whose score's bits of `equal_mask` are
+// `equal` and whose key's bits of `prefix_mask` are `prefix`, the `wanted`
+// highest keys, a bin a thread, kBits bits a pass from bit `high`, until the
+// threshold's bin holds just the keys still wanted (`all`). A candidate's
+// key is its score's bits below the sign or, among equal scores (`Ties`),
+// 0x7fffffff less its block, the highest for the earliest block.
+template <uint Threads, bool Ties, typename Candidates>
+inline void indexer_candidate_passes(Candidates candidates, uint count, int high, uint equal, uint equal_mask,
+                                     thread uint &prefix, thread uint &prefix_mask, thread uint &wanted,
+                                     thread bool &all, threadgroup IndexerSelectScratch &x, uint tid, uint lane,
+                                     uint sg) {
+  constexpr uint kBits = Threads >= 1024u ? 10u : 8u;
+  static_assert((1u << kBits) <= Threads, "a bin a thread");
+  for (; high >= 0 && !all; high -= int(kBits)) {
+    const uint width = min(kBits, uint(high) + 1), shift = uint(high) + 1 - width;
+    const uint bins = 1u << width;
+    if (tid < bins) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < count; i += Threads) {
+      const uint2 candidate = candidates[i];
+      const uint key = Ties ? 0x7fffffffu - candidate.y : candidate.x;
+      if ((candidate.x & equal_mask) == equal && (key & prefix_mask) == prefix)
+        atomic_fetch_add_explicit(&x.histogram[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    indexer_fast_threshold(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefix_mask |= (bins - 1) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0;
+  }
+}
+
+// The passes after a row's first over the `count` scores of its threshold
+// bin, gathered with their blocks into `candidates` (uint2(score, block), in
+// threadgroup or device memory), `wanted` of them wanted, their bits of
+// `prefix_mask` the bin's `prefix`, from bit `high` down: sets in the row's
+// bitmap, whose other bits are written, the bits of the blocks of those above
+// the threshold and, of those equal to it (the same bits to the last), the
+// earliest still wanted, which passes over their blocks find.
+template <uint Threads, typename Candidates>
+inline void indexer_select_candidates(Candidates candidates, uint count, int high, uint prefix, uint prefix_mask,
+                                      uint wanted, device uint *bits, threadgroup IndexerSelectScratch &x, uint tid,
+                                      uint lane, uint sg) {
+  bool all = false;
+  indexer_candidate_passes<Threads, false>(candidates, count, high, 0u, 0u, prefix, prefix_mask, wanted, all, x, tid,
+                                           lane, sg);
+  uint earliest = 0, earliest_mask = 0;
+  if (!all)
+    indexer_candidate_passes<Threads, true>(candidates, count, 30, prefix, prefix_mask, earliest, earliest_mask,
+                                            wanted, all, x, tid, lane, sg);
+  // After the bitmap's words, which the threadgroup may have written.
+  threadgroup_barrier(mem_flags::mem_device);
+  device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
+  for (uint i = tid; i < count; i += Threads) {
+    const uint2 candidate = candidates[i];
+    const uint v = candidate.x & prefix_mask;
+    if (v > prefix || (v == prefix && ((0x7fffffffu - candidate.y) & earliest_mask) >= earliest))
+      atomic_fetch_or_explicit(&atomic_bits[candidate.y / 32], 1u << (candidate.y % 32), memory_order_relaxed);
+  }
 }
 
 // Words [0, words) of the bitmap of a row with `complete` complete blocks,
@@ -747,6 +938,7 @@ template <uint Threads>
 inline void indexer_select_row(device const float *s, uint complete, uint words, device uint *bits, uint top_blocks,
                                threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
   constexpr uint kBins = 1u << kSelectBits;
+  constexpr uint kSimdgroups = Threads / 32;
   if (complete <= top_blocks) {
     // Blocks 0..complete, the tail included; later bits stay clear.
     for (uint w = tid; w < words; w += Threads) {
@@ -756,52 +948,66 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     }
     return;
   }
-  uint prefix = 0, prefix_mask = 0, wanted = top_blocks;
-  bool gathered = false, all = false;
-  for (int high = 30; high >= 0 && !all; high -= int(kSelectBits)) {
+  // The first pass, over the row.
+  for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr uint kShift0 = 31 - kSelectBits;
+  for (uint b = tid; b < complete; b += Threads)
+    atomic_fetch_add_explicit(&x.histogram[(as_type<uint>(s[b]) >> kShift0) & (kBins - 1)], 1u,
+                              memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  indexer_threshold<Threads>(x, kBins, top_blocks, tid, lane, sg);
+  const IndexerThreshold threshold = x.threshold;
+  const uint bin0 = threshold.bin;
+  uint prefix = bin0 << kShift0;
+  uint prefix_mask = (kBins - 1) << kShift0;
+  uint wanted = threshold.wanted;
+  bool all = threshold.all != 0;
+  // The second read of the row, its later passes over the first bin's
+  // scores.
+  if (all || threshold.count <= kCandidates) {
+    if (!all && tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint per = (words + kSimdgroups - 1) / kSimdgroups;
+    const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32 + lane;
+      const uint v = b < complete ? as_type<uint>(s[b]) : 0u;
+      const uint top = (v >> kShift0) & (kBins - 1);
+      const bool take = b < complete && (all ? top >= bin0 : top > bin0);
+      uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+      if (w == complete / 32) word |= 1u << (complete % 32);
+      if (lane == 0) bits[w] = word;
+      if (!all && b < complete && top == bin0)
+        x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = uint2(v, b);
+    }
+    if (all) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    indexer_select_candidates<Threads>(x.candidates, atomic_load_explicit(&x.candidate_count, memory_order_relaxed),
+                                       30 - int(kSelectBits), prefix, prefix_mask, wanted, bits, x, tid, lane, sg);
+    return;
+  }
+  // With more in the first bin, the later passes over the row.
+  for (int high = 30 - int(kSelectBits); high >= 0 && !all; high -= int(kSelectBits)) {
     const uint width = min(kSelectBits, uint(high) + 1), shift = uint(high) + 1 - width;
     const uint bins = 1u << width;
-    for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+    for (uint i = tid; i < bins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gathered) {
-      const uint count = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
-      for (uint i = tid; i < count; i += Threads) {
-        const uint v = x.candidates[i];
-        if ((v & prefix_mask) == prefix)
-          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-      }
-    } else {
-      for (uint b = tid; b < complete; b += Threads) {
-        const uint v = as_type<uint>(s[b]);
-        if ((v & prefix_mask) == prefix)
-          atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-      }
+    for (uint b = tid; b < complete; b += Threads) {
+      const uint v = as_type<uint>(s[b]);
+      if ((v & prefix_mask) == prefix)
+        atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     indexer_threshold<Threads>(x, bins, wanted, tid, lane, sg);
-    prefix |= x.threshold[0] << shift;
+    prefix |= x.threshold.bin << shift;
     prefix_mask |= (bins - 1) << shift;
-    wanted = x.threshold[1];
-    all = x.threshold[2];
-    // The first pass's bin, if it holds fewer than kCandidates scores, for
-    // the passes after it.
-    if (high == 30 && !all &&
-        atomic_load_explicit(&x.histogram[x.threshold[0]], memory_order_relaxed) <= kCandidates) {
-      if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint b = tid; b < complete; b += Threads) {
-        const uint v = as_type<uint>(s[b]);
-        if ((v & prefix_mask) == prefix)
-          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v;
-      }
-      gathered = true;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0;
   }
-  // Each simdgroup writes a run of whole words, a ballot of 32 consecutive
-  // scores each. Unless every score equal to the threshold is taken, a pass
-  // first counts each run's, so that the earliest are.
-  constexpr uint kSimdgroups = Threads / 32;
+  // The last read of the row: each simdgroup writes a run of whole words, a
+  // ballot of 32 consecutive scores each. Unless every score equal to the
+  // threshold is taken, it first counts each run's, so that the earliest are.
   const uint per = (words + kSimdgroups - 1) / kSimdgroups;
   const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
   uint before = 0;
@@ -850,13 +1056,16 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
 constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
 constant constexpr uint kShardBins = BLOCK_INDEXER_SELECT_HIST_BINS;
 constant constexpr uint kShardMaxCands = BLOCK_INDEXER_SELECT_MAX_CANDIDATES;
-static_assert(kShardBins == (1u << kSelectBits), "sharded pass-1 histogram matches radix width");
+// The sharded first pass bins a score's bits below the sign from kShardShift.
+constant constexpr uint kShardShift = 20;
+static_assert(kShardBins == 1u << (31 - kShardShift), "the sharded first pass's bins are a score's top bits");
 
 inline device uchar *indexer_select_row_scratch(device uchar *scratch, uint row) {
   return scratch + ulong(row) * BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
 }
 
-// Pass 1 of sharded long-context tree selection: each shard (group.x) scans a
+// The first of sharded long-context tree selection's dispatches (hist, thresh,
+// gather, select_tree): each shard (group.x) scans a
 // word-aligned slice of row group.y's scores with coalesced uint4 loads and a
 // 4-way replicated threadgroup histogram, writing its per-shard 2048-bin
 // histogram into scratch without needing a separate zeroing dispatch.
@@ -899,20 +1108,21 @@ kernel void block_indexer_select_hist_tree(device const float *scores [[buffer(0
         for (uint c = 0; c < 4; ++c) {
           const uint v = vals[c];
           if (v == 0u) ++zeros;
-          else atomic_fetch_add_explicit(&hist[replica][(v >> 20) & (kShardBins - 1)], 1u, memory_order_relaxed);
+          else
+            atomic_fetch_add_explicit(&hist[replica][(v >> kShardShift) & (kShardBins - 1)], 1u, memory_order_relaxed);
         }
       }
       const uint tail = b0 + quads * 4 + tid;
       if (tail < b1) {
         const uint v = as_type<uint>(s[tail]);
         if (v == 0u) ++zeros;
-        else atomic_fetch_add_explicit(&hist[replica][(v >> 20) & (kShardBins - 1)], 1u, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&hist[replica][(v >> kShardShift) & (kShardBins - 1)], 1u, memory_order_relaxed);
       }
     } else {
       for (uint b = b0 + tid; b < b1; b += kShardThreads) {
         const uint v = as_type<uint>(s[b]);
         if (v == 0u) ++zeros;
-        else atomic_fetch_add_explicit(&hist[replica][(v >> 20) & (kShardBins - 1)], 1u, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&hist[replica][(v >> kShardShift) & (kShardBins - 1)], 1u, memory_order_relaxed);
       }
     }
   }
@@ -928,16 +1138,12 @@ kernel void block_indexer_select_hist_tree(device const float *scores [[buffer(0
                     atomic_load_explicit(&hist[2][bin], memory_order_relaxed) +
                     atomic_load_explicit(&hist[3][bin], memory_order_relaxed);
   }
-  if (shard == 0 && tid == 0) {
-    device atomic_uint *cand_count =
-        reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
-    atomic_store_explicit(cand_count, 0u, memory_order_relaxed);
-  }
 }
 
-// Reduces a row's per-shard histograms once into uint4(tbin, wanted, all,
-// bin_count) and resets cand_count so every gather shard reads 16 bytes instead
-// of re-summing the shard histograms.
+// Reduces a row's per-shard histograms once into its first pass's threshold
+// (IndexerThreshold), so that every gather shard reads 16 bytes instead of
+// re-summing the shard histograms, and resets cand_count, the count of the
+// candidates the gather writes.
 kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[buffer(0)]],
                                              device const SplashLaneRows *lane_rows [[buffer(1)]],
                                              device uchar *scratch [[buffer(2)]],
@@ -976,10 +1182,9 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   if (above < p.top_blocks && above + local >= p.top_blocks) {
     for (uint j = 0; j < kRun; ++j) {
       if (above + run[j] >= p.top_blocks) {
-        const uint tbin = kShardBins - 1 - (tid * kRun + j);
         const uint wanted = p.top_blocks - above;
-        *reinterpret_cast<device uint4 *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) =
-            uint4(tbin, wanted, run[j] == wanted ? 1u : 0u, run[j]);
+        *reinterpret_cast<device IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET) =
+            {kShardBins - 1 - (tid * kRun + j), wanted, run[j] == wanted, run[j]};
         break;
       }
       above += run[j];
@@ -992,10 +1197,12 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   }
 }
 
-// Pass 2 of sharded long-context tree selection: each shard reads the 16-byte
-// threshold metadata, emits its slice of bitmap words for all scores strictly
-// above or below the pass-1 threshold bin, and gathers (score_bits, block_idx)
-// candidates inside the threshold bin for finalize.
+// The gather of sharded long-context tree selection, after thresh: each shard
+// reads the 16-byte threshold metadata, emits its slice of bitmap words for all
+// scores strictly above or below the first pass's threshold bin, and gathers
+// (score_bits, block_idx) candidates inside the threshold bin for
+// block_indexer_select_tree. Where more than kShardMaxCands scores fall in
+// that bin it writes nothing, and select_tree selects the row alone.
 kernel void block_indexer_select_gather_tree(device const float *scores [[buffer(0)]],
                                              device const SplashTreeRow *tree [[buffer(1)]],
                                              device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -1027,11 +1234,11 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
     return;
   }
   device uchar *row_scratch = indexer_select_row_scratch(scratch, row);
-  const uint4 meta = *reinterpret_cast<device const uint4 *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
-  const uint tbin = meta.x;
-  const bool all = meta.z != 0;
-  const uint bin_count = meta.w;
-  if (!all && bin_count > kShardMaxCands) return;
+  const IndexerThreshold threshold =
+      *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+  const uint tbin = threshold.bin;
+  const bool all = threshold.all != 0;
+  if (!all && threshold.count > kShardMaxCands) return;
   device const float *s = scores + ulong(row) * p.score_stride;
   device atomic_uint *cand_count =
       reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
@@ -1039,7 +1246,7 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
   for (uint w = w0 + sg; w < w1; w += kSimdgroups) {
     const uint b = w * 32 + lane;
     const uint v = b < complete ? as_type<uint>(s[b]) : 0u;
-    const uint bin = (v >> 20) & (kShardBins - 1);
+    const uint bin = (v >> kShardShift) & (kShardBins - 1);
     const bool gt = b < complete && bin > tbin;
     const bool eq = b < complete && bin == tbin;
     uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(gt || (all && eq))));
@@ -1060,15 +1267,15 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
   }
 }
 
-// The same for a verify lane's rows on the device, a row at its anchor's
-// position plus its depth. Its K/V sit at the slots of the lane's rows from
-// the anchor's (metal/abi/VerifyTree.h), so its bitmap names the blocks of
-// slots it reads: below the anchor's block the blocks it attends, and from
-// that block on the blocks of the slots of its path's rows in blocks it
-// attends, which it writes as its row mask (a bit per row of its lane), and,
-// as a chain's do, the words the tiles that hold it list from, by its slot.
-// The anchor's block holds the slots of the lane's first rows, at positions
-// in it whatever their depths, so its bit is the block's, as below it.
+// block_indexer_select's selection for a verify lane's rows on the device, a
+// row at its anchor's position plus its depth. Its K/V sit at the slots of the
+// lane's rows from the anchor's (metal/abi/VerifyTree.h), so its bitmap names
+// the blocks of slots it reads: below the anchor's block the blocks it attends,
+// and from that block on the blocks of the slots of its path's rows in blocks
+// it attends, which it writes as its row mask (a bit per row of its lane), and,
+// as a chain's do, the words the tiles that hold it list from, by its slot. The
+// anchor's block holds the slots of the lane's first rows, at positions in it
+// whatever their depths, so its bit is the block's, as below it.
 kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       device const SplashTreeRow *tree [[buffer(1)]],
                                       device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -1091,83 +1298,24 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
   const uint words = min(p.mask_words, ((slot + 1) / kBlock + BLOCK_INDEXER_TILE_SLACK) / 32 + 1);
   device uint *bits = mask + ulong(row) * p.mask_words;
   if (p.select_shards > 1) {
-    // Launched with kShardThreads (256): resolve the gathered threshold-bin
-    // candidates using fast 256-bin (1 bin/thread) radix passes.
+    // Launched with kShardThreads (256). Unless more than kShardMaxCands
+    // scores fall in the first pass's threshold bin, the gather wrote the
+    // bitmap but for that bin's blocks and gathered its scores and blocks;
+    // past that, the single select reads the row.
     bool done = complete <= p.top_blocks;
     if (!done) {
       device uchar *row_scratch = indexer_select_row_scratch(select_scratch, row);
-      const uint4 meta = *reinterpret_cast<device const uint4 *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
-      const uint tbin = meta.x;
-      uint wanted = meta.y;
-      bool all = meta.z != 0;
-      const uint bin_count = meta.w;
-      if (all) {
+      const IndexerThreshold threshold =
+          *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+      if (threshold.all) {
         done = true;
-      } else if (bin_count <= kShardMaxCands) {
-        uint prefix = tbin << 20;
-        uint prefix_mask = (kShardBins - 1) << 20;
-        device atomic_uint *cand_count_ptr =
+      } else if (threshold.count <= kShardMaxCands) {
+        device atomic_uint *count =
             reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
-        device const uint2 *cands =
-            reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET);
-        const uint count = atomic_load_explicit(cand_count_ptr, memory_order_relaxed);
-        constexpr uint kFastBits = 8;
-        for (int high = 19; high >= 0 && !all; high -= int(kFastBits)) {
-          const uint width = min(kFastBits, uint(high) + 1), shift = uint(high) + 1 - width;
-          const uint bins = 1u << width;
-          atomic_store_explicit(&scratch.histogram[tid], 0u, memory_order_relaxed);
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          for (uint i = tid; i < count; i += kShardThreads) {
-            const uint v = cands[i].x;
-            if ((v & prefix_mask) == prefix)
-              atomic_fetch_add_explicit(&scratch.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          indexer_fast_threshold(scratch.histogram, scratch.simd_counts, scratch.threshold, bins, wanted, tid, lane,
-                                 sg);
-          prefix |= scratch.threshold[0] << shift;
-          prefix_mask |= (bins - 1) << shift;
-          wanted = scratch.threshold[1];
-          all = scratch.threshold[2] != 0;
-        }
-        device atomic_uint *bits_atomic = reinterpret_cast<device atomic_uint *>(bits);
-        for (uint i = tid; i < count; i += kShardThreads) {
-          const uint2 entry = cands[i];
-          const uint v = entry.x & prefix_mask;
-          if (v > prefix || (all && v == prefix))
-            atomic_fetch_or_explicit(&bits_atomic[entry.y / 32], 1u << (entry.y % 32), memory_order_relaxed);
-        }
-        if (!all) {
-          uint tie_prefix = 0, tie_mask = 0, tie_wanted = wanted;
-          bool tie_all = false;
-          for (int high = 30; high >= 0 && !tie_all; high -= int(kFastBits)) {
-            const uint width = min(kFastBits, uint(high) + 1), shift = uint(high) + 1 - width;
-            const uint bins = 1u << width;
-            atomic_store_explicit(&scratch.histogram[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < count; i += kShardThreads) {
-              const uint2 entry = cands[i];
-              if ((entry.x & prefix_mask) == prefix) {
-                const uint inv_b = 0x7fffffffu - entry.y;
-                if ((inv_b & tie_mask) == tie_prefix)
-                  atomic_fetch_add_explicit(&scratch.histogram[(inv_b >> shift) & (bins - 1)], 1u,
-                                            memory_order_relaxed);
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            indexer_fast_threshold(scratch.histogram, scratch.simd_counts, scratch.threshold, bins, tie_wanted, tid,
-                                   lane, sg);
-            tie_prefix |= scratch.threshold[0] << shift;
-            tie_mask |= (bins - 1) << shift;
-            tie_wanted = scratch.threshold[1];
-            tie_all = scratch.threshold[2] != 0;
-          }
-          for (uint i = tid; i < count; i += kShardThreads) {
-            const uint2 entry = cands[i];
-            if ((entry.x & prefix_mask) == prefix && ((0x7fffffffu - entry.y) & tie_mask) >= tie_prefix)
-              atomic_fetch_or_explicit(&bits_atomic[entry.y / 32], 1u << (entry.y % 32), memory_order_relaxed);
-          }
-        }
+        indexer_select_candidates<kShardThreads>(
+            reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET),
+            atomic_load_explicit(count, memory_order_relaxed), int(kShardShift) - 1, threshold.bin << kShardShift,
+            (kShardBins - 1) << kShardShift, threshold.wanted, bits, scratch, tid, lane, sg);
         done = true;
       }
     }

@@ -54,7 +54,7 @@ constant uint kMmaMoeFormat3 [[function_constant(3)]];
 // runs every tile on the MMA of its live rows, so that a row's bits do not depend on the rows that share its tile. The
 // shipped library does not hold it here: the linker would then reorder the declarations of moe_gguf.metal's kernels.
 #ifdef SPLASH_MMA_STAGED_TILES
-constant bool kMoeStagedOnly [[function_constant(6)]];
+constant bool kMoeStagedOnly [[function_constant(MOE_CONSTANT_STAGED_ONLY)]];
 constant bool kMmaMoeColumnTiles = !is_function_constant_defined(kMoeStagedOnly) || !kMoeStagedOnly;
 #else
 constant constexpr bool kMmaMoeColumnTiles = true;

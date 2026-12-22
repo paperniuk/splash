@@ -7,6 +7,7 @@
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MessageGate.h"
 #include "metal/abi/MoE.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
@@ -159,9 +160,6 @@ constexpr uint32_t kBufferArgumentEntries = 31;
 // The GPU's cache line, which a host step's beside dispatches share with no
 // buffer its work writes (EventStep::beside).
 constexpr uint64_t kCacheLineBytes = 128;
-// The most bytes setBytes passes, which bounds an address table
-// (AddressTable) to 512 addresses.
-constexpr uint64_t kBytesArgumentLimit = 4096;
 // How long a ticket waits for its command before it asks the watchdog.
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
 // The queue's outstanding command buffers; a command takes one, and one more
@@ -367,9 +365,14 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
-    if (name.starts_with("block_residual_mix") && name.find("_rows") == std::string_view::npos &&
-        name.find("_sums") == std::string_view::npos && name.find("_chunks") == std::string_view::npos)
+    if (name.starts_with("block_residual_mix"))
         return BLOCK_RESIDUAL_MIX_THREADS;
+    // The gates' whole 16-row tile takes a simdgroup a worker's columns: 768
+    // threads for a 2,304-value row, where the M1 Pro compiles it for 384. The
+    // sliced tiles keep their own limit (576 at F32), which plans' four or six
+    // slices fit; forced to 768, the F32 apply of three gates took 13% longer.
+    if (name == "message_gate_apply_f32_m16" || name == "message_gate_apply_bf16_m16")
+        return 32 * MESSAGE_GATE_MAXIMUM_WORKERS;
     return 0;
 }
 
@@ -388,10 +391,19 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
 // (is_function_constant_defined, as kMoeStagedOnly) are not counted. The check
 // reads the function's declarations once per pipeline created, never per
 // dispatch.
+//
+// On Apple7/8 a function with an Apple7/8 instance in the library (`name`
+// plus "_apple7") compiles as that instance under the same pipeline name, so
+// that no op or plan tells the families apart: the block residual mixes'
+// precise scores.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
                                            [[maybe_unused]] bool stagedExpertTiles, bool apple7Or8) {
     NSString *key = checkedNSString(name, "pipeline name");
+    if (apple7Or8) {
+        NSString *apple7 = [key stringByAppendingString:@"_apple7"];
+        if ([source.functionNames containsObject:apple7]) key = apple7;
+    }
     id<MTLFunction> function = nil;
     if (apple7Or8) {
         function = [source newFunctionWithName:key];
@@ -559,7 +571,14 @@ struct BackendAsyncState {
         : commandWatchdog(commandTimeoutSeconds) {}
 
     __strong id<MTLDevice> device = nil;
-    mutable std::atomic<uint64_t> deviceCurrentAllocatedBytes{0};
+    // The backend's own buffers, which Metal's count of the process's memory
+    // includes.
+    std::shared_ptr<const AllocationAccounting> accounting;
+    // Metal's count less the backend's own buffers at the last sample: the
+    // pipelines, command buffers and other memory Metal holds for the
+    // process. Signed, so that a sample reports Metal's count as it is, even
+    // below the backend's (the memory audit's accounting check).
+    mutable std::atomic<int64_t> deviceUntrackedBytes{0};
     mutable std::atomic<uint64_t> devicePeakAllocatedBytes{0};
     std::atomic<bool> healthy{true};
     mutable std::mutex healthMutex;
@@ -613,8 +632,10 @@ struct BackendAsyncState {
 
     void sampleDeviceMemory() const noexcept {
         if (!device) return;
-        uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
-        deviceCurrentAllocatedBytes.store(current, std::memory_order_relaxed);
+        const uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
+        const uint64_t own = accounting->allocatedBytes.load(std::memory_order_relaxed);
+        deviceUntrackedBytes.store(static_cast<int64_t>(current) - static_cast<int64_t>(own),
+                                   std::memory_order_relaxed);
         raisePeak(devicePeakAllocatedBytes, current);
     }
 
@@ -2742,6 +2763,13 @@ bool MetalBuffer::sameView(const MetalBuffer &other) const noexcept {
            impl_->lengthBytes == other.impl_->lengthBytes;
 }
 
+bool MetalBuffer::overlaps(const MetalBuffer &other, uint64_t bytes, uint64_t otherBytes) const noexcept {
+    return bytes && otherBytes && impl_ && other.impl_ &&
+           impl_->allocation == other.impl_->allocation &&
+           impl_->offsetBytes < other.impl_->offsetBytes + otherBytes &&
+           other.impl_->offsetBytes < impl_->offsetBytes + bytes;
+}
+
 BufferStorage MetalBuffer::storage() const noexcept {
     return impl_ ? impl_->allocation->storage : BufferStorage::Shared;
 }
@@ -2831,6 +2859,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             throw MetalBackendError(*impl_->capabilities.validationMessage());
         }
         impl_->asyncState->device = impl_->device;
+        impl_->asyncState->accounting = impl_->accounting;
         // A command takes one Metal command buffer, and one more per buffer
         // its event steps add (addedBuffers), and creating one waits while
         // the queue's limit of them is outstanding. The buffers a command
@@ -2870,9 +2899,11 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
                     AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
                 // Cached atomics only: reading device.currentAllocatedSize can
                 // synchronize with an active GPU command (memoryStats).
-                now.allocatedBytes = std::max(
-                    accounting->allocatedBytes.load(std::memory_order_relaxed),
-                    state->deviceCurrentAllocatedBytes.load(std::memory_order_relaxed));
+                // Metal's count is the backend's buffers plus the untracked
+                // memory at the last sample; never below the buffers alone.
+                const int64_t untracked = state->deviceUntrackedBytes.load(std::memory_order_relaxed);
+                now.allocatedBytes = accounting->allocatedBytes.load(std::memory_order_relaxed) +
+                                     static_cast<uint64_t>(std::max<int64_t>(untracked, 0));
                 now.workingSetBytes = workingSetBytes;
                 now.memoryPressure = systemMemoryPressure();
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
@@ -3019,6 +3050,25 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
+}
+
+void MetalBackend::restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                                 std::string_view what) {
+    uint64_t bytes = 0;
+    for (const MetalBuffer &buffer : buffers) bytes += buffer.sizeBytes();
+    size_t restored = 0;
+    const AllocationResult admitted = admit(bytes, [&] {
+        try {
+            for (; restored < buffers.size(); ++restored) restoreMemory(buffers[restored]);
+        } catch (const MetalAllocationError &) {
+            while (restored) releaseMemory(buffers[--restored]);
+            throw;
+        }
+    });
+    if (!admitted)
+        throw MetalAllocationError("unable to restore " + std::string(what) + ": " +
+                                       allocationFailureName(admitted.failure),
+                                   admitted.failure);
 }
 
 void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const MetalBuffer> reached) {
@@ -3187,14 +3237,17 @@ uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept {
 
 MetalMemoryStats MetalBackend::memoryStats() const noexcept {
     // Reading MTLDevice.currentAllocatedSize can synchronize with an active
-    // command on some Apple GPUs. Every allocation and command lifecycle
-    // boundary already samples it, so status must use the cached atomic value
-    // rather than turning a control-plane query into a GPU barrier.
+    // command on some Apple GPUs, so a control-plane query must not read it.
+    // The device count is the backend's own buffers as they are now, which a
+    // buffer freed by destruction leaves at once, and the rest as the last
+    // allocation or command lifecycle boundary sampled it.
+    const uint64_t allocated = impl_->accounting->allocatedBytes.load(std::memory_order_relaxed);
+    const int64_t device = static_cast<int64_t>(allocated) +
+                           impl_->asyncState->deviceUntrackedBytes.load(std::memory_order_relaxed);
     return {
-        impl_->accounting->allocatedBytes.load(std::memory_order_relaxed),
+        allocated,
         impl_->accounting->peakAllocatedBytes.load(std::memory_order_relaxed),
-        impl_->asyncState->deviceCurrentAllocatedBytes.load(
-            std::memory_order_relaxed),
+        static_cast<uint64_t>(std::max<int64_t>(device, 0)),
         impl_->asyncState->devicePeakAllocatedBytes.load(
             std::memory_order_relaxed),
     };

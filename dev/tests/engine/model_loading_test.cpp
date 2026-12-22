@@ -4,7 +4,7 @@
 #include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestGguf.hpp"
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
@@ -130,7 +130,7 @@ splash::model::ImagePlan fileImage(const std::filesystem::path &path, std::strin
 
 void testStartupCapabilities() {
     using splash::model::ExecutionLimits;
-    require(ExecutionLimits::maximumBatchWidth == 8 &&
+    require(ExecutionLimits::maximumBatchWidth == 64 &&
                 ExecutionLimits::prefillTokenBudget == 2048 &&
                 ExecutionLimits::draftQueryRows == 8 &&
                 ExecutionLimits::draftProposalTokens == 7 &&
@@ -853,8 +853,9 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
 // An MLX target loads as block images: each quantized module in the format of
 // its tensors, GDN alpha and beta of two formats as F32, bf16 norms and
 // grouped GDN value heads, and streamableWeights plans the bytes it loads. A
-// raw checkpoint, whose convolution mlx-lm has not sanitized, is refused; a
-// head mlx-lm left unquantized, BF16 or F16, loads under --weights auto, the
+// raw checkpoint, whose convolution mlx-lm has not sanitized ([C, 1, K] for
+// [C, K, 1], the same bytes), loads the same convolution; a head mlx-lm left
+// unquantized, BF16 or F16, loads under --weights auto, the
 // default, as the Q8_0 rows the reference GGUF quantization of Q8_0 makes of
 // its values, and under original as its values as stored, in its own format;
 // a bf16 token table as its bf16 rows.
@@ -904,10 +905,15 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
     for (splash::test::SyntheticTensor &tensor : raw)
         if (tensor.name.ends_with("conv1d.weight")) tensor.shape = {tensor.shape[0], 1, tensor.shape[1]};
     splash::test::writeSyntheticShard(root / "target" / "model.safetensors", raw);
-    rejects([&] { static_cast<void>(loadModel(backend, root, descriptor)); },
-            "source tensor type or shape does not match: "
-            "language_model.model.layers.0.linear_attn.conv1d.weight",
-            "a raw checkpoint's convolution was accepted");
+    {
+        const auto rawModel = loadModel(backend, root, descriptor);
+        const MetalBuffer &loaded = std::get<QwenGdnWeights>(
+            std::get<Qwen3_8Weights>(rawModel.target).layers[0].mixer).convolutionWeights;
+        require(loaded.contents() && gdn.convolutionWeights.contents() &&
+                    loaded.sizeBytes() == gdn.convolutionWeights.sizeBytes() &&
+                    std::memcmp(loaded.contents(), gdn.convolutionWeights.contents(), loaded.sizeBytes()) == 0,
+                "a raw checkpoint's convolution did not load as its sanitized one");
+    }
 
     // The same checkpoint with its attention q and k norms at `value`: nearer
     // the family's mean less 1 (Qwen3.8-27B's 1.491 less 1), its norms are
@@ -2383,7 +2389,7 @@ void testSyntheticFloat16Checkpoint(MetalBackend &backend, const std::filesystem
                     : widened ? static_cast<float>(int((i * 11u + seed) % 15u) - 7) * 0.25f
                               : (static_cast<float>(int((i * 19u + seed) % 23u) - 11) * 0.1f + 0.03125f);
                 const uint16_t h = gguf_reference::f2h(value);
-                const uint16_t b = splash::model::roundBfloat16(splash::model::widenFloat16(h));
+                const uint16_t b = splash::roundBfloat16(splash::widenFloat16(h));
                 std::memcpy(f16Bytes.data() + 2 * i, &h, 2);
                 std::memcpy(bf16Bytes.data() + 2 * i, &b, 2);
             }
@@ -2423,7 +2429,7 @@ void testSyntheticFloat16Checkpoint(MetalBackend &backend, const std::filesystem
     for (uint64_t i = 0; i < routerValues; ++i) {
         const uint16_t h = gguf_reference::f2h(static_cast<float>(int(i % 23u) - 11) * 0.1f + 0.03125f);
         std::memcpy(routerF16.data() + 2 * i, &h, 2);
-        routerExpectedF32[i] = splash::model::widenFloat16(h);
+        routerExpectedF32[i] = splash::widenFloat16(h);
     }
     for (SyntheticTensor &t : unquantized) {
         if (t.name.ends_with("embed_tokens.weight")) {

@@ -299,3 +299,5 @@ using DenseAttentionKernel = void(device bfloat *, device bfloat *, device bfloa
                                   constant DenseAttentionParams &, uint2, uint, uint);
 template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel dense_attention_mma<64>;
 template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
+// Muse Glimmer's vision heads.
+template [[host_name("dense_attention_mma_96")]] kernel DenseAttentionKernel dense_attention_mma<96>;
