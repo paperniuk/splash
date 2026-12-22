@@ -89,6 +89,8 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("usage: norm-table METALLIB");
     MetalBackend backend(argv[1]);
     for (const LinearInput layout : {LinearInput::Table16, LinearInput::Table16F})
+      // Table16F, the fp32 table, is Apple7/8's alone: no Apple9 step prepares it.
+      if (layout == LinearInput::Table16 || backend.capabilities().isApple7Or8())
       for (const uint32_t width : {1024U, 2048U, 2560U, 5120U, 6144U, 17408U})
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
           for (const bool float32 : {false, true})

@@ -47,14 +47,16 @@ struct Readers final {
   std::function<double(uint32_t rows, double standIn)> split;
 };
 // The split's timings at the channel units of `units` nearest two shares,
-// each split layer less the GPU alone read right before it, in the state its
-// command finds the GPU in: the GPU's pace moves as the ANE's programs
-// compile (an M4 MacBook Air read 352.9 ms a full chunk's FFN layer first and
-// 470 once it settled), and a GPU alone read earlier made the split layers
-// longer by the difference. The GPU alone the fit's gate takes is the high
-// share's, read last, beside the timings that set the units it chooses.
-// `rows` are a full chunk's.
-[[nodiscard]] Timings time(uint32_t units, uint32_t rows, const Readers &read);
+// the high one's at most `limited`, which every Mac's Neural Engine compiles
+// (ops::AneFfn::limitedUnits), and the low one's at most half the high one's,
+// rounded up, so that the two stay apart; each split layer less the GPU
+// alone read right before it, in the state its command finds the GPU in: the
+// GPU's pace moves as the ANE's programs compile (an M4 MacBook Air read
+// 352.9 ms a full chunk's FFN layer first and 470 once it settled), and a GPU
+// alone read earlier made the split layers longer by the difference. The GPU
+// alone the fit's gate takes is the high share's, read last, beside the
+// timings that set the units it chooses. `rows` are a full chunk's.
+[[nodiscard]] Timings time(uint32_t units, uint32_t rows, const Readers &read, uint32_t limited);
 // The same of a split of `aneUnits` alone, with the GPU alone read beside it.
 [[nodiscard]] Timing time(uint32_t aneUnits, uint32_t units, uint32_t rows, const Readers &read);
 
@@ -148,7 +150,8 @@ struct ChunkTimings final {
 // start beside other work, or on a GPU whose pace moved, would decide for
 // every later one. Beside it, how many starts in a row the Neural Engine
 // refused a split of the model (ane::Refused, in calibration's timings as in
-// the split's check), kept without a split too: a start whose split serves
+// the split's check, or two steps that gave way to a split that then gains
+// too little), kept without a split too: a start whose split serves
 // keeps its record with none, a record of one refusal calibrates again, and
 // the next refusal leaves kRefusals, the GPU alone, so that a split the
 // Neural Engine refuses each time costs two calibrations at most, not one

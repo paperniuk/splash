@@ -277,7 +277,7 @@ DENSE_MMA_TILE(dense_linear_mma_m64n128, 64, 128)
 DENSE_MMA_TILE(dense_linear_mma_m32n256, 32, 256)
 #undef DENSE_MMA_TILE
 DENSE_MMA_GEMM(dense_linear_mma_inkling_ffn_up, 64, 128, GeluErf, false, bfloat, 1024, 4096)
-template [[host_name("dense_linear_mma_inkling_ffn_down")]] kernel DenseScaledKernel
+template [[host_name("dense_linear_mma_inkling_ffn_down_scaled_residual")]] kernel DenseScaledKernel
     dense_mma_scaled_residual<32, 256, 4096, 1024>;
 #undef DENSE_MMA_GEMM
 
@@ -299,3 +299,5 @@ using DenseAttentionKernel = void(device bfloat *, device bfloat *, device bfloa
                                   constant DenseAttentionParams &, uint2, uint, uint);
 template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel dense_attention_mma<64>;
 template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
+// Muse Glimmer's vision heads.
+template [[host_name("dense_attention_mma_96")]] kernel DenseAttentionKernel dense_attention_mma<96>;

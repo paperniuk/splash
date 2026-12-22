@@ -50,15 +50,16 @@ struct DeviceCapabilities {
     // start: a probe took another process's share of the GPU for the device's rate (a 16-core M5 Pro read 147
     // to 251 GB/s beside a second process's steps against 291 alone, and a 32-core M5 Max left alone 429.5 or
     // 450.9), the plans followed it, and one build's greedy output then differed from start to start. 0 for a
-    // device that reports no core count: the matrix tile then takes no split (ops matrixSplits) and a decode
-    // attention's page model no share of DRAM (ops::decodePassNanoseconds).
+    // device that reports no core count: the matrix tile then takes no split (ops matrixSplits).
     uint64_t memoryBytesPerSecond = 0;
 
+    [[nodiscard]] constexpr bool isApple7Or8() const noexcept { return appleGpuFamily == 7 || appleGpuFamily == 8; }
+
     [[nodiscard]] constexpr GpuClass gpuClass() const noexcept {
+        if (isApple7Or8()) return GpuClass::Apple7;
         return appleGpuFamily >= 11   ? GpuClass::Apple11
                : appleGpuFamily == 10 ? GpuClass::Apple10
-               : appleGpuFamily == 9  ? GpuClass::Apple9
-                                      : GpuClass::Apple7;
+                                      : GpuClass::Apple9;
     }
     // A class's memory rate: what five starts of its Mac read on a GPU held alone, at the nearest 1.05^n (the
     // higher of the M5 Max's two): a 10-core M4 109.6 GB/s, a 12-core M6 161.9, a 16- and a 20-core M5 Pro 290.7,

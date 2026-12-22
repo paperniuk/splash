@@ -6,6 +6,7 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <string>
@@ -32,7 +33,7 @@ ops::Projection readTaps(WeightFile &file, uint32_t rows, uint32_t inputs, std::
 }
 
 // A tensor [rows, inputs] of float rows (a layer's sinks, which the float
-// projection runs in fp32, and a loop layer's gates, which the fused gate
+// projection runs in fp32, and a loop layer's gates, which the message gates'
 // kernels read) as its image holds it (gguf::Builder::floatTensor): F32 or
 // BF16 rows.
 ops::QuantizedSegment readFloatTensor(WeightFile &file, uint32_t rows, uint32_t inputs, std::string_view label) {
@@ -67,7 +68,7 @@ ops::Projection readQueryProjection(WeightFile &file, const BlockTargetFormat &f
 }
 
 // A float projection [outputs, inputs] of F32 or BF16 rows as stored, of fp32
-// outputs (a loop layer's gates, which the fused gate kernels read:
+// outputs (a loop layer's gates, which the message gates' kernels read:
 // ops::MessageGate).
 ops::Projection readFloatProjection(WeightFile &file, uint32_t outputs, uint32_t inputs, std::string_view label) {
   ops::Projection projection(outputs, inputs, ops::BlockWeights{{readFloatTensor(file, outputs, inputs, label)}});
@@ -151,12 +152,13 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout) {
 // allocations are all that loading it allocates, and its fingerprint is its
 // files'.
 Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
-                                            const QwenTargetFiles &files) {
+                                            const QwenTargetFiles &files, WeightImages *images,
+                                            const Inkling2LoopAdapter *adapter) {
   requireInkling2Layout(layout);
   TargetImages &loader = std::visit([](const auto &source) -> TargetImages & { return source.get(); }, files);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts = openMoeExperts(backend, files, layout);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   Inkling2LoopWeights result;
   result.layout = layout;
   result.layers.reserve(layout.weightLayers);
@@ -185,12 +187,14 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
     result.files.push_back(file.record());
   }
   result.experts = experts.store;
+  if (images && adapter) adapter->load(*images, result);
   result.manifestFingerprintSha256 = weightManifestFingerprint(result.files);
   result.actualAllocatedBytes = metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
 }
 
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWeights &weights) {
+  geometry.loraRank = weights.loraRank;
   for (const Inkling2LoopLayerWeights &layer : weights.layers) {
     geometry.include(layer.mixer.key);
     geometry.include(layer.mixer.value);

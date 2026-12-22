@@ -3,13 +3,16 @@
 #include "metal/kernels/common/paged_attention_tile.h"
 #include "metal/kernels/common/sgmatrix.h"
 
-// Apple7/8 (M1/M2) register-matrix paged attention over INT8 or BF16 KV (the
-// Register tile), for prefill and verify. These GPUs have no bfloat
+// Apple7/8 (M1/M2) register-matrix paged attention over INT8, BF16 or Q4 KV
+// (the Register tile), for prefill and verify. These GPUs have no bfloat
 // arithmetic, and the MPP tensor path spends most of a long-context prefill
 // chunk or verify cycle here. Operands:
 //   K, V  INT8: the cache as exact half: byte ^ 0x80 is the value plus 128,
 //         0x6400 | v is 1024 + v, and subtracting 1152 leaves the value;
 //         BF16: the stored values widened to exact fp32;
+//         Q4: 4-bit affine group-32 pages expanded cooperatively into an 8 KiB
+//         bfloat stage (splash_q4_stage_keys, SplashQ4PageValues) and widened
+//         to exact fp32 as BF16;
 //   Q     bfloat widened to exact fp32;
 //   P     the (value-scaled) probability rounded to bfloat exactly as the MPP
 //         tile rounds it, then widened to fp32;
@@ -97,6 +100,10 @@ template <> struct KeyRun<bfloat> {
     low = reinterpret_cast<device const uint4 *>(keys)[0];
     high = reinterpret_cast<device const uint4 *>(keys)[1];
   }
+  void load(threadgroup const bfloat *keys) {
+    low = reinterpret_cast<threadgroup const uint4 *>(keys)[0];
+    high = reinterpret_cast<threadgroup const uint4 *>(keys)[1];
+  }
   float2 step(uint t) const {
     const uint4 words = t < 4 ? low : high;
     const uint j = 2 * ((t >> 1) & 1);
@@ -155,8 +162,10 @@ __attribute__((always_inline)) inline void tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
     uint split, device float *partials, device float *statistics, ulong slot,
-    SplashAttentionTree tree, uint sg, uint lane, threadgroup uint *query_stage) {
+    SplashAttentionTree tree, uint sg, uint lane, threadgroup uint *query_stage,
+    threadgroup bfloat *kv_stage = nullptr) {
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
+  constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint M = Rows * G;
   constexpr uint N = SplashKvPageTokens;
@@ -165,6 +174,8 @@ __attribute__((always_inline)) inline void tile(
                 "fragment maps assume Page32 and D of 256 or 128");
   static_assert(SPLASH_ATTENTION_TILE_ROWS == 8 && 8 % Rows == 0 && M % 8 == 0,
                 "one simdgroup per eight fused rows of an eight-row tile or one of its parts");
+  static_assert(!Packed || (M / 8 == 8 && D == 128),
+                "Q4 staging assumes 256 threads (8 simdgroups) and D of 128");
   const uint visible = committed_tokens + active_rows;
   const uint pages = splash_attention_pages(visible);
   const bool in_tree = tree.rows != nullptr;
@@ -224,8 +235,8 @@ __attribute__((always_inline)) inline void tile(
 
   for (uint page = page_begin; page < page_end; ++page) {
     const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page]);
-    device const CacheElement *keys = tensors.keys;
-    device const CacheElement *values = tensors.values;
+    device const auto *keys = tensors.keys;
+    device const auto *values = tensors.values;
     float key_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float value_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if constexpr (Quantized) {
@@ -242,6 +253,10 @@ __attribute__((always_inline)) inline void tile(
 
     // S^T tile s: tokens page_token(fm, s) x rows (row, row + 1), each tile
     // summing its (b, t) steps in order.
+    if constexpr (Packed) {
+      splash_q4_stage_keys<D>(tensors, kv_stage, sg * 32 + lane);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     float2 scores[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s)
@@ -250,11 +265,19 @@ __attribute__((always_inline)) inline void tile(
     for (uint b = 0; b < D / 64; ++b)
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
-        KeyRun<CacheElement> run;
-        run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
+        if constexpr (Packed) {
+          KeyRun<bfloat> run;
+          run.load(kv_stage + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
-        for (uint t = 0; t < 8; ++t)
-          mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+          for (uint t = 0; t < 8; ++t)
+            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+        } else {
+          KeyRun<CacheElement> run;
+          run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
+#pragma unroll
+          for (uint t = 0; t < 8; ++t)
+            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+        }
       }
 
     // Online softmax, as splash_attention_page_softmax: key scale, then
@@ -319,15 +342,35 @@ __attribute__((always_inline)) inline void tile(
     // summing its four token steps in order. The steps are spelled out: as a
     // nested loop inside the unrolled dimension loop, the compiler leaves the
     // step index dynamic, which costs up to 10% in verify and 20% in BF16.
-    device const CacheElement *value_row = values + fm * N + 4 * fn;
+    if constexpr (Packed) {
+      SplashQ4PageValues<D> pending;
+      pending.load(tensors, visible - token_start, sg * 32 + lane);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      pending.store(kv_stage);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup const bfloat *value_row = kv_stage + fm * N + 4 * fn;
 #pragma unroll
-    for (uint d = 0; d < D / 8; ++d) {
-      ValueRun<CacheElement> run;
-      run.load(value_row + d * 8 * N);
-      mma(output[d], run.step(0), weights[0]);
-      mma(output[d], run.step(1), weights[1]);
-      mma(output[d], run.step(2), weights[2]);
-      mma(output[d], run.step(3), weights[3]);
+      for (uint d = 0; d < D / 8; ++d) {
+        ValueRun<bfloat> run;
+        run.load(value_row + d * 8 * N);
+        mma(output[d], run.step(0), weights[0]);
+        mma(output[d], run.step(1), weights[1]);
+        mma(output[d], run.step(2), weights[2]);
+        mma(output[d], run.step(3), weights[3]);
+      }
+      if (page + 1 < page_end)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      device const CacheElement *value_row = values + fm * N + 4 * fn;
+#pragma unroll
+      for (uint d = 0; d < D / 8; ++d) {
+        ValueRun<CacheElement> run;
+        run.load(value_row + d * 8 * N);
+        mma(output[d], run.step(0), weights[0]);
+        mma(output[d], run.step(1), weights[1]);
+        mma(output[d], run.step(2), weights[2]);
+        mma(output[d], run.step(3), weights[3]);
+      }
     }
   }
 

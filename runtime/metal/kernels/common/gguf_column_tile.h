@@ -72,7 +72,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      const auto xr = input_cast<uint4>(row_at(r) + g * 32);
       float sum = 0.0f, half_sums[2];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
@@ -93,23 +93,25 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   }
 }
 // The rows of the matrix x of rows of K inputs.
-template <class F, ushort Rows, bool Fp4Raw = false>
-inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+template <class F, ushort Rows, bool Fp4Raw = false, class Input>
+inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
   column_dot_rows<F, Rows, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
                            g_begin, g_end, tl, sums);
 }
 
-// column_dot of each of the first `rows` rows on its own (at most Rows), a row's sum bitwise column_dot's, its input
-// row_input(r): one row's registers instead of Rows' let more threads run, where a row's second pass reads weights
-// the first just brought into cache, and a pass of ungrouped rows reads each row in place. The MoE column tiles
-// (moe_gguf_mma.metal) run it: an Inkling-2-Mini expert layer of one row took 0.169 ms against 0.193 at two rows'
-// registers on an M1 Max (gguf-moe-benchmark inkling).
+// Keep one row's registers for a single live row. With two or more live rows, decode each weight once and accumulate
+// every row in column_dot's order. On an M1 Max this cut Q8_0 expert layer time by 4-6% for 2 to 24 pooled rows
+// (gguf-moe-benchmark 35b).
 template <class F, ushort Rows, bool Fp4Raw = false, class RowInput>
 inline void column_dot_rows_independent(RowInput row_input, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                             thread float (&sums)[Rows]) {
+  if (Rows >= 2 && rows >= 2) {
+    column_dot_rows<F, Rows, Fp4Raw>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+    return;
+  }
   for (ushort r = 0; r < Rows; ++r) {
     float one[1] = {0.0f};
     if (r < rows)
@@ -177,17 +179,4 @@ inline void column_dot_pair(device const bfloat *x, uint rows, uint input_size, 
       second[r] += sb;
     }
   }
-}
-// column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
-// its pair table, which every thread of the threadgroup fills.
-template <ushort Rows, class Formats>
-inline void column_dot_any(uint format, device const bfloat *x, uint rows, uint input_size, device uchar *w0,
-                           device uchar *w1, device uchar *meta, uint column, uint g_begin, uint g_end,
-                           threadgroup half2 *tl, uint thread_index, uint threads, thread float (&sums)[Rows],
-                           Formats formats) {
-  formats(format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
-  });
 }

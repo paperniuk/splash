@@ -523,7 +523,7 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
       plan.sections[t.section].inputs.push_back(
           {"tensor", {&source, quantized ? "Q8_0" : "BF16", {t.columns, t.rows}, quantized ? t.q8 : t.bf16, bytes}});
     }
-    model::vision::placeQ8Matrices(plan);
+    model::vision::placeQuantizedMatrices(plan, model::kInklingVisionFormats);
     MetalBuffer image = backend.allocateBuffer(plan.bytes, metal::BufferStorage::Shared, "vision image");
     model::vision::writeVision({static_cast<uint8_t *>(image.contents()), plan.bytes}, plan);
     model::WeightFile weights(backend, image, "vision/model.bin", model::kVisionMagic, kLayout.depth, 0, plan.bytes,
@@ -535,7 +535,7 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
   const auto [q8Plan, q8] = tower(true);
   const auto [bf16Plan, bf16] = tower(false);
   uint32_t planes = 0;
-  for (const model::vision::Section &s : q8Plan.sections) planes += s.q8Planes;
+  for (const model::vision::Section &s : q8Plan.sections) planes += s.quantizedPlanes;
   require(planes == 4 * kLayout.depth + 2 && q8.blocks.front().qkv.isQuantized() && !bf16.blocks.front().qkv.isQuantized(),
           "the prepared Q8_0 tower does not hold its projections as planes");
   for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})
@@ -549,26 +549,31 @@ int main(int argc, char **argv) {
     try {
       require(argc == 2, "usage: inkling-vision-metal METALLIB");
       MetalBackend backend(argv[1]);
+      splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
+      // A check whose pipeline shader validation cannot compile is skipped
+      // (splash::test::unlessUnvalidatable).
       // Whole grids, and images padded right, bottom or both.
       for (const ops::ImageGrid grid : {ops::ImageGrid{2, 2}, ops::ImageGrid{4, 6}, ops::ImageGrid{10, 2},
                                         ops::ImageGrid{2, 2, 33, 37}, ops::ImageGrid{4, 6, 61, 120},
                                         ops::ImageGrid{10, 2, 200, 21}, ops::ImageGrid{2, 2, 1, 1}})
-        checkPatchify(backend, grid);
+        splash::test::unlessUnvalidatable("patchify", [&] { checkPatchify(backend, grid); });
       // Smaller than the table (downsampled), larger (upsampled), its size
       // and thin.
       for (const ops::ImageGrid grid :
            {ops::ImageGrid{6, 10}, ops::ImageGrid{36, 40}, ops::ImageGrid{32, 32}, ops::ImageGrid{2, 64}})
-        checkPositions(backend, grid);
-      for (const uint32_t tokens : {5U, 127U, 129U, 261U}) checkQkvPrepare(backend, tokens);
-      for (const uint32_t rows : {4U, 36U}) checkPatchRows(backend, rows);
-      checkEncoderExtents(backend);
+        splash::test::unlessUnvalidatable("positions", [&] { checkPositions(backend, grid); });
+      for (const uint32_t tokens : {5U, 127U, 129U, 261U})
+        splash::test::unlessUnvalidatable("qkv prepare", [&] { checkQkvPrepare(backend, tokens); });
+      for (const uint32_t rows : {4U, 36U})
+        splash::test::unlessUnvalidatable("patch rows", [&] { checkPatchRows(backend, rows); });
+      splash::test::unlessUnvalidatable("encoder extents", [&] { checkEncoderExtents(backend); });
       {
         const ops::VisionWeights q8 = randomTower(backend, true, 3), bf16 = randomTower(backend, false, 3);
         for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})
-          checkQ8Tower(backend, q8, bf16, grid, 1e-2);
+          splash::test::unlessUnvalidatable("q8 tower", [&] { checkQ8Tower(backend, q8, bf16, grid, 1e-2); });
       }
-      checkPreparedQ8Tower(backend);
-      std::cout << "inkling_vision_metal_test: PASS\n";
+      splash::test::unlessUnvalidatable("prepared q8 tower", [&] { checkPreparedQ8Tower(backend); });
+      std::cout << "inkling_vision_metal_test: " << splash::test::passed() << "\n";
       return 0;
     } catch (const std::exception &error) {
       std::cerr << "inkling_vision_metal_test: FAIL: " << error.what() << '\n';

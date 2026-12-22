@@ -100,7 +100,7 @@ GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(24) GGU
 // and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*).
 template <class F, GgufEpilogue Ep, class Out = bfloat>
 inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
-                             device Out *output, device bfloat *aux, constant GgufPrefillParams &p, uint2 group,
+                             device Out *output, device bfloat *aux, constant GgufPrefillMmaParams &p, uint2 group,
                              uint simd_lane, uint simd_group, threadgroup half *stage, threadgroup half2 *tl) {
   quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
   const uint stride = p.out_stride;
@@ -123,7 +123,7 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   threadgroup half stage[2 * kPrefillStage]
 #define GGUF_PREFILL_MMA(F, f, suffix, Out)                                                                        \
   kernel void gguf_prefill_mma_##f##_##suffix(GGUF_PREFILL_MMA_BUFFERS(Out),                                       \
-                                              constant GgufPrefillParams &p [[buffer(5)]],                         \
+                                              constant GgufPrefillMmaParams &p [[buffer(5)]],                         \
                                               GGUF_PREFILL_MMA_THREAD) {                                           \
     GGUF_PREFILL_MMA_TABLES(F);                                                                                    \
     gguf_prefill_mma<F, EpNone, Out>(input, w0, w1, meta, output, nullptr, p, group, simd_lane, simd_group, stage, \
@@ -131,7 +131,7 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   }
 #define GGUF_PREFILL_MMA_EPILOGUE(F, f, ep, Ep)                                                                    \
   kernel void gguf_prefill_mma_##f##_##ep(GGUF_PREFILL_MMA_BUFFERS(bfloat), device bfloat *aux [[buffer(5)]],      \
-                                          constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_MMA_THREAD) {  \
+                                          constant GgufPrefillMmaParams &p [[buffer(6)]], GGUF_PREFILL_MMA_THREAD) {  \
     GGUF_PREFILL_MMA_TABLES(F);                                                                                    \
     gguf_prefill_mma<F, Ep>(input, w0, w1, meta, output, aux, p, group, simd_lane, simd_group, stage, tl);         \
   }
@@ -150,7 +150,7 @@ QUANT_FORMATS(GGUF_PREFILL_MMA_FORMAT)
                                                       constant GgufPrefillLeadingParams &leading [[buffer(6)]],    \
                                                       GGUF_PREFILL_MMA_THREAD) {                                   \
     GGUF_PREFILL_MMA_TABLES(F);                                                                                    \
-    constant GgufPrefillParams &p = leading.prefill;                                                               \
+    constant GgufPrefillMmaParams &p = leading.prefill;                                                               \
     const ulong before = ulong(group.y * GGUF_TILE_COLUMNS / QUANT_TILE_ROWS) * QUANT_TILE_ROWS;                   \
     const uint groups = p.input_size / 32, plane_groups = leading.plane_input_size / 32;                           \
     const ulong unread = before * (plane_groups - groups),                                                         \
@@ -172,7 +172,7 @@ inline void gguf_prefill_mma_split(device bfloat *input, device uchar *w0, devic
                                    uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
                                    threadgroup uint *arrival) {
   quant_pair_table<F>(tl, simd_group * 32 + simd_lane, kPrefillThreads);
-  constant GgufPrefillParams &p = sp.prefill;
+  constant GgufPrefillMmaParams &p = sp.prefill;
   const uint stride = p.out_stride, first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
   const uint col_tiles = stride / GGUF_TILE_COLUMNS;

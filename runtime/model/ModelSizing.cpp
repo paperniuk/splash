@@ -4,6 +4,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
@@ -83,7 +84,7 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 } // namespace
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
-                                    gguf::PlanOptions streams) {
+                                    gguf::PlanOptions streams, bool apple7Or8) {
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
@@ -95,17 +96,27 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
         }
-        const SafetensorsCheckpoint checkpoint(directory);
-        const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
+        const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
+  if (apple7Or8) {
+    if (const auto *inkling = std::get_if<Inkling2LoopLayout>(&descriptor.target)) {
+      result.adapter.emplace(root, *inkling);
+      result.loadedBytes += result.adapter->bytes();
+    }
+  }
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
+  if (descriptor.lora)
+    result.loadedBytes += loraAdapterBytes(
+        root / "lora", *descriptor.lora,
+        std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0
   // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;

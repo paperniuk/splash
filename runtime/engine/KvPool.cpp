@@ -1,4 +1,5 @@
 #include "engine/KvPool.hpp"
+#include "AppleSevenEight.hpp"
 #include "AwakeClock.hpp"
 
 #include <algorithm>
@@ -41,7 +42,7 @@ void KvPool::allocateRunwayExtent(uint32_t extent) {
 
 KvPool::RunwayHold::RunwayHold(KvPool &pool, std::optional<uint32_t> prefillPages)
     : pool_(pool), pageCount_(prefillPages.value_or(pool.runwayPages_)) {
-  if (pageCount_ > pool_.runwayPages_)
+  if (pageCount_ > pool_.runwayPages_ && metal::hostUsesApple7Or8())
     throw std::invalid_argument("the KV hold exceeds the startup runway");
   for (uint32_t page = 0; page < pageCount_; ++page) {
     try {
@@ -254,10 +255,12 @@ metal::AllocationResult KvPool::allocateExtent(uint32_t extent, kv::PageForm for
   const metal::AllocationResult allocated = storage_.allocateExtent(extent, form);
   if (allocated) {
     ++extentAllocations_;
-    extentAllocateMaxMilliseconds_ =
-        std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
     extents_[extent].form = form;
     setExtentAllocated(extent, true);
+    // Sampled after the pool's own bookkeeping, so the maximum prices the
+    // whole operation the serving loop waits on, not the storage call alone.
+    extentAllocateMaxMilliseconds_ =
+        std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
   }
   return allocated;
 }
@@ -266,9 +269,10 @@ void KvPool::releaseExtent(uint32_t extent) {
   const auto start = AwakeClock::now();
   storage_.releaseExtent(extent);
   ++extentReleases_;
+  setExtentAllocated(extent, false);
+  // After the bookkeeping, as in allocateExtent.
   extentReleaseMaxMilliseconds_ =
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
-  setExtentAllocated(extent, false);
 }
 
 std::vector<KvPool::ExtentCounts> KvPool::extentCounts() const {

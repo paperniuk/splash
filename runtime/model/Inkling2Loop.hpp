@@ -52,8 +52,10 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -63,6 +65,7 @@ namespace splash::model {
 struct GgufTargetPlan;
 struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
+class WeightImages;
 
 // Where an application reads its input rows and writes its output rows, bf16
 // rows of hiddenSize values: buffers.hidden[index] of the step, plane `index`
@@ -276,19 +279,18 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   // (Inkling2LoopTarget::planRelativeAttention), and the start warms the
   // kernels of both (QwenHybridLayout::relativeAttention).
   [[nodiscard]] constexpr ops::RelativeAttentionVariant fullAttention() const noexcept {
-    return {.windowTokens = 0, .positionScaled = true};
+    return {.windowTokens = 0};
   }
   [[nodiscard]] constexpr ops::RelativeAttentionVariant slidingAttention() const noexcept {
-    return {.windowTokens = kvLayout().windowTokens, .positionScaled = false};
+    return {.windowTokens = kvLayout().windowTokens};
   }
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 2> relativeAttention() const noexcept {
     return {fullAttention(), slidingAttention()};
   }
-  // A later pass's layers' inputs pass through message gates, and every
-  // layer's mix its block residual (below), whose decode kernels follow a
-  // step's rows (ops::ExecutionPlans::decodeRowClasses).
+  // A later pass's layers' inputs pass through message gates (below), whose
+  // decode kernels follow a step's rows
+  // (ops::ExecutionPlans::decodeRowClasses).
   [[nodiscard]] constexpr bool messageGates() const noexcept { return loopPasses > 1; }
-  [[nodiscard]] constexpr bool blockResidualMixes() const noexcept { return true; }
 
   // Its weight layers, and the loop: weight layers loopFirstLayer to
   // loopEndLayer - 1 run loopPasses times a token, with their weights shared;
@@ -399,6 +401,7 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
     // An application slides as its weight layer does; none rotates.
     slidingLayers = schedule().slidingApplications();
     unrotatedLayers = (uint64_t{1} << layers) - 1;
+    loraAdapters = false;
   }
 
   // Its loop's shape and schedule (the order of its applications and what
@@ -491,7 +494,7 @@ static_assert([] {
 // [loopGateRank, 2 hiddenSize] of the unweighted norms of the input and of
 // the message side by side, forget and gain [hiddenSize, loopGateRank] of
 // that; F32 or BF16 rows as stored (a quantized gate's F32 values), which the
-// fused gate kernels read (ops::MessageGate).
+// gates' kernels read (ops::MessageGate).
 struct Inkling2LoopGateWeights final {
   ops::Projection down;
   ops::Projection forget;
@@ -506,7 +509,7 @@ struct Inkling2LoopMessageWeights final {
   std::array<Inkling2LoopGateWeights, 4> gates;
 };
 
-// A call of fused message gates (ops::MessageGate), gates [first, end) of a
+// A call of message gates (ops::MessageGate), gates [first, end) of a
 // loop layer's (Inkling2LoopMessageWeights::gates): the kernels take a call's
 // weights in one format, so a source that stores them in two is planned with
 // the call's BF16 rows widened to F32.
@@ -570,6 +573,12 @@ struct Inkling2LoopAttentionWeights final {
   metal::MetalBuffer outputConvolution;
 };
 
+struct Inkling2LoopLora final {
+  metal::MetalBuffer a, b;
+  uint32_t rank;
+  float scale;
+};
+
 // A weight layer, which each of its applications runs: the block mix queries
 // of its mixer's input ([mixerQueries(layer)][hiddenSize] F32, none in layer
 // 0), its input norms by kind, its attention, the block mix query of its
@@ -587,6 +596,7 @@ struct Inkling2LoopLayerWeights final {
   ops::BlockMoeWeights ffn;
   metal::MetalBuffer ffnConvolution;
   std::optional<Inkling2LoopMessageWeights> messages;
+  std::optional<Inkling2LoopLora> loraQ, loraK, loraV, loraO;
 };
 
 // The target's weights: its weightLayers layers, the norm of the token
@@ -596,9 +606,24 @@ struct Inkling2LoopLayerWeights final {
 struct Inkling2LoopWeights final : QwenTargetWeightsBase {
   Inkling2LoopLayout layout;
   std::vector<Inkling2LoopLayerWeights> layers;
+  uint32_t loraRank = 0; // Largest rank of any loaded projection.
   ops::NormWeights embeddingNorm;
   metal::MetalBuffer outputQuery;
   ops::NormWeights finalNorm;
+};
+
+// The validated optional lora.gguf in an Inkling assembly. Its private,
+// file-backed snapshot is shared by sizing, geometry and the image writer.
+class Inkling2LoopAdapter final {
+public:
+  Inkling2LoopAdapter() = default;
+  Inkling2LoopAdapter(const std::filesystem::path &root, const Inkling2LoopLayout &layout);
+  [[nodiscard]] uint64_t bytes() const noexcept;
+  void load(WeightImages &images, Inkling2LoopWeights &weights) const;
+
+private:
+  struct Plan;
+  std::shared_ptr<const Plan> plan_;
 };
 
 // Throws unless the layout's values agree with each other, with the shared
@@ -611,7 +636,9 @@ void requireInkling2Layout(const Inkling2LoopLayout &layout);
 // (model/Inkling2LoopSections.hpp): a layer image a weight layer, then the
 // head's and the embedding's.
 [[nodiscard]] Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inkling2LoopLayout layout,
-                                                          const QwenTargetFiles &files);
+                                                          const QwenTargetFiles &files,
+                                                          WeightImages *images = nullptr,
+                                                          const Inkling2LoopAdapter *adapter = nullptr);
 
 // How its GGUFs plan: its weightLayers layer images, then the head's and the
 // embedding's, its metadata checked key by key (model/Inkling2LoopGguf.cpp).
@@ -648,7 +675,7 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWe
                                                             uint32_t prefillChunks, uint64_t tableRowBytes,
                                                             bool simdgroupMma);
 // The workspace its own attention takes, a prompt chunk's sequence's or a
-// decode lane's (StepKind::Prefill, Decode), sized by its operator
+// decode step's (StepKind::Prefill, Decode), sized by its operator
 // (model/Inkling2LoopTarget.cpp) rather than the shared attention's.
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Inkling2LoopLayout &layout,
                                                                    const ops::ExecutionPlans &operators,

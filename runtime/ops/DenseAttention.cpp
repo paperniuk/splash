@@ -32,7 +32,7 @@ void requireRuns(const HeadTensor &tensor, const char *what) {
 
 } // namespace
 
-DenseAttention::DenseAttention(const DeviceCapabilities &device) noexcept : mma_(device.appleGpuFamily < 9) {}
+DenseAttention::DenseAttention(const DeviceCapabilities &device) noexcept : mma_(device.isApple7Or8()) {}
 
 uint32_t DenseAttention::paddedQueries(uint32_t rows) const noexcept {
   return roundUp(rows, mma_ ? SPLASH_DENSE_ATTENTION_MMA_ROWS : SPLASH_DENSE_ATTENTION_ROWS);
