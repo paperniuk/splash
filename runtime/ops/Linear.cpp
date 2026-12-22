@@ -277,6 +277,11 @@ LinearPlan Linear::planUnit(LinearWorkload w, uint32_t planOutputs, const UnitFo
     selection = {.tile = LinearTile::GgufPrefill};
     selection.mmaPrefill = mma();
   }
+  // A head's rows planned as a draft subset's columns (Projection::plannedAs, one tensor; projections side by side
+  // are planned as their tensors' own) run Apple7/8's MMA prefill unsplit: the subset's narrower grid may take more
+  // splits than the whole head's, whose scratch holds its views' plans.
+  if (planOutputs && p && p->blocks().segments.size() == 1 && selection.mmaPrefill && selection.splits > 1)
+    selection.splits = 1;
   LinearPlan result(w, selection, destination);
   result.rotated_ = rotated;
   return result;
