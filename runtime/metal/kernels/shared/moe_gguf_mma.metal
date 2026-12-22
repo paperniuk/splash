@@ -118,6 +118,86 @@ template <ushort Rows, uint Count, class Body> inline void moe_mma_grid_column(u
   });
 }
 
+// The column tile of the grid formats (column_dot_rows_independent, Fp4Raw) with each group's values from mma_chunks:
+// a codebook's pair-table entries and, with Codes (after mma_pair_table<F, true>), a nibble-code format's codes found
+// by byte offsets two to a word, with Q4_K's header repacked (mma_meta). The same values in the same chains as
+// gguf_column_tile.h's, where the one-row loops spent 40 instructions a group on IQ4_XS's 16 table addresses and 76
+// on Q4_K's nibbles and halves. Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
+template <class F, bool Codes>
+constant constexpr bool kMmaColumnChunks =
+    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>));
+template <class F, ushort Rows, bool Codes, class RowAt>
+inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+                                device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
+                                thread float (&sums)[Rows]) {
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  // Groups and units by 32-bit offsets from the column's first (plane_group), where a 64-bit multiply-add a group
+  // formed each address.
+  const auto header = [&](uint u) { return mma_meta<F, Codes>(F::loadMeta(plane_group(tmeta, u, F::MetaBytes))); };
+  typename F::Payload w = F::load(plane_group(tw0, g_begin, F::P0), plane_group(tw1, g_begin, F::P1));
+  MmaMeta<F, Codes> m = header(g_begin / F::MetaGroups);
+  for (uint g = g_begin; g < g_end; ++g) {
+    // A header for several groups loads at its unit's first, where the last unit's is dead: loaded with the next
+    // payload, it took the place of the one the group's coefficients still read, and the one-row Q4_K loop held both
+    // (8 registers, 12 movs a group).
+    if constexpr (F::MetaGroups > 1)
+      if (g % F::MetaGroups == 0 && g != g_begin) m = header(g / F::MetaGroups);
+    half4 v[8];  // v[i]: elements 4i..4i+3 of the group
+    mma_chunks<F, Codes>(w, m, ushort(g % F::MetaGroups), tl,
+                         [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                           v[c] = lo;
+                           v[4 + c] = hi;
+                         });
+    if (g + 1 < g_end) {
+      w = F::load(plane_group(tw0, g + 1, F::P0), plane_group(tw1, g + 1, F::P1));
+      if constexpr (F::MetaGroups == 1) m = header(g + 1);
+    }
+#pragma unroll
+    for (ushort r = 0; r < Rows; ++r) {
+      if (r >= rows) break;
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      float sum = 0.0f;
+#pragma unroll
+      for (ushort i = 0; i < 8; ++i) {
+        const uint4 q = xr[i / 2];
+        const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
+        sum = sum + wv.x * xv.x;
+        sum = sum + wv.y * xv.y;
+        sum = sum + wv.z * xv.z;
+        sum = sum + wv.w * xv.w;
+      }
+      sums[r] += sum;
+    }
+  }
+}
+template <class F, ushort Rows, bool Codes, class RowInput>
+inline void moe_mma_column(RowInput row_input, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+                           device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
+                           thread float (&sums)[Rows]) {
+  if constexpr (!kMmaColumnChunks<F, Codes>) {
+    column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+                                               sums);
+  } else if (Rows >= 2 && rows >= 2) {
+    moe_mma_column_rows<F, Rows, Codes>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+  } else {
+    for (ushort r = 0; r < Rows; ++r) {
+      float one[1] = {0.0f};
+      if (r < rows) {
+        const auto x = row_input(r);
+        moe_mma_column_rows<F, 1, Codes>([&](uint) { return x; }, 1, input_size, w0, w1, meta, column, g_begin, g_end,
+                                         tl, one);
+      }
+      sums[r] = one[0];
+    }
+  }
+}
+
 // Whether a pass's formats (function constants 0 to Count - 1) are all a split format (moe_mma_split_format): its
 // grid holds MOE_MMA_SPLIT times its column tiles.
 template <ushort Rows, uint Count> inline bool moe_mma_split_pass() {
@@ -194,13 +274,14 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
   if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
       moe_mma_grid_column_format<Rows>(s.format)) {
     // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
-    // pair tables, which every thread fills first.
+    // pair tables, or a 4-bit linear format's codes (mma_pair_table), which every thread fills first.
     float sums[GGUF_COLUMN_ROWS];
     moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
-      quant_pair_table<decltype(f)>(tl, thread_index, GGUF_STAGED_THREADS);
-      column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; },
-                                                           tile.rows, p.input_size, s.w0, s.w1, s.meta,
-                                                           origin + simd_lane, 0, p.input_size / 32, tl, sums);
+      typedef decltype(f) F;
+      mma_pair_table<F, true>(tl, thread_index, GGUF_STAGED_THREADS);
+      moe_mma_column<F, GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; }, tile.rows,
+                                                p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+                                                p.input_size / 32, tl, sums);
     });
     for (uint row = 0; row < tile.rows; ++row)
       output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
@@ -210,11 +291,14 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
     constexpr uint FM = decltype(fragments)::value;
     float2 acc[FN][FM];
     zero(acc);
+    // A 4-bit linear format takes its codes from the pair table (mma_pair_table), which its decode otherwise leaves
+    // unused: a lookup for two codes, where making them halves took ~5 operations.
     moe_mma_formats<2>()(s.format, [&](auto f) {
       typedef decltype(f) F;
-      quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-      accumulate<F, FM, Rows == 8>(x, s.w0, s.w1, s.meta, p.input_size, origin, stage + simd_group * kSimdgroupStage,
-                                   tl, simd_lane, 0, p.input_size / kStep, acc);
+      mma_pair_table<F, true>(tl, thread_index, GGUF_STAGED_THREADS);
+      accumulate<F, FM, Rows == 8, true>(x, s.w0, s.w1, s.meta, p.input_size, origin,
+                                         stage + simd_group * kSimdgroupStage, tl, simd_lane, 0, p.input_size / kStep,
+                                         acc);
     });
     // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
     // across accumulate.
@@ -372,7 +456,7 @@ kernel void moe_expert_gguf_mma_gate_up(device bfloat *input [[buffer(0)]],
                                                table, sums);
     } else if (on_grid) {
       moe_mma_grid_column<Rows, 4>(s.format, [&](auto f) {
-        column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
+        moe_mma_column<decltype(f), GGUF_COLUMN_ROWS, false>(row_input, tile.rows, K, s.w0, s.w1, s.meta,
                                                              origin + simd_lane, 0, K / 32, table, sums);
       });
     } else {

@@ -1632,6 +1632,33 @@ void testGivenShare() {
   require(functions[0] == std::vector{128u, 256u, 384u, 512u, 640u, 768u} &&
               functions[1] == std::vector{128u, 256u, 384u, 512u, 640u, 768u, 896u, 1024u},
           "the Apple7/8 pipeline's functions did not fit the compiler limit");
+  // Muse Glimmer's 6,656 hidden values take a third input segment, so its functions bind more surfaces than
+  // Qwen3.8-27B's: every share's program stays within what the compiler takes in all (#195).
+  constexpr uint32_t kMuse = 6656, kMuseUnits = 39, kQwen = 5120, kTwo = AneFfn::twoStepRows(true);
+  for (uint32_t one = 0; one <= AneFfn::limitedUnits(kMuseUnits); ++one)
+    for (uint32_t two = one ? 0 : 1; two <= AneFfn::limitedUnits(kMuseUnits); ++two) {
+      const AneFfn::Shares shares{one, two};
+      const auto rows = AneFfn::programRows(shares, true, kMuse, two ? kTwo : 0);
+      const std::string name = std::to_string(one) + " and " + std::to_string(two) + " units";
+      require(AneFfn::programSurfaces(shares, kMuse, rows) <= AneFfn::kMostProgramSurfaces,
+              name + " bind more surfaces than a program holds");
+      require(rows[0].empty() == !one && rows[1].empty() == !two, name + " lost a kind of command");
+      require(!one || (rows[0].front() == 128 && rows[0].back() == (two ? 768u : 2048u)),
+              name + " lost one step's least or most rows");
+      require(!two || (rows[1].front() <= kTwo / 2 && rows[1].back() == 1024), name + " lost a half's rows");
+    }
+  // Two steps from 769 rows run no half of 128 or 256, which go first.
+  const auto muse = AneFfn::programRows({19, 23}, true, kMuse, kTwo);
+  require(muse[0] == functions[0] && muse[1] == std::vector{384u, 512u, 640u, 768u, 896u, 1024u},
+          "Muse Glimmer's pipeline lost functions its commands run");
+  // One step alone gives up long functions, whose chunks pad least on the next.
+  require(AneFfn::programRows({24, 0}, true, kMuse)[0] ==
+              std::vector{128u, 256u, 384u, 512u, 640u, 768u, 896u, 1024u, 1152u, 1280u, 1536u, 1792u, 2048u},
+          "one step alone gave up other functions than its longest chunks'");
+  // A program that fits keeps every function, and the M3 generation and later keep theirs whatever the shape.
+  require(AneFfn::programRows({23, 25}, true, kQwen, kTwo) == AneFfn::programRows({23, 25}, true) &&
+              AneFfn::programRows({28, 0}, false, kMuse) == AneFfn::programRows({28, 0}),
+          "a program that fits, or another chip's, lost functions");
   // A dev tool's options: none calibrates, a share of 0 runs the GPU alone, least rows need a share, and a share
   // without them lets the device choose its default.
   const AneFfnSetting calibrated = AneFfnSetting::fromGiven(std::nullopt, std::nullopt),

@@ -1299,6 +1299,34 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
+// Muse Glimmer's whole FFN at shares whose every function would bind more surfaces than the compiler takes in one
+// program (AneFfn::kMostProgramSurfaces): 19 units of 39 in one step and 23 in two, which Apple7/8 calibrated and was
+// refused (#195), compile once their program gave up functions.
+void surfacesFit(MetalBackend &backend, const Linear &linear) {
+  if (!linear.calibration().simdgroupMma) return;
+  using namespace gguf_reference;
+  constexpr uint32_t kMuseIntermediate = 39 * 512;
+  constexpr AneFfn::Shares shares{19, 23};
+  std::vector<Projection> projections;
+  for (const auto &[outputs, inputs] : {std::pair{kMuseIntermediate, kMuseHidden}, std::pair{kMuseIntermediate, kMuseHidden},
+                                        std::pair{kMuseHidden, kMuseIntermediate}}) {
+    std::uniform_real_distribution<float> range = scaleRange(Q4K);
+    const Packed packed =
+        repack(Q4K, makeNative(Q4K, outputs, inputs, rng, [&] { return f2h(range(rng) / 32); }), outputs, inputs, nullptr);
+    projections.emplace_back(outputs, inputs,
+                             BlockWeights{{QuantizedSegment::planes(Q4K, outputs, inputs, upload(backend, packed.w0),
+                                                                    kQuantFormats[Q4K].plane1_bytes
+                                                                        ? upload(backend, packed.w1)
+                                                                        : MetalBuffer{},
+                                                                    upload(backend, packed.meta))}});
+  }
+  const std::vector<SwiGluProjections> layers{{&projections[0], &projections[1], &projections[2]}};
+  if (AneFfn::programSurfaces(shares, kMuseHidden, AneFfn::programRows(shares, true)) <= AneFfn::kMostProgramSurfaces)
+    fail("surfaces: the shares' every function fits, which tests nothing");
+  const AneFfn split(backend, linear, layers, shares, pipelinedRows(linear), nullptr);
+  section("surfaces: Muse Glimmer's program at 19 and 23 of 39 units compiles");
+}
+
 // The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
 // fp16 barely holds.
 void split(MetalBackend &backend) {
@@ -1317,6 +1345,7 @@ void split(MetalBackend &backend) {
   quietRows(backend, linear, mlx, buffers);
   massiveChannel(backend, linear, buffers);
   postNormed(backend, linear);
+  surfacesFit(backend, linear);
   idle(backend, linear, mlx, buffers);
   fillRows(buffers, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   stops(backend, linear, mlx, buffers, {.poisonedEvaluation = 3}, "an infinity in layer 1's output",

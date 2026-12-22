@@ -2144,7 +2144,11 @@ program, Hadamard-rotated int8 activations and per-row int8 weights
 its functions that holds it, one every 128 rows from 512, all reading and
 writing one set of surfaces sized for 2048 rows. Apple7/8 start at 128 rows:
 a one-step-only program skips the function at 1920 rows to stay at 15, and
-a calibrated program of both kinds pipelines from 769 rows. The program holds the
+a calibrated program of both kinds pipelines from 769 rows. An M1 Max's compiler
+also refuses a program whose functions bind more than 255 inputs and outputs in
+all (`AneFfn::kMostProgramSurfaces`), which Muse Glimmer's third input segment
+passes from 21 of 39 units: such a program gives up the halves its commands do
+not run, then the functions whose chunks pad least on the next. The program holds the
 functions of the split's shares alone (`AneFfn::programRows`): of one share,
 one step's to 2048 rows (13); of a share of each kind of command, one step's to
 1,024 rows and the halves' to 1,024 (10), which Apple9's ANE compiler takes
