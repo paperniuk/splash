@@ -884,7 +884,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
       tiles += (p.weights->outputSize + columns - 1) / columns;
     }
     graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
-                  (type == FloatOutput::Float32 ? "f32" : "bf16"),
+                  (type == FloatOutput::Float32 ? "f32" : "bf16") + (!accelerator && rows <= 8 ? "_r8" : ""),
               std::move(bindings), params, {tiles, (rows + tileRows - 1) / tileRows, 1},
               {accelerator ? 128u : 256u, 1, 1});
     first += count;

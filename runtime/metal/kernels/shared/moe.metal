@@ -469,6 +469,53 @@ kernel void moe_combine(
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
 }
 
+kernel void moe_combine_vec4(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  uint row = group.x;
+  if (row >= params.rows)
+    return;
+  threadgroup uint tg_routes[64];
+  threadgroup float tg_weights[64];
+  const uint routes = params.routes_per_row;
+  if (thread_index < routes) {
+    const ulong route = ulong(row) * routes + thread_index;
+    tg_routes[thread_index] = route_rows[route];
+    tg_weights[thread_index] = routing_weights[route];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint dimension = (group.y * 128 + thread_index) * 4;
+  if (dimension + 3 >= params.hidden_size)
+    return;
+  const uint2 res_u = *reinterpret_cast<device const uint2 *>(
+      residual + ulong(row) * params.hidden_size + dimension);
+  float4 acc = float4(as_type<float>(res_u.x << 16),
+                      as_type<float>(res_u.x & 0xFFFF0000u),
+                      as_type<float>(res_u.y << 16),
+                      as_type<float>(res_u.y & 0xFFFF0000u));
+  for (uint slot = 0; slot < routes; ++slot) {
+    const uint grouped = tg_routes[slot];
+    if (grouped == ~0u)
+      continue;
+    const float w = tg_weights[slot];
+    const uint2 ex_u = *reinterpret_cast<device const uint2 *>(
+        expert_output + ulong(grouped) * params.hidden_size + dimension);
+    const float4 ex = float4(as_type<float>(ex_u.x << 16),
+                             as_type<float>(ex_u.x & 0xFFFF0000u),
+                             as_type<float>(ex_u.y << 16),
+                             as_type<float>(ex_u.y & 0xFFFF0000u));
+    acc += w * ex;
+  }
+  *reinterpret_cast<device bfloat4 *>(
+      output + ulong(row) * params.hidden_size + dimension) = bfloat4(acc);
+}
+
 // A verify step's combine and the short convolution of its rows
 // (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
 // and then short_convolution's ROUNDED_SUM of its rows write, in one

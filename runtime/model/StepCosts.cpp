@@ -254,7 +254,7 @@ bool StepCosts::measured(uint32_t lanes) const {
   return !points.empty() && std::ranges::all_of(points, [](const Point &point) { return point.milliseconds > 0.0; });
 }
 
-double StepCosts::price(const ops::StepRows &step) const {
+double StepCosts::price(const ops::StepRows &step, bool longContext) const {
   const auto [lanes, rows, cap] = step;
   const std::vector<Point> &points = table(lanes);
   // The anchors alone, a class no table measures, cost at most the lowest
@@ -272,10 +272,30 @@ double StepCosts::price(const ops::StepRows &step) const {
   if (point == points.end())
     throw std::invalid_argument("a step of more rows than its lane count's table");
   // A rising class's step costs the line from its first rows' point.
-  const double atRows = point->rises
-                            ? previous->milliseconds + (point->milliseconds - previous->milliseconds) *
-                                  (double(rows) - previous->last) / (point->last - previous->last)
-                            : point->milliseconds;
+  const double rawSlope = point->rises
+                              ? (point->milliseconds - previous->milliseconds) / (point->last - previous->last)
+                              : 0.0;
+  const uint32_t steepStart = std::max(previous->last, lanes * longFromPerLane_);
+  const double effectiveSlope =
+      point->rises && longContext && longContextMsPerRow_ > 0.0 && rows <= steepStart
+          ? std::min(rawSlope, 0.65)
+          : rawSlope;
+  const double baseAtRows =
+      point->rises ? previous->milliseconds + effectiveSlope * (double(rows) - previous->last) : point->milliseconds;
+  double atRows = baseAtRows;
+  if (point->rises) {
+    if (longContext && longContextMsPerRow_ > 0.0) {
+      const uint32_t preStart = std::max(previous->last, lanes * risingAddonFromPerLane_);
+      if (rows > preStart && steepStart > preStart)
+        atRows += longBeforeThresholdAddon_ * double(std::min(rows, steepStart) - preStart);
+      if (rows > steepStart)
+        atRows += longContextMsPerRow_ * double(rows - steepStart);
+    } else if (risingRowAddon_ > 0.0) {
+      const uint32_t addonStart = std::max(previous->last, lanes * risingAddonFromPerLane_);
+      if (rows > addonStart)
+        atRows += risingRowAddon_ * double(rows - addonStart);
+    }
+  }
   if (separateCaps_ || cap <= point->cap)
     return atRows;
   // A shared table adds the measured wide-cap cost at a draft's block a lane.
@@ -324,13 +344,15 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   // A step of `rows` rows takes the wide cap where a lane of it holds more
   // than a draft's block.
   const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
+  const uint64_t maxContext = contexts.empty() ? 0 : *std::ranges::max_element(contexts);
+  const bool longContext = longContextMsPerRow_ > 0.0 && maxContext >= longContextThreshold_;
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
-              .milliseconds = price({lanes, lanes, kNarrowCap}) + perPass_ * pool.passes[0]};
+              .milliseconds = price({lanes, lanes, kNarrowCap}, longContext) + perPass_ * pool.passes[0]};
   for (uint32_t rows = lanes + 1; rows <= std::min(bound, points.back().last); ++rows) {
     const ops::StepRows step{lanes, rows, capOf(rows)};
-    const double milliseconds = price(step) + perPass_ * pool.passes[rows - lanes];
+    const double milliseconds = price(step, longContext) + perPass_ * pool.passes[rows - lanes];
     if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
       best = {.step = step, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
   }
