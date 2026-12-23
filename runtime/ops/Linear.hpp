@@ -370,6 +370,9 @@ struct LinearConfig final {
   // GgufRegister on Apple7/8: the F32 instances read Table16F, whose fp32
   // values enter their MMA without the widening a bf16 table costs.
   bool fp32Table = false;
+  // Such a plan of at most 8 rows of Q4_K tensors alone, without an epilogue but the one-pass gate/up: the eight-row
+  // kernels (gguf_decode_sgf_q4k_r8_*), whose bits are the register tile's.
+  bool eightRowQ4k = false;
   // GgufStaged plan of at most 8 rows: the 16-row tile (LinearPlan::
   // storageRows), whose padding rows it computes and discards, instead of the
   // 8-row tile.

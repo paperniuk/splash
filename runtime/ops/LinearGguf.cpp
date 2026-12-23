@@ -278,6 +278,10 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only the prefill block tile runs Apple7/8's 64-row MMA tiles");
   if (c.fp32Table && c.tile != LinearTile::GgufRegister)
     throw std::invalid_argument("only the register block tile reads an fp32 table");
+  if (c.eightRowQ4k && (!c.fp32Table || workload_.rows > GGUF_TABLE16_ROWS ||
+                        !(workload_.epilogue == LinearEpilogue::None || c.oneGateUpPass)))
+    throw std::invalid_argument("only an F32 register plan of at most 8 rows, without an epilogue or a one-pass "
+                                "gate/up, runs the eight-row Q4_K kernels");
   if (c.sixteenRows && (c.tile != LinearTile::GgufStaged || workload_.rows > 8))
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
   if (c.twentyFourRows && (c.tile != LinearTile::GgufStaged || c.decodeInt8 || workload_.rows <= 16 ||
@@ -863,8 +867,11 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     graph.add(plan.table() == LinearInput::Table16F ? "decode_linear_gguf_prepare_f" : "decode_linear_gguf_prepare",
               {b.input, b.scratch.input, b.scratch.sums}, k, {k / 32, lanes, 1}, {128, 1, 1});
   const metal::DispatchSize grid{segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1};
-  const std::string suffix = "_l" + std::to_string(lanes);
+  const std::string suffix = config.eightRowQ4k ? "_r8" : "_l" + std::to_string(lanes);
   const std::string prefix = mma() ? "gguf_decode_sgf_" : "gguf_decode_sg_";
+  if (config.eightRowQ4k &&
+      !std::ranges::all_of(segments, [](const QuantizedSegment &s) { return s.kernelFormat() == GGUF_FMT_Q4K; }))
+    throw std::invalid_argument("the eight-row kernels take Q4_K tensors alone");
   const auto [partials, counters] = splitScratch(b, config.splits);
   if (config.oneGateUpPass) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
