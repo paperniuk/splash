@@ -214,6 +214,14 @@ inline half2 nibble_subnormal(uint word, uint f) {
   const uint at = f < 2 ? word : word >> 8;
   return as_type<half2>(at & (f & 1 ? 0x00F000F0u : 0x000F000Fu));
 }
+// Q4_K closes a chain every 32 inputs. Removing the offset of 64 from
+// both the operand and the min term changes fp32 rounding. Use the same
+// operands and coefficients across all Apple7/8 lanes and epilogues.
+template <>
+inline half2 operand_f32<FmtQ4K>(uint word, uint f, threadgroup const half2 *) {
+  return nibble_subnormal(word, f);
+}
+
 // The same of a 5-bit chunk in Q5_K's planes, its fifth bits (pair p's at bits 2p and 16 + 2p) at bit 8 of each
 // halfword: 1 + code / 64, exact for codes to 31, where operand_f32 shifts them below the nibble and subtracts. On
 // an M2 Max this takes 4-5% off the 27B's Q5_K projections at one lane (1-2.5% at two to four), and the 27B in
@@ -299,11 +307,10 @@ template <> struct NibbleSpan<ZeroAsMin<FmtPQ20>> { static constexpr constant bo
 template <> struct F32Format<FmtPQ20> { typedef ZeroAsMin<FmtPQ20> type; };
 template <> struct F32Format<FmtQ20> { typedef ZeroAsMin<FmtQ20> type; };
 template <> struct F32Format<FmtIQ3XXS> { typedef IQ3XXSSignTable type; };
-// Formats with a min per 32 inputs whose chunk is one word of 4-bit codes in Q4_K's order (Q4_K, Q4_1, Q4_0 as
+// Formats with a min per 32 inputs whose chunk is one word of 4-bit codes in Q4_K's order (Q4_1, Q4_0 as
 // ZeroAsMin, MLX affine 4-bit in groups of 32), or 5-bit codes in Q5_K's planes (Q5_K, Q5_1, Q5_0 as ZeroAsMin):
 // their F32 chains per 32 inputs take nibble_operand too.
 template <class F> struct NibbleChunk { static constexpr constant bool value = false; };
-template <> struct NibbleChunk<FmtQ4K> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<FmtQ41> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<ZeroAsMin<FmtQ40>> { static constexpr constant bool value = true; };
 template <> struct NibbleChunk<FmtAffine<4, 1>> { static constexpr constant bool value = true; };
@@ -387,7 +394,10 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
   if constexpr (F::ScaleInChunk) k = F::coef(src.meta, src.chunk);
   else k = F::coef(src.meta, ushort(g % F::MetaGroups));
   const float s = h ? k.s.y : k.s.x, m = h ? k.m.y : k.m.x;
-  if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
+  // Q4_K's F32 operand is the code times 2^-24 (the table cancels
+  // the extra factor of 16 in odd pairs). Its min applies directly.
+  if constexpr (F32 && F::Id == GGUF_FMT_Q4K) return float2(0x1p24f * s, m);
+  else if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
   else if constexpr (S::HasMin && S::Wide) return float2(s, m);
   else if constexpr (S::HasMin) return float2(s, fma(-128.0f, s, m));
   else return s;
