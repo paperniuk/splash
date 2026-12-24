@@ -253,19 +253,6 @@ void release(id<MTLBuffer> releases, uint32_t value) noexcept {
     static_cast<std::atomic<uint32_t> *>(releases.contents)->store(value, std::memory_order_release);
 }
 
-// Reads macOS's VM memory pressure level, the same kernel counter the memory
-// governor and file cache sample. Anything other than NORMAL (warning,
-// critical, or an unreadable sysctl) counts as memory pressure.
-bool systemMemoryPressure() noexcept {
-    uint32_t level = 0;
-    size_t size = sizeof(level);
-    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) != 0 ||
-        size != sizeof(level)) {
-        return true;
-    }
-    return level != DISPATCH_MEMORYPRESSURE_NORMAL;
-}
-
 double awakeSeconds() noexcept {
     return std::chrono::duration<double>(AwakeClock::now().time_since_epoch()).count();
 }
@@ -602,38 +589,6 @@ struct BackendAsyncState {
     mutable std::mutex gateMutex;
     uint64_t nextSequence = 0;
     uint64_t activeSequence = 0;
-    // A command submitted and not yet completed (activeSequence != 0 until
-    // completeSubmission), kept on Apple7/8 only (tracksSubmission) and read
-    // without the gate by the residency heartbeat (Residency), which must not
-    // wait on it: a command's buffers may be let go under the gate, and
-    // letting one go waits on the heartbeat's queue.
-    bool tracksSubmission = false;
-    std::atomic<bool> submissionActive{false};
-    // When the last tracked command completed, in AwakeClock nanoseconds,
-    // stored before submissionActive clears: the heartbeat's quiet period
-    // counts from it (Residency::kQuiet).
-    std::atomic<AwakeClock::rep> lastCompletion{0};
-    // The tails being committed or not yet ended (CommandTail), under the
-    // same rule: the heartbeat rests for one as for a command.
-    std::atomic<int> tailsInFlight{0};
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-    // BackendInstrumentation::setResidencyMemoryPressure: -1 samples macOS,
-    // 0 forces normal pressure, 1 forces memory pressure.
-    std::atomic<int> forcedResidencyPressure{-1};
-#endif
-
-    void tailEnded() noexcept {
-        if (!tracksSubmission) return;
-        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
-        tailsInFlight.fetch_sub(1, std::memory_order_release);
-    }
-
-    // Clears submissionActive and stamps the completion, under gateMutex.
-    void endTrackedSubmission() noexcept {
-        if (!tracksSubmission || !submissionActive.load(std::memory_order_relaxed)) return;
-        lastCompletion.store(AwakeClock::now().time_since_epoch().count(), std::memory_order_relaxed);
-        submissionActive.store(false, std::memory_order_release);
-    }
     size_t activeDispatchCount = 0;
     // Last observed host progress, under gateMutex. A final buffer still
     // not enqueued cannot tell a step awaiting pickup from one doing work.
@@ -682,7 +637,6 @@ struct BackendAsyncState {
                 "Metal backend already has an in-flight command");
         }
         activeSequence = ++nextSequence;
-        if (tracksSubmission) submissionActive.store(true, std::memory_order_release);
         // The runner may take a step up before commitSubmission.
         lastPickup = lastReturn = 0;
         return activeSequence;
@@ -709,7 +663,6 @@ struct BackendAsyncState {
         commandWatchdog.complete(sequence);
         if (activeSequence == sequence) {
             activeSequence = 0;
-            endTrackedSubmission();
             activeCommand = nil;
             activeCompletion = {};
         }
@@ -718,8 +671,6 @@ struct BackendAsyncState {
     void completeSubmission(uint64_t sequence) noexcept {
         std::lock_guard lock(gateMutex);
         commandWatchdog.complete(sequence);
-        // The GPU is done with it, though its ticket may be taken later.
-        if (activeSequence == sequence) endTrackedSubmission();
     }
 
     // A host step of the command was taken up or returned at nowSeconds
@@ -1317,7 +1268,6 @@ struct CommandTail {
                 std::lock_guard lock(mutex);
                 ended = true;
             }
-            backend->tailEnded();
             condition.notify_all();
         }
     };
@@ -2271,7 +2221,7 @@ struct MetalBackend::Impl {
         // The buffers before the last commit as their encoding ends, or once
         // the host steps before them returned, so the GPU starts the
         // command's work while the rest is still encoded.
-        residency->command();
+        residency->use();
         // Metal may autorelease the command and its encoder, and the serving
         // loop's pool never drains, so their temporary ownership ends with
         // this submission. The command retains everything the GPU still
@@ -2532,16 +2482,7 @@ struct MetalBackend::Impl {
                         [command addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                             end->finish(ended);
                         }];
-                        // Counted before it can run, so that the heartbeat never misses it.
-                        if (asyncState->tracksSubmission)
-                            asyncState->tailsInFlight.fetch_add(1, std::memory_order_release);
-                        try {
-                            commitEncoded(command);
-                        } catch (...) {
-                            if (asyncState->tracksSubmission)
-                                asyncState->tailsInFlight.fetch_sub(1, std::memory_order_release);
-                            throw;
-                        }
+                        commitEncoded(command);
                         tail = std::move(made);
                     } catch (...) {
                         if (!tailLeftOut) {
@@ -2883,41 +2824,9 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             std::filesystem::path(metallibPath).replace_filename(kHostStepLibrary).string();
         // Ending residency dispatches a kernel built here, so no pipeline or
         // driver program is compiled when a keep-alive lapses.
-        // On Apple7/8 its heartbeat rests while a command runs near the GPU's
-        // working-set limit or under system memory pressure (Residency).
-        std::function<Residency::Busy()> busy;
-        if (impl_->capabilities.isApple7Or8()) {
-            impl_->asyncState->tracksSubmission = true;
-            const uint64_t workingSetBytes = impl_->capabilities.recommendedMaxWorkingSetBytes;
-            busy = [state = impl_->asyncState, accounting = impl_->accounting, workingSetBytes] {
-                // In flight first: a command seen done has its completion stored.
-                Residency::Busy now;
-                now.inFlight = state->submissionActive.load(std::memory_order_acquire) ||
-                               state->tailsInFlight.load(std::memory_order_acquire) > 0;
-                now.completed = AwakeClock::time_point(
-                    AwakeClock::duration(state->lastCompletion.load(std::memory_order_relaxed)));
-                // Cached atomics only: reading device.currentAllocatedSize can
-                // synchronize with an active GPU command (memoryStats).
-                // Metal's count is the backend's buffers plus the untracked
-                // memory at the last sample; never below the buffers alone.
-                const int64_t untracked = state->deviceUntrackedBytes.load(std::memory_order_relaxed);
-                now.allocatedBytes = accounting->allocatedBytes.load(std::memory_order_relaxed) +
-                                     static_cast<uint64_t>(std::max<int64_t>(untracked, 0));
-                now.workingSetBytes = workingSetBytes;
-                now.memoryPressure = systemMemoryPressure();
-#ifdef SPLASH_BACKEND_INSTRUMENTATION
-                if (const int forced = state->forcedResidencyPressure.load(std::memory_order_relaxed);
-                    forced >= 0) {
-                    now.memoryPressure = forced != 0;
-                }
-#endif
-                return now;
-            };
-        }
         impl_->residency = std::make_shared<Residency>(
             impl_->device,
-            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds,
-            std::move(busy));
+            impl_->newPipeline(impl_->library, Residency::kKickPipeline), residencyKeepAliveSeconds);
     }
     impl_->sampleDeviceMemory();
 }
@@ -3367,11 +3276,6 @@ std::optional<bool> BackendInstrumentation::hostStepSpinDecision(const MetalBack
     if (impl.hostStepSpin) return true;
     if (impl.nextSpinCheck == AwakeClock::time_point::max()) return false;
     return std::nullopt;
-}
-
-void BackendInstrumentation::setResidencyMemoryPressure(MetalBackend &backend, std::optional<bool> pressured) {
-    backend.impl_->asyncState->forcedResidencyPressure.store(
-        pressured ? (*pressured ? 1 : 0) : -1, std::memory_order_relaxed);
 }
 #endif
 

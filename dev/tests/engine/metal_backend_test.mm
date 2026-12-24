@@ -1274,139 +1274,14 @@ void allocationDoesNotRequestResidency(const std::string &metallibPath) {
               << " requests=" << requests << '\n';
 }
 
-// On Apple7/8 the heartbeat requests nothing while commands follow one
-// another near the working-set limit or under memory pressure (Residency::
-// kQuiet), and requests the set again once they stop (fork issues #128, #177).
-// On Apple9 and later it requests it as upstream does, which this test leaves
-// to the others.
-void heartbeatRestsWhileCommandsRun(const std::string &metallibPath) {
+// The heartbeat requests the set while commands follow one another too, on
+// every GPU: on an M1 Pro whose heartbeat rested then, a 2K-token prompt left
+// the weights unwired and its first decode cycle took 216 ms instead of 57
+// (fork issue #177).
+void heartbeatRequestsWhileCommandsRun(const std::string &metallibPath) {
     constexpr auto kBusy = std::chrono::milliseconds(2500);
     ResidencyCalls calls;
     MetalBackend backend(metallibPath);
-    if (backend.capabilities().appleGpuFamily >= 9) {
-        std::cout << "SKIP heartbeat rests while commands run: Apple9 or later\n";
-        return;
-    }
-    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
-    MetalBuffer used = sharedBuffer(backend, static_cast<uint64_t>(getpagesize()));
-    *static_cast<uint32_t *>(used.contents()) = 0;
-    const uint32_t count = 1, increment = 1;
-    const ComputeDispatch dispatch{"test_add_u32", {{0, used}},
-        {{1, &count, sizeof(count)}, {2, &increment, sizeof(increment)}},
-        {1, 1, 1}, {1, 1, 1}};
-    // The allocation held the set; the first command's request, if any,
-    // lands before the count starts.
-    (void)backend.submitCommandAsync({&dispatch, 1}).wait();
-    require(waitFor([&] { return calls.requests != 0; }, std::chrono::seconds(1)),
-            "the set was not held before the commands");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    const unsigned before = calls.requests;
-    uint32_t commands = 1;
-    const auto end = std::chrono::steady_clock::now() + kBusy;
-    while (std::chrono::steady_clock::now() < end) {
-        (void)backend.submitCommandAsync({&dispatch, 1}).wait();
-        ++commands;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    const unsigned busy = calls.requests - before;
-    require(busy == 0, "the heartbeat requested residency " + std::to_string(busy) +
-                           " times while commands ran");
-    require(*static_cast<uint32_t *>(used.contents()) == commands,
-            "a command while the heartbeat rested produced the wrong result");
-    require(waitFor([&] { return calls.requests > before; }, std::chrono::seconds(3)),
-            "the heartbeat did not request the set again once commands stopped");
-    require(calls.ends == 0, "the heartbeat ended residency within the keep-alive");
-    std::cout << "PASS heartbeat rests while commands run commands=" << commands << '\n';
-}
-
-// On Apple7/8 a command longer than the keep-alive and the quiet period, as
-// a long prefill is, neither requests the set while resting (under pressure or
-// near the working-set limit) nor ends residency under itself: the keep-alive
-// counts from the last beat that found it in flight. The set lapses once the
-// keep-alive passes after it.
-void longCommandKeepsResidency(const std::string &metallibPath) {
-    constexpr double kKeepAliveSeconds = 0.5;
-    constexpr auto kStep = std::chrono::milliseconds(2000);
-    ResidencyCalls calls;
-    MetalBackend backend(metallibPath, kKeepAliveSeconds);
-    if (backend.capabilities().appleGpuFamily >= 9) {
-        std::cout << "SKIP a long command keeps residency: Apple9 or later\n";
-        return;
-    }
-    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
-    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
-    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
-    *value = 0;
-    const uint32_t count = 1, one = 1;
-    const std::vector<ComputeDispatch> dispatches(2, addition(buffer, count, one));
-    unsigned requestsBefore = 0, endsBefore = 0;
-    const auto slowStep = [&] {
-        // The submission's own request has landed by now.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        requestsBefore = calls.requests;
-        endsBefore = calls.ends;
-        std::this_thread::sleep_for(kStep);
-        require(calls.requests == requestsBefore && calls.ends == endsBefore,
-                "the heartbeat requested or ended residency during a long command: " +
-                    std::to_string(calls.requests - requestsBefore) + " requests, " +
-                    std::to_string(calls.ends - endsBefore) + " ends");
-    };
-    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, slowStep}};
-    (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
-    require(*value == 2, "a long command produced the wrong result");
-    require(waitFor([&] { return calls.ends > endsBefore; }, std::chrono::seconds(3)),
-            "residency did not lapse after the long command");
-    std::cout << "PASS a long command keeps residency step_ms=" << kStep.count() << '\n';
-}
-
-// On Apple7/8 the quiet period counts from a command's completion, not its
-// submission: while resting (under pressure or near the working-set limit),
-// after a command longer than it, a gap shorter than it before the next
-// command, as an image's encode before its prefill, requests nothing. The set
-// is requested again once the quiet period passes.
-void heartbeatRestsAfterALongCommand(const std::string &metallibPath) {
-    constexpr auto kStep = std::chrono::milliseconds(1500);
-    constexpr auto kGap = std::chrono::milliseconds(600);
-    ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
-    if (backend.capabilities().appleGpuFamily >= 9) {
-        std::cout << "SKIP heartbeat rests after a long command: Apple9 or later\n";
-        return;
-    }
-    BackendInstrumentation::setResidencyMemoryPressure(backend, true);
-    MetalBuffer buffer = sharedBuffer(backend, sizeof(uint32_t));
-    auto *value = static_cast<volatile uint32_t *>(buffer.contents());
-    *value = 0;
-    const uint32_t count = 1, one = 1;
-    const std::vector<ComputeDispatch> dispatches(2, addition(buffer, count, one));
-    const auto slowStep = [&] { std::this_thread::sleep_for(kStep); };
-    const std::vector<EventStep> steps{{1, {}, 0, EventStep::Kind::Host, slowStep}};
-    (void)backend.submitCommandAsync(Command{dispatches, steps}).wait();
-    const unsigned before = calls.requests;
-    std::this_thread::sleep_for(kGap);
-    const unsigned inGap = calls.requests - before;
-    (void)backend.submitCommandAsync(Command{dispatches, {}}).wait();
-    require(*value == 4, "the commands around the gap produced the wrong result");
-    require(inGap == 0, "the heartbeat requested residency " + std::to_string(inGap) +
-                            " times in a gap after a long command");
-    require(waitFor([&] { return calls.requests > before; }, std::chrono::seconds(3)),
-            "the heartbeat did not request the set again after the quiet period");
-    std::cout << "PASS heartbeat rests after a long command step_ms=" << kStep.count()
-              << " gap_ms=" << kGap.count() << '\n';
-}
-
-// On Apple7/8, far from the working-set limit and without memory pressure, the
-// heartbeat keeps requesting residency while commands run back to back, as
-// upstream does (fork issue #177).
-void heartbeatRequestsFarFromLimit(const std::string &metallibPath) {
-    constexpr auto kBusy = std::chrono::milliseconds(2000);
-    ResidencyCalls calls;
-    MetalBackend backend(metallibPath);
-    if (backend.capabilities().appleGpuFamily >= 9) {
-        std::cout << "SKIP heartbeat requests far from limit: Apple9 or later\n";
-        return;
-    }
-    BackendInstrumentation::setResidencyMemoryPressure(backend, false);
     MetalBuffer used = sharedBuffer(backend, static_cast<uint64_t>(getpagesize()));
     *static_cast<uint32_t *>(used.contents()) = 0;
     const uint32_t count = 1, increment = 1;
@@ -1416,23 +1291,18 @@ void heartbeatRequestsFarFromLimit(const std::string &metallibPath) {
     (void)backend.submitCommandAsync({&dispatch, 1}).wait();
     require(waitFor([&] { return calls.requests != 0; }, std::chrono::seconds(1)),
             "the set was not held before the commands");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const unsigned before = calls.requests;
     uint32_t commands = 1;
     const auto end = std::chrono::steady_clock::now() + kBusy;
-    while (std::chrono::steady_clock::now() < end) {
+    for (; std::chrono::steady_clock::now() < end; ++commands)
         (void)backend.submitCommandAsync({&dispatch, 1}).wait();
-        ++commands;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
     const unsigned busy = calls.requests - before;
-    require(busy >= 2, "the heartbeat requested residency only " + std::to_string(busy) +
-                           " times while commands ran far from the working-set limit");
-    require(*static_cast<uint32_t *>(used.contents()) == commands,
-            "a command while the heartbeat requested far from the limit produced the wrong result");
+    require(busy >= 3, "the heartbeat requested residency " + std::to_string(busy) +
+                           " times in 2.5 s of commands");
+    require(*static_cast<const uint32_t *>(used.contents()) == commands,
+            "a command beside the heartbeat produced the wrong result");
     require(calls.ends == 0, "the heartbeat ended residency within the keep-alive");
-    std::cout << "PASS heartbeat requests far from limit commands=" << commands
-              << " requests=" << busy << '\n';
+    std::cout << "PASS heartbeat requests while commands run requests=" << busy << '\n';
 }
 
 // Allocating, lapsing and holding again race the heartbeat while another
@@ -4463,10 +4333,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"hostStepOutlastsTheGpuWaitLimit", [] { hostStepOutlastsTheGpuWaitLimit(metallib); }},
         {"blockedHostStepRunnerStops", [] { (void)blockedHostStepRunnerStops(metallib); }},
         {"allocationDoesNotRequestResidency", [] { allocationDoesNotRequestResidency(metallib); }},
-        {"heartbeatRestsWhileCommandsRun", [] { heartbeatRestsWhileCommandsRun(metallib); }},
-        {"longCommandKeepsResidency", [] { longCommandKeepsResidency(metallib); }},
-        {"heartbeatRestsAfterALongCommand", [] { heartbeatRestsAfterALongCommand(metallib); }},
-        {"heartbeatRequestsFarFromLimit", [] { heartbeatRequestsFarFromLimit(metallib); }},
+        {"heartbeatRequestsWhileCommandsRun", [] { heartbeatRequestsWhileCommandsRun(metallib); }},
         {"residencyRacesTheHeartbeat", [] { residencyRacesTheHeartbeat(metallib); }},
         {"residencyEndsWithoutBlits", [] { residencyEndsWithoutBlits(metallib); }},
         {"residencyReturnsRemovedBuffers", [] { residencyReturnsRemovedBuffers(metallib); }},
