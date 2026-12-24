@@ -122,23 +122,24 @@ splash-m1 serve --model prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0 --language-only
 
 ## Speed on an M1 Max
 
-M1 Max, 32-core GPU, 64 GB, release 1.9.1-m1 unless noted below, temperature 0,
+M1 Max, 32-core GPU, 64 GB, release 1.9.1-m1.1 unless noted below, temperature 0,
 up to 400 tokens on a short prompt. Decode in tok/s, one request / two at once:
 
 | Model | 1 request | 2 requests |
 |---|---:|---:|
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 146 | 186 |
-| `mlx-community/Qwen4-35B-A3B-4bit` | 143 | 197 |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 87 | 111 |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 138 | 186 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 140 | 200 |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 87 | 108 |
 | `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
 | `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
 | `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 51 | 64 |
-| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 68 | 93 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 68 | 91 |
 | `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 48 | 60 |
 
 Prose is slower than code because the draft model guesses fewer tokens.
-Flint was measured on 1.5.0-m1 with its fork pull request and the 27B MLX on
-1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes 19 to 20 s.
+Flint was measured on 1.5.0-m1 with its fork pull request, the 27B MLX on
+1.7.0-m1 and Muse Glimmer on 1.9.1-m1. The first token of a cold 20K-token
+Qwen4 prompt takes about 19 s.
 `--kv-format nvfp4` (4-bit KV) holds about 71% more Qwen4
 tokens in the same memory and decodes at the same speed on M1.
 `--gpu-share 60` limits GPU use and decodes Qwen4 at about half the speed.
@@ -243,13 +244,15 @@ follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.9.1-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.9.1 plus the M1/M2 work. New in 1.9.1-m1: Muse Glimmer 1.5 30B
-  now runs (text, images, video and DFlash2 draft). A 4-bit KV cache for it
-  is opt-in with `--kv-format q4_gs32_zpf16`. Up to 64 requests run at once
-  (was 8); the default stays 4. The persistent cache starts cold once after
-  the update and refills by itself; weights are not downloaded again. The
-  port to 1.9.0 is by @CarloArpini (#192).
+- Stable: [1.9.1-m1.1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.9.1 plus the M1/M2 work. New in 1.9.1-m1.1: Muse Glimmer 1.5
+  uses the Neural Engine on Macs where its setup failed (#195), decode should
+  no longer drop to a few tok/s on Macs with a lot of memory (#177), and
+  prompts read a little faster (#198 by @sady4850, #200 by @CarloArpini).
+- New in 1.9.1-m1: Muse Glimmer 1.5 30B runs (text, images, video and DFlash2
+  draft), with an opt-in 4-bit KV cache (`--kv-format q4_gs32_zpf16`). Up to
+  64 requests run at once (was 8); the default stays 4. The port to 1.9.0 is
+  by @CarloArpini (#192).
 - Known gap: this release was tested on a 64 GB M1 Max only, not on smaller
   Macs or an M2, and Muse Glimmer only with text.
 
