@@ -47,12 +47,19 @@ inline constexpr std::chrono::seconds kResidencyQuiet{1};
 // (system pressure warning), 3 of 6 starts failed the decode warmup headroom
 // check without the rest against 0 of 6 with it (fork issue #177, @CarloArpini).
 //
-// At 3/4, the 64 GB M1 Max stays below the threshold until 38.88 GiB (well
-// above warmup and moderate KV growth), while 32 GB streamed and near-limit
-// starts (at 76% and above) rest; the memory pressure flag covers tighter host
-// memory at any allocation size.
+// At 3/4, 32 GB streamed and near-limit starts (at 76% and above) rest; the
+// memory pressure flag covers tighter host memory at any allocation size.
 inline constexpr uint64_t kResidencyRestNumerator = 3;
 inline constexpr uint64_t kResidencyRestDenominator = 4;
+
+// The most of the working set still free at which it rests: 8 GiB. 3/4 alone
+// left a 192 GB M2 Ultra (172 GiB working set) resting at 132.84 GiB with its
+// experts resident, far from any eviction: from one request to the next,
+// decode fell from 73.5 to 2.3 tok/s, a cycle taking 2 s with the GPU at 3 W
+// (Qwen3.8-Flash-Next UD-Q6_K_XL, fork issue #177, @shadowkun). A 32 GB Mac's
+// 3/4 leaves about 6 GiB, so this does not change it; a 64 GB Mac rests from
+// 43.84 GiB instead of 38.88, a 192 GB one from 164.
+inline constexpr uint64_t kResidencyRestHeadroomBytes = uint64_t{8} << 30;
 
 // What a backend that may rest the heartbeat says of its commands and memory,
 // asked from the heartbeat's queue (Apple7/8): whether a command or tail is in
@@ -73,15 +80,18 @@ struct ResidencyBusy final {
 // submission the sample may have missed (fork issue #136).
 //
 // Returns true only when memory is near the GPU's working set limit (at or
-// above 3/4 of workingSetBytes) or macOS reports memory pressure, and the
+// above 3/4 of workingSetBytes, with at most kResidencyRestHeadroomBytes of it
+// free) or macOS reports memory pressure, and the
 // backend is busy (a command is in flight, one completed within
 // kResidencyQuiet, or a use raced the sample). Far from the limit without
 // pressure, or once idle past kResidencyQuiet, returns false so the heartbeat
 // requests residency as upstream does.
 [[nodiscard]] constexpr bool shouldRestResidencyHeartbeat(
     const ResidencyBusy &busy, AwakeClock::time_point now, bool usedSince) noexcept {
+  const uint64_t free =
+      busy.workingSetBytes > busy.allocatedBytes ? busy.workingSetBytes - busy.allocatedBytes : 0;
   const bool nearWorkingSetLimit =
-      busy.workingSetBytes > 0 &&
+      busy.workingSetBytes > 0 && free <= kResidencyRestHeadroomBytes &&
       static_cast<unsigned __int128>(busy.allocatedBytes) * kResidencyRestDenominator >=
           static_cast<unsigned __int128>(busy.workingSetBytes) * kResidencyRestNumerator;
   if (!nearWorkingSetLimit && !busy.memoryPressure) return false;

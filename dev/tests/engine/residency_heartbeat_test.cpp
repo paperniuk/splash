@@ -18,6 +18,8 @@ constexpr uint64_t kGiB = uint64_t{1} << 30;
 // working set (about 25 GiB for its 24 GiB budget).
 constexpr uint64_t kWorkingSet64GB = 55'662'788'608ULL;
 constexpr uint64_t kWorkingSet32GB = 25 * kGiB;
+// A 192 GB M2 Ultra's (fork issue #177, @shadowkun).
+constexpr uint64_t kWorkingSet192GB = 172 * kGiB;
 
 constexpr AwakeClock::time_point atSeconds(int64_t seconds) noexcept {
   return AwakeClock::time_point(std::chrono::seconds(seconds));
@@ -158,7 +160,7 @@ void testNearLimitRestsWhileBusyAndRequestsOnceQuiet() {
   const ResidencyBusy hugeNear{
       .inFlight = true,
       .completed = now,
-      .allocatedBytes = kHugeLimit / 4 * 3,
+      .allocatedBytes = kHugeLimit - kResidencyRestHeadroomBytes,
       .workingSetBytes = kHugeLimit,
       .memoryPressure = false,
   };
@@ -167,12 +169,38 @@ void testNearLimitRestsWhileBusyAndRequestsOnceQuiet() {
   const ResidencyBusy hugeBelow{
       .inFlight = true,
       .completed = now,
-      .allocatedBytes = kHugeLimit / 4 * 3 - 1,
+      .allocatedBytes = kHugeLimit - kResidencyRestHeadroomBytes - 1,
       .workingSetBytes = kHugeLimit,
       .memoryPressure = false,
   };
   require(!shouldRestResidencyHeartbeat(hugeBelow, now, false),
           "working-set ratio overflowed below threshold near uint64_t max");
+}
+
+// On a Mac with more memory, 3/4 of the working set leaves room for the whole
+// set: a 192 GB M2 Ultra fell from 73-115 to 2 tok/s at 132.84 GiB of 172
+// (fork issue #177). The heartbeat rests only with no more than
+// kResidencyRestHeadroomBytes left.
+void testLargeWorkingSetRequestsUntilHeadroomIsShort() {
+  const AwakeClock::time_point now = atSeconds(100);
+  const auto rests = [&](uint64_t allocated, uint64_t workingSet) {
+    return shouldRestResidencyHeartbeat(
+        {.inFlight = true, .completed = now, .allocatedBytes = allocated, .workingSetBytes = workingSet}, now, false);
+  };
+  constexpr uint64_t kReported = 142'635'863'572ULL;  // 132.84 GiB
+  require(!rests(kReported, kWorkingSet192GB), "heartbeat rested with 39 GiB of a 192 GB Mac's working set left");
+  require(!rests(40 * kGiB, kWorkingSet64GB), "heartbeat rested with 12 GiB of a 64 GB Mac's working set left");
+  for (const uint64_t workingSet : {kWorkingSet64GB, kWorkingSet192GB}) {
+    require(!rests(workingSet - kResidencyRestHeadroomBytes - 1, workingSet),
+            "heartbeat rested with more than the headroom left");
+    require(rests(workingSet - kResidencyRestHeadroomBytes, workingSet),
+            "heartbeat did not rest with only the headroom left");
+    require(rests(workingSet, workingSet) && rests(workingSet + kGiB, workingSet),
+            "heartbeat did not rest at or past the working-set limit");
+  }
+  // A 32 GB Mac's 3/4 leaves less than the headroom, so its rule is the ratio's alone.
+  require(!rests(kWorkingSet32GB / 4 * 3 - 1, kWorkingSet32GB) && rests(kWorkingSet32GB / 4 * 3, kWorkingSet32GB),
+          "the headroom moved a 32 GB Mac's threshold");
 }
 
 // Under system memory pressure (32 GB M1 Pro with 5 GiB held by another
@@ -271,6 +299,8 @@ int main(int argc, char **argv) {
        testFarFromLimitRequestsDuringBackToBackCommands},
       {"testNearLimitRestsWhileBusyAndRequestsOnceQuiet",
        testNearLimitRestsWhileBusyAndRequestsOnceQuiet},
+      {"testLargeWorkingSetRequestsUntilHeadroomIsShort",
+       testLargeWorkingSetRequestsUntilHeadroomIsShort},
       {"testUnderPressureRestsAtAnyAllocationSize",
        testUnderPressureRestsAtAnyAllocationSize},
       {"testSubmissionBetweenSampleAndLockStillRests",
