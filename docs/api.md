@@ -518,8 +518,10 @@ and Messages `cache_read_input_tokens` (with `input_tokens` the uncached rest)
 and `output_tokens_details.thinking_tokens`, in a stream's `message_delta`.
 Responses `cache_write_tokens` is 0: clients price cache writes apart from the
 rest of the uncached input, and the prefix cache keeps a prompt as prefill
-computes it, at no cost of its own. So uncached input is `input_tokens` less
-`cached_tokens`, as in Messages, which reports no `cache_creation_input_tokens`.
+computes it, at no cost of its own. For a 100-token prompt with 80 cached
+tokens, Responses reports 100 `input_tokens` and 80 `cached_tokens`.
+Messages reports 20 `input_tokens` and 80 `cache_read_input_tokens`, with
+no `cache_creation_input_tokens`. Both count 20 uncached tokens.
 
 Beside the cached tokens, the same object (Messages: `usage` itself) says what
 the request reused: `prefix_tokens`, how far the cache matched its prompt's KV;
@@ -572,14 +574,15 @@ Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,
 even without `include_usage`. Messages and Responses include the same object
 in a complete response, and in a stream in `message_delta` and in the response
-of `response.completed` or `response.incomplete`. `prompt_n` and `predicted_n` are the full prompt
-and output counts; `cache_n` is the cached prompt count. `prompt_ms` measures
+of `response.completed` or `response.incomplete`. `prompt_n` counts the prompt
+tokens processed and `cache_n` the ones reused from the cache, the two summing
+to the whole prompt; `predicted_n` is the output count. `prompt_ms` measures
 native start to first emission, and `predicted_ms` measures first emission to
 completion. These elapsed intervals exclude the initial admission queue and
-are not isolated GPU timings. `prompt_per_second` uses only uncached prompt
-tokens; `predicted_per_second` excludes the entire first emission (which can
-contain multiple speculative tokens). Thus rates use tokens processed in the
-measured interval, not the full counts. An unavailable rate is zero, including
+are not isolated GPU timings. `prompt_per_second` uses only the tokens
+`prompt_n` counts; `predicted_per_second` excludes the entire first emission
+(which can contain multiple speculative tokens). Thus rates use tokens
+processed in the measured interval, not the full counts. An unavailable rate is zero, including
 responses completed in one emission. A request that drafted adds
 llama-server's `draft_n` and `draft_n_accepted`: the tokens its draft proposed
 that its cycles verified ([Drafts](models.md#drafts)) and those verification accepted,
