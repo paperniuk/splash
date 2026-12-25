@@ -85,12 +85,14 @@ inline void skipUnvalidatableOn(bool apple7Or8) {
   validationSkips().on = apple7Or8 && validation && std::string_view(validation) == "1";
 }
 
-// Whether `error` is shader validation failing to compile a pipeline where
-// skipping is on (skipUnvalidatableOn); any other failure is not.
+// Whether `error` is shader validation failing to compile a pipeline, or leaving one fewer threads than its dispatches
+// take, where skipping is on (skipUnvalidatableOn); any other failure is not. On an M1 Max the hyper-connection norms
+// hold 640 to 832 threads, and 448 under validation, where a dispatch takes 512.
 inline bool unvalidatable(const std::exception &error) {
+  const std::string_view what(error.what());
   return validationSkips().on &&
-         std::string_view(error.what()).find("could not be resolved to a constant at device compile time") !=
-             std::string_view::npos;
+         (what.find("could not be resolved to a constant at device compile time") != std::string_view::npos ||
+          what.find("exceeds pipeline") != std::string_view::npos);
 }
 
 // Notes a case `what` that shader validation stopped (unvalidatable): its

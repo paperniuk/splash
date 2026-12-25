@@ -75,6 +75,7 @@ $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
+$T/qwen4-kernels $(LIB)
 $T/qwen4-kernels $(LIB) bitwise
 $(METAL_TEST_ENV) $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target
 $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target bitwise

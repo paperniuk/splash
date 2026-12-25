@@ -3364,27 +3364,33 @@ int main(int argc, const char *argv[]) {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
-      const bool exact = !splash::test::shaderValidation();
+      const bool exact = !splash::test::shaderValidation(), apple7Or8 = backend.capabilities().isApple7Or8();
+      splash::test::skipUnvalidatableOn(apple7Or8);
+      const auto validated = [](std::string_view what, const auto &test) { splash::test::unlessUnvalidatable(what, test); };
       if (bitwise) {
         if (!exact) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
           for (const ops::FloatOutput element : {ops::FloatOutput::BFloat16, ops::FloatOutput::Float32})
             hyperCombineNormTest(backend, true, hidden, element);
-          for (const uint32_t rows : {3U, 65U}) streamElementsTest(backend, hidden, rows);
+          // No Apple7/8 plan holds its streams in bf16 (ops::ExecutionPlans::hyperStreamElement).
+          for (const uint32_t rows : {3U, 65U})
+            if (!apple7Or8) streamElementsTest(backend, hidden, rows);
         }
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
         moeCombineVecTest(backend, true);
       } else {
-        hyperTest(backend, kHidden, kRank);
-        hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
-        hyperTableTest(backend);
+        validated("hyper-connection steps", [&] { hyperTest(backend, kHidden, kRank); });
+        validated("Qwen4-35B-A3B's hyper-connection steps", [&] {
+          hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
+        });
+        validated("hyper-connection tables", [&] { hyperTableTest(backend); });
         for (const uint32_t hidden : kNormWidths) {
-          hyperNormKernelsTest(backend, exact, hidden);
+          validated("hyper-connection norms", [&] { hyperNormKernelsTest(backend, exact, hidden); });
           for (const ops::FloatOutput element : {ops::FloatOutput::BFloat16, ops::FloatOutput::Float32})
-            hyperCombineNormTest(backend, exact, hidden, element);
-          loopAdapterTest(backend, hidden);
+            validated("combines with a norm", [&] { hyperCombineNormTest(backend, exact, hidden, element); });
+          validated("loop adapters", [&] { loopAdapterTest(backend, hidden); });
         }
         hyperLowTest(backend, exact);
         hyperMixUpTest(backend, exact);
@@ -3454,7 +3460,7 @@ int main(int argc, const char *argv[]) {
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);
         prefillStagesInItsCommand(backend);
-        hyperExtentsTest(backend);
+        validated("hyper-connection extents", [&] { hyperExtentsTest(backend); });
         pleExtentsTest(backend);
       }
     } catch (const std::exception &error) {
@@ -3466,6 +3472,6 @@ int main(int argc, const char *argv[]) {
     std::cout << "Qwen4 kernel tests FAILED (" << failures << " failures)\n";
     return 1;
   }
-  std::cout << "Qwen4 kernel tests PASS\n";
+  std::cout << "Qwen4 kernel tests " << splash::test::passed() << "\n";
   return 0;
 }

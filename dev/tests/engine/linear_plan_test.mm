@@ -2582,9 +2582,11 @@ void apple7PrefillSplitDispatch(metal::MetalBackend &backend) {
   const Projection view = wide.leadingInputs(k);
   const Linear m1 = gpu(7, 38), m3 = gpu(9, 40);
   const LinearPlan splitRes = Linear::plan({{n, k}, rows, LinearEpilogue::Residual},
-                                           {.tile = LinearTile::GgufPrefill, .splits = splits}, FloatOutput::BFloat16);
+                                           {.tile = LinearTile::GgufPrefill, .splits = splits, .mmaPrefill = true},
+                                           FloatOutput::BFloat16);
   const LinearPlan splitNone = Linear::plan({{n, k}, rows, LinearEpilogue::None},
-                                            {.tile = LinearTile::GgufPrefill, .splits = splits}, FloatOutput::BFloat16);
+                                            {.tile = LinearTile::GgufPrefill, .splits = splits, .mmaPrefill = true},
+                                           FloatOutput::BFloat16);
   const LinearScratchSize need = splitNone.scratchSize();
   const LinearBuffers buffers{.input = allocate(backend, uint64_t{splitNone.storageRows()} * k * 2),
                               .output = allocate(backend, uint64_t{splitNone.storageRows()} * n * 2),
@@ -2599,7 +2601,7 @@ void apple7PrefillSplitDispatch(metal::MetalBackend &backend) {
   }
   {
     metal::CommandGraph graph;
-    rejects([&] { (void)m3.add(graph, buffers, hcDown, splitNone); }, "split block prefill requires the MMA tile",
+    rejects([&] { (void)m3.add(graph, buffers, hcDown, splitNone); }, "the MMA block prefill tiles run on Apple7/8, which run no other",
             "Apple9 accepted a split GgufPrefill plan");
     require(graph.empty(), "refused Apple9 split prefill encoded a dispatch");
   }
