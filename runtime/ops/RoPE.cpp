@@ -37,7 +37,7 @@ void RoPE::addTables(
     throw std::invalid_argument("invalid target RoPE scale");
   const uint64_t targetTable = uint64_t{rows.target_rows} * targetPairs * sizeof(float);
   const uint64_t draftTable = uint64_t{rows.draft_rows} * SPLASH_DRAFT_ROPE_PAIRS * sizeof(float);
-  // Target rows carry three positions (t, h, w): Qwen3.5's M-RoPE.
+  // Three positions (t, h, w) a row: M-RoPE.
   requireBytes(targetPositions, uint64_t{rows.target_rows} * 3 * sizeof(uint32_t), "target RoPE position");
   requireBytes(draftPositions, uint64_t{rows.draft_rows} * sizeof(uint32_t), "draft RoPE position");
   requireBytes(targetInverseFrequencies, rows.target_rows ? targetPairs * sizeof(float) : 0,
@@ -48,8 +48,7 @@ void RoPE::addTables(
   requireBytes(targetSine, targetTable, "target RoPE sine");
   requireBytes(draftCosine, draftTable, "draft RoPE cosine");
   requireBytes(draftSine, draftTable, "draft RoPE sine");
-  // Without target rows the kernel reads no target buffer: the draft's
-  // stand in their places.
+  // The kernel then reads no target buffer: the draft's stand in their places.
   if (!rows.target_rows) {
     targetPositions = draftPositions;
     targetInverseFrequencies = draftInverseFrequencies;

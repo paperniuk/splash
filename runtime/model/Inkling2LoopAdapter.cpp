@@ -178,8 +178,9 @@ Inkling2LoopAdapter::Inkling2LoopAdapter(const std::filesystem::path &root, cons
 
 uint64_t Inkling2LoopAdapter::bytes() const noexcept { return plan_ ? plan_->imageBytes : 0; }
 
-void Inkling2LoopAdapter::load(WeightImages &images, Inkling2LoopWeights &weights) const {
+void Inkling2LoopAdapter::load(metal::MetalBackend &backend, WeightImages &images, Inkling2LoopWeights &weights) const {
   if (!plan_) return;
+  const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   if (plan_->shape != adapterShape(weights.layout)) throw GgufError("Inkling LoRA plan belongs to another layout");
   const auto header = weightFileHeader(kMagic, 0, 0);
   auto planned = std::make_shared<std::vector<gguf::Fill>>();
@@ -193,9 +194,10 @@ void Inkling2LoopAdapter::load(WeightImages &images, Inkling2LoopWeights &weight
         pair.rank, pair.scale};
     weights.loraRank = std::max(weights.loraRank, pair.rank);
   }
-  image.finish();
-  weights.files.push_back(image.record());
+  weights.files.push_back(image.finish());
   weights.files.back().contentIdentity = plan_->digest;
+  weights.manifestFingerprintSha256 = weightManifestFingerprint(weights.files);
+  weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }
 
 } // namespace splash::model

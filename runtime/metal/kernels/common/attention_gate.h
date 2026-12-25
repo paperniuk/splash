@@ -31,7 +31,7 @@ inline void splash_attention_output_row(bfloat value, device const bfloat *packe
   if constexpr (Gated) {
     constexpr uint PackedStride = QHeads * 2 * HeadDim + 2 * KHeads * HeadDim;
     if (writes) {
-      // Each layout keeps its own index: an offset common to both narrows the default's 64-bit sum (other AIR).
+      // Each layout keeps its own index: an offset common to both narrows the default's 64-bit sum.
       const float gate =
           GatesAfterQueries
               ? float(packed_qkv[packed * PackedStride + (QHeads + query_head) * HeadDim + dimension])

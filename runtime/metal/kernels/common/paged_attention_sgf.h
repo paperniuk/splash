@@ -181,7 +181,7 @@ inline bool sees(uint token, uint limit, uint start, bool in_tree, uint anchor, 
 // HeadDim 128 (Flint's layouts) halves the QK blocks and O^T tiles; Window, as
 // the MPP tile's, attends a row at position p only the keys p - Window to p.
 template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, uint Rows = 8,
-          uint HeadDim = SPLASH_KV_HEAD_DIMENSION, uint Window = 0>
+          uint HeadDim = 256, uint Window = 0>
 __attribute__((always_inline)) inline void tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,

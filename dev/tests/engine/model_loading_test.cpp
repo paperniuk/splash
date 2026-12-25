@@ -331,6 +331,31 @@ void testReservedImages(MetalBackend &backend, const std::filesystem::path &root
                 payload.contents() &&
                 std::memcmp(payload.contents(), expected.data(), sizeof(expected)) == 0,
             "the restore did not write the reserved image under the views read before");
+    // A deferred image waits for its own load, past one whose write fails, in and after a restore of the others.
+    bool unreadable = true;
+    splash::model::ImagePlan failing = image();
+    failing.write = [&unreadable, write = std::move(failing.write)](std::span<uint8_t> bytes, const MetalBuffer &to) {
+        if (unreadable) throw std::runtime_error("the file is unreadable");
+        write(bytes, to);
+    };
+    WeightFile last = images.load(std::move(failing), true);
+    (void)last.read(kDescriptorBytes, "descriptor");
+    const MetalBuffer deferred = last.section(sizeof(expected), "payload");
+    const auto waits = [&] {
+        return !images.released() && images.deferredBytes() == fileBytes && !deferred.contents();
+    };
+    require(waits(), "a deferred image took memory, or counts as released");
+    rejects([&] { (void)images.loadDeferred(splash::test::admitAll); }, "the file is unreadable",
+            "a deferred image's failed write did not come from its load");
+    require(waits(), "a deferred image whose write failed kept its memory, or waits no more");
+    unreadable = false;
+    require(images.loadDeferred(splash::test::admitAll) && !images.deferredBytes() && deferred.contents() &&
+                std::memcmp(deferred.contents(), expected.data(), sizeof(expected)) == 0,
+            "a deferred image was not written");
+    images.release();
+    require(backend.memoryStats().allocatedBytes == baseline, "a released deferred image kept its memory");
+    splash::test::restoreWeights(images);
+    require(waits() && payload.contents(), "a restore wrote the deferred image or left another out");
 }
 
 // A restore admits each image's memory. An image admission refuses, and one
@@ -892,14 +917,31 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
                     std::vector<uint32_t>{format("q_proj"), format("k_proj"), format("v_proj")} &&
                 segmentFormats(attention.outputProjection) == std::vector<uint32_t>{format("o_proj")},
             "a block attention did not keep its modules' formats");
-    require(segmentFormats(weights.layers[1].gateProjection) == std::vector<uint32_t>{format("gate_proj")} &&
-                segmentFormats(weights.layers[1].upProjection) == std::vector<uint32_t>{format("up_proj")} &&
-                segmentFormats(weights.layers[1].downProjection) == std::vector<uint32_t>{format("down_proj")} &&
+    require(segmentFormats(weights.layers[1].ffn.gate) == std::vector<uint32_t>{format("gate_proj")} &&
+                segmentFormats(weights.layers[1].ffn.up) == std::vector<uint32_t>{format("up_proj")} &&
+                segmentFormats(weights.layers[1].ffn.down) == std::vector<uint32_t>{format("down_proj")} &&
                 segmentFormats(weights.logitsProjection) == std::vector<uint32_t>{format("lm_head")} &&
                 weights.tokenEmbedding.rows().formatId == format("embed_tokens"),
             "a block FFN, head or token table did not keep its module's format");
     require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
             "streamableWeights is not what an MLX block target loads");
+    // Its 8-bit head loads in split planes while the lanes' usual steps fit one row group, under one fingerprint.
+    using splash::model::VerifyRows;
+    using namespace splash::ops;
+    const bool matrix = KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads;
+    for (const auto &[lanes, rows, splits] : {std::tuple{8U, VerifyRows::Auto, true}, {9U, VerifyRows::Auto, false},
+                                              {4U, VerifyRows::All, true}, {5U, VerifyRows::All, false}}) {
+        const splash::model::ModelLoadOptions options{.verifyRows = rows, .lanes = lanes};
+        const auto other = loadModel(backend, root, descriptor, options);
+        const auto &loaded = std::get<Qwen3_8Weights>(other.target);
+        require(loaded.logitsProjection.shape().formats.split == (splits && matrix) &&
+                    other.manifestFingerprintSha256 == model.manifestFingerprintSha256,
+                "a start of " + std::to_string(lanes) + " lanes split its head wrongly or changed the fingerprint");
+        const uint64_t norms = targetGeometry(plannedTarget(backend, root, descriptor, options)).headNormBytes;
+        require((norms != 0) == (splits && matrix) &&
+                    loaded.actualAllocatedBytes + other.draft.actualAllocatedBytes == planned + norms,
+                "a start of " + std::to_string(lanes) + " lanes took other weights than it planned");
+    }
 
     std::vector<splash::test::SyntheticTensor> raw = splash::test::mlxTargetTensors(target, bitsAndGroup);
     for (splash::test::SyntheticTensor &tensor : raw)
@@ -1036,9 +1078,9 @@ void testSyntheticFloatModel(MetalBackend &backend, const std::filesystem::path 
                 segmentFormats(attention.inputProjection) ==
                     std::vector<uint32_t>{GGUF_FMT_NVFP4, GGUF_FMT_NVFP4, GGUF_FMT_NVFP4} &&
                 segmentFormats(attention.outputProjection) == fp8 &&
-                segmentFormats(weights.layers[1].gateProjection) == nvfp4 &&
-                segmentFormats(weights.layers[1].upProjection) == nvfp4 &&
-                segmentFormats(weights.layers[1].downProjection) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.gate) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.up) == nvfp4 &&
+                segmentFormats(weights.layers[1].ffn.down) == nvfp4 &&
                 segmentFormats(weights.logitsProjection) == fp8 &&
                 weights.tokenEmbedding.rows().formatId == GGUF_FMT_BF16,
             "a " + name + " target did not keep its modules' formats and its bf16 token table");
@@ -1166,9 +1208,9 @@ void testSyntheticFineGrainedFp8(MetalBackend &backend, const std::filesystem::p
                     segmentFormats(attention.inputProjection) ==
                         std::vector<uint32_t>{GGUF_FMT_FP8128, GGUF_FMT_FP8128, GGUF_FMT_FP8128} &&
                     segmentFormats(attention.outputProjection) == blocks &&
-                    segmentFormats(weights.layers[1].gateProjection) == blocks &&
-                    segmentFormats(weights.layers[1].upProjection) == blocks &&
-                    segmentFormats(weights.layers[1].downProjection) == blocks &&
+                    segmentFormats(weights.layers[1].ffn.gate) == blocks &&
+                    segmentFormats(weights.layers[1].ffn.up) == blocks &&
+                    segmentFormats(weights.layers[1].ffn.down) == blocks &&
                     segmentFormats(weights.logitsProjection) == blocks &&
                     weights.tokenEmbedding.rows().formatId == GGUF_FMT_BF16,
                 "a fine-grained FP8 target did not load its modules as FP8_128");
@@ -1647,7 +1689,7 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
     splash::model::SafetensorsTargetLoader loaded(backend, images, root / "target",
                                                    splash::model::safetensorsTargetPlan(target));
     const Qwen4ExpWeights weights =
-        splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loaded)});
+        splash::model::loadTargetWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loaded)});
     const auto first = [](const splash::ops::NormWeights &norm) {
         return norm.float32 ? static_cast<const float *>(norm.buffer.contents())[0] : -1.0f;
     };
@@ -1712,7 +1754,7 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
              .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
              .fileCache = fileCache});
         const Qwen4ExpWeights streamed =
-            splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+            splash::model::loadTargetWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
         require(streamed.streamedTable && streamed.pleFormat == quant_affine_format_of(4, 32),
                 "an MLX Flash-Next's table did not stream");
         const uint32_t rowBytes = streamed.streamedTable->table().rowBytes;
@@ -1836,7 +1878,7 @@ void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesyst
             splash::model::SafetensorsTargetLoader loader(backend, images, directory,
                                                           splash::model::safetensorsTargetPlan(target), {}, {}, weights);
             const Qwen4ExpWeights loaded =
-                splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
+                splash::model::loadTargetWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
             std::vector<std::vector<uint8_t>> bytes;
             for (const auto &image : images.contents()) bytes.emplace_back(image.bytes.begin(), image.bytes.end());
             std::vector<uint8_t> tableRows;
@@ -1876,7 +1918,7 @@ void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesyst
                 {.cacheBytes = 1 << 20,
                  .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
                  .fileCache = fileCache});
-            const Qwen4ExpWeights streamed = splash::model::loadQwen4ExpWeights(
+            const Qwen4ExpWeights streamed = splash::model::loadTargetWeights(
                 backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
             require(streamed.streamedTable && streamed.pleFormat == GGUF_FMT_BF16 &&
                         streamed.streamedTable->table().rowBytes == width * 2,
@@ -1931,8 +1973,8 @@ std::vector<SyntheticTensor> randomHyperTensors(const Qwen4ExpLayout &g) {
 // norms load as the F32 1 + w, its projections, which it stores transposed
 // in BF16, as the F32 rows of their outputs, its tanh gates as they are, the
 // raw gates beside them unread, in the order the target's steps read them; a
-// tensor the steps do not read, a projection of another shape and a rank the
-// mix rows cannot hold are refused.
+// tensor the steps do not read, a projection of another shape, a rank the mix
+// rows cannot hold and a file written after its plan are refused.
 void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path &root) {
     const Qwen4ExpLayout layout = syntheticFlashNext().withLoop(1, 2, 3, uint64_t{1} << 1);
     const uint64_t streams = layout.hyperConnections, hidden = layout.hiddenSize, width = layout.streamWidth();
@@ -1987,9 +2029,10 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
         const std::filesystem::path directory = root / name;
         splash::test::writeSyntheticShard(directory / splash::model::kLoopAdapterWeights, adapter);
         splash::model::WeightImages images(backend, "sources");
-        splash::model::Qwen4LoopFiles files(backend, images, directory, layout);
-        WeightFile file = files.open();
-        return splash::model::readQwen4Loop(file, layout);
+        WeightFile file = splash::model::planQwen4Loop(backend, images, directory, layout)();
+        splash::model::Qwen4LoopWeights loop = splash::model::readQwen4Loop(file, layout);
+        file.finish();
+        return loop;
     };
 
     const splash::model::Qwen4LoopWeights loop = load("released", tensors(8, width));
@@ -2012,7 +2055,7 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
                 if (values[o * inputs + i] != entry(i, o)) return false;
         return true;
     };
-    require(loop.rank == 8 && norm(loop.exitNorm, 1.5f) && norm(loop.anchorNorm, 1.25f) &&
+    require(norm(loop.exitNorm, 1.5f) && norm(loop.anchorNorm, 1.25f) &&
                 rowsOfOutputs(loop.entryDown, 8, 2 * width) && rowsOfOutputs(loop.entryUp, width, 8),
             "a loop adapter's entry did not load as the F32 1 + w of its norms and its projections' output rows");
     require(loop.mixers.size() == 1 && loop.mixers[0].layer == 1 && norm(loop.mixers[0].norm, 0.5f) &&
@@ -2035,6 +2078,11 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
             "a loop adapter projection of another shape loaded");
     rejects([&] { (void)load("rank", tensors(12, width)); }, "rank is not a multiple of 8",
             "a loop adapter of rank 12 loaded");
+    splash::model::WeightImages images(backend, "sources");
+    const auto open = splash::model::planQwen4Loop(backend, images, root / "released", layout);
+    std::filesystem::last_write_time(root / "released" / splash::model::kLoopAdapterWeights, {});
+    rejects([&] { (void)open(); }, "written while the model is loaded",
+            "a loop adapter written between its plan and its image loaded");
 }
 
 // The same tensors as mlx-community's and unsloth's Qwen4-35B-A3B MLX
@@ -2131,7 +2179,7 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
         auto images = std::make_unique<splash::model::WeightImages>(backend, "sources");
         splash::model::SafetensorsTargetLoader loader(backend, *images, at / "target",
                                                       splash::model::safetensorsTargetPlan(target));
-        return splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
+        return splash::model::loadTargetWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
     };
     const Qwen4ExpWeights reference = load(root / "mlx-vlm", mlxVlm);
     const std::vector<SyntheticTensor> communityTensors = mlxCommunityQwen4Tensors(mlxVlm, target, 0x3F80);
@@ -2172,7 +2220,7 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
         backend, streamedImages, root / "mlx-community" / "target", splash::model::safetensorsTargetPlan(target),
         {.cacheBytes = 1 << 20, .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders)});
     const Qwen4ExpWeights streamed =
-        splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+        splash::model::loadTargetWeights(backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
     require(streamed.streamedTable && streamed.pleHash.headOffsets == community.pleHash.headOffsets,
             "mlx-community's per-head PLE table did not stream");
     const uint32_t streamedRowBytes = streamed.streamedTable->table().rowBytes;
@@ -2237,7 +2285,7 @@ void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
     WeightImages images(backend, "fixture");
     const uint64_t baseline = backend.memoryStats().allocatedBytes;
     Inkling2LoopAdapter absent(root, w.layout);
-    absent.load(images, w);
+    absent.load(backend, images, w);
     require(!absent.bytes() && !w.loraRank && w.files.empty(), "absent adapter allocated an image");
     write(keys, tensors);
     const Inkling2LoopAdapter plan(root, w.layout);
@@ -2253,7 +2301,7 @@ void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
     std::memcpy(tensors[0].data.data(), &replacement, sizeof(replacement));
     write(keys, tensors);
     std::ofstream(original, std::ios::binary | std::ios::trunc) << "changed";
-    plan.load(images, w);
+    plan.load(backend, images, w);
     require(w.layers[0].loraQ && !w.layers[0].loraK && !w.layers[0].loraV && !w.layers[0].loraO &&
                 w.loraRank == 2 && w.files.size() == 1 && w.files[0].contentIdentity == digest &&
                 declaredBytes(w.files) == plan.bytes() && backend.memoryStats().allocatedBytes == baseline + plan.bytes(),
@@ -2283,7 +2331,7 @@ void testInklingLora(MetalBackend &backend, const std::filesystem::path &root) {
     WeightImages reserved(backend, "fixture");
     reserved.release();
     auto changed = weights();
-    Inkling2LoopAdapter(root, changed.layout).load(reserved, changed);
+    Inkling2LoopAdapter(root, changed.layout).load(backend, reserved, changed);
     require(changed.files[0].contentIdentity != digest && changed.loraRank == 2 && changed.layers[0].loraQ &&
                 changed.layers[0].loraO && changed.layers[0].loraO->rank == 1 &&
                 !changed.layers[0].loraQ->a.contents() && changed.layers[0].loraQ->a.sizeBytes() == 16 &&

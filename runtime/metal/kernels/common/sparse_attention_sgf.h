@@ -17,6 +17,7 @@
 // causal end or, in a tree, off the row's path never contribute.
 namespace q8sgf {
 
+constant constexpr uint kSparseHeadDimension = 256;
 constant constexpr uint kSparseSgfBlocks = 32 / SPLASH_ATTENTION_BLOCK_TOKENS;
 static_assert(SplashSparsePartitionBlocks % kSparseSgfBlocks == 0,
               "a partition unit is whole register steps");
@@ -25,12 +26,12 @@ static_assert(SplashKvPageTokens % SPLASH_ATTENTION_BLOCK_TOKENS == 0, "a page h
 // INT8 keys are staged token-major with this many bytes a token: 16 past the
 // 256 dimensions, so that the rows of a QK load's 8 tokens do not all start
 // in one bank.
-constant constexpr uint kSparseInt8KeyStride = SPLASH_KV_HEAD_DIMENSION + 16;
+constant constexpr uint kSparseInt8KeyStride = kSparseHeadDimension + 16;
 // NVFP4 keys are staged token-major with this many halves a token: 8 past the
 // 256 dimensions, so the expansion's stores (16 threads a token) spread over
 // 8 bank groups rather than 4; QK's loads take 4 either way. On an M1 Pro, a
 // 32K prefill takes 93.6 s, against 96.5 s unpadded.
-constant constexpr uint kSparseKeyStride = SPLASH_KV_HEAD_DIMENSION + 8;
+constant constexpr uint kSparseKeyStride = kSparseHeadDimension + 8;
 
 // A step's threadgroup memory. `values` holds the step's 32 tokens' values as
 // [dimension][token] (sparse_value_index), then a format's own regions:
@@ -51,13 +52,13 @@ constant constexpr uint kSparseKeyStride = SPLASH_KV_HEAD_DIMENSION + 8;
 // than each decoding the page (sparse_slot_rows).
 template <typename CacheElement> struct SparseScratch {
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  static constexpr constant uint kStage = SPLASH_KV_HEAD_DIMENSION * 32;
+  static constexpr constant uint kStage = kSparseHeadDimension * 32;
   static constexpr constant uint kInt8Keys = kStage;
   static constexpr constant uint kInt8Scales = kInt8Keys + 32 * kSparseInt8KeyStride;
   static constexpr constant uint kInt8End = kInt8Scales + 2 * 32 * sizeof(float);
-  static constexpr constant uint kNvfp4KeyPad = 32 * (kSparseKeyStride - SPLASH_KV_HEAD_DIMENSION);
+  static constexpr constant uint kNvfp4KeyPad = 32 * (kSparseKeyStride - kSparseHeadDimension);
   static constexpr constant uint kNvfp4ValueCodes = kStage + kNvfp4KeyPad;
-  static constexpr constant uint kNvfp4Blocks = 32 * SPLASH_KV_HEAD_DIMENSION / 16;
+  static constexpr constant uint kNvfp4Blocks = 32 * kSparseHeadDimension / 16;
   static constexpr constant uint kNvfp4End =
       kNvfp4ValueCodes + (kNvfp4Blocks * sizeof(uint2) + kNvfp4Blocks) / sizeof(Staged);
   uint entries[kSparseSgfBlocks];
@@ -99,7 +100,7 @@ template <typename Staged> inline uint sparse_value_index(uint dimension, uint t
 // exact half: four planes of kSparseHalfValuePlane words, one for each PV step
 // of a run, whose 8-byte groups hold dimensions x and x + 8 (XORed as
 // sparse_value_index's), so that one uint2 load feeds one step of both.
-constant constexpr uint kSparseHalfValuePlane = SPLASH_KV_HEAD_DIMENSION * 4;
+constant constexpr uint kSparseHalfValuePlane = kSparseHeadDimension * 4;
 inline uint sparse_half_value_word(uint dimension, uint token) {
   const uint pair_row = 8 * (dimension >> 4) + (dimension & 7);
   const uint step = 2 * ((token >> 2) & 1) + (token & 1);
@@ -120,10 +121,10 @@ template <typename CacheElement, uint Threads> constexpr bool sparse_slot_rows()
 // 1). NVFP4 has its own (sparse_gather_nvfp4).
 template <uint KVHeads, typename CacheElement, uint Threads>
 inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratch,
-                                 const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, CacheElement> addressing,
+                                 const SplashKvAddressing<KVHeads, kSparseHeadDimension, CacheElement> addressing,
                                  uint thread_index) {
   static_assert(!is_same<CacheElement, SplashKvNvfp4>::value, "NVFP4 gathers with sparse_gather_nvfp4");
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
+  constexpr uint D = kSparseHeadDimension;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   constexpr uint PerChunk = 16 / sizeof(CacheElement);
   constexpr uint RowChunks = D / PerChunk;
@@ -229,7 +230,7 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
 // the address of its value row in its key row's padding
 // (sparse_int8_value_row), so that the value loads decode no page.
 inline uint sparse_int8_value_row(uint token) {
-  return (token * kSparseKeyStride + SPLASH_KV_HEAD_DIMENSION) * sizeof(half) / sizeof(ulong);
+  return (token * kSparseKeyStride + kSparseHeadDimension) * sizeof(half) / sizeof(ulong);
 }
 
 // The stage row of token `token`'s keys: rows 2 and 3 of each four swapped. A
@@ -240,7 +241,7 @@ inline uint sparse_int8_key_row(uint token) { return token ^ ((token >> 1) & 1);
 
 template <uint KVHeads>
 inline void sparse_gather_int8_keys(threadgroup SparseScratch<int8_t> &scratch,
-                                    const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, int8_t> addressing,
+                                    const SplashKvAddressing<KVHeads, kSparseHeadDimension, int8_t> addressing,
                                     uint thread_index) {
   const uint token = 2 * (thread_index / 16), first = thread_index % 16 * 16;
   const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -252,7 +253,7 @@ inline void sparse_gather_int8_keys(threadgroup SparseScratch<int8_t> &scratch,
 #pragma unroll
     for (uint h = 0; h < 2; ++h)
       key[h] = *reinterpret_cast<device const uint4 *>(tensors.keys +
-                                                       ulong(page_token + h) * SPLASH_KV_HEAD_DIMENSION + first);
+                                                       ulong(page_token + h) * kSparseHeadDimension + first);
   }
   if (thread_index < 32) {
     const uint scale_slot = thread_index / SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -264,7 +265,7 @@ inline void sparse_gather_int8_keys(threadgroup SparseScratch<int8_t> &scratch,
       const SplashKvPageTensors<int8_t> tensors = addressing.page(scratch.pages[scale_slot]);
       key_scale = tensors.key_scales[page_token];
       value_scale = tensors.value_scales[page_token];
-      value_row = reinterpret_cast<ulong>(tensors.values + ulong(page_token) * SPLASH_KV_HEAD_DIMENSION);
+      value_row = reinterpret_cast<ulong>(tensors.values + ulong(page_token) * kSparseHeadDimension);
     }
     threadgroup float *scales =
         reinterpret_cast<threadgroup float *>(scratch.values + SparseScratch<int8_t>::kInt8Scales);
@@ -307,7 +308,7 @@ inline void sparse_load_int8_values(threadgroup const SparseScratch<int8_t> &scr
     device const int8_t *values = reinterpret_cast<device const int8_t *>(value_row) + first;
 #pragma unroll
     for (uint h = 0; h < 2; ++h)
-      data[h] = *reinterpret_cast<device const uint4 *>(values + 2 * h * SPLASH_KV_HEAD_DIMENSION);
+      data[h] = *reinterpret_cast<device const uint4 *>(values + 2 * h * kSparseHeadDimension);
   }
 }
 
@@ -393,9 +394,9 @@ struct SparseNvfp4KeyRun {
 // rather than held in registers across QK.
 template <uint KVHeads, uint Threads>
 inline void sparse_gather_nvfp4(threadgroup SparseScratch<SplashKvNvfp4> &scratch,
-                                const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, SplashKvNvfp4> addressing,
+                                const SplashKvAddressing<KVHeads, kSparseHeadDimension, SplashKvNvfp4> addressing,
                                 uint thread_index) {
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
+  constexpr uint D = kSparseHeadDimension;
   using Bytes = SplashKvPageBytes<KVHeads, D, SplashKvNvfp4>;
   constexpr uint Block = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
   constexpr uint RowBlocks = D / Block;
@@ -496,7 +497,7 @@ inline void sparse_gather_nvfp4(threadgroup SparseScratch<SplashKvNvfp4> &scratc
 template <uint Threads>
 inline void sparse_store_nvfp4_values(threadgroup SparseScratch<SplashKvNvfp4> &scratch, uint thread_index) {
   constexpr uint Block = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
-  constexpr uint RowBlocks = SPLASH_KV_HEAD_DIMENSION / Block;
+  constexpr uint RowBlocks = kSparseHeadDimension / Block;
   static_assert(Block == 16, "a block's codes are one uint2");
   constexpr uint Pairs = 16 * RowBlocks;
   constexpr uint Chunks = (Pairs + Threads - 1) / Threads;
@@ -569,7 +570,7 @@ __attribute__((always_inline)) inline void sparse_tile(
   // BF16 entries hold each slot's first key row (SparseScratch).
   constexpr bool SlotRows = sparse_slot_rows<CacheElement, Threads>();
   constexpr uint M = 8 * G;
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
+  constexpr uint D = kSparseHeadDimension;
   constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
   constexpr uint AllRows = (1u << 8) - 1u;
