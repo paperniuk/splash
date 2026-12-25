@@ -936,7 +936,7 @@ end
             "SIGN_IDENTITY (--sign), a Developer ID Application identity, is not set",
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER",
-            "there is no release key: no keychain holds one for ai.inco.splash, and "
+            "there is no release key: no keychain holds one for io.github.paperniuk.splash-m1, and "
             "SPARKLE_KEY_FILE is not set",
             f"{release} exists",
             f"dist/ has no {ARCHIVE}, {ARCHIVE}.sha256, "
@@ -1091,7 +1091,7 @@ end
                 "error: there are no notary credentials: NOTARY_PROFILE, or "
                 "NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER",
                 "error: there is no release key: no keychain holds one for "
-                "ai.inco.splash, and SPARKLE_KEY_FILE is not set",
+                "io.github.paperniuk.splash-m1, and SPARKLE_KEY_FILE is not set",
                 f"error: dist/ has no {ARCHIVE}, {ARCHIVE}.sha256, "
                 "splash-1.5.0.*.bottle.tar.gz: make package and make package-bottle",
             ],

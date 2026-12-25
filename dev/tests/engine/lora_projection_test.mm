@@ -342,14 +342,15 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
       fail(label + ": row " + std::to_string(row) + " takes other values in row " + std::to_string(w.rows - 1 - row));
 }
 
-// Apple7/8's register tile reads an fp32 table (LinearConfig::fp32Table); main sets it from the device.
-bool fp32RegisterTable = false;
+// Apple7/8's register tile reads an fp32 table and their prefill tile is the MMA one; main sets it from the device.
+bool mmaTiles = false;
 
 LinearConfig config(LinearTile tile, uint32_t splits) {
   LinearConfig c;
   c.tile = tile;
   c.splits = splits;
-  c.fp32Table = fp32RegisterTable && tile == LinearTile::GgufRegister;
+  c.fp32Table = mmaTiles && tile == LinearTile::GgufRegister;
+  c.mmaPrefill = mmaTiles && tile == LinearTile::GgufPrefill;
   return c;
 }
 
@@ -1410,7 +1411,7 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
-      fp32RegisterTable = linear.calibration().simdgroupMma;
+      mmaTiles = linear.calibration().simdgroupMma;
       updates(backend, linear);
       zeroUpdate(backend, linear);
       rounding(backend, linear);

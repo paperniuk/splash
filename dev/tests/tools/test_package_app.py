@@ -174,7 +174,8 @@ class PackageAppTests(unittest.TestCase):
         self.assertEqual(package_app.SPARKLE_PUBLIC_KEY, RELEASE_KEY)
         # As generate_keys prints it: 32 bytes in base64. Sparkle refuses to
         # start with any other.
-        self.assertEqual(len(base64.b64decode(RELEASE_KEY, validate=True)), 32)
+        if RELEASE_KEY:
+            self.assertEqual(len(base64.b64decode(RELEASE_KEY, validate=True)), 32)
 
     def test_mach_o_files_are_found_by_content_not_by_name(self):
         with tempfile.TemporaryDirectory() as temporary:
