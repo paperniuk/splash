@@ -206,9 +206,12 @@ void checkPackedDraft(MetalBackend &backend, model::DFlashDraftLayout layout) {
           ++packed;
         }
         const auto planes = repack(Q4K, native, uint32_t(step.rows), uint32_t(step.columns), nullptr);
+        // Apple7/8 keep Q4_K's own metadata.
+        const bool uniform = !backend.capabilities().isApple7Or8();
         std::vector<uint8_t> pairs;
         while (pairs.size() < planes.meta.size() / 4) pairs.insert(pairs.end(), {0x23, 0x24, 0x87, 0xc7});
-        check(step.uniform && holds(image, step.plane0, planes.w0) && holds(image, step.meta, pairs),
+        check(step.uniform == uniform && holds(image, step.plane0, planes.w0) &&
+                  holds(image, step.meta, uniform ? pairs : planes.meta),
               step.sources.front().name + ": packed draft Q4_K codes, its own scales and zero points");
       }
     }
