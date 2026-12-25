@@ -80,16 +80,14 @@ constexpr uint32_t groupsOf(DraftAttentionShape shape) { return shape.queryHeads
 constexpr uint32_t kvHeadOf(DraftAttentionShape shape, uint32_t group) {
   return group * headsOf(shape) / (shape.queryHeads / shape.kvHeads);
 }
-// The tail ops::DraftAttention gives a shape's kernel names (metal/abi/
-// DraftAttention.h, SPLASH_DRAFT_HEAD_PAIRS), so these tests name the
-// dispatches the same way its host does.
+// The tail of a shape's kernel names.
 std::string pairSuffix(DraftAttentionShape shape) {
   std::string suffix;
 #define SPLASH_TEST_HEAD_PAIR(q, kv, pair_suffix, kv_pair_suffix)                \
   if (shape.queryHeads == (q) && shape.kvHeads == (kv)) suffix = #pair_suffix;
   SPLASH_DRAFT_HEAD_PAIRS(SPLASH_TEST_HEAD_PAIR)
 #undef SPLASH_TEST_HEAD_PAIR
-  return suffix;
+  return shape.rows == SPLASH_DRAFT_LONG_QUERY_ROWS ? suffix + "_r16" : suffix;
 }
 // One lane's ring of a layer's keys, or values, in elements.
 constexpr uint64_t ringElementsOf(DraftAttentionShape shape) {

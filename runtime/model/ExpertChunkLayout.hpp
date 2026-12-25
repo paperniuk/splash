@@ -81,8 +81,8 @@ struct ExpertSlotGroup final {
                                std::to_string(MOE_EXPERT_MAX_CHUNKS) + " of the device's largest buffers");
 }
 
-// Lays out a floor of `kept` slots in chunks of about `floorChunkBytes`: the first holds what the elastic chunks after it
-// leave of the floor, which ends where a chunk ends. No chunks where the floor fits that cap, or these would not fit
+// Lays out a floor of `kept` slots in chunks of about `floorChunkBytes`: the first holds what the elastic chunks after
+// it leave of the floor, which ends where a chunk ends. No chunks where the floor fits that cap, or these would not fit
 // MOE_EXPERT_MAX_CHUNKS buffers.
 [[nodiscard]] inline ExpertChunkLayout cappedFloorLayout(const ExpertSlotGroup &group, uint64_t slots, uint64_t kept,
                                                          uint64_t largestSlots, uint64_t elasticSlots,

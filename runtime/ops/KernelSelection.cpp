@@ -89,8 +89,8 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, LinearWorklo
                                calibration.cores, kStagedSplits)};
 }
 
-// Of the fewest modelled time a partition count takes at one table tile's rows, whatever the plan's, so that every width
-// adds its partials in one order.
+// Of the fewest modelled time a partition count takes at one table tile's rows, whatever the plan's, so that every
+// width adds its partials in one order.
 uint32_t affineRegisterSplits(const WaveLaw &law, LinearMatrix m, uint32_t bits16, uint32_t cores) {
   uint32_t best = 1;
   uint64_t least = UINT64_MAX;

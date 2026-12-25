@@ -36,9 +36,9 @@ struct ExpertStoreOptions final {
   // The most bytes of one chunk; zero for the device's maxBufferLength.
   uint64_t bufferBytes = 0;
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
-  // About the most bytes of a streamed size's floor chunk, the rest of its floor in elastic chunks; zero for the largest
-  // buffer. For Apple7/8: past what the GPU keeps wired, macOS unwires an idle chunk between commands, and a floor chunk
-  // of several GB slowed decode to 3-10 tok/s on 32 GB M1 Macs. Such a floor takes no loan.
+  // About the most bytes of a streamed size's floor chunk, the rest of its floor in elastic chunks; zero for the
+  // largest buffer. For Apple7/8: past what the GPU keeps wired, macOS unwires an idle chunk between commands, and a
+  // floor chunk of several GB slowed decode to 3-10 tok/s on 32 GB M1 Macs. Such a floor takes no loan.
   uint64_t floorChunkBytes = 0;
   // Beside both, memory planned for weights not loaded yet: in the floor until returnLoan(), and again from release().
   uint64_t loanBytes = 0;

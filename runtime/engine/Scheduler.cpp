@@ -18,8 +18,8 @@ bool awaitingAdmission(Phase phase) noexcept {
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 // The most rows a prompt's last command leaves to one of their own: a decode tile's.
 constexpr uint32_t kPrefillTailRows = 32;
-// The rows a last chunk on Apple7/8's GPU alone leaves to one of their own: its 64-row prefill tile takes a whole tile's
-// time whatever rows it holds, the staged tiles of up to 32 less.
+// The rows a last chunk on Apple7/8's GPU alone leaves to one of their own: its 64-row prefill tile takes a whole
+// tile's time whatever rows it holds, the staged tiles of up to 32 less.
 constexpr uint32_t shortTailRows(uint32_t rows) noexcept {
   if (rows > 32 && rows <= 48) return rows - 32;
   const uint32_t tail = rows % 64;

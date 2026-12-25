@@ -239,8 +239,8 @@ template <uint FM, class Fn> inline void elements(thread float2 (&acc)[FN][FM], 
       for (uint e = 0; e < 2; ++e) fn(8 * r + l.fn + e, 8 * i + l.fm, acc[i][r][e]);
 }
 
-// Group (or meta unit) i of a weight plane's row, from the row's first, at `bytes` each: a 32-bit offset in words, which
-// a load adds to the pointer by itself.
+// Group (or meta unit) i of a weight plane's row, from the row's first, at `bytes` each: a 32-bit offset in words,
+// which a load adds to the pointer by itself.
 inline device uchar *plane_group(device uchar *row, uint i, uint bytes) {
   return reinterpret_cast<device uchar *>(reinterpret_cast<device uint *>(row) + i * (QUANT_TILE_ROWS / 4 * bytes));
 }

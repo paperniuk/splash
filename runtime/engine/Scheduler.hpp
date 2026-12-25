@@ -30,8 +30,8 @@ enum class Phase : uint8_t {
   Failed,
 };
 
-// On M1 and M2 a full prefill chunk over a long context takes up to a minute, and macOS aborts a command buffer that holds
-// the GPU while the display needs it: under desktop load an M2 Max aborted buffers of 3 to 5 s.
+// On M1 and M2 a full prefill chunk over a long context takes up to a minute, and macOS aborts a command buffer that
+// holds the GPU while the display needs it: under desktop load an M2 Max aborted buffers of 3 to 5 s.
 inline constexpr double kDefaultPrefillCommandMilliseconds = 2000.0;
 inline constexpr double kUnboundedPrefillCommand = std::numeric_limits<double>::infinity();
 

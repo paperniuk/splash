@@ -294,8 +294,8 @@ inline constexpr SplitTier kMmaTiers[] = {{24, 512}};
 inline constexpr TierLaw kMmaSplits{kMmaTiers, 2};
 // Their 64-row prefill tile's, over its grid of 64 x 64 tiles.
 inline constexpr SplitTier kMmaPrefillTiers[] = {{8, 512}};
-// Of decode steps with at least kMmaDeepInputs inputs, whose grid holds at most kMmaDeepTilesPerCore tiles a core: at 11
-// tiles a core splitting lost 5%.
+// Of decode steps with at least kMmaDeepInputs inputs, whose grid holds at most kMmaDeepTilesPerCore tiles a core: at
+// 11 tiles a core splitting lost 5%.
 inline constexpr SplitTier kMmaDeepTiers[] = {{16, 512}};
 inline constexpr uint32_t kMmaDeepInputs = 8192, kMmaDeepTilesPerCore = 6;
 // The register tile's splits of MLX affine units on Apple7/8, in threadgroups a core: past `resident` more wait for a

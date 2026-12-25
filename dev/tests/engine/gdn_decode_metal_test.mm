@@ -2195,16 +2195,14 @@ int main(int argc, char **argv) {
       for (const uint32_t lanes : {1U, kMaxLanes})
         for (const bool float32 : familyNorms(shape))
           bufferExtents(backend, shape, LinearInput::Table16, float32, lanes);
-    // Table16 (Table16F on Apple7/8) feeds the register tile after norms that
-    // are F32 (a GGUF's, in tiled head order) or bf16 (an MLX target's,
-    // grouped), each norm type the shape's families store.
+    // Table16 (Table16F on Apple7/8) feeds the register tile, with each norm type and head order the shape's families
+    // store.
     for (const LinearInput table : {LinearInput::Table16, LinearInput::Table16F})
-    // Table16 feeds the register tile, with each norm type and head order the shape's families store.
-    for (const GdnShape &shape : kShapes)
-      for (const uint32_t lanes : checkedLanes(kMaxLanes)) {
-        for (const bool float32 : familyNorms(shape)) fusedPreparation(backend, shape, lanes, table, float32);
-        tiledHeadOrder(backend, shape, lanes, table, true);
-      }
+      for (const GdnShape &shape : kShapes)
+        for (const uint32_t lanes : checkedLanes(kMaxLanes)) {
+          for (const bool float32 : familyNorms(shape)) fusedPreparation(backend, shape, lanes, table, float32);
+          tiledHeadOrder(backend, shape, lanes, table, true);
+        }
     // A GGUF's out-projection on the staged tile reads the tiled rows plain.
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : checkedLanes(kMaxLanes))

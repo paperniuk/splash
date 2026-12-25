@@ -91,11 +91,10 @@ template <typename Staged> inline uint sparse_value_index(uint dimension, uint t
   return dimension * 32 + token;
 }
 
-// BF16 keeps each slot's first key row in SparseScratch::pages, decoded once
-// a step rather than per lane; its value gather adds values_offset to the same
-// address, avoiding uint4 pointer packing and cross-lane pointer shuffles.
-// Copies the step's INT8 keys, values and scales into the stage; those of a slot past the list's end are zero (scales 1).
-// In the cache a slot's keys, and its values, are uint4s [dimension / 32][dimension % 8] whose word w holds its four
+// BF16 keeps each slot's first key row in SparseScratch::pages, decoded once a step rather than per lane; its value
+// gather adds values_offset to the same address, avoiding uint4 pointer packing and cross-lane pointer shuffles. Copies
+// the step's INT8 keys, values and scales into the stage; those of a slot past the list's end are zero (scales 1). In
+// the cache a slot's keys, and its values, are uint4s [dimension / 32][dimension % 8] whose word w holds its four
 // tokens of dimension % 32 / 8 = w (splash_kv_block_element): the value stage's own runs. A thread takes four uint4s of
 // adjacent dimensions, every load before the first store, so that it waits for its device loads once.
 template <uint KVHeads, uint Threads>

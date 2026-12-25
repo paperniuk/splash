@@ -98,8 +98,8 @@ struct AttentionWorkspace final {
 inline constexpr uint32_t kAttentionSequenceSplits = 2 * kv::kAttentionMaximumSplits;
 static_assert(kAttentionSequenceSplits == SPLASH_ATTENTION_DISPATCH_SPLITS, "a dispatch lists any one sequence's splits");
 
-// Row-history pairs a dispatch. The GPU finishes a dispatch before it serves the display, and macOS aborts a command that
-// keeps the display waiting too long: a whole 2,048-row chunk after 32K tokens took 490 ms on an M2 Pro.
+// Row-history pairs a dispatch. The GPU finishes a dispatch before it serves the display, and macOS aborts a command
+// that keeps the display waiting too long: a whole 2,048-row chunk after 32K tokens took 490 ms on an M2 Pro.
 inline constexpr uint64_t kApple7PrefillAttentionPieceWork = uint64_t{1} << 23;
 
 // The tiles of a piece of at most about `work` row-history pairs, or of one tile; all without a work.
@@ -192,7 +192,8 @@ public:
     // `splits`: the most of any sequence's tiles. `slots`: this dispatch's share of the workspace.
     uint32_t splits = 0;
     uint32_t slots = 0;
-    // A sequence in pieces is a dispatch's alone, which runs them in turn on its slots, `tiles` each, the last the rest.
+    // A sequence in pieces is a dispatch's alone, which runs them in turn on its slots, `tiles` each, the last the
+    // rest.
     uint32_t pieces = 1;
 
     void add(const Dispatch &share) noexcept {

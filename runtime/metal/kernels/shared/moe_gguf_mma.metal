@@ -1,6 +1,6 @@
-// GGUF MoE experts for Apple7/8 (M1/M2) on the simdgroup MMA tile (kernels/common/gguf_mma_tile.h): the bindings,
-// grids and outputs of moe_expert_gguf_m<rows>_gate_up[_mixed] and _down (kernels/shared/moe_gguf.metal), whose MPP
-// matmul2d runs far below the MMA rate there. A tile runs the 8-, 16-, 24- or 32-row MMAs that hold its live rows, over the
+// GGUF MoE experts for Apple7/8 (M1/M2) on the simdgroup MMA tile (kernels/common/gguf_mma_tile.h): the bindings, grids
+// and outputs of moe_expert_gguf_m<rows>_gate_up[_mixed] and _down (kernels/shared/moe_gguf.metal), whose MPP matmul2d
+// runs far below the MMA rate there. A tile runs the 8-, 16-, 24- or 32-row MMAs that hold its live rows, over the
 // tiles of its pass's range (MOE_TILES_*, metal/abi/MoE.h).
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gguf_mma_tile.h"
@@ -71,11 +71,12 @@ template <uint Count> struct moe_mma_formats {
   }
 };
 
-// Writes value(v, row, column) for the elements of `acc` in the tile's `live` rows to `out`, rows `stride` apart; row and
-// column are the element's less the lane's own (l.fn, l.fm). A tile's grouped rows start at its first_row and the next
-// tile's follow its live rows (moe_expert_slab.h), so a partial tile's padding rows are the next tile's. One pointer a
-// lane and 32-bit offsets that every lane shares: with a 64-bit address an element beside the 32 live sums, the store
-// and not the K loop set the 32-row down pass's registers, and an M1 Pro's core held 7 of its threadgroups, not 10.
+// Writes value(v, row, column) for the elements of `acc` in the tile's `live` rows to `out`, rows `stride` apart; row
+// and column are the element's less the lane's own (l.fn, l.fm). A tile's grouped rows start at its first_row and the
+// next tile's follow its live rows (moe_expert_slab.h), so a partial tile's padding rows are the next tile's. One
+// pointer a lane and 32-bit offsets that every lane shares: with a 64-bit address an element beside the 32 live sums,
+// the store and not the K loop set the 32-row down pass's registers, and an M1 Pro's core held 7 of its threadgroups,
+// not 10.
 template <uint FM, class Value>
 inline void moe_mma_store(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint live, device bfloat *out, uint stride,
                           Value value) {

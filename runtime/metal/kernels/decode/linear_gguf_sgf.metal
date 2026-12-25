@@ -64,8 +64,8 @@ static_assert(GGUF_REGISTER_COLUMNS == 2 * 8, "a simdgroup's columns are its two
 // The type of the weight operand: half, which holds every other format's operands exactly, or fp32 for bf16 values.
 template <class F> using Operand = metal::conditional_t<F::Kind == QuantFloat16, float, half>;
 // The grids whose magnitudes the pair table holds as half pairs, entry e's four at lut[2e] and lut[2e + 1], so that the
-// operand is a load instead of four byte-to-half conversions. On an M2 Max this takes 12-14% off the 27B's IQ3_S and IQ3_XXS projections at one
-// lane and 2-9% at two to four.
+// operand is a load instead of four byte-to-half conversions. On an M2 Max this takes 12-14% off the 27B's IQ3_S and
+// IQ3_XXS projections at one lane and 2-9% at two to four.
 template <uint Id> struct HalfGridOf { static constexpr constant uint Entries = 0; };
 template <> struct HalfGridOf<GGUF_FMT_IQ3S> {
   static constexpr constant uint Entries = 512;
