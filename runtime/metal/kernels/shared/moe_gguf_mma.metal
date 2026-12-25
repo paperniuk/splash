@@ -122,10 +122,70 @@ template <ushort Rows, uint Count, class Body> inline void moe_mma_grid_column(u
 // a codebook's pair-table entries and, with Codes (after mma_pair_table<F, true>), a nibble-code format's codes found
 // by byte offsets two to a word, with Q4_K's header repacked (mma_meta). The same values in the same chains as
 // gguf_column_tile.h's, where the one-row loops spent 40 instructions a group on IQ4_XS's 16 table addresses and 76
-// on Q4_K's nibbles and halves. Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
+// on Q4_K's nibbles and halves.
+//
+// K-quants decoded directly here:
+// - Q6_K and Q3_K (kCenteredRaw): decode (code - zero) / Scale into exact halves without per-weight float scaling or
+//   half rounding, and multiply each 16-group's chain by its scale once (same deferred-scale trade-off as Fp4Raw in
+//   gguf_column_tile.h; Q3_K also unpacks its 12 packed scale bytes once per 8-group unit in Q3KMeta).
+// - Q5_K and gate/up Q4_K (kQ5KRaw, kQ4KSubnormal when !Codes): repack the K4 header once per 8-group unit
+//   (MmaK4Meta) and unpack unsigned codes as fp16 subnormals (code * 2^-24) scaled by 2^24 * s + m (bit-identical to
+//   staged_linear, avoiding quant_nibble_pairs / 1024 + code - 1024 and per-group quant_k4_coef).
+// Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
+template <class F> constant constexpr bool kQ6KRaw = F::Id == GGUF_FMT_Q6K;
+template <class F> constant constexpr bool kQ3KRaw = F::Id == GGUF_FMT_Q3K;
+template <class F> constant constexpr bool kQ5KRaw = F::Id == GGUF_FMT_Q5K;
+template <class F, bool Codes> constant constexpr bool kQ4KSubnormal = !Codes && is_same_v<F, FmtQ4K>;
+template <class F> constant constexpr bool kCenteredRaw = kQ6KRaw<F> || kQ3KRaw<F>;
 template <class F, bool Codes>
 constant constexpr bool kMmaColumnChunks =
-    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>));
+    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kQ5KRaw<F> ||
+                          kQ4KSubnormal<F, Codes>);
+inline half2 q6k_raw_pair(uint2 q, uint f) {
+  const uint at = f == 0 ? q.x << 4 : f == 1 ? q.x : q.x >> (4 * (f - 1));
+  const uint high = f == 3 ? q.y >> 4 : q.y << (8 - 4 * f);
+  return as_type<half2>((at & 0x00F000F0u) | (high & 0x03000300u) | 0x3C003C00u) - half2(1.5h);
+}
+inline half2 q3k_raw_pair(uint2 q, uint f) {
+  const uint low = f == 0 ? q.x << 7 : f == 1 ? q.x << 3 : q.x >> (4 * f - 7);
+  return as_type<half2>((low & 0x01800180u) | ((q.y << (9 - 2 * f)) & 0x02000200u) | 0x3C003C00u) - half2(1.5h);
+}
+inline half2 q5k_raw_pair(uint2 q, uint f) {
+  const uint low = f == 0 ? q.x : q.x >> (4 * f);
+  const uint high = f == 3 ? q.y >> 2 : q.y << (4 - 2 * f);
+  return as_type<half2>((low & 0x000F000Fu) | (high & 0x00100010u));
+}
+inline half2 q4k_raw_pair(uint q, uint f) {
+  return as_type<half2>((f == 0 ? q : q >> (4 * f)) & 0x000F000Fu);
+}
+struct Q3KMeta {
+  float d8;
+  uint s0, s1, s2, s3;
+};
+template <class F, bool Codes>
+using ColumnMeta = conditional_t<kQ3KRaw<F>, Q3KMeta,
+                                 conditional_t<kQ5KRaw<F> || kQ4KSubnormal<F, Codes>, MmaK4Meta, MmaMeta<F, Codes>>>;
+template <class F, bool Codes> inline ColumnMeta<F, Codes> column_meta(typename F::Meta mt) {
+  if constexpr (kQ3KRaw<F>) {
+    const float d8 = float(as_type<half>(ushort(mt.x & 0xFFFF))) * 8.0f;
+    const uint t0 = mt.y, t1 = mt.z, t2 = mt.w;
+    return {d8,
+            (t0 & 0x0f0f0f0fu) | ((t2 & 0x03030303u) << 4),
+            (t1 & 0x0f0f0f0fu) | (((t2 >> 2) & 0x03030303u) << 4),
+            ((t0 >> 4) & 0x0f0f0f0fu) | (((t2 >> 4) & 0x03030303u) << 4),
+            ((t1 >> 4) & 0x0f0f0f0fu) | (((t2 >> 6) & 0x03030303u) << 4)};
+  } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
+    return {mt.x, mt.y & 0x3F3F3F3Fu, (mt.w & 0x0F0F0F0Fu) | ((mt.y >> 2) & 0x30303030u), mt.z & 0x3F3F3F3Fu,
+            ((mt.w >> 4) & 0x0F0F0F0Fu) | ((mt.z >> 2) & 0x30303030u)};
+  } else {
+    return mma_meta<F, Codes>(mt);
+  }
+}
+inline float2 q3k_scale(Q3KMeta m, ushort j) {
+  const uint aux = j < 4 ? (j < 2 ? m.s0 : m.s1) : (j < 6 ? m.s2 : m.s3);
+  const uint pair = aux >> (16u * (j & 1));
+  return m.d8 * float2(float(int(pair & 0xFFu) - 32), float(int((pair >> 8) & 0xFFu) - 32));
+}
 template <class F, ushort Rows, bool Codes, class RowAt>
 inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                                 device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -139,9 +199,9 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
   // Groups and units by 32-bit offsets from the column's first (plane_group), where a 64-bit multiply-add a group
   // formed each address.
-  const auto header = [&](uint u) { return mma_meta<F, Codes>(F::loadMeta(plane_group(tmeta, u, F::MetaBytes))); };
+  const auto header = [&](uint u) { return column_meta<F, Codes>(F::loadMeta(plane_group(tmeta, u, F::MetaBytes))); };
   typename F::Payload w = F::load(plane_group(tw0, g_begin, F::P0), plane_group(tw1, g_begin, F::P1));
-  MmaMeta<F, Codes> m = header(g_begin / F::MetaGroups);
+  ColumnMeta<F, Codes> m = header(g_begin / F::MetaGroups);
   for (uint g = g_begin; g < g_end; ++g) {
     // A header for several groups loads at its unit's first, where the last unit's is dead: loaded with the next
     // payload, it took the place of the one the group's coefficients still read, and the one-row Q4_K loop held both
@@ -149,11 +209,43 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
     if constexpr (F::MetaGroups > 1)
       if (g % F::MetaGroups == 0 && g != g_begin) m = header(g / F::MetaGroups);
     half4 v[8];  // v[i]: elements 4i..4i+3 of the group
-    mma_chunks<F, Codes>(w, m, ushort(g % F::MetaGroups), tl,
-                         [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
-                           v[c] = lo;
-                           v[4 + c] = hi;
-                         });
+    float2 scale = float2(0.0f);
+    if constexpr (kCenteredRaw<F>) {
+      if constexpr (kQ6KRaw<F>) scale = F::coef(m, ushort(g % F::MetaGroups)).s * 64.0f;
+      else scale = q3k_scale(m, ushort(g % F::MetaGroups));
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 q = F::chunk(w, c);
+        if constexpr (kQ6KRaw<F>) {
+          v[c] = half4(q6k_raw_pair(q, 0), q6k_raw_pair(q, 1));
+          v[4 + c] = half4(q6k_raw_pair(q, 2), q6k_raw_pair(q, 3));
+        } else {
+          v[c] = half4(q3k_raw_pair(q, 0), q3k_raw_pair(q, 1));
+          v[4 + c] = half4(q3k_raw_pair(q, 2), q3k_raw_pair(q, 3));
+        }
+      }
+    } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
+      const QuantCoef k = mma_coef<F>(m, ushort(g % F::MetaGroups));
+      const float s = k.s.x * 0x1p24f, bias = k.m.x;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        if constexpr (kQ5KRaw<F>) {
+          const uint2 q = F::chunk(w, c);
+          v[c] = half4(fma(float4(half4(q5k_raw_pair(q, 0), q5k_raw_pair(q, 1))), float4(s), float4(bias)));
+          v[4 + c] = half4(fma(float4(half4(q5k_raw_pair(q, 2), q5k_raw_pair(q, 3))), float4(s), float4(bias)));
+        } else {
+          const uint q = F::chunk(w, c);
+          v[c] = half4(fma(float4(half4(q4k_raw_pair(q, 0), q4k_raw_pair(q, 1))), float4(s), float4(bias)));
+          v[4 + c] = half4(fma(float4(half4(q4k_raw_pair(q, 2), q4k_raw_pair(q, 3))), float4(s), float4(bias)));
+        }
+      }
+    } else {
+      mma_chunks<F, Codes>(w, m, ushort(g % F::MetaGroups), tl,
+                           [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                             v[c] = lo;
+                             v[4 + c] = hi;
+                           });
+    }
     if (g + 1 < g_end) {
       w = F::load(plane_group(tw0, g + 1, F::P0), plane_group(tw1, g + 1, F::P1));
       if constexpr (F::MetaGroups == 1) m = header(g + 1);
@@ -162,7 +254,7 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
       device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
-      float sum = 0.0f;
+      float sum = 0.0f, half_sums[2];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
         const uint4 q = xr[i / 2];
@@ -171,7 +263,14 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         sum = sum + wv.y * xv.y;
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
+        if constexpr (kCenteredRaw<F>) {
+          if (i == 3 || i == 7) {
+            half_sums[i / 4] = sum;
+            sum = 0.0f;
+          }
+        }
       }
+      if constexpr (kCenteredRaw<F>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
       sums[r] += sum;
     }
   }
@@ -214,9 +313,9 @@ inline void moe_mma_split_column(uint format, RowInput row_input, uint rows, uin
                                  uint lane, threadgroup half2 *table, thread float (&sums)[GGUF_COLUMN_ROWS]) {
   const uint groups = K / 32, which = lane / kSplitWidth;
   moe_mma_grid_column<Rows, Count>(format, [&](auto f) {
-    column_dot_rows_independent<decltype(f), GGUF_COLUMN_ROWS, true>(row_input, rows, K, s.w0, s.w1, s.meta,
-                                                        column + lane % kSplitWidth, which * groups / MOE_MMA_SPLIT,
-                                                        (which + 1) * groups / MOE_MMA_SPLIT, table, sums);
+    moe_mma_column<decltype(f), GGUF_COLUMN_ROWS, false>(row_input, rows, K, s.w0, s.w1, s.meta,
+                                                         column + lane % kSplitWidth, which * groups / MOE_MMA_SPLIT,
+                                                         (which + 1) * groups / MOE_MMA_SPLIT, table, sums);
   });
   for (uint r = 0; r < GGUF_COLUMN_ROWS; ++r)
     for (uint width = 16; width >= kSplitWidth; width /= 2) sums[r] += simd_shuffle_down(sums[r], width);
