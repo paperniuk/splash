@@ -239,7 +239,8 @@ std::vector<uint16_t> runCase(MetalBackend &backend, const DraftAttentionPlan &p
   const auto dispatches = graph.dispatches();
   require(dispatches.size() == 2 &&
               dispatches[0].pipelineName == plan.splitPipeline() &&
-              dispatches[1].pipelineName == "draft_attention_bf16_reduce" + pairSuffix(shape) &&
+              dispatches[1].pipelineName == "draft_attention_bf16_reduce" + pairSuffix(shape) +
+                                                 (shape.rows == SPLASH_DRAFT_LONG_QUERY_ROWS ? "_r16" : "") &&
               dispatches[0].threadgroups.x == groupsOf(shape) &&
               dispatches[0].threadgroups.y == lanes &&
               dispatches[0].threadgroups.z == splits &&
@@ -425,8 +426,16 @@ void hostLengths(MetalBackend &backend, DraftAttentionShape shape, DraftAttentio
           "draft attention lengths are not visible to the host", "a private lengths buffer was written");
 }
 
-void planGeometry(DraftAttentionTile tile, std::span<const uint32_t> splitCounts) {
+// The split counts a shape's cases run, to the most its tile takes. A shape runs the tile its plans take: on Apple7/8
+// the register tile, but for a block of more than eight rows.
+std::array<uint32_t, 6> splitCountsOf(DraftAttentionTile tile) {
+  return {1, 3, kSplits, 7, 8, DraftAttention::maximumSplits(tile)};
+}
+
+void planGeometry(const ExecutionPlans &plans) {
   for (const auto shape : kShapes) {
+    const auto tile = plans.draftAttention(shape, 1).tile();
+    const auto splitCounts = splitCountsOf(tile);
     for (const uint32_t lanes : checkedLanes(kLanes)) {
       const uint64_t rows = uint64_t{lanes} * shape.rows;
       for (const uint32_t splits : splitCounts) {
@@ -1239,11 +1248,9 @@ int main(int argc, char **argv) {
     splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     const ExecutionPlans plans(backend.capabilities(), Int8Activations::Off);
     const auto boundaryPlan = plans.draftAttention(kShapes[0], kLanes);
-    const auto tile = boundaryPlan.tile();
-    if (argc == 3 && tile != DraftAttentionTile::K128)
+    if (argc == 3 && boundaryPlan.tile() != DraftAttentionTile::K128)
       throw std::invalid_argument("an upstream metallib comparison requires Apple9 or newer");
-    const std::array<uint32_t, 6> splitCounts{1, 3, kSplits, 7, 8, DraftAttention::maximumSplits(tile)};
-    planGeometry(tile, splitCounts);
+    planGeometry(plans);
     const std::vector<uint32_t> boundaries = tiled(std::array<uint32_t, 8>{63, 64, 65, 127, 128, 129, 2047, 2049}, kLanes);
     // A case whose pipeline shader validation cannot compile is skipped (splash::test::unlessUnvalidatable).
     splash::test::unlessUnvalidatable("tile boundaries", [&] {
@@ -1258,6 +1265,8 @@ int main(int argc, char **argv) {
     // Each check of a shape is its own case, skipped where shader validation cannot compile its pipeline
     // (splash::test::unlessUnvalidatable).
     for (const auto shape : kShapes) {
+      const auto tile = plans.draftAttention(shape, 1).tile();
+      const auto splitCounts = splitCountsOf(tile);
       const std::string hidden = "hidden size " + std::to_string(shape.hiddenSize);
       const auto check = [&](const std::string &what, auto run) {
         splash::test::unlessUnvalidatable(hidden + ", " + what, run);

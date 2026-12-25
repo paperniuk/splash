@@ -4,7 +4,7 @@
 > does not run on: a kernel policy for those GPUs and Metal kernels written for them.
 > This is a community port, not an official Inco release.
 >
-> - **M1/M2:** this branch ports [Splash 1.8.1](docs/release-notes/1.8.1.md) to Apple7/8 GPUs.
+> - **M1/M2:** this branch ports [Splash 1.9.2](docs/release-notes/1.9.2.md) to Apple7/8 GPUs.
 >   Packaged builds are listed on [the fork’s releases page](https://github.com/paperniuk/splash/releases).
 >   Models you already downloaded run from their folder with `--model-dir`.
 > - **Neural Engine prefill** runs on M1/M2 too: the 27B processes long prompts about 1.5x faster
