@@ -2158,7 +2158,7 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
     const Projection compact = projection({&leading}, N);
     const Projection view = Projection(N, K, BlockWeights{{whole.segment}}).leadingInputs(kLeading);
     const LinearWorkload w{{N, kLeading}, kChunk, LinearEpilogue::Residual};
-    const LinearPlan plan = Linear::plan(w, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+    const LinearPlan plan = Linear::plan(w, own({.tile = LinearTile::GgufPrefill}), FloatOutput::BFloat16);
     const uint32_t storage = plan.storageRows();
     const std::vector<uint16_t> x = storageRows(activations(Inputs::Dense, storage, kLeading), kLeading, kChunk,
                                                 storage);
@@ -2551,7 +2551,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
     for (const bool mixed : {false, true}) {
       const uint32_t columns = mixed ? N * 2 : N;
       const LinearWorkload work{{columns, K}, rows, LinearEpilogue::None};
-      const LinearConfig cfg{.tile = tile, .splits = tile == LinearTile::GgufPrefill ? 1u : 2u};
+      const LinearConfig cfg = own({.tile = tile, .splits = tile == LinearTile::GgufPrefill ? 1u : 2u});
       const auto plan = Linear::plan(work, cfg, FloatOutput::BFloat16);
       const auto input = storageRows(x, K, rows, plan.storageRows());
       const std::string label = std::string("uniform Q4_K ") + tileName(tile) + (mixed ? " mixed" : "");
@@ -2570,7 +2570,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
   }
   // ANE split: the GPU reads the leading inputs of the down projection.
   const LinearWorkload work{{N, K / 2}, 37, LinearEpilogue::Residual};
-  const auto plan = Linear::plan(work, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+  const auto plan = Linear::plan(work, own({.tile = LinearTile::GgufPrefill}), FloatOutput::BFloat16);
   const auto input = storageRows(x, K / 2, work.rows, plan.storageRows());
   const auto aux = storageRows(residuals(work.rows, N), N, work.rows, plan.storageRows());
   const auto leading = [&](const Tensor &t) {

@@ -32,13 +32,7 @@ constexpr uint32_t shortTailRows(uint32_t rows) noexcept {
   const uint32_t tail = rows % 64;
   return rows > 64 && tail <= 24 ? tail : 0;
 }
-// A command cuts a prompt only after whole attention tiles of its rows, or at
-// the prompt's end, as a group's chunk cuts a lane (model::chunkPartRows).
-// Attention tiles each sequence's rows from its first, and a sparse tile walks
-// its rows' blocks together, so a row's sums, and a score's bits, follow where
-// its prompt is cut (Qwen4-35B-A3B's moved up to 1.21 logprob beside a
-// 54-token request). A prompt starts, and the engine cuts it at its states
-// (LaneShape::rowCap), at cached pages, which hold whole tiles.
+// A prompt is cut only after whole attention tiles or at its end: any other cut would change the bits of its sums.
 constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
 static_assert(kv::kPageTokens % kTileRows == 0, "a cached page holds whole attention tiles");
 uint32_t tilesUp(uint32_t rows) noexcept { return (rows + kTileRows - 1) / kTileRows * kTileRows; }
@@ -677,14 +671,9 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   std::vector<model::PrefillLane> lanes{{leader.processed, trimmedTail(leader, ownRows(leader))}};
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
-  // Joiners never take a unit past its rows, those its chunks end with empty
-  // included: a group's or a chunk, a promotion's while a request of a higher
-  // own priority waits behind it; nor a cut one past G or its leader's time.
-  // An isolated command, a promotion's included, stays within the isolated
-  // bound (isolatedRows, unbounded but on Apple7/8); a group, whose passes
-  // already end its command buffers, keeps its rows. Only a cut or a
-  // promotion's chunk counts (scheduler.bound_cuts), not the isolated bound:
-  // a promotion's chunk lowers only a group's rows.
+  // Joiners never take a unit past its rows, nor a cut one past the decode gap or its leader's own time. Alone, a unit
+  // but a group's, whose passes already end its command buffers, stays within the isolated bound (Apple7/8's alone), which
+  // is no cut to count.
   const bool promotion = !cut && bounded(*leader.request);
   const uint32_t unitRows = cut         ? (bounded(*leader.request) ? kChunk : groupRows(leader))
                             : promotion ? (group ? kChunk : isolatedRows(leader))

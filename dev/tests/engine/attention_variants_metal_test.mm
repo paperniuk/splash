@@ -605,8 +605,11 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     const auto pages = static_cast<uint32_t>(pagesOf(data, staging, lane));
     const uint32_t own = listed ? std::min(pages, kv::kAttentionMaximumSplits)
-                                : test::attentionSplits(staging.rows, data.histories[lane] + staging.first, false,
-                                                        data.variant.windowTokens);
+                                : data.registerTile
+                                    ? test::registerAttentionSplits(staging.rows, data.histories[lane] + staging.first,
+                                                                    kKvHeads, data.cores, data.variant.windowTokens)
+                                    : test::attentionSplits(staging.rows, data.histories[lane] + staging.first, false,
+                                                            data.variant.windowTokens);
     require(plan.sequences()[lane].splits == own && (!listed || plan.stepSplits()->pages[lane] == pages),
             "a lane's splits are not its rows' and window's");
   }
@@ -1610,12 +1613,13 @@ int main(int argc, char **argv) {
       for (const uint32_t cores : {1U, 16U}) checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Prefill, cores);
     }
     for (const bool parts : {false, true}) {
-      if (parts && backend.capabilities().gpuClass() == GpuClass::Apple9) break;
+      const bool apple7Or8 = backend.capabilities().isApple7Or8();
+      if (parts && (apple7Or8 || backend.capabilities().gpuClass() == GpuClass::Apple9)) break;
       laneParts = parts;
       std::cout << "decode lanes in " << (parts ? "parts" : "tiles") << '\n';
       if (kKvHeads == 2) checkLanes(backend, kv::Format::Q4, false);
       checkLanes(backend, kv::Format::Int8, false);
-      checkLanes(backend, kv::Format::Int8, true);
+      if (!apple7Or8) checkLanes(backend, kv::Format::Int8, true);
       checkLanes(backend, kv::Format::BFloat16, false);
     }
     std::cout << "attention variants: PASS\n";

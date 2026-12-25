@@ -39,8 +39,7 @@ enum class Phase : uint8_t {
 inline constexpr double kDefaultPrefillCommandMilliseconds = 2000.0;
 inline constexpr double kUnboundedPrefillCommand = std::numeric_limits<double>::infinity();
 
-// G's default, --decode-gap's: the server's too, which a server test holds to
-// this (dev/tests/server/test_serve_options.py).
+// The default of --decode-gap, which the server's must match.
 inline constexpr double kDefaultDecodeGapMilliseconds = 500.0;
 
 struct SchedulerConfig final {
@@ -182,10 +181,7 @@ struct SchedulerSnapshot final {
   // display-stall abort lowers it. kUnboundedPrefillCommand reports as null.
   double prefillBoundMilliseconds = kDefaultPrefillCommandMilliseconds;
   bool reportPrefillBound = false;
-  // The timed units by what sized them (UnitCause): their wall times, as
-  // contendedPrefill counts them, rows, lanes, how many an overdue request
-  // led, and the time of those overdue long prompts took from the long-prompt
-  // share, as the share counts it (Scheduler::overtake).
+  // The timed units by what sized them. longPromptMilliseconds: what overdue long prompts took from their share.
   struct Units final {
     model::LatencyStats milliseconds;
     uint64_t rows = 0, lanes = 0, overdueLeaders = 0;

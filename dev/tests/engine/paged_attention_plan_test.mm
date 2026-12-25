@@ -467,7 +467,28 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 // splits; and without a work, or sparse, a sequence attends at once on the
 // splits it always took. Pieces run on the tiles' plans (kTileRow): the
 // register tile runs no prompt chunk in parts.
+// Few tiles of a long history split until the register tile's dispatch holds 32 threadgroups a core; `cores` 32 are an
+// M1 Max's.
+void checkRegisterSplits(uint32_t queryHeads, kv::Layout layout) {
+  if (selectsBlocks(layout)) return;
+  const ops::AttentionTile deviceTile = std::exchange(gTile, ops::AttentionTile::Register);
+  for (const uint32_t cores : {8U, 32U, 76U})
+    for (const uint32_t rows : {8U, 16U, 77U, 512U, 2048U})
+      for (const uint32_t history : {0U, 4000U, 32768U, 131072U}) {
+        const kv::ChunkedPrefillParams sequence = sequenceOf(history, rows);
+        const auto plan = planOf(std::span(&sequence, 1), ops::StepKind::Prefill, queryHeads, layout, kBf16,
+                                 ops::kAttentionSequenceSplits, test::onCores(kTileRow, cores));
+        require(plan.sequences()[0].splits ==
+                    test::registerAttentionSplits(rows, history, layout.kvHeads, cores),
+                "the register tile's splits do not fill " + std::to_string(cores) + " cores: " + std::to_string(rows) +
+                    " rows after " + std::to_string(history));
+      }
+  gTile = deviceTile;
+}
+
 void checkPieces(uint32_t queryHeads, kv::Layout layout) {
+  // Only the register tile runs in pieces; the CPU checks run before main sets the device's.
+  const ops::AttentionTile deviceTile = std::exchange(gTile, ops::AttentionTile::Register);
   using ops::prefillAttentionPieceTiles;
   constexpr uint64_t work = ops::kApple7PrefillAttentionPieceWork;
   static_assert(work == uint64_t{1} << 23);
@@ -489,9 +510,13 @@ void checkPieces(uint32_t queryHeads, kv::Layout layout) {
       const uint32_t pieceTiles = sparse ? tiles : prefillAttentionPieceTiles(history, rows, work);
       const uint32_t pieces = (tiles + pieceTiles - 1) / pieceTiles;
       const ops::AttentionPlan::Sequence &planned = pieced.sequences()[0];
-      require(whole.sequences()[0].pieceTiles == tiles && whole.dispatches()[0].pieces == 1,
+      const auto pieceTilesOf = [&](const ops::AttentionPlan &plan) {
+        const uint32_t held = plan.sequences()[0].pieceTiles;
+        return held ? held : tiles;
+      };
+      require(pieceTilesOf(whole) == tiles && whole.dispatches()[0].pieces == 1,
               "a sequence without a piece work did not attend at once");
-      require(planned.pieceTiles == pieceTiles && pieced.dispatches().size() == 1 &&
+      require(pieceTilesOf(pieced) == pieceTiles && pieced.dispatches().size() == 1 &&
                   pieced.dispatches()[0].pieces == pieces &&
                   pieced.dispatches()[0].tiles == (pieces > 1 ? pieceTiles : tiles) &&
                   pieced.dispatches()[0].slots == pieced.dispatches()[0].tiles * planned.splits &&
@@ -508,7 +533,10 @@ void checkPieces(uint32_t queryHeads, kv::Layout layout) {
                   tails.dispatches()[0].tiles == 1 && tails.sequences()[0].splits == planned.splits,
               "a sequence in pieces' last tile does not attend at once on its splits");
     }
-  if (sparse) return;
+  if (sparse) {
+    gTile = deviceTile;
+    return;
+  }
   const std::array deepFirst{sequenceOf(82000, 2048), sequenceOf(0, 13), sequenceOf(300, 5)};
   const auto apart =
       planOf(deepFirst, ops::StepKind::Prefill, queryHeads, layout, kBf16, 4 * ops::kAttentionSequenceSplits, kTileRow, 0,
@@ -524,6 +552,7 @@ void checkPieces(uint32_t queryHeads, kv::Layout layout) {
   require(between.dispatches().size() == 3 && between.dispatches()[1].pieces == 32 &&
               between.dispatches()[2].first == 2,
           "a sequence in pieces between two others did not take a dispatch of its own");
+  gTile = deviceTile;
 }
 
 // A window's rows attend at most its keys, so its plan cuts a sequence by
@@ -535,7 +564,7 @@ void checkWindowPieces() {
     const auto plan = ops::PagedAttention::plan(
         std::span(&sequence, 1), 32, layout, kTileRow, kBf16,
         ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 32, layout), ops::StepKind::Prefill,
-        {.windowTokens = window}, gTile, ops::kApple7PrefillAttentionPieceWork);
+        {.windowTokens = window}, ops::AttentionTile::Register, ops::kApple7PrefillAttentionPieceWork);
     require(plan.dispatches()[0].pieces == (window ? 1U : 32U), "a window's sequence was cut by its history");
   }
 }
@@ -3421,6 +3450,7 @@ int main(int argc, char **argv) {
         checkGrouping(geometry.queryHeads, layout);
         checkInt8Queries(geometry.queryHeads, geometry.layout(format));
         checkStepSplits(geometry.queryHeads, geometry.layout(format));
+        checkRegisterSplits(geometry.queryHeads, geometry.layout(format));
         checkPieces(geometry.queryHeads, geometry.layout(format));
       }
     checkWindowPieces();

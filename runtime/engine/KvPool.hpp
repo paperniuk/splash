@@ -80,14 +80,14 @@ public:
   // Holds the runway, or pages [0, pages), against use and release; rethrows, holding none, when refused.
   class RunwayHold final {
   public:
-    explicit RunwayHold(KvPool &pool, std::optional<uint32_t> prefillPages = std::nullopt);
+    explicit RunwayHold(KvPool &pool, std::optional<uint32_t> pages = std::nullopt);
     ~RunwayHold();
     RunwayHold(const RunwayHold &) = delete;
     RunwayHold &operator=(const RunwayHold &) = delete;
 
   private:
     KvPool &pool_;
-    uint32_t pageCount_;
+    uint32_t pages_;
   };
 
   // Each page comes with the requester's reference; `held` free pages of the form stay free.

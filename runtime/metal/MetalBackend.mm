@@ -327,6 +327,9 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return MOE_COMBINE_CONVOLUTION_ROWS * MOE_COMBINE_CONVOLUTION_CHANNELS;
     if (name.starts_with("block_residual_mix"))
         return BLOCK_RESIDUAL_MIX_THREADS;
+    // An M1 Max compiles these for 640 to 832 threads, and for 448 under shader validation.
+    if (name.starts_with("hyper_connection_") && name.find("_norm_loaded_") != std::string_view::npos)
+        return HYPER_CONNECTION_LOADED_THREADS;
     // The gates' whole 16-row tile takes a simdgroup a worker's columns: 768
     // threads for a 2,304-value row, where the M1 Pro compiles it for 384. The
     // sliced tiles keep their own limit (576 at F32), which plans' four or six

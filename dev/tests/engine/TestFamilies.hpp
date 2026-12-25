@@ -79,6 +79,15 @@ struct AttentionGeometry final {
                                                        : std::clamp<uint64_t>(pages / 32, fewest, most));
   return windowTokens ? std::min(splits, windowPages) : splits;
 }
+// Apple7/8's: a dense prompt of several tiles splits on until its dispatch holds 32 threadgroups a core.
+[[nodiscard]] constexpr uint32_t registerAttentionSplits(uint32_t rows, uint32_t history, uint32_t kvHeads,
+                                                         uint32_t cores, uint32_t windowTokens = 0) noexcept {
+  const uint32_t splits = attentionSplits(rows, history, false, windowTokens), tiles = (rows + 7) / 8;
+  if (tiles == 1) return splits;
+  const uint32_t fewest = std::clamp(32U / tiles, 1U, 32U), most = std::clamp(256U / tiles, fewest, 32U);
+  const uint32_t filled = std::max(splits, std::clamp(32 * cores / kvHeads / tiles, fewest, most));
+  return windowTokens ? std::min(filled, (windowTokens + 7 + 31) / 32 + 1) : filled;
+}
 
 // A family's attention geometry.
 template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const Family &family) {

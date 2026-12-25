@@ -67,7 +67,6 @@ struct EngineConfig final {
   // [64, model::ExecutionLimits::prefillTokenBudget]; zero for the GPU
   // family's default (defaultContendedFloorRows), which the bootstrap sets.
   uint32_t contendedPrefillRows = 0;
-  // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   MemoryGovernor *governor = nullptr;
