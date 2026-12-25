@@ -195,6 +195,8 @@ public:
     // A sequence in pieces is a dispatch's alone, which runs them in turn on its slots, `tiles` each, the last the
     // rest.
     uint32_t pieces = 1;
+    // Of one piece, the tile of the sequence it starts at.
+    std::optional<uint32_t> pieceTile{};
 
     void add(const Dispatch &share) noexcept {
       sequences += share.sequences;

@@ -175,8 +175,9 @@ inline uint32_t denseParts(uint32_t rows, uint32_t partsPerTile) noexcept {
 }
 
 // Every part's first split comes first, then the second ones: a sequence at a time, short last splits would run amid
-// the others' whole ones and take longer.
-inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts) {
+// the others' whole ones and take longer. `tiles`: the dispatch's, which may be a piece of its sequence.
+inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts,
+                                        uint32_t tiles = SPLASH_ATTENTION_DISPATCH_TILES) {
   SplashAttentionSplits splits{};
   uint32_t most = 0;
   for (uint32_t s = 0; s < params.sequences; ++s) {
@@ -188,7 +189,8 @@ inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint3
   for (uint32_t split = 0; split < most; ++split) {
     for (uint32_t s = 0; s < params.sequences; ++s) {
       if (split >= splits.split_count[s]) continue;
-      const uint32_t count = denseParts(params.sequence[s].row_bound, parts);
+      const uint32_t count = std::min(denseParts(params.sequence[s].row_bound, parts),
+                                      (tiles - params.sequence[s].first_tile) * parts);
       if (count > SPLASH_ATTENTION_LISTED_SPLITS - listed)
         throw std::invalid_argument("a dense attention dispatch takes more splits than it lists");
       for (uint32_t part = 0; part < count; ++part) {

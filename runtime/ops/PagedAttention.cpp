@@ -300,7 +300,9 @@ metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const n
   if (parts == 1 || stepSplits_) return {layout.kvHeads, uint64_t{dispatch.slots} * parts, 1};
   uint64_t places = 0;
   for (const Sequence &sequence : sequences().subspan(dispatch.first, dispatch.sequences))
-    places += (denseParts(sequence.rows, parts) - sequence.firstTile * parts) * sequence.splits;
+    places += std::min(denseParts(sequence.rows, parts) - dispatch.pieceTile.value_or(sequence.firstTile) * parts,
+                       dispatch.tiles * parts) *
+              sequence.splits;
   return {layout.kvHeads, places, 1};
 }
 
@@ -679,8 +681,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   };
   // A dispatch reads one layer placement: each run of its sequences that shares one is encoded apart, on the planned
   // partial slots.
-  const auto encode = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot,
-                          std::optional<uint32_t> pieceTile = std::nullopt) {
+  const auto encode = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot) {
     kv::AttentionParams params{.sequences = dispatch.sequences,
                                .first_sequence = dispatch.first,
                                .rows = rows.rows,
@@ -698,13 +699,13 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       if (blocks.locations && !history.blocks.stride)
         throw std::invalid_argument("a located attention dispatch's sequences all read block lists");
       SplashAttentionSequence &entry = params.sequence[d];
-      const uint32_t firstTile = pieceTile.value_or(sequence.firstTile);
+      const uint32_t firstTile = dispatch.pieceTile.value_or(sequence.firstTile);
       entry = sequenceRows(sequences[s], command, s, firstTile * kv::kAttentionTileRows);
       entry.split_count = sequence.splits;
       entry.first_slot = slot;
       entry.block_stride = history.blocks.stride;
       entry.block_list = history.blocks.stride ? history.blocks.list + firstTile * SPLASH_SPARSE_PARTS : 0;
-      const uint32_t tiles = pieceTile ? dispatch.tiles : kv::attentionTiles(sequence.rows) - firstTile;
+      const uint32_t tiles = dispatch.pieceTile ? dispatch.tiles : kv::attentionTiles(sequence.rows) - firstTile;
       placeTiles(params, d, tile, tiles);
       tile += tiles;
       slot += tiles * plan.layout.kvHeads * sequence.splits;
@@ -736,7 +737,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
                                                      : listSplits(params, plan.layout.kvHeads,
-                                                                  denseTileParts(plan.queryHeads, plan.layout));
+                                                                  denseTileParts(plan.queryHeads, plan.layout),
+                                                                  dispatch.tiles);
     graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
@@ -821,7 +823,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
         piece.tiles = std::min(sequence.pieceTiles, tiles - first);
         piece.slots = piece.tiles * sequence.splits;
         piece.pieces = 1;
-        static_cast<void>(encode(piece, histories[s].kv, 0, first));
+        piece.pieceTile = first;
+        static_cast<void>(encode(piece, histories[s].kv, 0));
       }
       continue;
     }

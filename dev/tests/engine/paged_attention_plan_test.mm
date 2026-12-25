@@ -1354,7 +1354,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       for (uint32_t first = sequence.firstTile; first < end; first += sequence.pieceTiles) {
         const uint32_t tiles = std::min(sequence.pieceTiles, end - first);
         const ops::AttentionPlan::Dispatch piece{
-            .first = lane, .sequences = 1, .tiles = tiles, .splits = sequence.splits, .slots = tiles * sequence.splits};
+            .first = lane, .sequences = 1, .tiles = tiles, .splits = sequence.splits, .slots = tiles * sequence.splits,
+            .pieceTile = first};
         static_cast<void>(checkRun(piece, histories[lane].kv, 0, [&](uint32_t) { return first; }));
       }
       continue;
