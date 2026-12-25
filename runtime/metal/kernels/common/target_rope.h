@@ -4,16 +4,13 @@
 
 using namespace metal;
 
-// Pair `pair` of the target's RoPE row at the (t, h, w) position `position`:
-// its cosine and sine, Qwen3.5's interleaved M-RoPE taking frequency `pair` on
-// axis pair % 3, both scaled by `scale`, YaRN's attention factor (1 without
-// YaRN). The table builders and block indexer use the same rotation.
+// The cosine and sine of the target's RoPE: interleaved M-RoPE takes frequency `pair` on axis pair % 3; `scale` is
+// YaRN's attention factor. Precise on Apple7/8, whose fast trigonometry errs at long contexts.
 template <bool Precise>
 inline float2 target_rope_pair(uint3 position, device const float *inverse_frequencies, uint pair,
                                float scale) {
   const float angle = float(position[pair % 3]) * inverse_frequencies[pair];
   if constexpr (Precise) {
-    // Apple7/8 need precise trigonometry at long-context angles.
     float c;
     const float s = precise::sincos(angle, c);
     return float2(c, s) * scale;

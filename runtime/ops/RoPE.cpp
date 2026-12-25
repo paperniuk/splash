@@ -4,18 +4,16 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace splash::ops {
 
-const char *RoPE::tablePipeline(uint32_t targetPairs, bool tree, bool precise) {
-  if (targetPairs == SPLASH_TARGET_ROPE_PAIRS)
-    return tree ? (precise ? "rope_build_tree_tables_precise" : "rope_build_tree_tables")
-                : (precise ? "rope_build_tables_precise" : "rope_build_tables");
-  if (targetPairs == 64)
-    return tree ? (precise ? "rope_build_tree_tables_p64_precise" : "rope_build_tree_tables_p64")
-                : (precise ? "rope_build_tables_p64_precise" : "rope_build_tables_p64");
-  throw std::invalid_argument("no RoPE table kernel for the target's rotary pairs");
+std::string RoPE::tablePipeline(uint32_t targetPairs, bool tree, bool precise) {
+  if (targetPairs != SPLASH_TARGET_ROPE_PAIRS && targetPairs != 64)
+    throw std::invalid_argument("no RoPE table kernel for the target's rotary pairs");
+  return std::string(tree ? "rope_build_tree_tables" : "rope_build_tables") + (targetPairs == 64 ? "_p64" : "") +
+         (precise ? "_precise" : "");
 }
 
 void RoPE::addTables(
@@ -26,9 +24,8 @@ void RoPE::addTables(
     metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine,
     metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
     RopeTableParams rows, uint32_t maximumRows, bool precise, uint32_t targetPairs) {
-  // A target's pairs choose the kernel of its rows; draft rows alone, of a
-  // target without RoPE among them, take the default kernel's.
-  const char *kernel = tablePipeline(rows.target_rows ? targetPairs : SPLASH_TARGET_ROPE_PAIRS, false, precise);
+  // Draft rows alone take the default kernel.
+  const std::string kernel = tablePipeline(rows.target_rows ? targetPairs : SPLASH_TARGET_ROPE_PAIRS, false, precise);
   if ((!rows.target_rows && !rows.draft_rows) || rows.target_rows > maximumRows ||
       rows.draft_rows > maximumRows) {
     throw std::invalid_argument("invalid RoPE table row count");
@@ -37,7 +34,7 @@ void RoPE::addTables(
     throw std::invalid_argument("invalid target RoPE scale");
   const uint64_t targetTable = uint64_t{rows.target_rows} * targetPairs * sizeof(float);
   const uint64_t draftTable = uint64_t{rows.draft_rows} * SPLASH_DRAFT_ROPE_PAIRS * sizeof(float);
-  // Target rows carry three positions (t, h, w): Qwen3.5's M-RoPE.
+  // Three positions (t, h, w) a row: M-RoPE.
   requireBytes(targetPositions, uint64_t{rows.target_rows} * 3 * sizeof(uint32_t), "target RoPE position");
   requireBytes(draftPositions, uint64_t{rows.draft_rows} * sizeof(uint32_t), "draft RoPE position");
   requireBytes(targetInverseFrequencies, rows.target_rows ? targetPairs * sizeof(float) : 0,
@@ -48,8 +45,7 @@ void RoPE::addTables(
   requireBytes(targetSine, targetTable, "target RoPE sine");
   requireBytes(draftCosine, draftTable, "draft RoPE cosine");
   requireBytes(draftSine, draftTable, "draft RoPE sine");
-  // Without target rows the kernel reads no target buffer: the draft's
-  // stand in their places.
+  // The kernel then reads no target buffer: the draft's stand in their places.
   if (!rows.target_rows) {
     targetPositions = draftPositions;
     targetInverseFrequencies = draftInverseFrequencies;
@@ -72,7 +68,7 @@ void RoPE::addTreeTables(metal::CommandGraph &graph, metal::MetalBuffer layout, 
                          std::span<const uint32_t> anchors, metal::MetalBuffer targetInverseFrequencies,
                          metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine, const StepRows &step,
                          float scale, bool precise, uint32_t targetPairs) {
-  const char *kernel = tablePipeline(targetPairs, true, precise);
+  const std::string kernel = tablePipeline(targetPairs, true, precise);
   requireStepRows(step);
   if (anchors.size() != step.lanes)
     throw std::invalid_argument("a decode step's RoPE rows take an anchor a lane");

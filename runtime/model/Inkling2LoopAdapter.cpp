@@ -193,8 +193,7 @@ void Inkling2LoopAdapter::load(WeightImages &images, Inkling2LoopWeights &weight
         pair.rank, pair.scale};
     weights.loraRank = std::max(weights.loraRank, pair.rank);
   }
-  image.finish();
-  weights.files.push_back(image.record());
+  weights.files.push_back(image.finish());
   weights.files.back().contentIdentity = plan_->digest;
 }
 

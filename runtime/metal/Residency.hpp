@@ -27,7 +27,6 @@ inline constexpr std::chrono::seconds kResidencyQuiet{1};
 
 // Share of device.recommendedMaxWorkingSetSize at or above which the Apple7/8
 // residency heartbeat rests while commands run: 3/4 (75%).
-//
 // Far from the working set limit, resting starves the residency set while
 // commands run back to back (weight repacks and warmup), so macOS unwires the
 // buffers and rewires them per command: on a 64 GB M1 Max (recommended working
@@ -35,7 +34,6 @@ inline constexpr std::chrono::seconds kResidencyQuiet{1};
 // resident experts (about 30-33 GiB total, 58-64% of the limit), resting
 // slowed warmup steps from under 1 s to 10-12 s and a 1-lane step from 25.5 ms
 // to 11.5 s, timing out startup after 10 min (fork issue #177, @tvillaluz).
-//
 // Near the working set limit, requesting the whole set every 500 ms wires
 // unused buffers and evicts what the next command needs: on a 32 GB M1 Max
 // (24 GiB budget, about 25 GiB working set) running Qwen4-35B-A3B UD-Q6_K with
@@ -46,7 +44,6 @@ inline constexpr std::chrono::seconds kResidencyQuiet{1};
 // (16641 MiB of experts, about 20 GiB total) with 5 GiB held by another process
 // (system pressure warning), 3 of 6 starts failed the decode warmup headroom
 // check without the rest against 0 of 6 with it (fork issue #177, @CarloArpini).
-//
 // At 3/4, 32 GB streamed and near-limit starts (at 76% and above) rest; the
 // memory pressure flag covers tighter host memory at any allocation size.
 inline constexpr uint64_t kResidencyRestNumerator = 3;
@@ -78,7 +75,6 @@ struct ResidencyBusy final {
 // requestResidency on a non-lapsed beat at `now`. `usedSince` is true when
 // use() ran between the sample of `busy` and the beat's lock, covering a
 // submission the sample may have missed (fork issue #136).
-//
 // Returns true only when memory is near the GPU's working set limit (at or
 // above 3/4 of workingSetBytes, with at most kResidencyRestHeadroomBytes of it
 // free) or macOS reports memory pressure, and the
@@ -101,37 +97,11 @@ struct ResidencyBusy final {
 
 #ifdef __OBJC__
 
-// Holds every buffer of a backend in one residency set, wired between the
-// commands of its command queue. One request holds them only about two
-// seconds, so a heartbeat requests residency every 500 ms. After keepAlive
-// without a command, never when it is infinite, it ends residency, which Metal
-// applies at its next GPU operation on any queue: one dispatch of the kick
-// kernel, whose pipeline the backend builds with its library, on a queue of
-// its own, as the runtime keeps exactly one command in flight on the command
-// queue. Destruction ends residency without GPU work: a backend being torn
-// down must not start any. The backend's set is used only on the heartbeat's
-// serial queue.
-//
-// The set is never attached to the command queue or a command buffer: Metal
-// makes an attached set resident before every command buffer starts, so each
-// one would wait for all of its memory first, which slowed decode several
-// fold near the GPU's working set limit. A command makes resident only what
-// its encoders use (MetalBackend::setTableReach).
-//
-// On Apple7/8 the heartbeat also rests while the backend is busy near the
-// working set limit or under system memory pressure
-// (shouldRestResidencyHeartbeat): while a command is in flight, or for kQuiet
-// after one completed. Far from the limit without memory pressure it requests
-// the set every 500 ms as upstream does (fork issue #177). Between commands,
-// the time the set protects against macOS compressing or dropping idle memory,
-// the heartbeat requests it as before, and the keep-alive counts from the last
-// beat that found a command in flight, so a command longer than it does not
-// end residency under itself. On Apple9 and later nothing of this runs: the
-// heartbeat requests the set as upstream does.
+// Keeps a backend's buffers resident: Metal holds a request about two seconds, so a heartbeat renews it until keepAlive
+// passes without a command. Never attach the set to the queue: each command would wait for all of it.
 class Residency final {
 public:
-  // A one-thread kernel that writes one word of its buffer 0
-  // (kernels/shared/residency.metal).
+  // Metal ends residency only at its next GPU operation: this kernel writes one word of its buffer 0.
   static constexpr std::string_view kKickPipeline = "residency_kick";
 
   using Busy = ResidencyBusy;
@@ -161,8 +131,6 @@ public:
   ~Residency() {
     dispatch_source_cancel(heartbeat_);
     // Runs after any beat or request already queued: they use this object.
-    // Metal applies the end at the process's next GPU operation, or frees
-    // the set at exit.
     dispatch_sync(queue_, ^{
       std::lock_guard lock(mutex_);
       if (held_) [set_ endResidency];
@@ -172,9 +140,6 @@ public:
   Residency(const Residency &) = delete;
   Residency &operator=(const Residency &) = delete;
 
-  // Adds the buffer to the set and restarts the keep-alive: a held set wires
-  // it at the commit, and a lapsed one is requested again off the caller's
-  // thread (use()).
   void add(id<MTLBuffer> buffer) {
     dispatch_sync(queue_, ^{
       [set_ addAllocation:buffer];
@@ -193,8 +158,7 @@ public:
   // Marks a command's submission: the keep-alive restarts (use()).
   void command() { use(); }
 
-  // Marks a use. A lapsed set is requested again at once, off the caller's
-  // thread, and the heartbeat resumes.
+  // Marks a command; a lapsed set is requested again off the caller's thread.
   void use() {
     {
       std::lock_guard lock(mutex_);

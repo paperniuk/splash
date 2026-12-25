@@ -5,33 +5,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The column tile of kernels/shared/moe_gguf.metal and kernels/decode/linear_gguf_column.metal: a GEMV of few rows
-// in registers. Lane l of a simdgroup owns output column `column`, decodes its column's groups of 32 into registers
-// (dequant32_chunks) and multiplies each weight into the fp32 sums of its rows: no stage, no barrier, Rows FMAs per
-// weight. The staged tile runs a dequantize, barrier and matmul chain per 32-input step on padded 8-row MPP tiles,
-// which bounds it at few rows, not DRAM, so the column tile runs the MoE expert tiles and the decode projections of at
-// most GGUF_COLUMN_ROWS live rows (moe_column_tile, ops::LinearTile::GgufColumn). Includers set
-// `#pragma clang fp reassociate(off)` first.
-
-// NVFP4 and NVFP4_64 with Fp4Raw: the column tile reads each pair of codes' values from the pair table as they are
-// (kFP4Values, twice the E2M1 value, exact in half) and multiplies each 16-group's chain by its scale once, where each
-// weight was scaled and rounded to half: a one-row Inkling-2-Mini expert layer of its GGUF took 0.180 ms instead of
-// 0.182 and an eight-row one 0.886 instead of 0.905 on an M1 Max (gguf-moe-benchmark inkling), and their products are
-// exact. The sums round differently from scaled weights', so only the Apple7/8 MoE column tiles (moe_gguf_mma.metal)
-// opt in; the other callers, Apple9+'s among them, keep scaled weights and their bits.
+// With Fp4Raw the column tile multiplies each 16-group's chain by its scale once instead of each weight. The sums round
+// differently, so only Apple7/8's expert column tiles (moe_gguf_mma.metal) take it.
 template <class F, bool Fp4Raw>
 constant constexpr bool kFp4Raw = Fp4Raw && (F::Id == GGUF_FMT_NVFP4 || F::Id == GGUF_FMT_NVFP464);
 
-// Each row's sum over groups [g_begin, g_end) of K, of its first `rows` rows (at most Rows): per group one fp32 chain
-// of its 32 products in element order, then added to the row's sum. Every row sums alone, so a row's result does not
-// depend on the other rows, on its place among them or on Rows. The chain is written as multiplies and adds, whose
-// order `reassociate(off)` keeps: Metal's fma() is emitted with every fast-math flag, reassociation among them, which
-// the pragma does not clear. Each product of a half weight and a bf16 input is exact in fp32, so fused or not, every
-// step rounds once (and as fast as the fma() chain). Each thread loads the next group's payload while the group's FMAs
-// run, and its meta unit when the next group enters a new one, and reads the activations 16 bytes at a time (their
-// rows of K, a multiple of 64, start 16-byte aligned in page-aligned buffers).
-// Row r of the rows lies at row_at(r), each row's K inputs in order: a matrix's rows (column_dot), or rows a
-// table names (the MoE gate/up pass's rows read in place, kernels/shared/moe_gguf.metal).
+// The column tile: a GEMV of few rows in registers, a lane an output column. Includers set
+// `#pragma clang fp reassociate(off)` first.
+
+// Each row's sum over groups [g_begin, g_end) of K, of the first `rows` rows; row r lies at row_at(r). Written as
+// multiplies and adds since `reassociate(off)` does not bind Metal's fma(); a row's bits do not depend on the others.
 template <class F, ushort Rows, bool Fp4Raw = false, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
@@ -92,13 +75,12 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
     }
   }
 }
-// The rows of the matrix x of rows of K inputs.
 template <class F, ushort Rows, bool Fp4Raw = false, class Input>
 inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
-  column_dot_rows<F, Rows, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
-                           g_begin, g_end, tl, sums);
+  column_dot_rows<F, Rows, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta,
+                                   column, g_begin, g_end, tl, sums);
 }
 
 // Keep one row's registers for a single live row. With two or more live rows, decode each weight once and accumulate

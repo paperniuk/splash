@@ -1,7 +1,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/target_rope.h"
 
-// Apple7/8 capture and restore use the same precise trigonometry.
+// Precise, as target_rope_pair.
 static inline void draft_rope(float angle, device float *cosine, device float *sine) {
   float c;
   const float s = precise::sincos(angle, c);
@@ -9,11 +9,7 @@ static inline void draft_rope(float angle, device float *cosine, device float *s
   *sine = s;
 }
 
-// Target rows carry (t, h, w) positions; text rows repeat one position.
-// YaRN scales the rotated dimensions of the target's queries and keys by its
-// attention factor, so their cosines and sines (target_scale). A target row
-// holds TargetPairs pairs, those its attention rotates: Qwen3.5's
-// SPLASH_TARGET_ROPE_PAIRS, or another geometry's (ops::RoPE::addTables).
+// Target rows carry (t, h, w) positions, text rows one position three times; target_scale is YaRN's attention factor.
 #define ROPE_BUILD_TABLES(Name, TargetPairs, Precise)                                       \
   kernel void Name(                                                                         \
       device const uint *target_positions [[buffer(0)]],                                    \
@@ -60,12 +56,8 @@ ROPE_BUILD_TABLES(rope_build_tables_p64, 64u, false)
 ROPE_BUILD_TABLES(rope_build_tables_p64_precise, 64u, true)
 #undef ROPE_BUILD_TABLES
 
-// The target rows of a decode step's packed rows (RopeTreeParams), as
-// rope_build_tables makes a row at the same position: group (row, lane) of
-// TargetPairs threads, a pair each, computes the lane's row at its anchor's
-// position plus the row's depth, on every axis alike (a decode row is text),
-// into the row's place among the packed rows. A row past its lane's rows, or
-// a lane whose rows run past the step's, writes nothing.
+// A decode step's packed target rows, each at its lane's anchor plus the row's
+// depth. Grid (row, lane) of TargetPairs threads.
 #define ROPE_BUILD_TREE_TABLES(Name, TargetPairs, Precise)                                  \
   kernel void Name(                                                                         \
       device const SplashLaneRows *layout [[buffer(0)]],                                    \
@@ -95,7 +87,6 @@ ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64, 64u, false)
 ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64_precise, 64u, true)
 #undef ROPE_BUILD_TREE_TABLES
 
-// The draft table rows of rope_build_tables for consecutive positions.
 #define ROPE_BUILD_DRAFT_RANGE_TABLES(Name, Precise)                                        \
   kernel void Name(                                                                         \
       device const float *draft_inverse_frequencies [[buffer(0)]],                          \

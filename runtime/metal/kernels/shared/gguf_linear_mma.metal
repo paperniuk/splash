@@ -4,6 +4,7 @@
 // prefill chunks of more than 32 rows run 64-row tiles of four simdgroups over a shared stage.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gguf_mma_tile.h"
+#include "metal/kernels/common/gguf_segments.h"
 
 using namespace gguf_mma;
 
@@ -22,12 +23,12 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup uint arrival;
   const uint per = p.input_size / kStep / p.splits, origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns,
-             column0 = p.out_offset + origin;
+             column0 = p.out_offset + group.x * GGUF_TILE_COLUMNS;
   float2 acc[FN][FM];
   zero(acc);
   accumulate<F, FM>(input, w0, w1, meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl, simd_lane,
                     group.y * per, (group.y + 1) * per, acc);
-  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,
+  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,
                    counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0, thread_index, &arrival,
                    [&](uint row, uint column, float v) {
                      const ulong o = ulong(row) * p.out_stride + column0 + column;
@@ -54,14 +55,7 @@ QUANT_FORMATS(GGUF_DECODE_MMA_FORMAT)
 #undef GGUF_DECODE_MMA_ROWS
 #undef GGUF_DECODE_MMA
 
-// Fused projections: up to three column segments of any formats in one dispatch, as gguf_decode_fused_m*. The
-// segments' formats are function constants 0-2, each once in ascending order and the last repeated
-// (ops::Linear::addGgufStaged, CommandGraph::specialize), so a pipeline compiles only their paths; a segment picks
-// its own among them by p.fmt.
-constant uint kMmaFusedFormat0 [[function_constant(0)]];
-constant uint kMmaFusedFormat1 [[function_constant(1)]];
-constant uint kMmaFusedFormat2 [[function_constant(2)]];
-#define GGUF_SEGMENT(i, w0, w1, m) device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
+// Fused projections: up to three column segments of the pipeline's formats in one dispatch, as gguf_decode_fused_*.
 #define GGUF_DECODE_MMA_FUSED(R)                                                                                   \
   kernel void gguf_decode_mma_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENT(1, w0a, w1a, ma),      \
                                          GGUF_SEGMENT(4, w0b, w1b, mb), GGUF_SEGMENT(7, w0c, w1c, mc),            \
@@ -74,27 +68,26 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
     threadgroup half stage[GGUF_TILE_COLUMNS * kStride]; threadgroup half2 tl[kQuantPairTableEntries];            \
     threadgroup uint arrival;                                                                                     \
-    const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;                        \
-    const uint s = group.x < t0 ? 0 : group.x < t1 ? 1 : 2;                                                       \
-    device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                         \
-    device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                         \
-    device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
-    const uint local = group.x - (s == 0 ? 0 : s == 1 ? t0 : t1), per = p.input_size / kStep / p.splits;          \
-    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns, column0 = p.offset[s] + origin;         \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_TILE_COLUMNS);                                                          \
+    const uint per = p.input_size / kStep / p.splits, column0 = p.offset[s] + local * GGUF_TILE_COLUMNS;          \
+    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns;                                        \
     const uint thread_index = simd_group * 32 + simd_lane;                                                        \
     float2 acc[FN][R / 8];                                                                                        \
     zero(acc);                                                                                                    \
-    const uint3 formats(kMmaFusedFormat0, kMmaFusedFormat1, kMmaFusedFormat2);                                    \
-    accumulate_any<R / 8>(p.fmt[s], formats, input, w0, w1, meta, p.input_size, origin,                         \
-                          stage + simd_group * kSimdgroupStage, tl, thread_index, GGUF_STAGED_THREADS, simd_lane,  \
-                          group.y * per, (group.y + 1) * per, acc);                                               \
-    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,                                \
-                  counters + p.offset[s] / GGUF_TILE_COLUMNS + local, p.out_stride, column0, thread_index, &arrival, \
-                  [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
+    fused_formats()(p.fmt[s], [&](auto format) {                                                                  \
+      typedef decltype(format) F;                                                                                 \
+      quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);                                                 \
+      accumulate<F, R / 8>(input, w0, w1, meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl,   \
+                           simd_lane, group.y * per, (group.y + 1) * per, acc);                                   \
+    });                                                                                                           \
+    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,                    \
+                  counters + column0 / GGUF_TILE_COLUMNS, p.out_stride, column0, thread_index, &arrival,          \
+                  [&](uint row, uint column, float v) {                                                           \
+                    output[ulong(row) * p.out_stride + column0 + column] = bfloat(v);                             \
+                  });                                                                                             \
   }
 GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(24) GGUF_DECODE_MMA_FUSED(32)
 #undef GGUF_DECODE_MMA_FUSED
-#undef GGUF_SEGMENT
 
 // The prefill kernels: grid (64-row tiles of the chunk, column tiles of the segment), four simdgroups; the residual
 // and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*). An element's offset is 32-bit

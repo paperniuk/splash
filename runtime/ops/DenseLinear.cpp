@@ -8,14 +8,10 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
 
-// A tile of rows x columns outputs on `simdgroups` simdgroups over static
-// 128-wide input chunks, the kernel `name` and its epilogues'
-// (kernels/shared/dense_linear.metal).
 struct DenseTile final {
   uint32_t rows, columns, simdgroups;
   const char *name;
@@ -23,31 +19,32 @@ struct DenseTile final {
 constexpr DenseTile kEight{64, 64, 8, "dense_linear_m64n64s8"};
 constexpr DenseTile kSquare{64, 64, 4, "dense_linear_m64n64s4"};
 constexpr DenseTile kWide{64, 128, 4, "dense_linear_m64n128s4"};
+// Apple7/8's, simdgroup matrix kernels.
 constexpr DenseTile kMmaSmall{8, 64, 2, "dense_linear_mma_m8n64"};
 constexpr DenseTile kMmaMedium{16, 64, 2, "dense_linear_mma_m16n64"};
 constexpr DenseTile kMma{64, 128, 8, "dense_linear_mma_m64n128"};
 constexpr DenseTile kMmaWide{32, 256, 8, "dense_linear_mma_m32n256"};
 constexpr uint32_t kRowTile = 64;
 
-// The rule, its thresholds the device's DenseTileCalibration: a projection of
-// many inputs whose grid gives each core enough 64 x 64 output tiles runs
-// 64 x 128 tiles, which read each input row once for 128 outputs, the traffic
-// a long sum is bound by; one of a single row tile, which reads each weight
-// once, or of few tiles per core runs 64 x 64 tiles on eight simdgroups,
-// keeping the most simdgroups in flight; the rest run them on four. Each
-// device class's thresholds are measured (KernelCalibration.hpp).
+bool mmaWideTakes(uint32_t outputs, uint32_t inputs) noexcept {
+  return inputs >= 4096 && outputs % kMmaWide.columns == 0;
+}
+
+// Wide tiles read each input row once for 128 outputs, which long sums are bound by; eight simdgroups a tile keep more
+// of them in flight on a small grid.
 const DenseTile &tileOf(const KernelCalibration &calibration, uint32_t rows, uint32_t outputs,
                         uint32_t inputs) noexcept {
   if (calibration.simdgroupMma) {
-    const auto groups = [&](const DenseTile &tile) {
-      return ((uint64_t{rows} + tile.rows - 1) / tile.rows) * (outputs / tile.columns);
+    const auto atMost = [&](const DenseTile &tile, uint32_t perCore) {
+      return (uint64_t{rows} + tile.rows - 1) / tile.rows * (outputs / tile.columns) <=
+             uint64_t{perCore} * calibration.cores;
     };
-    if (groups(kMmaSmall) <= 24ull * calibration.cores) return kMmaSmall;
-    if (groups(kMmaMedium) <= 128ull * calibration.cores) return kMmaMedium;
-    return inputs >= 4096 && outputs % kMmaWide.columns == 0 ? kMmaWide : kMma;
+    if (atMost(kMmaSmall, 24)) return kMmaSmall;
+    if (atMost(kMmaMedium, 128)) return kMmaMedium;
+    return mmaWideTakes(outputs, inputs) ? kMmaWide : kMma;
   }
   const DenseTileCalibration &d = calibration.denseTile;
-  // The grid's half 64 x 64 tiles, against a threshold's per core.
+  // In half 64 x 64 tiles, as the thresholds count.
   const uint64_t halves = 2 * uint64_t{(rows + kRowTile - 1) / kRowTile} * (outputs / 64);
   const auto atLeast = [&](uint32_t perCore) { return halves >= uint64_t{perCore} * calibration.cores; };
   if (inputs >= d.wideInputs && atLeast(d.wideFromHalves)) return kWide;
@@ -70,16 +67,56 @@ const char *epilogueSuffix(DenseEpilogue epilogue) noexcept {
   return "";
 }
 
+// What a dispatch of one of a projection's tensors takes beside its weights, from the tensor's first column on.
+struct Columns final {
+  const metal::MetalBuffer &input;
+  metal::MetalBuffer bias, scale, output;
+  uint32_t inputSize, outputSize, rows;
+  DenseEpilogue epilogue;
+};
+
+void addFloat(metal::CommandGraph &graph, const KernelCalibration &calibration, const metal::MetalBuffer &weight,
+              uint32_t outputs, const Columns &c) {
+  const DenseTile &tile = tileOf(calibration, c.rows, outputs, c.inputSize);
+  metal::BufferList buffers{c.input, weight, c.bias, c.output};
+  if (c.epilogue == DenseEpilogue::ScaledResidual) buffers.push_back(c.scale);
+  // Inkling's vision FFN has instances of its own sizes on Apple7/8.
+  const auto kernelOf = [&](const DenseTile &t) -> std::string {
+    if (&t == &kMma && c.inputSize == 1024 && outputs == 4096 && c.outputSize == outputs &&
+        c.epilogue == DenseEpilogue::GeluErf)
+      return "dense_linear_mma_inkling_ffn_up";
+    if (&t == &kMmaWide && c.inputSize == 4096 && outputs == 1024 && c.outputSize == outputs &&
+        c.epilogue == DenseEpilogue::ScaledResidual)
+      return "dense_linear_mma_inkling_ffn_down_scaled_residual";
+    return std::string(t.name) + epilogueSuffix(c.epilogue);
+  };
+  graph.add(kernelOf(tile), std::move(buffers), DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
+            {(c.rows + tile.rows - 1) / tile.rows, outputs / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
+  // The tiles other row counts take.
+  if (!graph.preparesAlternates()) return;
+  if (calibration.simdgroupMma) {
+    for (const DenseTile *other : {&kMmaSmall, &kMmaMedium, &kMma, &kMmaWide})
+      if (other != &tile && (other != &kMmaWide || mmaWideTakes(outputs, c.inputSize)))
+        graph.alternate(kernelOf(*other));
+    return;
+  }
+  for (const DenseTile *other : {&kEight, &kSquare, &kWide})
+    if (other != &tile && (other != &kWide || c.inputSize >= calibration.denseTile.wideInputs))
+      graph.alternate(kernelOf(*other));
+}
+
+void addPlanes(metal::CommandGraph &graph, const std::string &name, const QuantizedSegment &q, const Columns &c) {
+  const uint32_t groups = gguf_prefill_groups(c.rows, gguf_prefill_most_whole_groups(c.rows));
+  graph.add(name, {c.input, q.plane0, q.plane1Slot(), q.meta, c.output, c.bias, c.scale ? c.scale : c.bias},
+            DenseLinearParams{c.rows, c.outputSize, c.inputSize, 0},
+            {uint64_t{q.outputSize} / GGUF_TILE_COLUMNS * groups, 1, 1}, {GGUF_STAGED_THREADS, 1, 1});
+}
+
 } // namespace
 
 DenseLinear::DenseLinear(const DeviceCapabilities &device) noexcept : calibration_(KernelCalibration::of(device)) {}
 
-// A quantized projection runs the bf16 GGUF prefill tile at every row count,
-// not the int8 one a text model's Q8_0 prefill takes past 64 rows: rounding a
-// tower's inputs to int8 per 64 of them moved Inkling 2's embeddings 3.6-12%
-// relative RMS from its BF16-rounded tower (a token at cosine 0.91, 640 x 960
-// images and larger, a 20-core M5 Pro), where its Q8_0 values themselves move
-// them 1.2-2.3%, as BF16 rounding does.
+// Quantized projections never take int8 inputs: rounding a vision tower's inputs so moves its embeddings too far.
 std::string DenseLinear::kernel(uint32_t rows, uint32_t outputSize, uint32_t inputSize, DenseEpilogue epilogue,
                                 uint32_t format) const {
   if (format == QuantizedSegment::kFloat32)
@@ -98,17 +135,22 @@ void DenseLinear::requireWeights(const DenseWeights &weights, uint32_t outputSiz
     throw std::invalid_argument(name + " is " + std::to_string(outputSize) + " x " + std::to_string(inputSize) +
                                 ", not whole multiples of the dense tiles' " + std::to_string(kOutputMultiple) +
                                 " x " + std::to_string(kInputMultiple));
-  if (weights.isQuantized()) {
-    const QuantizedSegment &q = weights.quantized;
-    // The formats the dense instances are compiled for (gguf_linear.metal).
-    if ((q.formatId != GGUF_FMT_Q80 && q.formatId != GGUF_FMT_Q41) || q.outputSize != outputSize ||
-        q.inputSize != inputSize)
-      throw std::invalid_argument(name + " is not Q8_0 or Q4_1 planes of " + std::to_string(outputSize) + " x " +
-                                  std::to_string(inputSize));
-    requireSegmentPlanes(q, name);
-  } else {
-    requireBytes(weights.weight, uint64_t{outputSize} * inputSize * 2, name + " weight");
+  uint64_t stacked = 0;
+  for (const QuantizedSegment &tensor : weights.quantized) {
+    const bool values = tensor.isFloat() && tensor.formatId == GGUF_FMT_BF16;
+    if (tensor.inputSize != inputSize || !tensor.outputSize || tensor.outputSize % kOutputMultiple ||
+        !(values || (!tensor.isFloat() && quant_dense_format(tensor.formatId))))
+      throw std::invalid_argument(name + " takes Q8_0, Q4_1 or MLX affine planes or bf16 rows of " +
+                                  std::to_string(inputSize) + " inputs, not " + tensor.name() + " of " +
+                                  std::to_string(tensor.outputSize) + " x " + std::to_string(tensor.inputSize));
+    if (values) requireBytes(tensor.plane0, uint64_t{tensor.outputSize} * inputSize * 2, name + " weight");
+    else requireSegmentPlanes(tensor, name);
+    stacked += tensor.outputSize;
   }
+  if (!weights.isQuantized()) requireBytes(weights.weight, uint64_t{outputSize} * inputSize * 2, name + " weight");
+  else if (stacked != outputSize)
+    throw std::invalid_argument(name + "'s tensors make up " + std::to_string(stacked) + " outputs, not " +
+                                std::to_string(outputSize));
   requireBytes(weights.bias, uint64_t{outputSize} * 2, name + " bias");
   if (weights.scale) requireBytes(weights.scale, uint64_t{outputSize} * 2, name + " scale");
 }
@@ -116,64 +158,28 @@ void DenseLinear::requireWeights(const DenseWeights &weights, uint32_t outputSiz
 void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, uint32_t outputSize,
                       uint32_t inputSize, const metal::MetalBuffer &input, const metal::MetalBuffer &output,
                       uint32_t rows, DenseEpilogue epilogue) const {
-  // The weights and their sizes are requireWeights', which their owner checks once.
+  // The weights' owner checked them with requireWeights.
   requireBytes(input, uint64_t{paddedRows(rows)} * inputSize * 2, "dense input");
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
   const uint64_t outputBytes = scaled || epilogue == DenseEpilogue::Residual ? 4 : 2;
   requireBytes(output, uint64_t{rows} * outputSize * outputBytes, "dense output");
-  if (!weights.isQuantized()) {
-    const DenseTile &tile = tileOf(calibration_, rows, outputSize, inputSize);
-    std::vector<metal::MetalBuffer> buffers{input, weights.weight, weights.bias, output};
-    if (scaled) buffers.push_back(weights.scale);
-    const auto pipelineOf = [&](const DenseTile &t) {
-      if (&t == &kMma && inputSize == 1024 && outputSize == 4096 && epilogue == DenseEpilogue::GeluErf)
-        return std::string("dense_linear_mma_inkling_ffn_up");
-      if (&t == &kMmaWide && inputSize == 4096 && outputSize == 1024 && scaled)
-        return std::string("dense_linear_mma_inkling_ffn_down_scaled_residual");
-      return std::string(t.name) + epilogueSuffix(epilogue);
-    };
-    graph.add(pipelineOf(tile), std::move(buffers),
-              DenseLinearParams{rows, outputSize, inputSize, 0},
-              {(rows + tile.rows - 1) / tile.rows, outputSize / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
-    if (!graph.preparesAlternates()) return;
-    // The tiles other rows take on Apple7/8: the MMA tiles, the 32 x 256 one
-    // where the projection has its inputs and columns (tileOf).
-    if (calibration_.simdgroupMma) {
-      for (const DenseTile *other : {&kMmaSmall, &kMmaMedium, &kMma, &kMmaWide})
-        if (other != &tile && (other != &kMmaWide || (inputSize >= 4096 && outputSize % kMmaWide.columns == 0)))
-          graph.alternate(pipelineOf(*other));
-      return;
-    }
-    // The tiles other rows take: either 64 x 64 one, and the 64 x 128 one
-    // where the projection has its inputs (tileOf).
-    for (const DenseTile *other : {&kEight, &kSquare, &kWide})
-      if (other != &tile && (other != &kWide || inputSize >= calibration_.denseTile.wideInputs))
-        graph.alternate(std::string(other->name) + epilogueSuffix(epilogue));
-    return;
+  if (!weights.isQuantized())
+    return addFloat(graph, calibration_, weights.weight, outputSize,
+                    {input, weights.bias, weights.scale, output, inputSize, outputSize, rows, epilogue});
+  uint64_t column = 0;
+  for (const QuantizedSegment &tensor : weights.quantized) {
+    const Columns columns{input,
+                          weights.bias.from(column * 2),
+                          scaled ? weights.scale.from(column * 2) : metal::MetalBuffer{},
+                          output.from(column * outputBytes),
+                          inputSize,
+                          outputSize,
+                          rows,
+                          epilogue};
+    if (tensor.isFloat()) addFloat(graph, calibration_, tensor.plane0, tensor.outputSize, columns);
+    else addPlanes(graph, kernel(rows, tensor.outputSize, inputSize, epilogue, tensor.formatId), tensor, columns);
+    column += tensor.outputSize;
   }
-  // The planes' tile: the output's bias, and its scale where the epilogue
-  // reads one (the bias, unread, otherwise). It stores its row groups' whole
-  // rows where the output holds them (prefillStorageRows), else those up to the
-  // last whole 32 and the rest on the bounded instance (gguf_linear.metal),
-  // whose one row group reads all the weights again: 31 rows past 2016 of a
-  // [1024 x 4096] projection took 120 us more on the tile of 128 rows before it
-  // (20-core M5 Pro).
-  const QuantizedSegment &q = weights.quantized;
-  const std::string name = kernel(rows, outputSize, inputSize, epilogue, q.formatId);
-  const uint32_t whole = output.sizeBytes() >= uint64_t{prefillStorageRows(rows)} * outputSize * outputBytes
-                             ? rows
-                             : rows / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
-  const auto dispatch = [&](const std::string &instance, uint32_t first, uint32_t end) {
-    const uint32_t groups = gguf_prefill_groups(end - first, gguf_prefill_most_whole_groups(end - first));
-    graph.add(instance, {input, q.plane0, q.plane1Slot(), q.meta, output, weights.bias, scaled ? weights.scale : weights.bias},
-              DenseQuantizedParams{inputSize, end, first, outputSize},
-              {uint64_t{outputSize} / GGUF_TILE_COLUMNS * groups, 1, 1}, {GGUF_STAGED_THREADS, 1, 1});
-  };
-  if (whole) dispatch(name, 0, whole);
-  if (whole < rows) dispatch(name + "_bounded", whole, rows);
-  // The instance other rows and outputs take.
-  if (graph.preparesAlternates())
-    graph.alternate(whole ? name + "_bounded" : name);
 }
 
 } // namespace splash::ops
