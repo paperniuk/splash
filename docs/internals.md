@@ -1385,6 +1385,11 @@ splits (one or two coefficient units) take 2-10% more time at one to three lanes
 never pick, as sixteen keep 512 inputs per partition; at eight, partitions of one unit took 4.1%
 less to 0.8% more.
 
+On Apple7/8 a plan of three to eight rows of Q4_K tensors alone, without an epilogue but the one-pass
+gate/up, runs kernels of its own (`LinearConfig::eightRowQ4k`, `gguf_decode_sgf_q4k_r8_*`). They
+give the register tile's bits, and read a header's scale and min codes without staging them in
+threadgroup memory behind a barrier.
+
 The staged tile (`LinearTile::GgufStaged`) runs the kernels of
 `runtime/metal/kernels/shared/gguf_linear.metal`, which dequantize each weight once to half in
 threadgroup memory (`kernels/common/gguf_staged.h`) for MPP `matmul2d`, on bf16 activations. A

@@ -280,7 +280,10 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
                                 Passes::Two)
                           .splits
                     : splitsFor(p.registerSplits, n, k, w.rows, unit.weightBits16, cores).splits;
-    return {.tile = LinearTile::GgufRegister, .splits = splits, .oneGateUpPass = onePassPair, .fp32Table = true};
+    const bool eightRowQ4k = unit.q4k && tiles == 1 &&
+                             (gateUp ? onePassPair : w.epilogue == LinearEpilogue::None);
+    return {.tile = LinearTile::GgufRegister, .splits = splits, .oneGateUpPass = onePassPair, .fp32Table = true,
+            .eightRowQ4k = eightRowQ4k};
   }
   if (unit.registerTakes &&
       registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
@@ -415,12 +418,13 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   UnitFormats unit;
   FormatClassifier classes;
   uint32_t bits = 0, count = 0;
-  bool decodeInt8 = true, prefillInt8 = true, affine = true;
+  bool decodeInt8 = true, prefillInt8 = true, affine = true, q4k = true;
   uint32_t quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
     bits += p->shape().weightBits16, ++count;
     for (const QuantizedSegment &s : p->blocks().segments) {
+      q4k &= !s.isFloat() && s.kernelFormat() == GGUF_FMT_Q4K;
       if (s.isFloat()) continue;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
       classes.add(s.formatId);
@@ -439,6 +443,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   unit.formatClass = classes.formatClass();
   unit.weightBits16 = count ? bits / count : 0;
   unit.affine = quantized && affine;
+  unit.q4k = quantized && q4k;
   if (projections.size() == 2 && projections[0] && projections[1]) {
     const std::vector<QuantizedSegment> &up = projections[0]->blocks().segments,
                                         &gate = projections[1]->blocks().segments;

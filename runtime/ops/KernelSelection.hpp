@@ -33,6 +33,8 @@ struct UnitFormats final {
   // kApple7AffineRegisterLaw, and keeps a pair of one in two passes past two table tiles (17408 x 5120 takes 2-4%
   // longer in one at three and four on an M1 Max).
   bool affine = false;
+  // Every quantized segment is Q4_K, and no segment is a float one: LinearConfig::eightRowQ4k.
+  bool q4k = false;
   // One projection of several quantized tensors into bf16 rows, which the fused
   // kernels run in a dispatch, but for tensors side by side, which keep the
   // plan of one alone (Projection::sideBySide); a shape does not tell

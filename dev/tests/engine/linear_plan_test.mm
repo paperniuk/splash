@@ -1369,7 +1369,10 @@ void ggufCoreLaws() {
                 for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
                   const uint32_t rows = lanes * 8;
                   const LinearPlan other = plan(linear, n, rows);
-                  const LinearConfig c = other.configuration();
+                  LinearConfig c = other.configuration();
+                  // Apple7/8's Q4_K kernels of at most eight rows give the bits of the tile the wider plans run.
+                  require(!c.eightRowQ4k || (family <= 8 && lanes == 1), "eight-row Q4_K kernels of another plan");
+                  c.eightRowQ4k = false;
                   const bool staged = !registers(lanes, columns), tiers = !staged || family == 9;
                   std::optional<LinearConfig> &first = staged ? stagedConfig : registerConfig;
                   require(c.tile == (staged ? LinearTile::GgufStaged : LinearTile::GgufRegister) &&
