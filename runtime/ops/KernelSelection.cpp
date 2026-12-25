@@ -56,10 +56,12 @@ uint32_t splitsFrom(uint64_t have, uint64_t need, uint32_t k) {
   return splits;
 }
 
-// `bits16` of 0 is unknown and counts as the most a format stores.
-uint32_t columnSplits(uint32_t n, uint32_t k, uint32_t bits16, uint32_t cores) {
+// `bits16` of 0 is unknown and counts as the most a format stores. Apple7/8 never split, as their narrow grids fill the
+// cores by lanes (gguf_column_l_ordered).
+uint32_t columnSplits(const KernelCalibration &calibration, uint32_t n, uint32_t k, uint32_t bits16) {
+  if (calibration.simdgroupMma) return 1;
   return splitsFrom(uint64_t{n / GGUF_COLUMN_COLUMNS} * (bits16 ? bits16 : kMostWeightBits16),
-                    uint64_t{kColumnBits16PerCore} * cores, k);
+                    uint64_t{kColumnBits16PerCore} * calibration.cores, k);
 }
 
 // The split that keeps enough bytes in flight to cover the memory latency; `bytes` is the unsplit grid's.
@@ -147,7 +149,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (w.rows <= GGUF_COLUMN_ROWS && !unit.segments.split && w.epilogue != LinearEpilogue::UpWithGate &&
       (!gateUp || unit.oneFormat))
     return {.tile = LinearTile::GgufColumn,
-            .splits = columnSplits(n, k, unit.segments.weightBits16, cores),
+            .splits = columnSplits(calibration, n, k, unit.segments.weightBits16),
             .oneGateUpPass = gateUp};
   if (calibration.simdgroupMma) return mmaProjection(calibration, step, w, unit);
   if (matrix)
@@ -377,7 +379,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     for (const bool onePass : {false, true}) configurations.push_back(decodeInt8Config(calibration, w, onePass));
   if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
     configurations.push_back({.tile = LinearTile::GgufColumn,
-                              .splits = columnSplits(n, k, kLeastWeightBits16, cores),
+                              .splits = columnSplits(calibration, n, k, kLeastWeightBits16),
                               .oneGateUpPass = true});
   if (calibration.simdgroupMma) {
     // The formats also choose between the register and the staged tile and its splits, and pair a gate and an up.
