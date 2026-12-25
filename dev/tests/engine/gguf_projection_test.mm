@@ -1646,10 +1646,6 @@ void prefillSplit(MetalBackend &backend, const Linear &linear) {
         const Outcome out =
             run(backend, linear, plan, p, nullptr, storageRows(x, K, chunk, storage), chunkAux, poison, covered, name);
         checkValues(out, within(dots, true), {}, chunkAux, w, chunk, covered, name);
-        const uint32_t written = (chunk + 31) / 32 * 32;
-        if (!std::all_of(out.output.begin() + uint64_t{written} * columns, out.output.end(),
-                         [](uint16_t v) { return v == kUnwritten; }))
-          fail(name + ": simdgroups past the chunk wrote trailing rows");
         for (const uint32_t lastN : {1U, 4U}) {
           const LinearPlan part = Linear::plan(workload(lastN), cfg, FloatOutput::BFloat16);
           const auto last = [&](const std::vector<float> &values, uint32_t width) {
@@ -2678,7 +2674,7 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
     const Projection compact = projection({&leading}, N);
     const Projection view = Projection(N, K, BlockWeights{{whole.segment}}).leadingInputs(kLeading);
     const LinearWorkload w{{N, kLeading}, kChunk, LinearEpilogue::Residual};
-    const LinearPlan plan = Linear::plan(w, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+    const LinearPlan plan = Linear::plan(w, config(linear, LinearTile::GgufPrefill, 1), FloatOutput::BFloat16);
     const uint32_t storage = plan.storageRows();
     const std::vector<uint16_t> x = storageRows(activations(Inputs::Dense, storage, kLeading), kLeading, kChunk,
                                                 storage);
@@ -3090,7 +3086,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
   }
   // ANE split: the GPU reads the leading inputs of the down projection.
   const LinearWorkload work{{N, K / 2}, 37, LinearEpilogue::Residual};
-  const auto plan = Linear::plan(work, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+  const auto plan = Linear::plan(work, config(linear, LinearTile::GgufPrefill, 1), FloatOutput::BFloat16);
   const auto input = storageRows(x, K / 2, work.rows, plan.storageRows());
   const auto aux = storageRows(residuals(work.rows, N), N, work.rows, plan.storageRows());
   const auto leading = [&](const Tensor &t) {

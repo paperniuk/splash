@@ -1606,12 +1606,12 @@ int main(int argc, char **argv) {
       for (const uint32_t cores : {1U, 16U}) checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Prefill, cores);
     }
     for (const bool parts : {false, true}) {
-      if (parts && backend.capabilities().gpuClass() == GpuClass::Apple9) break;
+      if (parts && !ops::KernelCalibration::of(backend.capabilities()).attention.chunkPart) break;
       laneParts = parts;
       std::cout << "decode lanes in " << (parts ? "parts" : "tiles") << '\n';
       if (kKvHeads == 2) checkLanes(backend, kv::Format::Q4, false);
       checkLanes(backend, kv::Format::Int8, false);
-      checkLanes(backend, kv::Format::Int8, true);
+      if (backend.capabilities().appleGpuFamily >= 9) checkLanes(backend, kv::Format::Int8, true);
       checkLanes(backend, kv::Format::BFloat16, false);
     }
     std::cout << "attention variants: PASS\n";

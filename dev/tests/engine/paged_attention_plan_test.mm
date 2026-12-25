@@ -1089,6 +1089,7 @@ struct Run final {
 // A dense chunk runs on the GPU's own row, on Apple9 in tiles without INT8 queries.
 ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &data, const Run &how) {
   if (how.step == ops::StepKind::Decode) {
+    if (gTile == ops::AttentionTile::Register) return test::onCores(kTileRow, kCores);
     ops::AttentionCalibration lanes = test::onGpu(kApple10On32Cores, backend.capabilities().gpuClass());
     if (how.laneParts) lanes.lanePartPages = 0, lanes.int8QueriesFromPages = 1;
     return lanes;
@@ -3333,7 +3334,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout, step);
   }
   if (!selectsBlocks(layout) && heads / layout.kvHeads % 8 == 0 &&
-      backend.capabilities().gpuClass() != GpuClass::Apple9)
+      ops::KernelCalibration::of(backend.capabilities()).attention.chunkPart)
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {
     // A chunk with a short last tile, that tile alone, and lanes of their own histories.
@@ -3351,11 +3352,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     std::cout << "paged sparse attention: format=" << kv::formatName(format) << " PASS\n";
     checkLocations(backend, heads, layout);
   }
-  // Pieces: Apple7/8's two of 1024 rows of a full chunk after 6145
-  // tokens; forced small, a ragged last piece (77 rows after 700 in
-  // 32-row pieces) and one-tile pieces (1057 rows after 4093); and a
-  // chunk in pieces through staged history. A GPU whose chunks attend in
-  // parts attends each at once (ops::PagedAttention::plan).
+  // Two pieces of a full chunk, a ragged last piece, one-tile pieces, and pieces over staged history.
   if (!selectsBlocks(layout)) {
     checkPiecedPrefill(backend, heads, layout, 6145, 2048, ops::kApple7PrefillAttentionPieceWork);
     checkPiecedPrefill(backend, heads, layout, 700, 77, uint64_t{1} << 15);
