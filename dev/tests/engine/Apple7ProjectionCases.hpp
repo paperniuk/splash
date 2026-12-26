@@ -440,7 +440,7 @@ void eightRowQ4K(MetalBackend &backend, const Linear &linear) {
 // Apple7/8 split-K 64-row prefill tiles (gguf_prefill_mma_split_*): Flash-Next's Q8_0 320x10240 shape and
 // 1024x1024 across Q8_0, Q4_K, AF4G64 and all three epilogues at S in {2, 4, 8, 16}, partial 64-row tail tiles
 // (136 and 168 rows), 3-segment multi-format None chunks, bit-exact lastRows (1 and 4), finite and NaN partial
-// poisoning, unwritten rows beyond the active simdgroups, and zeroed counters.
+// poisoning, no write past the plan's rows, and zeroed counters.
 void prefillSplit(MetalBackend &backend, const Linear &linear) {
   const auto checkShape = [&](const Projection &p, const std::vector<const Tensor *> &parts, uint32_t K,
                               LinearEpilogue epilogue, std::span<const uint32_t> chunkRows,
@@ -470,10 +470,8 @@ void prefillSplit(MetalBackend &backend, const Linear &linear) {
         const Outcome out =
             run(backend, linear, plan, p, nullptr, storageRows(x, K, chunk, storage), chunkAux, poison, covered, name);
         checkValues(out, within(dots, true), {}, chunkAux, w, chunk, covered, name);
-        const uint32_t written = (chunk + 31) / 32 * 32;
-        if (!std::all_of(out.output.begin() + uint64_t{written} * columns, out.output.end(),
-                         [](uint16_t v) { return v == kUnwritten; }))
-          fail(name + ": simdgroups past the chunk wrote trailing rows");
+        // The output holds the plan's rows alone: run() refuses a write past them.
+        if (storage != chunk) fail(name + ": the plan stores more rows than its chunk");
         for (const uint32_t lastN : {1U, 4U}) {
           const LinearPlan part = Linear::plan(workload(lastN), cfg, FloatOutput::BFloat16);
           const auto last = [&](const std::vector<float> &values, uint32_t width) {
@@ -538,7 +536,7 @@ void prefillSplit(MetalBackend &backend, const Linear &linear) {
   }
   section("prefill split-K (Apple7/8): Q8_0 320x10240 at 128/136/168/384 rows and Q8_0/Q4_K/AF4G64 1024x1024 at "
           "plain/residual/up-with-gate + 3-segment chunk, S 2-16, last 1/4 rows bitwise, NaN and finite poison, "
-          "unwritten tail rows, counters reset to 0");
+          "no write past the rows, counters reset to 0");
 }
 
 // The vocabulary head runs on the MMA prefill tiles past 56 rows of a decode

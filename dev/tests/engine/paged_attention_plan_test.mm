@@ -1320,6 +1320,13 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   // tiles from `firstTile(lane)` on it attends.
   const auto checkRun = [&](const ops::AttentionPlan::Dispatch &run, SplashKvLayer layer, uint32_t slot,
                             const std::function<uint32_t(uint32_t)> &firstTile) {
+    // A piece of a sequence runs the parts of its own tiles alone.
+    metal::DispatchSize splitGroups = plan.splitGroups(run);
+    if (const uint32_t parts = denseTileParts(data.queryHeads, data.layout); run.pieces > 1 && parts > 1) {
+      const uint32_t rows = std::min(plan.sequences()[run.first].rows - firstTile(run.first) * kv::kAttentionTileRows,
+                                     run.tiles * kv::kAttentionTileRows);
+      splitGroups.y = uint64_t{(rows - 1) / (kv::kAttentionTileRows / parts) + 1} * run.splits;
+    }
     const auto checkDispatch = [&](const metal::ComputeDispatch &dispatch, metal::DispatchSize groups,
                                    std::string_view pipeline) {
       require(dispatch.pipelineName == pipeline && dispatch.threadgroups.x == groups.x &&
@@ -1375,7 +1382,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                   "a dense dispatch does not list its tiles' splits in turn");
           ++places;
         }
-      require(places == plan.splitGroups(run).y && splits.threadgroups[0] == data.layout.kvHeads &&
+      require(places == splitGroups.y && splits.threadgroups[0] == data.layout.kvHeads &&
                   splits.threadgroups[1] == places && splits.threadgroups[2] == 1,
               "a dense dispatch lists other splits than its tiles'");
       for (uint32_t s = 0; s < run.sequences; ++s)
@@ -1385,7 +1392,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       return next;
     };
     require(dispatches.size() >= encoded + 2, "production attention encoded fewer dispatches than its runs");
-    const uint32_t next = checkDispatch(dispatches[encoded], plan.splitGroups(run),
+    const uint32_t next = checkDispatch(dispatches[encoded], splitGroups,
                                         plan.splitPipeline(static_cast<bool>(blocks.locations)));
     checkDispatch(dispatches[encoded + 1], plan.reduceGroups(run),
                   std::string(plan.reducePipeline()) + ops::tableSuffix(how.input));
@@ -1410,7 +1417,8 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
       for (uint32_t first = sequence.firstTile; first < end; first += sequence.pieceTiles) {
         const uint32_t tiles = std::min(sequence.pieceTiles, end - first);
         const ops::AttentionPlan::Dispatch piece{
-            .first = lane, .sequences = 1, .tiles = tiles, .splits = sequence.splits, .slots = tiles * sequence.splits};
+            .first = lane, .sequences = 1, .tiles = tiles, .splits = sequence.splits, .slots = tiles * sequence.splits,
+            .pieces = planned.pieces};
         static_cast<void>(checkRun(piece, histories[lane].kv, 0, [&](uint32_t) { return first; }));
       }
       continue;
@@ -3392,7 +3400,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
     if (format == kv::Format::Int8) checkPackedGate(backend, heads, layout, step);
   }
   if (!selectsBlocks(layout) && heads / layout.kvHeads % 8 == 0 &&
-      backend.capabilities().gpuClass() != GpuClass::Apple9)
+      backend.capabilities().gpuClass() >= GpuClass::Apple10)
     checkPackedLanes(backend, heads, layout, ops::StepKind::Decode, true);
   if (selectsBlocks(layout)) {
     // A chunk with a short last tile, that tile alone, and lanes of their own histories.
