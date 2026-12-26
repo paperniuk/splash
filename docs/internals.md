@@ -5632,6 +5632,10 @@ matrix operations. Later families never take them.
   about 2^23 row-history pairs (`prefillAttentionPieceTiles`), so that one
   dispatch does not hold up the display: on an M2 Pro running Qwen3.8-27B the
   longest at 32K fell from 489.5 ms to 64.4 ms.
+- **Gated delta net.** A prompt's blocks keep their keys and queries in the order
+  the scan reads them (`GdnPrefillPlan::ordered`), 16 bytes a lane and load
+  rather than eight loads of 2 bytes: on an M1 Max a prompt of
+  Qwen4-35B-A3B prefills some 4% faster, with the same bits.
 - **Experts.** Passes of 8- and 32-row MMA tiles (`MoeGgufTile::Mma`). The
   expert store's floor lies in chunks of about 1 GiB
   (`ExpertStoreOptions::floorChunkBytes`).

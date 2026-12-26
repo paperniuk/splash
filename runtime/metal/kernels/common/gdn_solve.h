@@ -113,7 +113,7 @@ inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, float2 
   Path::store(updates, outputs, solution, at);
 }
 
-// A block in the order the scan on the ALUs reads it, 16 bytes a lane and step of eight columns: column 8 step + fm of
+// A block in the order Apple7/8's scan reads it, 16 bytes a lane and step of eight columns: column 8 step + fm of
 // tokens 8n + fn and the next, n < 2 of the keys, then of the queries. A load of 2 bytes costs the scan what one of 16
 // does: in token order, eight of them a step, it took 1.8 times as long on an M1 Pro.
 inline void gdn_write_scan_order(threadgroup const bfloat *keys, device bfloat *block, ushort simd_group, ushort lane) {

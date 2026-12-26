@@ -165,7 +165,8 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const std::string scan =
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
-  const std::string blockSuffix = (plan.accelerators ? "" : "_alu") + std::string(kernel.scanSuffix);
+  const std::string blockSuffix =
+      (plan.accelerators ? "" : plan.ordered ? "_alu_ordered" : "_alu") + std::string(kernel.scanSuffix);
   const std::string prepareBlocks = "prefill_gdn_prepare_blocks" + blockSuffix;
   const std::string scanBlocks =
       stateKernel(std::string("prefill_gdn_scan_blocks") + (plan.halves ? "_halves" : "") + blockSuffix, state);

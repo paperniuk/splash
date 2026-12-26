@@ -582,7 +582,10 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
 void gdnScans(Golden &golden, const std::string &name, const ExecutionPlans &plans) {
   for (const GdnShape &shape : test::familyGdnShapes()) {
     const GdnPrefillPlan plan = plans.gdnPrefill(shape);
-    std::string line = plan.halves ? "halved in blocks:" : plan.accelerators ? "in blocks:" : "in blocks on the ALUs:";
+    std::string line = plan.halves         ? "halved in blocks:"
+                       : plan.accelerators ? "in blocks:"
+                       : plan.ordered      ? "in ordered blocks on the ALUs:"
+                                           : "in blocks on the ALUs:";
     bool last = false;
     for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET + 1; ++rows) {
       const bool blocks = rows <= SPLASH_PREFILL_TOKEN_BUDGET && plan.inBlocks(rows);
