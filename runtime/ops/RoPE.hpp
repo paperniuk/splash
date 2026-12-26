@@ -30,12 +30,7 @@ public:
       metal::MetalBuffer draftCosine, metal::MetalBuffer draftSine,
       RopeTableParams rows, uint32_t maximumRows, bool precise,
       uint32_t targetPairs = SPLASH_TARGET_ROPE_PAIRS);
-  // The target's table rows of a decode step's rows (`step`), which its
-  // selector lays out on the device: lane l's rows (`layout`, a
-  // SplashLaneRows a lane) each at its anchor's RoPE position anchors[l]
-  // plus the row's depth (`tree`, a SplashTreeRow a packed row), at its
-  // packed row, as addTables makes a row at that position; rows past the
-  // step's are not written.
+  // The target's tables of a step laid out on the device: each of lane l's rows at anchors[l] plus its depth.
   static void addTreeTables(metal::CommandGraph &graph, metal::MetalBuffer layout, metal::MetalBuffer tree,
                             std::span<const uint32_t> anchors, metal::MetalBuffer targetInverseFrequencies,
                             metal::MetalBuffer targetCosine, metal::MetalBuffer targetSine, const StepRows &step,

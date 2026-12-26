@@ -8,7 +8,8 @@
 // arithmetic, and the MPP tensor path spends most of a long-context prefill
 // chunk or verify cycle here. Operands:
 //   K, V  INT8: the cache as exact half: byte ^ 0x80 is the value plus 128,
-//         0x6400 | v is 1024 + v, and subtracting 1152 leaves the value;
+//         0x6400 | v is 1024 + v, so the operand is the value plus 1152,
+//         whose part of a sum the tile takes off once a row (kInt8Bias);
 //         BF16: the stored values widened to exact fp32;
 //         Q4: 4-bit affine group-32 pages expanded cooperatively into an 8 KiB
 //         bfloat stage (splash_q4_stage_keys, SplashQ4PageValues) and widened
@@ -16,7 +17,7 @@
 //   Q     bfloat widened to exact fp32;
 //   P     the (value-scaled) probability rounded to bfloat exactly as the MPP
 //         tile rounds it, then widened to fp32;
-//   C     fp32, so every product is exact and only summation order differs.
+//   C     fp32, so every product is exact and only the sums' rounding differs.
 // Each simdgroup owns eight fused rows (one query row group of the tile) and
 // runs the whole online softmax for them in registers: S^T = K Q^T leaves the
 // scores in exactly the fragment layout PV = V^T P^T takes as its B operand,
@@ -58,6 +59,15 @@ __attribute__((always_inline)) inline half2 int8_pair(uint w) {
          half2(1152.0h);
 }
 
+// Bytes 0 and 2 of w plus kInt8Bias, as exact half. A sum of products with
+// them holds kInt8Bias times the other factors' sum too much, which the tile
+// takes off once a row: int8_pair's subtraction at every step made a 27B's
+// attention 9% longer on an M1 Max.
+constant constexpr float kInt8Bias = 1152.0f;
+__attribute__((always_inline)) inline half2 biased_int8_pair(uint w) {
+  return as_type<half2>((w & 0x00FF00FFu) ^ 0x64806480u);
+}
+
 // Two bfloat values packed low/high, widened to exact fp32.
 __attribute__((always_inline)) inline float2 bfloat_pair(uint p) {
   return float2(as_type<float>(p << 16), as_type<float>(p & 0xFFFF0000u));
@@ -93,6 +103,7 @@ template <> struct KeyRun<int8_t> {
     words = *reinterpret_cast<device const uint4 *>(keys);
   }
   half2 step(uint t) const { return int8_pair(words[t >> 1] >> (8 * (t & 1))); }
+  half2 biased(uint t) const { return biased_int8_pair(words[t >> 1] >> (8 * (t & 1))); }
 };
 template <> struct KeyRun<bfloat> {
   uint4 low, high;
@@ -109,6 +120,7 @@ template <> struct KeyRun<bfloat> {
     const uint j = 2 * ((t >> 1) & 1);
     return bfloat_halves(words[j], words[j + 1], t & 1);
   }
+  float2 biased(uint t) const { return step(t); }
 };
 
 // A lane's eight value elements of one dimension: tokens 4 fn .. 4 fn + 7 of
@@ -125,6 +137,9 @@ template <> struct ValueRun<int8_t> {
   half2 step(uint s) const {
     return int8_pair((s < 2 ? words.x : words.y) >> (8 * (s & 1)));
   }
+  half2 biased(uint s) const {
+    return biased_int8_pair((s < 2 ? words.x : words.y) >> (8 * (s & 1)));
+  }
 };
 template <> struct ValueRun<bfloat> {
   uint4 words;
@@ -138,7 +153,16 @@ template <> struct ValueRun<bfloat> {
     return s < 2 ? bfloat_halves(words.x, words.y, s & 1)
                  : bfloat_halves(words.z, words.w, s & 1);
   }
+  float2 biased(uint s) const { return step(s); }
 };
+
+// The sum over the eight fragment rows fm of a lane's columns: lane bits 1, 2
+// and 4 select fm.
+__attribute__((always_inline)) inline float2 fragment_sum(float2 value) {
+  value += simd_shuffle_xor(value, 2);
+  value += simd_shuffle_xor(value, 4);
+  return value + simd_shuffle_xor(value, 16);
+}
 
 // Whether a row sees `token`: inside [start, limit) and, in a tree
 // (SplashAttentionTree), not a row of the block off the row's path, as
@@ -157,7 +181,7 @@ inline bool sees(uint token, uint limit, uint start, bool in_tree, uint anchor, 
 // HeadDim 128 (Flint's layouts) halves the QK blocks and O^T tiles; Window, as
 // the MPP tile's, attends a row at position p only the keys p - Window to p.
 template <uint KVHeads, uint QueryHeadsPerKVHead, typename CacheElement, uint Rows = 8,
-          uint HeadDim = SPLASH_KV_HEAD_DIMENSION, uint Window = 0>
+          uint HeadDim = 256, uint Window = 0>
 __attribute__((always_inline)) inline void tile(
     device const bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
@@ -211,6 +235,9 @@ __attribute__((always_inline)) inline void tile(
   // bank) to keep them out of registers.
   constexpr uint kQueryWords = 32 * (D / 8);
   threadgroup uint *queries = query_stage + sg * kQueryWords;
+  // What a score of biased keys starts from: minus kInt8Bias times the sum of
+  // its query row.
+  float2 score_start(0.0f);
   {
     device const ushort *q0 =
         reinterpret_cast<device const ushort *>(tile_queries) + row * D;
@@ -220,8 +247,13 @@ __attribute__((always_inline)) inline void tile(
 #pragma unroll
       for (uint t = 0; t < 8; ++t) {
         const uint d = 64 * b + block_dimension(fm, t);
-        queries[(b * 8 + t) * 32 + lane] = uint(q0[d]) | (uint(q1[d]) << 16);
+        const uint pair = uint(q0[d]) | (uint(q1[d]) << 16);
+        queries[(b * 8 + t) * 32 + lane] = pair;
+        if constexpr (Quantized)
+          score_start -= bfloat_pair(pair);
       }
+    if constexpr (Quantized)
+      score_start = kInt8Bias * fragment_sum(score_start);
   }
   // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
   float2 output[D / 8];
@@ -229,11 +261,15 @@ __attribute__((always_inline)) inline void tile(
   for (uint d = 0; d < D / 8; ++d)
     output[d] = float2(0.0f);
   float2 row_max(-INFINITY), row_sum(0.0f);
+  // This lane's part of the sum of the weights in the outputs, which hold
+  // kInt8Bias times that too much.
+  float2 weight_sum(0.0f);
   // The four tokens of this lane's score rows: base + {0, 1, 4, 5}.
   const uint scale_base = page_token(fm, 0);
   const SplashKvAddressing<KVHeads, D, CacheElement> addressing(kv, kv_head);
 
-  for (uint page = page_begin; page < page_end; ++page) {
+  const auto attend = [&](uint page, auto whole) __attribute__((always_inline)) {
+    constexpr bool Whole = decltype(whole)::value;
     const SplashKvPageTensors<CacheElement> tensors = addressing.page(page_table[page]);
     device const auto *keys = tensors.keys;
     device const auto *values = tensors.values;
@@ -260,7 +296,7 @@ __attribute__((always_inline)) inline void tile(
     float2 scores[4];
 #pragma unroll
     for (uint s = 0; s < 4; ++s)
-      scores[s] = float2(0.0f);
+      scores[s] = score_start;
 #pragma unroll
     for (uint b = 0; b < D / 64; ++b)
 #pragma unroll
@@ -276,7 +312,7 @@ __attribute__((always_inline)) inline void tile(
           run.load(keys + page_token(fm, s) * D + 64 * b + 8 * fn);
 #pragma unroll
           for (uint t = 0; t < 8; ++t)
-            mma(scores[s], run.step(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
+            mma(scores[s], run.biased(t), bfloat_pair(queries[(b * 8 + t) * 32 + lane]));
         }
       }
 
@@ -289,8 +325,9 @@ __attribute__((always_inline)) inline void tile(
 #pragma unroll
     for (uint s = 0; s < 4; ++s) {
       const uint token = token_start + page_token(fm, s);
-      seen[s] = bool2(sees(token, limit.x, window_start.x, in_tree, tree.anchor, ancestors.x),
-                      sees(token, limit.y, window_start.y, in_tree, tree.anchor, ancestors.y));
+      seen[s] = Whole ? bool2(true)
+                      : bool2(sees(token, limit.x, window_start.x, in_tree, tree.anchor, ancestors.x),
+                              sees(token, limit.y, window_start.y, in_tree, tree.anchor, ancestors.y));
     }
     float2 local_max(-INFINITY);
 #pragma unroll
@@ -315,9 +352,7 @@ __attribute__((always_inline)) inline void tile(
                               seen[s].y ? fast::exp(scores[s].y - next_max.y) : 0.0f);
       local_sum += probability[s];
     }
-    local_sum += simd_shuffle_xor(local_sum, 2);
-    local_sum += simd_shuffle_xor(local_sum, 4);
-    local_sum += simd_shuffle_xor(local_sum, 16);
+    local_sum = fragment_sum(local_sum);
     const float2 scale(
         next_max.x == -INFINITY || next_max.x == row_max.x
             ? 1.0f : fast::exp(row_max.x - next_max.x),
@@ -329,6 +364,7 @@ __attribute__((always_inline)) inline void tile(
 #pragma unroll
       for (uint d = 0; d < D / 8; ++d)
         output[d] *= scale;
+      weight_sum *= scale;
     }
     // P^T tile s is the score tile's own fragment: B[k = fm][n = fn].
     float2 weights[4];
@@ -336,6 +372,8 @@ __attribute__((always_inline)) inline void tile(
     for (uint s = 0; s < 4; ++s) {
       weights[s] = float2(seen[s].x ? float(bfloat(probability[s].x * value_scale[s])) : 0.0f,
                           seen[s].y ? float(bfloat(probability[s].y * value_scale[s])) : 0.0f);
+      if constexpr (Quantized)
+        weight_sum += weights[s];
     }
 
     // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T, each output tile
@@ -366,14 +404,29 @@ __attribute__((always_inline)) inline void tile(
       for (uint d = 0; d < D / 8; ++d) {
         ValueRun<CacheElement> run;
         run.load(value_row + d * 8 * N);
-        mma(output[d], run.step(0), weights[0]);
-        mma(output[d], run.step(1), weights[1]);
-        mma(output[d], run.step(2), weights[2]);
-        mma(output[d], run.step(3), weights[3]);
+        mma(output[d], run.biased(0), weights[0]);
+        mma(output[d], run.biased(1), weights[1]);
+        mma(output[d], run.biased(2), weights[2]);
+        mma(output[d], run.biased(3), weights[3]);
       }
     }
-  }
+  };
+  // Every row sees the pages of committed tokens whole, but with a window or in
+  // a tree: they skip the mask in a loop of their own (a test inside one loop
+  // cost more than it saved).
+  const uint whole_end =
+      Window == 0 && !in_tree && !Packed ? clamp(committed_tokens / N, page_begin, page_end) : page_begin;
+  for (uint page = page_begin; page < whole_end; ++page)
+    attend(page, true_type{});
+  for (uint page = whole_end; page < page_end; ++page)
+    attend(page, false_type{});
 
+  if constexpr (Quantized) {
+    weight_sum = kInt8Bias * fragment_sum(weight_sum);
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+      output[d] -= weight_sum;
+  }
   device float *target = partials + slot * M * D;
 #pragma unroll
   for (uint d = 0; d < D / 8; ++d) {

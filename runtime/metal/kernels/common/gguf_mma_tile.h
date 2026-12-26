@@ -311,23 +311,23 @@ inline void accumulate_any(uint fmt, uint3 among, device const bfloat *x, device
   });
 }
 
-// A simdgroup's sums over every K partition, handed to store(row, column, sum), as gguf_store_sums: one partition
-// stores its own; more publish fp32 partials [split][Rows][destination column] and the last arriving partition adds
-// them in split order.
+// A simdgroup's sums over every K partition, handed to store(row, column, sum) by the tile's columns: one partition
+// stores its own; more publish fp32 partials [split][Rows][destination column], which the last to arrive adds.
 template <uint Rows, uint FM, class Store>
-inline void store_sums(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint splits, uint split,
+inline void store_sums(thread float2 (&acc)[FN][FM], sgmatrix::Lane l, uint simd_group, uint splits, uint split,
                        device coherent(device) float *partials, device atomic_uint *counter, uint stride,
                        uint column0, uint thread_index, threadgroup uint *arrival, Store store) {
+  const uint own = simd_group * kColumns;
   if (splits == 1) {
-    elements(acc, l, store);
+    elements(acc, l, [&](uint row, uint column, float v) { store(row, own + column, v); });
     return;
   }
-  const auto at = [&](uint s, uint row, uint column) { return (ulong(s) * Rows + row) * stride + column0 + column; };
-  elements(acc, l, [&](uint row, uint column, float v) { partials[at(split, row, column)] = v; });
+  const auto at = [&](uint s, uint row, uint column, uint) {
+    return partials + (ulong(s) * Rows + row) * stride + column0 + column;
+  };
+  elements(acc, l, [&](uint row, uint column, float v) { *at(split, row, own + column, 0) = v; });
   if (!split_arrive_last(counter, splits, thread_index, arrival)) return;
-  elements(acc, l, [&](uint row, uint column, float v) {
-    store(row, column, split_sum(v, split, splits, [&](uint s) { return partials[at(s, row, column)]; }));
-  });
+  split_add<GGUF_TILE_COLUMNS, Rows, GGUF_STAGED_THREADS>(splits, Rows, thread_index, at, store);
   split_release(counter, thread_index);
 }
 
@@ -503,23 +503,19 @@ inline void prefill_tile_split(device const bfloat *x, device uchar *w0, device 
     }
     return;
   }
-  const auto partial_at = [&](uint s, uint row, uint col) -> ulong {
-    return (ulong(s) * kPrefillRows + row) * GGUF_TILE_COLUMNS + col;
+  const auto partial_at = [&](uint s, uint row, uint col, uint) {
+    return partials + (ulong(s) * kPrefillRows + row) * GGUF_TILE_COLUMNS + col;
   };
   // Partials sit at the tile's rows, so a shifted half's at its stored rows alone.
   if (owns) {
     prefill_store(acc, l, h, [&](uint row, uint col, float v) {
-      partials[partial_at(split, half_m * kPrefillSimdgroupRows + row, half_n * kColumns + col)] = v;
+      *partial_at(split, half_m * kPrefillSimdgroupRows + row, half_n * kColumns + col, 0) = v;
     });
   }
   // Every thread in the threadgroup enters the barrier even when half_m == 1 does not own rows.
   if (!split_arrive_last(counter, splits, thread_index, arrival)) return;
-  if (owns) {
-    prefill_store(acc, l, h, [&](uint row, uint col, float v) {
-      const uint trow = half_m * kPrefillSimdgroupRows + row, tcol = half_n * kColumns + col;
-      store(trow, tcol, split_sum(v, split, splits, [&](uint s) { return partials[partial_at(s, trow, tcol)]; }));
-    });
-  }
+  split_add<GGUF_TILE_COLUMNS, kPrefillRows, kPrefillThreads>(splits, min(rows, uint(kPrefillRows)), thread_index,
+                                                              partial_at, store);
   split_release(counter, thread_index);
 }
 

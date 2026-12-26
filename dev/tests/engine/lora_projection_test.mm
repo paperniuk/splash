@@ -343,6 +343,7 @@ void checkPlan(MetalBackend &backend, const Linear &linear, const LinearPlan &pl
 }
 
 // Apple7/8's register tile reads an fp32 table (LinearConfig::fp32Table); main sets it from the device.
+// Whether the register and prefill tiles are Apple7/8's MMA ones; main sets it.
 bool fp32RegisterTable = false;
 
 LinearConfig config(LinearTile tile, uint32_t splits) {
@@ -350,6 +351,7 @@ LinearConfig config(LinearTile tile, uint32_t splits) {
   c.tile = tile;
   c.splits = splits;
   c.fp32Table = fp32RegisterTable && tile == LinearTile::GgufRegister;
+  c.mmaPrefill = fp32RegisterTable && tile == LinearTile::GgufPrefill;
   return c;
 }
 

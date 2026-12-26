@@ -17,6 +17,7 @@
 // causal end or, in a tree, off the row's path never contribute.
 namespace q8sgf {
 
+constant constexpr uint kSparseSgfDimension = 256;
 constant constexpr uint kSparseSgfBlocks = 32 / SPLASH_ATTENTION_BLOCK_TOKENS;
 static_assert(SplashSparsePartitionBlocks % kSparseSgfBlocks == 0,
               "a partition unit is whole register steps");
@@ -25,20 +26,18 @@ static_assert(SplashKvPageTokens % SPLASH_ATTENTION_BLOCK_TOKENS == 0, "a page h
 // INT8 keys are staged token-major with this many bytes a token: 16 past the
 // 256 dimensions, so that the rows of a QK load's 8 tokens do not all start
 // in one bank.
-constant constexpr uint kSparseInt8KeyStride = SPLASH_KV_HEAD_DIMENSION + 16;
+constant constexpr uint kSparseInt8KeyStride = kSparseSgfDimension + 16;
 // NVFP4 keys are staged token-major with this many halves a token: 8 past the
 // 256 dimensions, so the expansion's stores (16 threads a token) spread over
 // 8 bank groups rather than 4; QK's loads take 4 either way. On an M1 Pro, a
 // 32K prefill takes 93.6 s, against 96.5 s unpadded.
-constant constexpr uint kSparseKeyStride = SPLASH_KV_HEAD_DIMENSION + 8;
+constant constexpr uint kSparseKeyStride = kSparseSgfDimension + 8;
 
 // A step's threadgroup memory. `values` holds the step's 32 tokens' values as
 // [dimension][token] (sparse_value_index), then a format's own regions:
 // - INT8: the step's keys, token-major at kSparseInt8KeyStride bytes a token
 //   (kInt8Keys), then their 32 key and 32 value scales as floats
-//   (kInt8Scales). G8's are exact half instead, over both the values' region
-//   and the keys': the keys first, laid out as NVFP4's, then, after QK, the
-//   values (sparse_gather_int8_keys, sparse_half_value_word).
+//   (kInt8Scales).
 // - NVFP4: the stage is first the keys' (32 tokens of kSparseKeyStride halves,
 //   which overrun the values' 32 x 256 by kNvfp4KeyPad), then the values', so
 //   the values follow QK through it; past it, the value blocks' raw codes
@@ -51,13 +50,13 @@ constant constexpr uint kSparseKeyStride = SPLASH_KV_HEAD_DIMENSION + 8;
 // than each decoding the page (sparse_slot_rows).
 template <typename CacheElement> struct SparseScratch {
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  static constexpr constant uint kStage = SPLASH_KV_HEAD_DIMENSION * 32;
+  static constexpr constant uint kStage = kSparseSgfDimension * 32;
   static constexpr constant uint kInt8Keys = kStage;
   static constexpr constant uint kInt8Scales = kInt8Keys + 32 * kSparseInt8KeyStride;
   static constexpr constant uint kInt8End = kInt8Scales + 2 * 32 * sizeof(float);
-  static constexpr constant uint kNvfp4KeyPad = 32 * (kSparseKeyStride - SPLASH_KV_HEAD_DIMENSION);
+  static constexpr constant uint kNvfp4KeyPad = 32 * (kSparseKeyStride - kSparseSgfDimension);
   static constexpr constant uint kNvfp4ValueCodes = kStage + kNvfp4KeyPad;
-  static constexpr constant uint kNvfp4Blocks = 32 * SPLASH_KV_HEAD_DIMENSION / 16;
+  static constexpr constant uint kNvfp4Blocks = 32 * kSparseSgfDimension / 16;
   static constexpr constant uint kNvfp4End =
       kNvfp4ValueCodes + (kNvfp4Blocks * sizeof(uint2) + kNvfp4Blocks) / sizeof(Staged);
   uint entries[kSparseSgfBlocks];
@@ -70,8 +69,6 @@ template <typename CacheElement> struct SparseScratch {
 static_assert(SparseScratch<int8_t>::kInt8Keys % 16 == 0 && kSparseInt8KeyStride % 16 == 0,
               "INT8 key rows take uint4 stores and loads");
 static_assert(SparseScratch<int8_t>::kInt8Scales % sizeof(float) == 0, "INT8 scales are floats");
-static_assert(32 * kSparseKeyStride * sizeof(half) <= SparseScratch<int8_t>::kInt8Scales,
-              "G8's INT8 keys as half end before the scales");
 static_assert((SparseScratch<SplashKvNvfp4>::kNvfp4ValueCodes * sizeof(bfloat)) % sizeof(uint2) == 0,
               "parked NVFP4 codes are uint2");
 static_assert(kSparseKeyStride % 8 == 0, "NVFP4 key rows take uint4 stores and loads");
@@ -94,38 +91,89 @@ template <typename Staged> inline uint sparse_value_index(uint dimension, uint t
   return dimension * 32 + token;
 }
 
-// The 4 B word of G8's INT8 value stage that holds dimension `dimension` of
-// tokens `token` (bit 1 clear) and token + 2, the pair one PV step takes, as
-// exact half: four planes of kSparseHalfValuePlane words, one for each PV step
-// of a run, whose 8-byte groups hold dimensions x and x + 8 (XORed as
-// sparse_value_index's), so that one uint2 load feeds one step of both.
-constant constexpr uint kSparseHalfValuePlane = SPLASH_KV_HEAD_DIMENSION * 4;
-inline uint sparse_half_value_word(uint dimension, uint token) {
-  const uint pair_row = 8 * (dimension >> 4) + (dimension & 7);
-  const uint step = 2 * ((token >> 2) & 1) + (token & 1);
-  return kSparseHalfValuePlane * step + 2 * ((4 * pair_row + (token >> 3)) ^ ((dimension >> 4) & 7)) +
-         ((dimension >> 3) & 1);
+// BF16 keeps each slot's first key row in SparseScratch::pages, decoded once a step rather than per lane; its value
+// gather adds values_offset to the same address, avoiding uint4 pointer packing and cross-lane pointer shuffles. Copies
+// the step's INT8 keys, values and scales into the stage; those of a slot past the list's end are zero (scales 1). In
+// the cache a slot's keys, and its values, are uint4s [dimension / 32][dimension % 8] whose word w holds its four
+// tokens of dimension % 32 / 8 = w (splash_kv_block_element): the value stage's own runs. A thread takes four uint4s of
+// adjacent dimensions, every load before the first store, so that it waits for its device loads once.
+template <uint KVHeads, uint Threads>
+inline void sparse_gather_int8(threadgroup SparseScratch<int8_t> &scratch,
+                               const SplashKvAddressing<KVHeads, kSparseSgfDimension, int8_t> addressing,
+                               uint thread_index) {
+  constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, SlotChunks = kSparseSgfDimension * BlockTokens / 64;
+  static_assert(BlockTokens == 4 && splash_kv_in_blocks<int8_t, true>(), "a slot is one block of the INT8 layout");
+  constexpr uint TensorChunks = kSparseSgfBlocks * SlotChunks, Chunks = 2 * TensorChunks;  // the keys', the values'
+  constexpr uint Items = (Chunks + Threads - 1) / Threads;
+  uint4 data[Items][4];
+#pragma unroll
+  for (uint i = 0; i < Items; ++i) {
+    const uint chunk = thread_index + i * Threads, slot = chunk % TensorChunks / SlotChunks;
+#pragma unroll
+    for (uint b = 0; b < 4; ++b) data[i][b] = 0;
+    // thread_index < Threads, so when Threads divides the chunks the range test folds away.
+    if ((Chunks % Threads == 0 || chunk < Chunks) && scratch.entries[slot] != SplashSparseNoEntry) {
+      const SplashKvPageTensors<int8_t> tensors = addressing.page(scratch.pages[slot]);
+      device const uint4 *block = reinterpret_cast<device const uint4 *>(
+          (chunk < TensorChunks ? tensors.keys : tensors.values) +
+          ulong(scratch.places[slot]) * BlockTokens * kSparseSgfDimension);
+#pragma unroll
+      for (uint b = 0; b < 4; ++b) data[i][b] = block[chunk % SlotChunks * 4 + b];
+    }
+  }
+  // The scales after them, under the same wait, by threads without a last chunk where there are 32.
+  constexpr uint ScaleThreads = Items * Threads >= Chunks + 32 ? Chunks - (Items - 1) * Threads : 0;
+  if (thread_index - ScaleThreads < 32) {
+    const uint token = thread_index - ScaleThreads, slot = token / BlockTokens;
+    float key_scale = 1.0f, value_scale = 1.0f;
+    if (scratch.entries[slot] != SplashSparseNoEntry) {
+      const uint page_token = scratch.places[slot] * BlockTokens + token % BlockTokens;
+      const SplashKvPageTensors<int8_t> tensors = addressing.page(scratch.pages[slot]);
+      key_scale = tensors.key_scales[page_token];
+      value_scale = tensors.value_scales[page_token];
+    }
+    threadgroup float *scales =
+        reinterpret_cast<threadgroup float *>(scratch.values + SparseScratch<int8_t>::kInt8Scales);
+    scales[token] = key_scale;
+    scales[32 + token] = value_scale;
+  }
+#pragma unroll
+  for (uint i = 0; i < Items; ++i) {
+    const uint chunk = thread_index + i * Threads;
+    if (Chunks % Threads != 0 && chunk >= Chunks) continue;
+    const uint token = chunk % TensorChunks / SlotChunks * BlockTokens;
+    const uint dimension = chunk % SlotChunks / 2 * 32 + chunk % 2 * 4;  // of data[i][0]'s first word
+    if (chunk < TensorChunks) {
+#pragma unroll
+      for (uint w = 0; w < 4; ++w) {
+        const uchar4 x = as_type<uchar4>(data[i][0][w]), y = as_type<uchar4>(data[i][1][w]),
+                     z = as_type<uchar4>(data[i][2][w]), u = as_type<uchar4>(data[i][3][w]);
+#pragma unroll
+        for (uint t = 0; t < BlockTokens; ++t)
+          *reinterpret_cast<threadgroup uchar4 *>(scratch.values + SparseScratch<int8_t>::kInt8Keys +
+                                                  (token + t) * kSparseInt8KeyStride + dimension + 8 * w) =
+              uchar4(x[t], y[t], z[t], u[t]);
+      }
+    } else {
+#pragma unroll
+      for (uint b = 0; b < 4; ++b) {
+        *reinterpret_cast<threadgroup uint2 *>(scratch.values + sparse_value_index<int8_t>(dimension + b, token)) =
+            data[i][b].xy;
+        *reinterpret_cast<threadgroup uint2 *>(scratch.values + sparse_value_index<int8_t>(dimension + 16 + b, token)) =
+            data[i][b].zw;
+      }
+    }
+  }
 }
 
-// BF16 keeps each slot's first key row in SparseScratch::pages, decoded once
-// a step rather than per lane; its value gather adds values_offset to the same
-// address, avoiding uint4 pointer packing and cross-lane pointer shuffles.
-template <typename CacheElement, uint Threads> constexpr bool sparse_slot_rows() {
-  return is_same<CacheElement, bfloat>::value;
-}
-
-// Copies the step's INT8 or BF16 values, token-major in the cache, into the
-// stage as [dimension][token], and INT8's keys as they are (token-major) and
-// scales into theirs; tokens of a slot past the list's end are zero (scales
-// 1). NVFP4 has its own (sparse_gather_nvfp4).
-template <uint KVHeads, typename CacheElement, uint Threads>
-inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratch,
-                                 const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, CacheElement> addressing,
-                                 uint thread_index) {
-  static_assert(!is_same<CacheElement, SplashKvNvfp4>::value, "NVFP4 gathers with sparse_gather_nvfp4");
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
-  using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  constexpr uint PerChunk = 16 / sizeof(CacheElement);
+// Copies the step's BF16 values, token-major in the cache, into the stage as [dimension][token]; tokens of a slot past
+// the list's end are zero.
+template <uint KVHeads, uint Threads>
+inline void sparse_gather_bf16_values(threadgroup SparseScratch<bfloat> &scratch,
+                                      const SplashKvAddressing<KVHeads, kSparseSgfDimension, bfloat> addressing,
+                                      uint thread_index) {
+  constexpr uint D = kSparseSgfDimension;
+  constexpr uint PerChunk = 16 / sizeof(bfloat);
   constexpr uint RowChunks = D / PerChunk;
   // A thread takes one chunk of dimensions of tokens 2k and 2k + 1, which
   // sit side by side in the value stage, and stores each dimension's two
@@ -134,63 +182,24 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
   static_assert(SPLASH_ATTENTION_BLOCK_TOKENS % 2 == 0, "a slot holds whole token pairs");
   constexpr uint Pairs = 16 * RowChunks;
   constexpr uint Items = (Pairs + Threads - 1) / Threads;
-  uint4 data[Items][2], key[Items][2];
+  uint4 data[Items][2];
 #pragma unroll
   for (uint i = 0; i < Items; ++i) {
     const uint pair = thread_index + i * Threads;
     const uint token = 2 * (pair / RowChunks), first = pair % RowChunks * PerChunk;
     const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
-#pragma unroll
-    for (uint h = 0; h < 2; ++h) {
-      data[i][h] = 0;
-      key[i][h] = 0;
-    }
+    data[i][0] = data[i][1] = 0;
     // thread_index < Threads, so when Threads divides the pairs the range
-    // test folds away.
-    if constexpr (sparse_slot_rows<CacheElement, Threads>()) {
-      // The row is 0 past the list's end: no read of the entry.
-      const ulong slot_row = Pairs % Threads == 0 || pair < Pairs ? scratch.pages[slot] : 0;
-      if (slot_row) {
-        device const bfloat *rows =
-            reinterpret_cast<device const bfloat *>(reinterpret_cast<device const uchar *>(slot_row) +
-                                                    addressing.values_offset) +
-            token % SPLASH_ATTENTION_BLOCK_TOKENS * D + first;
+    // test folds away. The row is 0 past the list's end: no read of the entry.
+    const ulong slot_row = Pairs % Threads == 0 || pair < Pairs ? scratch.pages[slot] : 0;
+    if (slot_row) {
+      device const bfloat *rows =
+          reinterpret_cast<device const bfloat *>(reinterpret_cast<device const uchar *>(slot_row) +
+                                                  addressing.values_offset) +
+          token % SPLASH_ATTENTION_BLOCK_TOKENS * D + first;
 #pragma unroll
-        for (uint h = 0; h < 2; ++h)
-          data[i][h] = *reinterpret_cast<device const uint4 *>(rows + h * D);
-      }
-    } else if ((Pairs % Threads == 0 || pair < Pairs) && scratch.entries[slot] != SplashSparseNoEntry) {
-      const uint page_token =
-          scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
-      const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot]);
-#pragma unroll
-      for (uint h = 0; h < 2; ++h) {
-        data[i][h] = *reinterpret_cast<device const uint4 *>(tensors.values + ulong(page_token + h) * D + first);
-        if constexpr (is_same<CacheElement, int8_t>::value)
-          key[i][h] = *reinterpret_cast<device const uint4 *>(tensors.keys + ulong(page_token + h) * D + first);
-      }
-    }
-  }
-  // INT8's 32 tokens' scales, after the chunk loads so that they complete
-  // under the same wait. Where some threads have no chunk (G12's 384 threads
-  // for 256 pairs), the first 32 of those take them instead of threads that
-  // also load chunks.
-  if constexpr (is_same<CacheElement, int8_t>::value) {
-    constexpr uint ScaleThreads = Threads >= Pairs + 32 ? Pairs : 0;
-    if (thread_index - ScaleThreads < 32) {
-      const uint token = thread_index - ScaleThreads, slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
-      float key_scale = 1.0f, value_scale = 1.0f;
-      if (scratch.entries[slot] != SplashSparseNoEntry) {
-        const uint page_token =
-            scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot]);
-        key_scale = tensors.key_scales[page_token];
-        value_scale = tensors.value_scales[page_token];
-      }
-      threadgroup float *scales =
-          reinterpret_cast<threadgroup float *>(scratch.values + SparseScratch<CacheElement>::kInt8Scales);
-      scales[token] = key_scale;
-      scales[32 + token] = value_scale;
+      for (uint h = 0; h < 2; ++h)
+        data[i][h] = *reinterpret_cast<device const uint4 *>(rows + h * D);
     }
   }
 #pragma unroll
@@ -198,133 +207,13 @@ inline void sparse_gather_values(threadgroup SparseScratch<CacheElement> &scratc
     const uint pair = thread_index + i * Threads;
     if (Pairs % Threads != 0 && pair >= Pairs)
       continue;
-    const uint token_pair = pair / RowChunks, first = pair % RowChunks * PerChunk;
-    const uint token = 2 * token_pair;
-    if constexpr (is_same<CacheElement, int8_t>::value) {
-#pragma unroll
-      for (uint h = 0; h < 2; ++h)
-        *reinterpret_cast<threadgroup uint4 *>(scratch.values + SparseScratch<CacheElement>::kInt8Keys +
-                                               (token + h) * kSparseInt8KeyStride + first) = key[i][h];
-    }
-    thread const Staged *even = reinterpret_cast<thread const Staged *>(&data[i][0]);
-    thread const Staged *odd = reinterpret_cast<thread const Staged *>(&data[i][1]);
+    const uint token = 2 * (pair / RowChunks), first = pair % RowChunks * PerChunk;
+    thread const bfloat *even = reinterpret_cast<thread const bfloat *>(&data[i][0]);
+    thread const bfloat *odd = reinterpret_cast<thread const bfloat *>(&data[i][1]);
 #pragma unroll
     for (uint e = 0; e < PerChunk; ++e)
-      *reinterpret_cast<threadgroup vec<Staged, 2> *>(
-          scratch.values + sparse_value_index<Staged>(first + e, token)) =
-          vec<Staged, 2>(even[e], odd[e]);
-  }
-}
-
-// G8's INT8 keys and values are converted to exact half once a step, into the
-// stage in QK's and PV's step order, rather than by each of the tile's
-// simdgroups as it multiplies them: on an M1 Pro, the keys alone made prefill
-// 2.7% and verify 2.4% faster. The keys (as NVFP4's, SparseNvfp4KeyRun) fill
-// the values' region too, so the values are loaded after QK
-// (sparse_load_int8_values) and stored once every lane's QK reads have ended
-// (sparse_store_int8_values). A thread takes 16 dimensions of two tokens of a
-// slot, adjacent ones of the keys and then one PV step's of the values, and
-// the first 32 threads a token's scales; a slot past the list's end has zero
-// keys and values, and scales of 1. With its scales, a token's thread leaves
-// the address of its value row in its key row's padding
-// (sparse_int8_value_row), so that the value loads decode no page.
-inline uint sparse_int8_value_row(uint token) {
-  return (token * kSparseKeyStride + SPLASH_KV_HEAD_DIMENSION) * sizeof(half) / sizeof(ulong);
-}
-
-// The stage row of token `token`'s keys: rows 2 and 3 of each four swapped. A
-// row is 33 uint4, so row t starts t groups of threadgroup banks (of eight)
-// on; the eight tokens of a QK load, and the two of a gather's store, are then
-// of both parities and take all eight groups rather than four.
-inline uint sparse_int8_key_row(uint token) { return token ^ ((token >> 1) & 1); }
-
-template <uint KVHeads>
-inline void sparse_gather_int8_keys(threadgroup SparseScratch<int8_t> &scratch,
-                                    const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, int8_t> addressing,
-                                    uint thread_index) {
-  const uint token = 2 * (thread_index / 16), first = thread_index % 16 * 16;
-  const uint slot = token / SPLASH_ATTENTION_BLOCK_TOKENS;
-  uint4 key[2] = {uint4(0), uint4(0)};
-  if (scratch.entries[slot] != SplashSparseNoEntry) {
-    const uint page_token =
-        scratch.places[slot] * SPLASH_ATTENTION_BLOCK_TOKENS + token % SPLASH_ATTENTION_BLOCK_TOKENS;
-    const SplashKvPageTensors<int8_t> tensors = addressing.page(scratch.pages[slot]);
-#pragma unroll
-    for (uint h = 0; h < 2; ++h)
-      key[h] = *reinterpret_cast<device const uint4 *>(tensors.keys +
-                                                       ulong(page_token + h) * SPLASH_KV_HEAD_DIMENSION + first);
-  }
-  if (thread_index < 32) {
-    const uint scale_slot = thread_index / SPLASH_ATTENTION_BLOCK_TOKENS;
-    float key_scale = 1.0f, value_scale = 1.0f;
-    ulong value_row = 0;
-    if (scratch.entries[scale_slot] != SplashSparseNoEntry) {
-      const uint page_token = scratch.places[scale_slot] * SPLASH_ATTENTION_BLOCK_TOKENS +
-                              thread_index % SPLASH_ATTENTION_BLOCK_TOKENS;
-      const SplashKvPageTensors<int8_t> tensors = addressing.page(scratch.pages[scale_slot]);
-      key_scale = tensors.key_scales[page_token];
-      value_scale = tensors.value_scales[page_token];
-      value_row = reinterpret_cast<ulong>(tensors.values + ulong(page_token) * SPLASH_KV_HEAD_DIMENSION);
-    }
-    threadgroup float *scales =
-        reinterpret_cast<threadgroup float *>(scratch.values + SparseScratch<int8_t>::kInt8Scales);
-    scales[thread_index] = key_scale;
-    scales[32 + thread_index] = value_scale;
-    reinterpret_cast<threadgroup ulong *>(scratch.values)[sparse_int8_value_row(thread_index)] = value_row;
-  }
-  threadgroup uint4 *stage = reinterpret_cast<threadgroup uint4 *>(scratch.values);
-#pragma unroll
-  for (uint h = 0; h < 2; ++h) {
-    uint words[8];
-#pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-      words[2 * i] = as_type<uint>(int8_pair(key[h][i]));
-      words[2 * i + 1] = as_type<uint>(int8_pair(key[h][i] >> 8));
-    }
-    const uint run = (sparse_int8_key_row(token + h) * kSparseKeyStride + first) / 8;
-    stage[run] = uint4(words[0], words[1], words[2], words[3]);
-    stage[run + 1] = uint4(words[4], words[5], words[6], words[7]);
-  }
-}
-
-// The first of the two value tokens, `token` and token + 2, that a thread of
-// G8's INT8 takes.
-inline uint sparse_int8_value_token(uint thread_index) {
-  static_assert(SPLASH_ATTENTION_BLOCK_TOKENS % 4 == 0, "a slot holds whole groups of four tokens");
-  return 4 * (thread_index / 32) + thread_index / 16 % 2;
-}
-
-inline void sparse_load_int8_values(threadgroup const SparseScratch<int8_t> &scratch, uint thread_index,
-                                    thread uint4 (&data)[2]) {
-  const uint token = sparse_int8_value_token(thread_index), first = thread_index % 16 * 16;
-  data[0] = 0;
-  data[1] = 0;
-  // 0 past the list's end; a page's values never start at address 0, as they
-  // sit values_offset bytes past its keys.
-  const ulong value_row =
-      reinterpret_cast<threadgroup const ulong *>(scratch.values)[sparse_int8_value_row(token)];
-  if (value_row) {
-    device const int8_t *values = reinterpret_cast<device const int8_t *>(value_row) + first;
-#pragma unroll
-    for (uint h = 0; h < 2; ++h)
-      data[h] = *reinterpret_cast<device const uint4 *>(values + 2 * h * SPLASH_KV_HEAD_DIMENSION);
-  }
-}
-
-inline void sparse_store_int8_values(threadgroup SparseScratch<int8_t> &scratch, uint thread_index,
-                                     thread const uint4 (&data)[2]) {
-  const uint token = sparse_int8_value_token(thread_index), first = thread_index % 16 * 16;
-  threadgroup uint *stage = reinterpret_cast<threadgroup uint *>(scratch.values);
-#pragma unroll
-  for (uint i = 0; i < 4; ++i) {
-#pragma unroll
-    for (uint j = 0; j < 2; ++j) {
-      // Dimensions e and e + 2 of each token.
-      const uint e = first + 4 * i + j;
-      const half2 low = int8_pair(data[0][i] >> (8 * j)), high = int8_pair(data[1][i] >> (8 * j));
-      stage[sparse_half_value_word(e, token)] = as_type<uint>(half2(low.x, high.x));
-      stage[sparse_half_value_word(e + 2, token)] = as_type<uint>(half2(low.y, high.y));
-    }
+      *reinterpret_cast<threadgroup vec<bfloat, 2> *>(scratch.values + sparse_value_index<bfloat>(first + e, token)) =
+          vec<bfloat, 2>(even[e], odd[e]);
   }
 }
 
@@ -393,9 +282,9 @@ struct SparseNvfp4KeyRun {
 // rather than held in registers across QK.
 template <uint KVHeads, uint Threads>
 inline void sparse_gather_nvfp4(threadgroup SparseScratch<SplashKvNvfp4> &scratch,
-                                const SplashKvAddressing<KVHeads, SPLASH_KV_HEAD_DIMENSION, SplashKvNvfp4> addressing,
+                                const SplashKvAddressing<KVHeads, kSparseSgfDimension, SplashKvNvfp4> addressing,
                                 uint thread_index) {
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
+  constexpr uint D = kSparseSgfDimension;
   using Bytes = SplashKvPageBytes<KVHeads, D, SplashKvNvfp4>;
   constexpr uint Block = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
   constexpr uint RowBlocks = D / Block;
@@ -496,7 +385,7 @@ inline void sparse_gather_nvfp4(threadgroup SparseScratch<SplashKvNvfp4> &scratc
 template <uint Threads>
 inline void sparse_store_nvfp4_values(threadgroup SparseScratch<SplashKvNvfp4> &scratch, uint thread_index) {
   constexpr uint Block = SplashKvFormat<SplashKvNvfp4>::ScaleBlock;
-  constexpr uint RowBlocks = SPLASH_KV_HEAD_DIMENSION / Block;
+  constexpr uint RowBlocks = kSparseSgfDimension / Block;
   static_assert(Block == 16, "a block's codes are one uint2");
   constexpr uint Pairs = 16 * RowBlocks;
   constexpr uint Chunks = (Pairs + Threads - 1) / Threads;
@@ -563,13 +452,10 @@ __attribute__((always_inline)) inline void sparse_tile(
   constexpr uint G = QueryHeadsPerKVHead;
   constexpr uint Threads = 4 * Rows * G;
   static_assert((Rows * G) % 8 == 0, "a part is whole simdgroups of eight fused rows");
-  // G8's INT8 stages its keys, then after QK its values, as exact half, when
-  // its 256 threads take the 16 x 16 pairs of tokens and chunks (a whole tile).
-  constexpr bool HalfStage = StagedKeys && G == 8 && Threads == 256;
   // BF16 entries hold each slot's first key row (SparseScratch).
-  constexpr bool SlotRows = sparse_slot_rows<CacheElement, Threads>();
+  constexpr bool SlotRows = is_same<CacheElement, bfloat>::value;
   constexpr uint M = 8 * G;
-  constexpr uint D = SPLASH_KV_HEAD_DIMENSION;
+  constexpr uint D = kSparseSgfDimension;
   constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
   constexpr uint AllRows = (1u << 8) - 1u;
@@ -657,10 +543,10 @@ __attribute__((always_inline)) inline void sparse_tile(
       sparse_gather_nvfp4<KVHeads, Threads>(scratch, addressing, thread_index);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-      if constexpr (HalfStage)
-        sparse_gather_int8_keys<KVHeads>(scratch, addressing, thread_index);
+      if constexpr (StagedKeys)
+        sparse_gather_int8<KVHeads, Threads>(scratch, addressing, thread_index);
       else
-        sparse_gather_values<KVHeads, CacheElement, Threads>(scratch, addressing, thread_index);
+        sparse_gather_bf16_values<KVHeads, Threads>(scratch, addressing, thread_index);
       // INT8's QK reads the keys gathered above.
       if constexpr (StagedKeys)
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -736,7 +622,7 @@ __attribute__((always_inline)) inline void sparse_tile(
       }
 #pragma unroll
       for (uint s = 0; s < 4; ++s) {
-        conditional_t<Packed || HalfStage, SparseNvfp4KeyRun, KeyRun<Staged>> run{};
+        conditional_t<Packed, SparseNvfp4KeyRun, KeyRun<Staged>> run{};
         const uint first = 64 * b + 8 * fn;
         if constexpr (Packed) {
           // The stage holds zeros for a slot past the list's end, as the run
@@ -744,11 +630,6 @@ __attribute__((always_inline)) inline void sparse_tile(
           const uint block = first / Format::ScaleBlock;
           threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
                                            (page_token(fm, s) * kSparseKeyStride + block * Format::ScaleBlock) / 8;
-          run.low = stage[0];
-          run.high = stage[1];
-        } else if constexpr (HalfStage) {
-          threadgroup const uint4 *stage = reinterpret_cast<threadgroup const uint4 *>(scratch.values) +
-                                           (sparse_int8_key_row(page_token(fm, s)) * kSparseKeyStride + first) / 8;
           run.low = stage[0];
           run.high = stage[1];
         } else if constexpr (StagedKeys) {
@@ -767,10 +648,6 @@ __attribute__((always_inline)) inline void sparse_tile(
       }
     }
 
-    // Issued here so that the softmax runs while they load.
-    uint4 value_chunks[2];
-    if constexpr (HalfStage)
-      sparse_load_int8_values(scratch, thread_index, value_chunks);
     if constexpr (StagedKeys && G > 8) {
       // At G12 (384 threads) INT8 reads its scales after QK, so that the
       // eight floats are not live across it: on an M1 Pro, prefill 3.3% and
@@ -842,30 +719,7 @@ __attribute__((always_inline)) inline void sparse_tile(
       sparse_store_nvfp4_values<Threads>(scratch, thread_index);
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if constexpr (HalfStage) {
-      // As above: the values replace the keys in the stage.
-      sparse_store_int8_values(scratch, thread_index, value_chunks);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if constexpr (HalfStage) {
-      // G8's INT8 takes two dimensions at a time, so that consecutive
-      // MMAs accumulate into different outputs instead of a chain of four into
-      // one: on an M1 Pro, INT8 prefill 18% faster so. NVFP4's prefill gained
-      // 11% so but its verify lost 6%, so it keeps one at a time. One uint2
-      // holds both runs' next step (sparse_half_value_word), so that a lane
-      // holds two words of them at a time.
-#pragma unroll
-      for (uint d = 0; d < 32; d += 2) {
-        threadgroup const uint2 *planes = reinterpret_cast<threadgroup const uint2 *>(scratch.values) +
-                                          sparse_half_value_word(8 * d + fm, 4 * fn) / 2;
-#pragma unroll
-        for (uint s = 0; s < 4; ++s) {
-          const uint2 words = planes[s * (kSparseHalfValuePlane / 2)];
-          mma(output[d], as_type<half2>(words.x), weights[s]);
-          mma(output[d + 1], as_type<half2>(words.y), weights[s]);
-        }
-      }
-    } else if constexpr (is_same<CacheElement, int8_t>::value) {
+    if constexpr (is_same<CacheElement, int8_t>::value) {
       // G12's INT8 (384 threads a threadgroup) takes two dimensions at a time
       // too, from one uint2 of both runs' two steps at a time
       // (sparse_value_index), so that a lane holds no more of the runs than
