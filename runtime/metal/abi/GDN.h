@@ -29,7 +29,8 @@ static_assert(sizeof(GDNPrefillParams) == 8,
 
 // The rows of a prefill block, over which the delta rule is three matrix products and a triangular solve.
 #define SPLASH_GDN_BLOCK_ROWS 16u
-// A key head's block of keys, then of queries, in bf16; rows past the run's last are zeros.
+// A key head's block of keys, then of queries, in bf16; rows past the run's last are zeros. The scan on the ALUs has
+// its own order (gdn_write_scan_order).
 #define SPLASH_GDN_KEY_BLOCK_BYTES (2u * SPLASH_GDN_BLOCK_ROWS * 128u * 2u)
 // The rows of a value head's state that a simdgroup carries: those of matmul2d(16, 32, 16) on the neural accelerators
 // and of an 8 x 8 simdgroup matrix on the ALUs.

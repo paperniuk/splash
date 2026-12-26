@@ -16,6 +16,9 @@ inline Lane lane_map(uint lane) {
   return l;
 }
 
+// The lane that holds M[fm][fn], fn even.
+inline uint lane_of(uint fm, uint fn) { return (fm & 4) << 2 | (fn & 4) << 1 | (fm & 3) << 1 | (fn & 2) >> 1; }
+
 template <typename T>
 __attribute__((always_inline)) inline thread vec<T, 2> &te(thread simdgroup_matrix<T, 8, 8> &m) {
   return reinterpret_cast<thread vec<T, 2> &>(m.thread_elements());

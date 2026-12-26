@@ -113,6 +113,25 @@ inline void gdn_solve_head(threadgroup const GdnBlockProducts &products, float2 
   Path::store(updates, outputs, solution, at);
 }
 
+// A block in the order the scan on the ALUs reads it, 16 bytes a lane and step of eight columns: column 8 step + fm of
+// tokens 8n + fn and the next, n < 2 of the keys, then of the queries. A load of 2 bytes costs the scan what one of 16
+// does: in token order, eight of them a step, it took 1.8 times as long on an M1 Pro.
+inline void gdn_write_scan_order(threadgroup const bfloat *keys, device bfloat *block, ushort simd_group, ushort lane) {
+  constexpr ushort Steps = 128 / 8 / kGdnPrepareSimdgroups;
+  const sgmatrix::Lane at = sgmatrix::lane_map(lane);
+#pragma clang loop unroll(full)
+  for (ushort s = 0; s < Steps; ++s) {
+    const ushort step = Steps * simd_group + s;
+    uint4 pairs;
+#pragma clang loop unroll(full)
+    for (ushort n = 0; n < 4; ++n) {
+      threadgroup const bfloat *key = keys + (8 * n + at.fn) * 128 + 8 * step + at.fm;
+      pairs[n] = as_type<uint>(bfloat2(key[0], key[128]));
+    }
+    reinterpret_cast<device uint4 *>(block)[32 * step + lane] = pairs;
+  }
+}
+
 template <uint KeyHeads, uint ValueHeads>
 inline GdnConvRows gdn_conv_rows(device const bfloat *conv_in, device const bfloat *packed,
                                  constant GDNPrefillParams &params) {
@@ -163,10 +182,14 @@ inline void gdn_prepare_block(GdnConvRows rows, device const bfloat *conv_weight
       if (first + start + t >= rows.tokens) normalized = bfloat4(bfloat(0.0f));
       const uint at = (part * kGdnBlockRows + start + t) * HeadDim + lane;
 #pragma clang loop unroll(full)
-      for (uint i = 0; i < 4; ++i) block[at + 32 * i] = keys[at + 32 * i] = normalized[i];
+      for (uint i = 0; i < 4; ++i) {
+        keys[at + 32 * i] = normalized[i];
+        if (!Path::kScanOrder) block[at + 32 * i] = normalized[i];
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (Path::kScanOrder) gdn_write_scan_order(keys, block, simd_group, lane);
   Path::products(keys, products, simd_group, lane);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (solves) gdn_solve_head<Path>(products, gates, scratch[simd_group], solutions[group.y * ValueHeads + head], lane);
