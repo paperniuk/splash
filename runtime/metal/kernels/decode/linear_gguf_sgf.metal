@@ -616,88 +616,33 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
     }
   }
   }
-  if (splits > 1) {
-    // Partials [lane][split][8 rows][destination columns], one counter per
-    // tile of destination columns: the segments of a projection never share them.
-    const uint stride = p.out_stride;
-    device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
+  const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
+  const auto store = [&](uint row, uint column, float v) {
+    gguf_decode_store(out, v, aux, ulong(row) * stride + column0 + column, epilogue);
+  };
+  // Partials [lane][split][8 rows][destination columns], a counter per tile of destination columns: the segments of a
+  // projection never share them.
+  const auto partial = [&](uint s, uint row, uint column) {
+    return partials + ((ulong(row / 8) * splits + s) * 8 + row % 8) * stride + column0 + column;
+  };
+  const auto each = [&](auto take) __attribute__((always_inline)) {
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        device coherent(device) float *slot =
-            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-        slot[0] = acc[r][nf].x;
-        slot[stride] = acc[r][nf].y;
-      }
-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
-    if constexpr (F32 && L <= 3) {
-      // Apple7/8 (1-3 lanes): batch 4 splits' partial loads together before
-      // adding them in split order from zero (bitwise identical to split_sum,
-      // hiding per-split coherent-load latency on heavily split projections;
-      // L=4 keeps split_sum to avoid register spills).
-      constexpr uint G = 4;
-      float2 total[L][2];
+      for (uint nf = 0; nf < 2; ++nf)
 #pragma unroll
-      for (uint r = 0; r < L; ++r) total[r][0] = total[r][1] = float2(0);
-      for (uint s0 = 0; s0 < splits; s0 += G) {
-        float2 v[G][L][2];
-#pragma unroll
-        for (uint j = 0; j < G; ++j)
-#pragma unroll
-          for (uint r = 0; r < L; ++r)
-#pragma unroll
-            for (uint nf = 0; nf < 2; ++nf) {
-              const uint s = s0 + j;
-              float2 x = float2(0);
-              if (s < splits) {
-                if (s == tg.y) {
-                  x = acc[r][nf];
-                } else {
-                  device coherent(device) float *slot =
-                      partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-                  x = float2(slot[0], slot[stride]);
-                }
-              }
-              v[j][r][nf] = x;
-            }
-#pragma unroll
-        for (uint j = 0; j < G; ++j)
-          if (s0 + j < splits)
-#pragma unroll
-            for (uint r = 0; r < L; ++r)
-#pragma unroll
-              for (uint nf = 0; nf < 2; ++nf) {
-#pragma clang fp reassociate(off)
-                total[r][nf] += v[j][r][nf];
-              }
-      }
-#pragma unroll
-      for (uint r = 0; r < L; ++r) acc[r][0] = total[r][0], acc[r][1] = total[r][1];
-    } else {
-#pragma unroll
-      for (uint r = 0; r < L; ++r)
-#pragma unroll
-        for (uint nf = 0; nf < 2; ++nf)
-          acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
-            device coherent(device) float *slot =
-                partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-            return float2(slot[0], slot[stride]);
-          });
-    }
-    split_release(counter, tid);
+        for (uint i = 0; i < 2; ++i) take(r * 8 + fn + i, sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm, acc[r][nf][i]);
+  };
+  if (splits == 1) {
+    each(store);
+    return;
   }
-#pragma unroll
-  for (uint r = 0; r < L; ++r)
-#pragma unroll
-    for (uint nf = 0; nf < 2; ++nf) {
-      const uint column = p.out_offset + base + nf * 8 + fm;
-#pragma unroll
-      for (uint i = 0; i < 2; ++i) {
-        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
-      }
-    }
+  each([&](uint row, uint column, float v) { *partial(tg.y, row, column) = v; });
+  device atomic_uint *counter = counters + column0 / GGUF_TILE_COLUMNS;
+  if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  split_add<GGUF_TILE_COLUMNS, L * 8, GGUF_REGISTER_THREADS>(
+      splits, L * 8, tid, [&](uint s, uint row, uint column, uint) { return partial(s, row, column); }, store);
+  split_release(counter, tid);
 }
 
 // Gate and up in one pass: grid {columns / 32, splits}, each simdgroup's fragment nf=0 is 8 gate columns,
@@ -919,47 +864,32 @@ inline void decode_fragment_paired(device const TableElem<F32> *table, device co
     }
   }
 
-  // Cross-split reduction and SwiGLU in registers:
-  const uint stride = p.out_stride, slots = 2 * splits;
-  const uint column = p.out_offset + col_base + fm;
-  device atomic_uint *counter = counters + (p.out_offset + tg.x * 32) / 32;
-  const auto slot = [&](uint r, uint s) {
-    return partials + ((ulong(r) * slots + s) * 8 + fn) * stride + column;
+  const uint column0 = p.out_offset + tg.x * 32, stride = p.out_stride;
+  const auto store = [&](uint row, uint column, float gate, float up) {
+    out[ulong(row) * stride + column0 + column] = Out(float(bfloat(up)) * splash_silu(float(bfloat(gate))));
   };
-  if (splits > 1) {
+  // Partials [lane][tensor][split][8 rows][columns], a counter per 32 destination columns.
+  const auto partial = [&](uint s, uint row, uint column, uint tensor) {
+    return partials + (((ulong(row / 8) * 2 + tensor) * splits + s) * 8 + row % 8) * stride + column0 + column;
+  };
+  const auto each = [&](auto take) __attribute__((always_inline)) {
 #pragma unroll
-    for (uint r = 0; r < L; ++r) {
-      device coherent(device) float *at_g = slot(r, tg.y);
-      at_g[0] = acc[r][0].x;
-      at_g[stride] = acc[r][0].y;
-      device coherent(device) float *at_u = slot(r, splits + tg.y);
-      at_u[0] = acc[r][1].x;
-      at_u[stride] = acc[r][1].y;
-    }
-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+    for (uint r = 0; r < L; ++r)
 #pragma unroll
-    for (uint r = 0; r < L; ++r) {
-      acc[r][0] = split_sum(acc[r][0], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, s);
-        return float2(at[0], at[stride]);
-      });
-      acc[r][1] = split_sum(acc[r][1], tg.y, splits, [&](uint s) {
-        device coherent(device) float *at = slot(r, splits + s);
-        return float2(at[0], at[stride]);
-      });
-    }
-    split_release(counter, tid);
+      for (uint i = 0; i < 2; ++i) take(r * 8 + fn + i, sg * 8 + fm, acc[r][0][i], acc[r][1][i]);
+  };
+  if (splits == 1) {
+    each(store);
+    return;
   }
-#pragma unroll
-  for (uint r = 0; r < L; ++r) {
-    const float2 gate = float2(float(bfloat(acc[r][0].x)), float(bfloat(acc[r][0].y)));
-    const float2 up = float2(float(bfloat(acc[r][1].x)), float(bfloat(acc[r][1].y)));
-#pragma unroll
-    for (uint i = 0; i < 2; ++i) {
-      const ulong at_out = ulong(r * 8 + fn + i) * p.out_stride + column;
-      out[at_out] = Out(up[i] * splash_silu(gate[i]));
-    }
-  }
+  each([&](uint row, uint column, float gate, float up) {
+    *partial(tg.y, row, column, 0) = gate;
+    *partial(tg.y, row, column, 1) = up;
+  });
+  device atomic_uint *counter = counters + column0 / 32;
+  if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  split_add<32, L * 8, GGUF_REGISTER_THREADS, 2>(splits, L * 8, tid, partial, store);
+  split_release(counter, tid);
 }
 
 } // namespace gguf_sg
@@ -1140,29 +1070,35 @@ eight_rows(device const float *values, device const float *sums, device uchar *w
       });
     }
   }
-  if (splits > 1) {
-    const auto slot = [&](uint t, uint s) {
-      return partials + ulong(((Pair ? t % 2 * splits : 0) + s) * 8 + l.fn) * stride + p.out_offset + column(t);
-    };
-    repeat<N>([&](uint t) {
-      device coherent(device) float *to = slot(t, tg.y);
-      to[0] = acc[t].x;
-      to[stride] = acc[t].y;
+  const uint column0 = p.out_offset + tg.x * 32 * Columns;
+  const auto store = [&](uint row, uint column, float v, float up) {
+    device Out *o = out + ulong(row) * stride + column0 + column;
+    if constexpr (Pair) *o = Out(float(bfloat(up)) * splash_silu(float(bfloat(v))));
+    else *o = Out(v);
+  };
+  // Partials [tensor][split][8 rows][columns], as the register tile's of one lane.
+  const auto partial = [&](uint s, uint row, uint column, uint tensor) {
+    return partials + ((tensor * splits + s) * 8 + row) * stride + column0 + column;
+  };
+  if (splits == 1) {
+    repeat<2>([&](uint i) {
+      if constexpr (Pair) store(l.fn + i, sg * 8 + l.fm, acc[0][i], acc[1][i]);
+      else repeat<N>([&](uint t) { store(l.fn + i, sg * 16 + t * 8 + l.fm, acc[t][i], 0.0f); });
     });
-    device atomic_uint *counter = counters + (p.out_offset + tg.x * 32 * Columns) / (32 * Columns);
-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
-    repeat<N>([&](uint t) {
-      acc[t] = split_sum(acc[t], tg.y, splits, [&](uint s) { return float2(slot(t, s)[0], slot(t, s)[stride]); });
-    });
-    split_release(counter, tid);
+    return;
   }
   repeat<N>([&](uint t) {
     repeat<2>([&](uint i) {
-      device Out *o = out + ulong(l.fn + i) * stride + p.out_offset + column(t);
-      if constexpr (!Pair) *o = Out(acc[t][i]);
-      else if (t % 2) *o = Out(float(bfloat(acc[t][i])) * splash_silu(float(bfloat(acc[t - 1][i]))));
+      *partial(tg.y, l.fn + i, sg * 8 * Columns + l.fm + (Pair ? 0 : t * 8), Pair ? t : 0) = acc[t][i];
     });
   });
+  device atomic_uint *counter = counters + column0 / (32 * Columns);
+  if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  if constexpr (Pair) split_add<32, 8, GGUF_REGISTER_THREADS, 2>(splits, 8, tid, partial, store);
+  else
+    split_add<32 * Columns, 8, GGUF_REGISTER_THREADS>(
+        splits, 8, tid, partial, [&](uint row, uint column, float v) { store(row, column, v, 0.0f); });
+  split_release(counter, tid);
 }
 } // namespace gguf_sg
 

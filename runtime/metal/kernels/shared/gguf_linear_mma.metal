@@ -22,12 +22,12 @@ kernel void gguf_decode_mma(device bfloat *input [[buffer(0)]], device uchar *w0
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup uint arrival;
   const uint per = p.input_size / kStep / p.splits, origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns,
-             column0 = p.out_offset + origin;
+             column0 = p.out_offset + group.x * GGUF_TILE_COLUMNS;
   float2 acc[FN][FM];
   zero(acc);
   accumulate<F, FM>(input, w0, w1, meta, p.input_size, origin, stage + simd_group * kSimdgroupStage, tl, simd_lane,
                     group.y * per, (group.y + 1) * per, acc);
-  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,
+  store_sums<Rows>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,
                    counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0, thread_index, &arrival,
                    [&](uint row, uint column, float v) {
                      const ulong o = ulong(row) * p.out_stride + column0 + column;
@@ -80,7 +80,7 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
     device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                         \
     device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
     const uint local = group.x - (s == 0 ? 0 : s == 1 ? t0 : t1), per = p.input_size / kStep / p.splits;          \
-    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns, column0 = p.offset[s] + origin;         \
+    const uint origin = local * GGUF_TILE_COLUMNS + simd_group * kColumns, column0 = p.offset[s] + local * GGUF_TILE_COLUMNS; \
     const uint thread_index = simd_group * 32 + simd_lane;                                                        \
     float2 acc[FN][R / 8];                                                                                        \
     zero(acc);                                                                                                    \
@@ -88,7 +88,7 @@ constant uint kMmaFusedFormat2 [[function_constant(2)]];
     accumulate_any<R / 8>(p.fmt[s], formats, input, w0, w1, meta, p.input_size, origin,                         \
                           stage + simd_group * kSimdgroupStage, tl, thread_index, GGUF_STAGED_THREADS, simd_lane,  \
                           group.y * per, (group.y + 1) * per, acc);                                               \
-    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), p.splits, group.y, partials,                                \
+    store_sums<R>(acc, sgmatrix::lane_map(simd_lane), simd_group, p.splits, group.y, partials,                    \
                   counters + p.offset[s] / GGUF_TILE_COLUMNS + local, p.out_stride, column0, thread_index, &arrival, \
                   [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
   }

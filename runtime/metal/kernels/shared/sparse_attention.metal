@@ -218,7 +218,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
     const uint first_row = group.x / Heads % Parts * Rows;                     \
     const uint tile_index = group.y - sequence.first_tile;                     \
     const SplashAttentionTile tile =                                           \
-        splash_attention_tile<Heads, Group, 256>(         \
+        splash_attention_tile<Heads, Group, q8sgf::kSparseSgfDimension>(       \
             params, sequence, rows, kv_head, tile_index);                      \
     if (!tile.active || split >= tile.splits || first_row >= tile.active_rows) \
       return;                                                                  \
@@ -230,7 +230,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
         first_position, part_rows, Locations);                                 \
     q8sgf::sparse_tile<Heads, Group, CacheElement, Located, Rows>(             \
         queries + tile.offset +                                                \
-            ulong(first_row) * Group * 256,               \
+            ulong(first_row) * Group * q8sgf::kSparseSgfDimension,             \
         splash_attention_page_table(page_tables, params, s), params.kv,        \
         kv_head, first_position, first_row, part_rows, list.entries,           \
         list.count, list.locations, LocationPages, tile.splits, split,         \

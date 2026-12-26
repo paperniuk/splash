@@ -85,15 +85,6 @@ __attribute__((always_inline)) inline void split_add(uint splits, uint rows, uin
   }
 }
 
-// Apple7/8's: the sum in split order of a thread's `own` partial and the others'.
-template <typename T, typename Partial>
-inline T split_sum(T own, uint self, uint splits, Partial partial) {
-#pragma clang fp reassociate(off)
-  T total = T(0);
-  for (uint s = 0; s < splits; ++s) total += s == self ? own : partial(s);
-  return total;
-}
-
 inline void split_release(device atomic_uint *counter, uint thread_index) {
   if (thread_index == 0)
     atomic_store_explicit(counter, 0u, memory_order_relaxed);
