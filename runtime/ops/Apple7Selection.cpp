@@ -12,6 +12,11 @@ namespace {
 // On a 32-core M1 Max at 8 rows, Q4_K 5120 x 17408 took 0.369 ms at eight splits against 0.433 at the four of {6, 512}.
 constexpr SplitTier kStagedTiers[] = {{24, 512}};
 constexpr TierLaw kMmaStagedSplits{kStagedTiers, 2};
+// Apple7/8's 4-TG/core register tile leaves a dead zone at 4-6 TG/core (1.0-1.5 waves) when K / (2 * splits) sits
+// between 512 and 1024 inputs (e.g. 2048x4096 on 24-32c, 3072x4096 on 38-48c, 4096x2304 on 24-32c, 2304x2048 on
+// 14-16c). Adding {6, 512} doubles splits there while leaving >= 6 TG/core unchanged.
+constexpr SplitTier kApple7RegisterTiers[] = {{4, 256}, {6, 512}, {32, 1024}, {3, 512, 16}};
+constexpr TierLaw kApple7RegisterSplits{kApple7RegisterTiers};
 
 // Narrow prefill grids starve the cores unsplit: Q8_0 320 x 10240 at 128 rows took 0.193 ms at eight splits against
 // 0.670-0.791 on a 38-core M2 Max. Wide projections stay unsplit.
@@ -100,7 +105,7 @@ LinearConfig selectProjection(const KernelCalibration &calibration, StepKind ste
   return {.tile = LinearTile::GgufRegister,
           .splits = formats.affine
                         ? affineSplits(n, k, formats.weightBits16 ? formats.weightBits16 : kMostWeightBits16, cores)
-                        : tierSplits(tiles, k, cores, kRegisterSplits),
+                        : tierSplits(tiles, k, cores, kApple7RegisterSplits),
           .oneGateUpPass = onePass,
           .fp32Table = true,
           .eightRowQ4k = formats.q4k && tableTiles(w.rows) == 1 &&
