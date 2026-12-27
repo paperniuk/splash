@@ -132,11 +132,11 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   }
   const bool narrow = decode && sequences.front().chunk_tokens <= kNarrowLaneRows;
   const auto usesRegister = [&](bool int8Queries) {
-    return decode && calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
+    return calibration.registerRelative && layout.format == kv::Format::Int8 && !int8Queries;
   };
   const auto kernel = [&](bool int8Queries) {
     if (usesRegister(int8Queries))
-      return std::string("relative_attention_q8_register") + (narrow ? "" : "_r16") + "_lanes" +
+      return std::string("relative_attention_q8_register") + (decode ? (narrow ? "_lanes" : "_r16_lanes") : "") +
              (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
     return "relative_attention_" + (int8Queries ? std::string("q8q") : kernelFormat(layout)) +
            (calibration.matmulLanes == MatmulLanes::Pairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
