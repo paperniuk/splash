@@ -119,6 +119,7 @@ inline void relative_attention_register_decode(
   threadgroup half *bias_rows = scratch.bias + uint(sg) * 8u * BiasSpan;
   threadgroup float *tree_rows = scratch.tree + uint(sg) * 8u * TreeKeys;
   float2 bias_a[2] = {float2(0.0f), float2(0.0f)};
+  float2 score_start(0.0f);
 
   if (sg_active) {
     threadgroup bfloat *staged_q = reinterpret_cast<threadgroup bfloat *>(sg_queries);
@@ -161,7 +162,9 @@ inline void relative_attention_register_decode(
       }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    // Pack this simdgroup's 8 bf16 query rows into step-major q8sgf pairs in place.
+    // Pack this simdgroup's 8 bf16 query rows into step-major q8sgf pairs in
+    // place, and accumulate minus kInt8Bias times each row's query sum so the
+    // page loop can multiply biased INT8 keys without subtracting per step.
     uint qpack[D / 8];
     threadgroup const ushort *q0 = reinterpret_cast<threadgroup const ushort *>(staged_q + fn * D);
     threadgroup const ushort *q1 = reinterpret_cast<threadgroup const ushort *>(staged_q + (fn + 1) * D);
@@ -170,8 +173,11 @@ inline void relative_attention_register_decode(
 #pragma unroll
       for (uint t = 0; t < 8; ++t) {
         const uint d = 64 * b + q8sgf::block_dimension(fm, t);
-        qpack[b * 8 + t] = uint(q0[d]) | (uint(q1[d]) << 16);
+        const uint pair = uint(q0[d]) | (uint(q1[d]) << 16);
+        qpack[b * 8 + t] = pair;
+        score_start -= q8sgf::bfloat_pair(pair);
       }
+    score_start = q8sgf::kInt8Bias * q8sgf::fragment_sum(score_start);
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint i = 0; i < D / 8; ++i) sg_queries[i * 32 + lane] = qpack[i];
@@ -239,7 +245,8 @@ inline void relative_attention_register_decode(
     const SplashKvAddressing<SplashRelativeKvHeads, D, int8_t> addressing(params.kv, place.kv_head);
     const uint2 lean_index((fn + uint2(0, 1)) * BiasSpan + position - low + (N - 1));
 
-    for (uint page = run.begin; page < run.end; ++page) {
+    const auto attend = [&](uint page, auto fast) __attribute__((always_inline)) {
+      constexpr bool Fast = decltype(fast)::value;
       const SplashKvPageTensors<int8_t> tensors = addressing.page(page_table[page]);
       const float2 k01 = *reinterpret_cast<device const float2 *>(tensors.key_scales + scale_base);
       const float2 k45 = *reinterpret_cast<device const float2 *>(tensors.key_scales + scale_base + 4);
@@ -248,7 +255,7 @@ inline void relative_attention_register_decode(
       const float key_scale[4] = {k01.x, k01.y, k45.x, k45.y};
       const float value_scale[4] = {v01.x, v01.y, v45.x, v45.y};
 
-      float2 scores[4] = {float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f)};
+      float2 scores[4] = {score_start, score_start, score_start, score_start};
 #pragma unroll
       for (uint b = 0; b < D / 64; ++b)
 #pragma unroll
@@ -257,71 +264,79 @@ inline void relative_attention_register_decode(
           key_run.load(tensors.keys + q8sgf::page_token(fm, k) * D + 64 * b + 8 * fn);
 #pragma unroll
           for (uint t = 0; t < 8; ++t)
-            q8sgf::mma(scores[k], key_run.step(t), q8sgf::bfloat_pair(sg_queries[(b * 8 + t) * 32 + lane]));
+            q8sgf::mma(scores[k], key_run.biased(t), q8sgf::bfloat_pair(sg_queries[(b * 8 + t) * 32 + lane]));
         }
 
       const uint token_start = page * N;
-      const bool biased = Window != 0 || page >= biased_page;
-      const bool masked = !(page >= whole.begin && page < whole.end);
-      if (biased) {
-        // 1.9.0's bias table is descending and zero-padded by 64 rows at both
-        // ends; for decode parts (slack <= 15) on pages >= biased_page every
-        // entry in the 48-distance span lies in [2, 1133] < TABLE_ROWS, with
-        // zeros for all distances outside [0, Extent).
-        const int first_distance = int(low) - int(token_start + N - 1);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        float2 operand[BiasSpan / 8][2];
-#pragma unroll
-        for (uint tile = 0; tile < BiasSpan / 8; ++tile) {
-          const int e0 = int(SPLASH_RELATIVE_ATTENTION_TABLE_TOP) - (first_distance + int(tile * 8 + fn));
-          const int e1 = e0 - 1;
-#pragma unroll
-          for (uint step = 0; step < 2; ++step) {
-            device const bfloat *col = table + step * 8 + fm;
-            operand[tile][step] = float2(float(col[ulong(e0) * States]), float(col[ulong(e1) * States]));
-          }
-        }
-        if (low_table) {
+      const bool biased = !Fast && (Window != 0 || page >= biased_page);
+      const bool masked = !Fast && !(page >= whole.begin && page < whole.end);
+      if constexpr (!Fast) {
+        if (biased) {
+          // 1.9.0's bias table is descending and zero-padded by 64 rows at both
+          // ends; for decode parts (slack <= 15) on pages >= biased_page every
+          // entry in the 48-distance span lies in [2, 1133] < TABLE_ROWS, with
+          // zeros for all distances outside [0, Extent).
+          const int first_distance = int(low) - int(token_start + N - 1);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          float2 operand[BiasSpan / 8][2];
 #pragma unroll
           for (uint tile = 0; tile < BiasSpan / 8; ++tile) {
             const int e0 = int(SPLASH_RELATIVE_ATTENTION_TABLE_TOP) - (first_distance + int(tile * 8 + fn));
             const int e1 = e0 - 1;
 #pragma unroll
             for (uint step = 0; step < 2; ++step) {
-              device const bfloat *lcol = table + ulong(SPLASH_RELATIVE_ATTENTION_TABLE_ROWS) * States + step * 8 + fm;
-              operand[tile][step] += float2(float(lcol[ulong(e0) * States]), float(lcol[ulong(e1) * States]));
+              device const bfloat *col = table + step * 8 + fm;
+              operand[tile][step] = float2(float(col[ulong(e0) * States]), float(col[ulong(e1) * States]));
             }
           }
-        }
+          if (low_table) {
 #pragma unroll
-        for (uint tile = 0; tile < BiasSpan / 8; ++tile) {
-          float2 c(0.0f);
+            for (uint tile = 0; tile < BiasSpan / 8; ++tile) {
+              const int e0 = int(SPLASH_RELATIVE_ATTENTION_TABLE_TOP) - (first_distance + int(tile * 8 + fn));
+              const int e1 = e0 - 1;
 #pragma unroll
-          for (uint step = 0; step < 2; ++step) q8sgf::mma(c, bias_a[step], operand[tile][step]);
-          *reinterpret_cast<threadgroup half2 *>(bias_rows + fm * BiasSpan + tile * 8 + fn) = half2(c);
+              for (uint step = 0; step < 2; ++step) {
+                device const bfloat *lcol =
+                    table + ulong(SPLASH_RELATIVE_ATTENTION_TABLE_ROWS) * States + step * 8 + fm;
+                operand[tile][step] += float2(float(lcol[ulong(e0) * States]), float(lcol[ulong(e1) * States]));
+              }
+            }
+          }
+#pragma unroll
+          for (uint tile = 0; tile < BiasSpan / 8; ++tile) {
+            float2 c(0.0f);
+#pragma unroll
+            for (uint step = 0; step < 2; ++step) q8sgf::mma(c, bias_a[step], operand[tile][step]);
+            *reinterpret_cast<threadgroup half2 *>(bias_rows + fm * BiasSpan + tile * 8 + fn) = half2(c);
+          }
+          simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
       }
 
       bool2 seen[4];
       float2 local_max(-INFINITY);
 #pragma unroll
       for (uint k = 0; k < 4; ++k) {
-        const uint tok = q8sgf::page_token(fm, k);
-        const uint token = token_start + tok;
-        seen[k] = masked ? bool2(q8sgf::sees(token, limit.x, window_start.x, in_tree, part.origin, ancestors.x),
-                                 q8sgf::sees(token, limit.y, window_start.y, in_tree, part.origin, ancestors.y))
-                         : bool2(true);
-        float2 added(0.0f);
-        if (biased) {
+        if constexpr (Fast) {
+          seen[k] = bool2(true);
+          scores[k] *= key_scale[k] * ScoreScale;
+        } else {
+          const uint tok = q8sgf::page_token(fm, k);
+          const uint token = token_start + tok;
+          seen[k] = masked ? bool2(q8sgf::sees(token, limit.x, window_start.x, in_tree, part.origin, ancestors.x),
+                                   q8sgf::sees(token, limit.y, window_start.y, in_tree, part.origin, ancestors.y))
+                           : bool2(true);
+          float2 added(0.0f);
+          if (biased) {
 #pragma unroll
-          for (uint r = 0; r < 2; ++r)
-            added[r] = !in_tree || token < block
-                           ? float(bias_rows[lean_index[r] - tok]) * SplashLog2E
-                           : tree_rows[(fn + r) * TreeKeys + min(token - block, TreeKeys - 1)];
+            for (uint r = 0; r < 2; ++r)
+              added[r] = !in_tree || token < block
+                             ? float(bias_rows[lean_index[r] - tok]) * SplashLog2E
+                             : tree_rows[(fn + r) * TreeKeys + min(token - block, TreeKeys - 1)];
+          }
+          const float2 score = fma(scores[k], key_scale[k] * ScoreScale, added);
+          scores[k] = float2(seen[k].x ? score.x : -INFINITY, seen[k].y ? score.y : -INFINITY);
         }
-        const float2 score = fma(scores[k], key_scale[k] * ScoreScale, added);
-        scores[k] = float2(seen[k].x ? score.x : -INFINITY, seen[k].y ? score.y : -INFINITY);
         local_max = max(local_max, scores[k]);
       }
       // Lane bits 1, 2 and 4 select fm: the other 28 tokens of these rows.
@@ -332,13 +347,15 @@ inline void relative_attention_register_decode(
       float2 probability[4], local_sum(0.0f);
 #pragma unroll
       for (uint k = 0; k < 4; ++k) {
-        probability[k] = float2(seen[k].x ? fast::exp2(scores[k].x - next.x) : 0.0f,
-                                seen[k].y ? fast::exp2(scores[k].y - next.y) : 0.0f);
+        if constexpr (Fast) {
+          probability[k] = float2(fast::exp2(scores[k].x - next.x), fast::exp2(scores[k].y - next.y));
+        } else {
+          probability[k] = float2(seen[k].x ? fast::exp2(scores[k].x - next.x) : 0.0f,
+                                  seen[k].y ? fast::exp2(scores[k].y - next.y) : 0.0f);
+        }
         local_sum += probability[k];
       }
-      local_sum += simd_shuffle_xor(local_sum, 2);
-      local_sum += simd_shuffle_xor(local_sum, 4);
-      local_sum += simd_shuffle_xor(local_sum, 16);
+      local_sum = q8sgf::fragment_sum(local_sum);
       const float2 scale(next.x == -INFINITY || next.x == maximum.x ? 1.0f : fast::exp2(maximum.x - next.x),
                          next.y == -INFINITY || next.y == maximum.y ? 1.0f : fast::exp2(maximum.y - next.y));
       denominator = denominator * scale + local_sum;
@@ -348,19 +365,49 @@ inline void relative_attention_register_decode(
         for (uint d = 0; d < D / 8; ++d) output[d] *= scale;
       float2 weights[4];
 #pragma unroll
-      for (uint k = 0; k < 4; ++k)
-        weights[k] = float2(seen[k].x ? probability[k].x * value_scale[k] : 0.0f,
-                            seen[k].y ? probability[k].y * value_scale[k] : 0.0f);
-      device const int8_t *value_row = tensors.values + fm * N + 4 * fn;
-#pragma unroll
-      for (uint d = 0; d < D / 8; ++d) {
-        q8sgf::ValueRun<int8_t> value_run;
-        value_run.load(value_row + d * 8 * N);
-        q8sgf::mma(output[d], value_run.step(0), weights[0]);
-        q8sgf::mma(output[d], value_run.step(1), weights[1]);
-        q8sgf::mma(output[d], value_run.step(2), weights[2]);
-        q8sgf::mma(output[d], value_run.step(3), weights[3]);
+      for (uint k = 0; k < 4; ++k) {
+        if constexpr (Fast) {
+          weights[k] = probability[k] * value_scale[k];
+        } else {
+          weights[k] = float2(seen[k].x ? probability[k].x * value_scale[k] : 0.0f,
+                              seen[k].y ? probability[k].y * value_scale[k] : 0.0f);
+        }
       }
+      device const int8_t *value_row = tensors.values + fm * N + 4 * fn;
+      if constexpr (Fast) {
+        // Subtract the INT8 value bias once per page rather than once at split end:
+        // Apple7/8 fp32 MMA truncation drifts downward across 257+ single-split pages.
+        const float2 page_bias =
+            q8sgf::kInt8Bias * q8sgf::fragment_sum(weights[0] + weights[1] + weights[2] + weights[3]);
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+          q8sgf::ValueRun<int8_t> value_run;
+          value_run.load(value_row + d * 8 * N);
+          output[d] -= page_bias;
+          q8sgf::mma(output[d], value_run.biased(0), weights[0]);
+          q8sgf::mma(output[d], value_run.biased(1), weights[1]);
+          q8sgf::mma(output[d], value_run.biased(2), weights[2]);
+          q8sgf::mma(output[d], value_run.biased(3), weights[3]);
+        }
+      } else {
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+          q8sgf::ValueRun<int8_t> value_run;
+          value_run.load(value_row + d * 8 * N);
+          q8sgf::mma(output[d], value_run.step(0), weights[0]);
+          q8sgf::mma(output[d], value_run.step(1), weights[1]);
+          q8sgf::mma(output[d], value_run.step(2), weights[2]);
+          q8sgf::mma(output[d], value_run.step(3), weights[3]);
+        }
+      }
+    };
+
+    if constexpr (Window == 0) {
+      const uint fast_end = clamp(min(whole.end, biased_page), run.begin, run.end);
+      for (uint page = run.begin; page < fast_end; ++page) attend(page, true_type{});
+      for (uint page = fast_end; page < run.end; ++page) attend(page, false_type{});
+    } else {
+      for (uint page = run.begin; page < run.end; ++page) attend(page, false_type{});
     }
   }
 

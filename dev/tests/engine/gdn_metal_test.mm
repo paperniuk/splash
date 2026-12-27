@@ -51,11 +51,12 @@ constexpr uint32_t kHeadDim = 128;
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
 // Each scan at any length.
 constexpr GdnPrefillPlan kTokenScan{}, kAcceleratorBlocks{1, true}, kAcceleratorHalves{1, true, true},
-    kAluBlocks{1, false};
+    kAluBlocks{1, false}, kOrderedBlocks{1, false, false, true};
 std::string planName(const GdnPrefillPlan &plan) {
   return plan == kTokenScan  ? ""
          : plan.halves       ? " accelerator halves"
          : plan.accelerators ? " accelerator blocks"
+         : plan.ordered      ? " ordered ALU blocks"
                              : " ALU blocks";
 }
 constexpr double kQueryScale = 0.0078125;
@@ -284,6 +285,14 @@ GdnPrefillBuffers randomPrefill(MetalBackend &backend, const GdnShape &shape,
   return buffers;
 }
 
+// Where Apple7/8's scan has column `dim` of a block's row (gdn_write_scan_order): a lane's 16 bytes hold two rows of
+// each eight, as sgmatrix::lane_map numbers the lanes of an 8 x 8 matrix.
+uint32_t scanOrder(uint32_t row, uint32_t dim) {
+  const uint32_t fm = dim % 8, fn = row % 8;
+  const uint32_t lane = (fm & 4) << 2 | (fn & 4) << 1 | (fm & 3) << 1 | (fn & 2) >> 1;
+  return (dim / 8 * 32 + lane) * 8 + 2 * (row / 8) + row % 2;
+}
+
 // A run's keys, a row of every key head a token, then its queries.
 std::vector<uint16_t> keysOf(const GdnPrefillBuffers &buffers, const GdnShape &shape, uint32_t tokens,
                              GdnPrefillPlan plan) {
@@ -295,10 +304,11 @@ std::vector<uint16_t> keysOf(const GdnPrefillBuffers &buffers, const GdnShape &s
     for (uint32_t head = 0; head < shape.keyHeads; ++head)
       for (uint32_t query = 0; query < 2; ++query) {
         const uint64_t to = query * tokens * width + token * width + head * kHeadDim;
-        const uint64_t from = uint64_t{token / SPLASH_GDN_BLOCK_ROWS * shape.keyHeads + head} *
-                                  (SPLASH_GDN_KEY_BLOCK_BYTES / 2) +
-                              (query * SPLASH_GDN_BLOCK_ROWS + token % SPLASH_GDN_BLOCK_ROWS) * kHeadDim;
-        std::copy_n(rows + from, kHeadDim, result.data() + to);
+        const uint16_t *block = rows + uint64_t{token / SPLASH_GDN_BLOCK_ROWS * shape.keyHeads + head} *
+                                           (SPLASH_GDN_KEY_BLOCK_BYTES / 2);
+        const uint32_t row = query * SPLASH_GDN_BLOCK_ROWS + token % SPLASH_GDN_BLOCK_ROWS;
+        for (uint32_t dim = 0; dim < kHeadDim; ++dim)
+          result[to + dim] = block[plan.ordered ? scanOrder(row, dim) : row * kHeadDim + dim];
       }
   return result;
 }
@@ -315,7 +325,8 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
   for (const auto &[index, pass] : {std::pair{0, "prefill_gdn_prepare_blocks"}, {1, "prefill_gdn_scan_blocks"}}) {
     const std::string &name = graph.dispatches()[index].pipelineName;
     require(name.starts_with(pass) == blocks &&
-                name.starts_with(std::string(pass) + "_alu") == (blocks && !plan.accelerators),
+                name.starts_with(std::string(pass) + "_alu") == (blocks && !plan.accelerators) &&
+                name.starts_with(std::string(pass) + "_alu_ordered") == (blocks && plan.ordered),
             label + "the prefill's dispatches are not its scan's");
   }
   require(graph.dispatches()[1].pipelineName.starts_with("prefill_gdn_scan_blocks_halves") ==
@@ -1139,7 +1150,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   // Apple9's kernels for accelerators compute nothing.
-  std::vector<GdnPrefillPlan> blocks{kAluBlocks};
+  std::vector<GdnPrefillPlan> blocks{kAluBlocks, kOrderedBlocks};
   if (splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes == splash::ops::MatmulLanes::Quads)
     blocks.insert(blocks.end(), {kAcceleratorBlocks, kAcceleratorHalves});
   std::vector<GdnPrefillPlan> plans{kTokenScan};

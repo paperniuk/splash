@@ -489,7 +489,7 @@ int main(int argc, char **argv) {
       PreparedInput table;
       const Case *widest = nullptr;
       for (const Case &c : cases)
-        if (c.plan.input() == LinearInput::Table16 && (!widest || c.plan.storageRows() > widest->plan.storageRows()))
+        if (isTable16(c.plan.input()) && (!widest || c.plan.storageRows() > widest->plan.storageRows()))
           widest = &c;
       if (widest) {
         CommandGraph graph;
@@ -506,8 +506,8 @@ int main(int argc, char **argv) {
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
                               .prepared = c.codes ? PreparedInput{input, int8PrefillInput(images.back().format)}
-                                          : c.plan.input() == LinearInput::Table16 ? table
-                                                                                   : PreparedInput{}};
+                                          : isTable16(c.plan.input()) ? table
+                                                                      : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
         for (uint32_t i = 0; i < copies / step; ++i, next += step) {
           if (c.apart) {

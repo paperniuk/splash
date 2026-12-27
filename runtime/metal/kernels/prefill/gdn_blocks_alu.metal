@@ -2,9 +2,12 @@
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gdn_solve.h"
 
-// A simdgroup multiplies eight tokens' keys or queries by the keys.
-struct GdnAlus {
+// A simdgroup multiplies eight tokens' keys or queries by the keys. Apple7/8's keys and queries lie in the order the
+// scan reads them (`Ordered`, GdnPrefillPlan::ordered).
+template <bool Ordered>
+struct GdnAluPath {
   using Solution = GDNBlockSolutionAlu;
+  static constant constexpr bool kScanOrder = Ordered;
 
   static void products(threadgroup const bfloat *keys, threadgroup GdnBlockProducts &products, ushort simd_group,
                        ushort lane) {
@@ -40,14 +43,17 @@ struct GdnAlus {
     put(1, 2, outputs.tile11);
   }
 };
-#define GDN_PREPARE_BLOCKS_ENTRY(Suffix, KeyHeads, ValueHeads) \
-  GDN_PREPARE_BLOCKS_KERNEL(prefill_gdn_prepare_blocks_alu##Suffix, KeyHeads, ValueHeads, GdnAlus)
+using GdnAlus = GdnAluPath<false>;
+using GdnAlusOrdered = GdnAluPath<true>;
+#define GDN_PREPARE_BLOCKS_ENTRY(Suffix, KeyHeads, ValueHeads)                                       \
+  GDN_PREPARE_BLOCKS_KERNEL(prefill_gdn_prepare_blocks_alu##Suffix, KeyHeads, ValueHeads, GdnAlus)   \
+  GDN_PREPARE_BLOCKS_KERNEL(prefill_gdn_prepare_blocks_alu_ordered##Suffix, KeyHeads, ValueHeads, GdnAlusOrdered)
 SPLASH_GDN_HEAD_LAYOUTS(GDN_PREPARE_BLOCKS_ENTRY)
 #undef GDN_PREPARE_BLOCKS_ENTRY
 
 // A simdgroup carries its rows of a head's state through the whole chunk in registers and meets no barrier.
 // Each lane holds row fm, columns fn and fn + 1 of every 8 x 8 block. `block` and `solutions` are the head's first.
-template <uint KeyHeads, uint ValueHeads, class State>
+template <class Path, uint KeyHeads, uint ValueHeads, class State>
 inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weights, device const bfloat *block,
                                 device const GDNBlockSolutionAlu *solutions, device const State *state_in,
                                 device State *state_out, device bfloat *output, uint value_head, uint first_row,
@@ -68,13 +74,26 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
        first += kGdnBlockRows, block += KeyHeads * (SPLASH_GDN_KEY_BLOCK_BYTES / 2), solutions += ValueHeads) {
     // [M | O] = S [K Q]': sums[n] tokens 8 (n % 2) on of M (n < 2) or O.
     float2 sums[4] = {};
+    if (Path::kScanOrder) {
+      // The next step's load begins before this step's products: 27% less time on an M1 Pro.
+      uint4 ahead = reinterpret_cast<device const uint4 *>(block)[lane];
 #pragma clang loop unroll(full)
-    for (uint step = 0; step < Steps; ++step)
+      for (uint step = 0; step < Steps; ++step) {
+        const uint4 pairs = ahead;
+        if (step + 1 < Steps) ahead = reinterpret_cast<device const uint4 *>(block)[32 * step + 32 + lane];
 #pragma clang loop unroll(full)
-      for (uint n = 0; n < 4; ++n) {
-        device const bfloat *right = block + (8 * n + at.fn) * HeadDim + 8 * step + at.fm;
-        sgmatrix::mma_acc<float>(sums[n], state[step], float2(float(right[0]), float(right[HeadDim])));
+        for (uint n = 0; n < 4; ++n)
+          sgmatrix::mma_acc<float>(sums[n], state[step], float2(as_type<bfloat2>(pairs[n])));
       }
+    } else {
+#pragma clang loop unroll(full)
+      for (uint step = 0; step < Steps; ++step)
+#pragma clang loop unroll(full)
+        for (uint n = 0; n < 4; ++n) {
+          device const bfloat *right = block + (8 * n + at.fn) * HeadDim + 8 * step + at.fm;
+          sgmatrix::mma_acc<float>(sums[n], state[step], float2(float(right[0]), float(right[HeadDim])));
+        }
+    }
     // R = V - A M, then U = R C and O1 = A O + R Y, tile (m, n) of either
     // triangle the residuals of tokens 8m on by the tokens 8n on.
     float2 residual[2], updates[2] = {}, outputs[2];
@@ -103,13 +122,30 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
     const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
     const float decayed = block_decay.decay;
     carry = block_decay.carry;
-    device const bfloat *low = block + at.fm * HeadDim + at.fn, *high = low + 8 * HeadDim;
+    if (Path::kScanOrder) {
+      // Tokens fm and 8 + fm of the keys, columns fn and fn + 1: in the scan's order, those of two lanes two apart.
+      const uint left_lane = sgmatrix::lane_of(at.fn, at.fm & 6), odd = at.fm & 1;
 #pragma clang loop unroll(full)
-    for (uint step = 0; step < Steps; ++step) {
-      float2 sum = 0.0f;
-      sgmatrix::mma_acc<float>(sum, updates[0], float2(*reinterpret_cast<device const bfloat2 *>(low + 8 * step)));
-      sgmatrix::mma_acc<float>(sum, updates[1], float2(*reinterpret_cast<device const bfloat2 *>(high + 8 * step)));
-      state[step] = fma(state[step], decayed, sum);
+      for (uint step = 0; step < Steps; ++step) {
+        const auto tokens = [&](uint of) {
+          const bfloat4 pairs = *reinterpret_cast<device const bfloat4 *>(block + (32 * step + of) * 8);
+          return float2(odd ? pairs.yw : pairs.xz);
+        };
+        const float2 left = tokens(left_lane), right = tokens(left_lane + 2);
+        float2 sum = 0.0f;
+        sgmatrix::mma_acc<float>(sum, updates[0], float2(left.x, right.x));
+        sgmatrix::mma_acc<float>(sum, updates[1], float2(left.y, right.y));
+        state[step] = fma(state[step], decayed, sum);
+      }
+    } else {
+      device const bfloat *low = block + at.fm * HeadDim + at.fn, *high = low + 8 * HeadDim;
+#pragma clang loop unroll(full)
+      for (uint step = 0; step < Steps; ++step) {
+        float2 sum = 0.0f;
+        sgmatrix::mma_acc<float>(sum, updates[0], float2(*reinterpret_cast<device const bfloat2 *>(low + 8 * step)));
+        sgmatrix::mma_acc<float>(sum, updates[1], float2(*reinterpret_cast<device const bfloat2 *>(high + 8 * step)));
+        state[step] = fma(state[step], decayed, sum);
+      }
     }
   }
 #pragma clang loop unroll(full)
@@ -117,7 +153,7 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
     *reinterpret_cast<device vec<State, 2> *>(state_out + cell + 8 * step) = vec<State, 2>(state[step]);
 }
 // The grid is the value heads' groups of state rows, over any number of simdgroups a threadgroup.
-#define GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, State)                                                  \
+#define GDN_SCAN_BLOCKS_KERNEL(Name, KeyHeads, ValueHeads, State, Path)                                            \
   kernel void Name(device const bfloat *packed [[buffer(0)]], device const bfloat *conv_weights [[buffer(1)]],     \
                    device const bfloat *conv_in [[buffer(2)]], device const bfloat *blocks [[buffer(3)]],          \
                    device const GDNBlockSolutionAlu *solutions [[buffer(4)]],                                      \
@@ -127,14 +163,17 @@ inline void gdn_scan_blocks_alu(GdnConvRows rows, device const bfloat *conv_weig
                    uint simdgroups [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {      \
     constexpr uint Rows = SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS, HeadGroups = 128 / Rows;                           \
     const uint index = group * simdgroups + simd_group, value_head = index / HeadGroups;                           \
-    gdn_scan_blocks_alu<KeyHeads, ValueHeads, State>(                                                              \
+    gdn_scan_blocks_alu<Path, KeyHeads, ValueHeads, State>(                                                        \
         gdn_conv_rows<KeyHeads, ValueHeads>(conv_in, packed, params), conv_weights,                                \
         blocks + value_head / (ValueHeads / KeyHeads) * (SPLASH_GDN_KEY_BLOCK_BYTES / 2), solutions + value_head,  \
         state_in, state_out, output, value_head, index % HeadGroups * Rows, lane);                                 \
   }
 #define GDN_SCAN_BLOCKS_ENTRY(Suffix, KeyHeads, ValueHeads)                                                        \
-  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu##Suffix, KeyHeads, ValueHeads, float)                         \
-  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu##Suffix##_bf16_state, KeyHeads, ValueHeads, bfloat)
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu##Suffix, KeyHeads, ValueHeads, float, GdnAlus)                \
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu##Suffix##_bf16_state, KeyHeads, ValueHeads, bfloat, GdnAlus)  \
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu_ordered##Suffix, KeyHeads, ValueHeads, float, GdnAlusOrdered) \
+  GDN_SCAN_BLOCKS_KERNEL(prefill_gdn_scan_blocks_alu_ordered##Suffix##_bf16_state, KeyHeads, ValueHeads, bfloat,   \
+                         GdnAlusOrdered)
 SPLASH_GDN_HEAD_LAYOUTS(GDN_SCAN_BLOCKS_ENTRY)
 #undef GDN_SCAN_BLOCKS_ENTRY
 #undef GDN_SCAN_BLOCKS_KERNEL

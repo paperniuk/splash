@@ -56,6 +56,7 @@ constant constexpr auto kGdnProducts =
 // The Path of gdn_solve.h for this scan.
 struct GdnAccelerators {
   using Solution = GDNBlockSolution;
+  static constant constexpr bool kScanOrder = false;
 
   static void products(threadgroup bfloat *keys, threadgroup GdnBlockProducts &products, ushort simd_group,
                        ushort lane) {

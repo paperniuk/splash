@@ -187,7 +187,7 @@ bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
 
 SegmentFormats segmentFormats(std::span<const Projection *const> projections) noexcept {
   SegmentFormats formats{.registerTiles = 0, .decodeInt8Takes = true, .prefillInt8Inputs = UINT32_MAX,
-                         .matrixInt8Takes = true, .int8Teams = true, .affine = true, .q4k = true};
+                         .matrixInt8Takes = true, .int8Teams = true, .affine = true, .q4k = true, .q80 = true};
   uint32_t bits16 = 0, count = 0, quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
@@ -197,6 +197,7 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
       if (s.isFloat()) continue;
       const uint32_t format = s.formatId;
       formats.affine &= quant_affine_format(format);
+      formats.q80 &= s.kernelFormat() == GGUF_FMT_Q80;
       formats.lightDecode &= lightDecode(format);
       formats.registerTakes &= quant_register_tensor(format, s.inputSize);
       formats.registerTiles = std::max(formats.registerTiles, registerTiles(format));

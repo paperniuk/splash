@@ -47,6 +47,8 @@ struct GdnPrefillPlan final {
   bool accelerators = false;
   // On the accelerators, whether two simdgroups halve the key columns of each group of state rows.
   bool halves = false;
+  // Apple7/8: the blocks' keys lie in the order the ALUs' scan reads them. The bits are the same.
+  bool ordered = false;
 
   [[nodiscard]] constexpr bool inBlocks(uint32_t rows) const noexcept { return rows >= blockRows; }
 

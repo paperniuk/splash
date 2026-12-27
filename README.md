@@ -122,23 +122,24 @@ splash-m1 serve --model prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0 --language-only
 
 ## Speed on an M1 Max
 
-M1 Max, 32-core GPU, 64 GB, release 1.9.2-m1 unless noted below, temperature 0,
+M1 Max, 32-core GPU, 64 GB, release 1.9.2-m1.1 unless noted below, temperature 0,
 up to 400 tokens on a short prompt. Decode in tok/s, one request / two at once:
 
 | Model | 1 request | 2 requests |
 |---|---:|---:|
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 146 | 200 |
-| `mlx-community/Qwen4-35B-A3B-4bit` | 147 | 205 |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 93 | 116 |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 145 | 191 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 147 | 200 |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 93 | 108 |
 | `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
 | `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
-| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 52 | 64 |
-| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 72 | 92 |
-| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 54 | 69 |
+| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 51 | 66 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 67 | 92 |
+| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 54 | 68 |
 
-Prose is slower than code because the draft model guesses fewer tokens.
+Prose is slower than code because the draft model guesses fewer tokens, and the
+numbers move by several percent with the text of the answer.
 Flint was measured on 1.5.0-m1 with its fork pull request and the 27B MLX on
-1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes about 19 s.
+1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes about 18 s.
 `--kv-format nvfp4` (4-bit KV) holds about 71% more Qwen4
 tokens in the same memory and decodes at the same speed on M1.
 `--gpu-share 60` limits GPU use and decodes Qwen4 at about half the speed.
@@ -243,13 +244,18 @@ follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.9.2-m1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.9.2 plus the M1/M2 work. New in 1.9.2-m1: Muse Glimmer
-  1.5 writes about 13% faster (#201 by @tvillaluz), Qwen4 about 7% and 11% with
-  four requests at once (#204 by @CarloArpini helped), Qwen3.8-27B reads long
-  prompts about 5% faster, experts in Q6_K, Q5_K and Q3_K files run faster (#203
-  by @brobert1984), and decode should no longer slow down on Macs with a lot of
-  memory in use (#177, #202 by @CarloArpini).
+- Stable: [1.9.2-m1.1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.9.2 plus the M1/M2 work. New in 1.9.2-m1.1: Inkling-2-Mini reads
+  a 120K prompt in 260 s instead of 303 (#211, #212 by @tristanazote-star),
+  Qwen4 reads prompts about 4% faster (#206 by @CarloArpini) and Qwen4 GGUF
+  writes a little faster with three or four requests at once (#208 by
+  @brobert1984). `--ane-ffn-share` no longer stops the start (#210).
+- New in 1.9.2-m1: Muse Glimmer 1.5 writes about 13% faster (#201 by
+  @tvillaluz), Qwen4 about 7% and 11% with four requests at once (#204 by
+  @CarloArpini helped), Qwen3.8-27B reads long prompts about 5% faster,
+  experts in Q6_K, Q5_K and Q3_K files run faster (#203 by @brobert1984), and
+  decode should no longer slow down on Macs with a lot of memory in use (#177,
+  #202 by @CarloArpini).
 - New in 1.9.1-m1: Muse Glimmer 1.5 30B runs (text, images, video and DFlash2
   draft), with an opt-in 4-bit KV cache (`--kv-format q4_gs32_zpf16`). Up to
   64 requests run at once (was 8); the default stays 4. The port to 1.9.0 is

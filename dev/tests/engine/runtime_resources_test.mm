@@ -1097,6 +1097,27 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
           "a restore after the start's other warmups created pipelines: " + log);
 }
 
+// A share given at the start splits the FFN from the first prefill on, and a split prefill runs whole.
+void testAGivenNeuralEngineShareWarms(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-given-share");
+  // On zero weights the split's check against the GPU is 0/0, which refuses it.
+  RuntimeResourcesConfig config =
+      test::museGlimmerConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+  config.aneFfn = AneFfnSetting::fromGiven(0.3, std::nullopt);
+  std::unique_ptr<RuntimeResources> resources;
+  static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
+  if (!resources->aneFfnMinimumRows()) {
+    std::cout << "given Neural Engine share: SKIP (" << resources->aneFfnOutcome().reason << ")\n";
+    return;
+  }
+  const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  require(!resources->aneFfnPending() && runtime->commandLimits().layers > 1,
+          "a given share waits for a prefill, or the model's first layers are all it has");
+  const KvPool::RunwayHold runway(resources->kvPool());
+  warmPrefill(*runtime);
+  static_cast<void>(runtime->warmupDecodeBatch(1));
+}
+
 // Its prefill, every decode width and the state restore, on one, two, three and five lanes.
 void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
   for (const uint32_t lanes : {1U, 2U, 3U, 5U}) {
@@ -2736,6 +2757,7 @@ int main(int argc, char **argv) {
       testStartChecksTheReserveWithWhatItServes(argv[1]);
       testYarnRuntime(argv[1]);
       testARestoreAfterTheOtherWarmupsCreatesNothing(argv[1]);
+      testAGivenNeuralEngineShareWarms(argv[1]);
       for (const LongRequest which : {LongRequest::Dense, LongRequest::Mixture, LongRequest::StreamedMixture})
         testALongRequestAfterTheWarmupsCreatesNothing(argv[1], which);
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
