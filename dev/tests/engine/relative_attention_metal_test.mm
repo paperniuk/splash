@@ -762,9 +762,8 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
             "a sliding layer's decode within its window differs from a full layer's");
     require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
             "a sliding layer's tree decode within its window differs from a full layer's");
-    if (!gRegisterRelative.value_or(false))
-      require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
-              "a sliding layer's prefill within its window differs from a full layer's");
+    require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
+            "a sliding layer's prefill within its window differs from a full layer's");
     std::cout << "windows within the history " << label(format, int8Queries)
               << ": bit for bit a full layer's PASS\n";
   });
@@ -1040,10 +1039,13 @@ void checkPlans(const metal::MetalBackend &backend) {
         return RelativeAttention::plan(sequences, layout, row(int8From), ops::Int8Activations::On, workspace, variant,
                                        step, splits);
       };
-      // 300 rows are 900 fused rows, 29 parts a KV head. Prefill never takes
-      // the register decode tile.
+      const bool registerTile = device.registerRelative && format == kv::Format::Int8;
+      // 300 rows are 900 fused rows, 29 parts a KV head.
       const ops::RelativeAttentionPlan chunks = of(prompt, ops::kNever, ops::StepKind::Prefill);
-      require(chunks.pipeline() == "relative_attention_" + name + pairs + window && !chunks.registerTile() &&
+      const std::string expectedPrefill =
+          registerTile ? "relative_attention_q8_register" + window
+                       : "relative_attention_" + name + pairs + window;
+      require(chunks.pipeline() == expectedPrefill && chunks.registerTile() == registerTile &&
                   chunks.threads() == kHeadDimension && chunks.parts(chunks.sequences()[0]) == 29 &&
                   chunks.dispatches().size() == 1 &&
                   chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
@@ -1084,9 +1086,9 @@ void checkPlans(const metal::MetalBackend &backend) {
       }
     }
   }
-  // Synthetic Apple7/8 calibration (registerRelative = true): INT8 decode alone
-  // takes the register kernels (96 threads narrow, 128 threads wide); prefill
-  // and BF16 decode stay on 1.9.0's kernels.
+  // Synthetic Apple7/8 calibration (registerRelative = true): INT8 prefill and
+  // decode take the register kernels (96 threads narrow decode, 128 threads
+  // wide decode and prefill); BF16 stays on 1.9.0's kernels.
   {
     ops::AttentionCalibration reg = device;
     reg.int8QueriesFromPages = ops::kNever;
@@ -1100,6 +1102,9 @@ void checkPlans(const metal::MetalBackend &backend) {
       const auto p = RelativeAttention::plan(prompt, int8Layout, reg, ops::Int8Activations::On,
                                              RelativeAttention::sequenceWorkspace(int8Layout), variant,
                                              ops::StepKind::Prefill);
+      const auto pb = RelativeAttention::plan(prompt, bf16Layout, reg, ops::Int8Activations::On,
+                                              RelativeAttention::sequenceWorkspace(bf16Layout), variant,
+                                              ops::StepKind::Prefill);
       const auto n = RelativeAttention::plan(narrowLanes, int8Layout, reg, ops::Int8Activations::On,
                                              RelativeAttention::stepWorkspace(int8Layout, 2), variant,
                                              ops::StepKind::Decode);
@@ -1109,7 +1114,8 @@ void checkPlans(const metal::MetalBackend &backend) {
       const auto b = RelativeAttention::plan(narrowLanes, bf16Layout, reg, ops::Int8Activations::On,
                                              RelativeAttention::stepWorkspace(bf16Layout, 2), variant,
                                              ops::StepKind::Decode);
-      require(!p.registerTile() && p.pipeline() == "relative_attention_q8_pairs" + window && p.threads() == kHeadDimension &&
+      require(p.registerTile() && p.pipeline() == "relative_attention_q8_register" + window && p.threads() == kHeadDimension &&
+                  !pb.registerTile() && pb.pipeline() == "relative_attention_bf16_pairs" + window && pb.threads() == kHeadDimension &&
                   n.registerTile() && n.pipeline() == "relative_attention_q8_register_lanes" + window && n.threads() == 96 &&
                   w.registerTile() && w.pipeline() == "relative_attention_q8_register_r16_lanes" + window &&
                   w.threads() == kHeadDimension && !b.registerTile() &&
@@ -1168,7 +1174,7 @@ int main(int argc, char **argv) {
       // INT8 queries run in the quads layout alone (no Apple9 GPU scores them).
       if (int8Queries && !int8) continue;
       gRegisterRelative = registerTile;
-      if (!registerTile) {
+      {
         // Sliding layers: prompt chunks from position 0 and after cached
         // prefixes on either side of the window (its start's page entries of
         // NaNs), whose windows and extents coincide; a chunk again as several,
