@@ -597,7 +597,7 @@ protected:
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      if (operators_.calibration().simdgroupMma && !steps.front().decode && index + 1 < range.end) steps.front().graph.split();
     }
     for (size_t at = 0; split && at < steps.size(); ++at) endLayer(at, range.end - 1);
     std::vector<metal::MetalBuffer> outputs;
