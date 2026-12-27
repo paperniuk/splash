@@ -163,6 +163,7 @@ inline vec<OperandType<F, true>, 2> operand_f32(typename F::Chunk ch, uint f, th
 // MLX affine 4-bit over whole spans, whose F32 chains take nibble_subnormal.
 template <class F> struct NibbleSpan { static constexpr constant bool value = false; };
 template <uint Groups> struct NibbleSpan<FmtAffine<4, Groups>> { static constexpr constant bool value = Groups >= 2; };
+template <uint Groups> struct NibbleSpan<FmtAffine<3, Groups>> { static constexpr constant bool value = Groups >= 2; };
 // The exact half operand 1 + code / 64 of pair f of a 4-bit chunk word: the codes at bits 4-7 of each halfword
 // below half 1's bits, where pair 1's already sit, which takes a shift, a mask and an or per pair (operand_f32
 // adds a subtraction), and a span chain whose min part (64 s against codes to 15) is half operand_f32's.
@@ -176,6 +177,12 @@ inline half2 nibble_operand(uint word, uint f) {
 inline half2 nibble_subnormal(uint word, uint f) {
   const uint at = f < 2 ? word : word >> 8;
   return as_type<half2>(at & (f & 1 ? 0x00F000F0u : 0x000F000Fu));
+}
+inline half2 nibble_subnormal(uint2 chunk, uint f) {
+  const uint low = (f < 2 ? chunk.x : chunk.x >> 8) & (f & 1 ? 0x00300030u : 0x00030003u);
+  const uint high = (f == 0 ? chunk.y << 2 : f == 1 ? chunk.y << 4 : f == 2 ? chunk.y >> 2 : chunk.y) &
+                    (f & 1 ? 0x00400040u : 0x00040004u);
+  return as_type<half2>(low | high);
 }
 // Q4_K closes a chain every 32 inputs. Removing the offset of 64 from
 // both the operand and the min term changes fp32 rounding. Use the same
