@@ -94,6 +94,9 @@ LinearConfig selectProjection(const KernelCalibration &calibration, StepKind ste
   }
   const SegmentFormats &formats = unit.segments;
   if (!formats.registerTakes) return staged(calibration, w);
+  // Wide plain Q8_0 grids run faster on the staged MMA tile than on the register tile and let producers skip Table16F.
+  if (formats.q80 && w.epilogue == LinearEpilogue::None && tiles >= uint64_t{k <= 512 ? 5U : 6U} * cores)
+    return staged(calibration, w);
   // A pair of one format runs as one dispatch of both tensors' partitions, 4-8% less time for the 27B's on an M2 Max;
   // MLX affine ones only up to two table tiles, past which it takes 2-4% more.
   const bool onePass = gateUp && unit.oneFormat && (!formats.affine || tableTiles(w.rows) <= 2);
@@ -115,6 +118,7 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     named.segments.registerTakes = registerTakes;
     named.segments.affine = affine;
     named.segments.q4k = false;
+    named.segments.q80 = false;
     // The most bits a weight give the affine law the most splits.
     named.segments.weightBits16 = 0;
     named.oneFormat = oneFormat;

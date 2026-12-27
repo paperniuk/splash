@@ -58,7 +58,7 @@ struct SegmentFormats final {
   bool prefillLookups = false;  // the int8 prefill tile looks up the codes of one at least
   bool matrixInt8Takes = false, int8Teams = false;
   bool split = false;           // a vocabulary head's split planes
-  bool affine = false, q4k = false;  // all MLX affine; all Q4_K, with no float segment. Read by Apple7/8 alone.
+  bool affine = false, q4k = false, q80 = false;  // all MLX affine; all Q4_K (no float); all Q8_0. Read by Apple7/8 alone.
   // Bits per weight in sixteenths, a pair's mean; 0 if unknown, which counts as the most a format stores.
   uint32_t weightBits16 = 0;
   auto operator<=>(const SegmentFormats &) const = default;
