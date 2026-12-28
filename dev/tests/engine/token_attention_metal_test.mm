@@ -427,27 +427,27 @@ void checkAlone(metal::MetalBackend &backend, kv::Format format, std::vector<uin
   std::cout << kv::formatName(format) << " rows alone and in trees after " << histories.front() << " PASS\n";
 }
 
-// A lane's Table16 is its rows'.
-void checkTable(metal::MetalBackend &backend) {
+// A lane's table is its rows'.
+void checkTable(metal::MetalBackend &backend, ops::LinearInput layout) {
   const Lanes lanes = makeLanes(backend, kv::Format::Int8, Index::Any, {40, 2500}, 9);
   const Step step = makeStep(backend, lanes, {3, 9}, kParents);
   const uint32_t rows = step.rows.rows, width = kAttention.outputWidth(), tiles = ops::tableTiles(rows);
-  const uint64_t tableBytes = ops::tableBytes(width, uint64_t{tiles} * GGUF_TABLE16_ROWS),
-                 sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, width, rows);
+  const uint64_t tableBytes = ops::tableBytes(width, uint64_t{tiles} * GGUF_TABLE16_ROWS, layout),
+                 sumsBytes = ops::tableSumsBytes(layout, width, rows);
   const ops::LinearScratch written{filled(backend, tableBytes, 0), filled(backend, sumsBytes, 0), {}, {}},
       expected{filled(backend, tableBytes, 0), filled(backend, sumsBytes, 0), {}, {}};
   const metal::MetalBuffer padded = filled(backend, uint64_t{tiles} * GGUF_TABLE16_ROWS * width * 2, 0);
-  const ops::PreparedInput prepared = run(backend, lanes, step, {}, ops::LinearInput::Table16, written);
-  require(prepared.layout == ops::LinearInput::Table16, "a decode step describes another input than it writes");
+  const ops::PreparedInput prepared = run(backend, lanes, step, {}, layout, written);
+  require(prepared.layout == layout, "a decode step describes another input than it writes");
   std::memcpy(padded.contents(), step.hidden.contents(), uint64_t{rows} * width * 2);
   metal::CommandGraph graph;
-  test::addReferencePreparation(graph, ops::LinearInput::Table16, padded, expected.input, expected.sums, width, tiles);
+  test::addReferencePreparation(graph, layout, padded, expected.input, expected.sums, width, tiles);
   submit(backend, graph);
   const auto *sums = contents<float>(written.sums);
   require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes) &&
               std::equal(sums, sums + sumsBytes / 4, contents<float>(expected.sums)),
           "a decode step's table is not its rows'");
-  std::cout << "Table16 PASS\n";
+  std::cout << (layout == ops::LinearInput::Table16F ? "Table16F" : "Table16") << " PASS\n";
 }
 
 // The projection's queries, stored keys and head weights.
@@ -527,7 +527,8 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: token-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
     checkProject(backend);
-    checkTable(backend);
+    for (const ops::LinearInput layout : {ops::LinearInput::Table16, ops::LinearInput::Table16F})
+      checkTable(backend, layout);
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
       // The rows of a step reach over a part's end and over the selected count; two lanes differ in length and rows.
       for (const uint32_t history : {0U, 126U, 2040U, 2047U, 2048U, 40'000U})

@@ -32,7 +32,8 @@ inline uint thread_pair(uint tid, uint i) {
 inline void store_normed(thread const float2 (&x)[kMostPairs], device const packed_float2 *norm, device bfloat *rows,
                          device bfloat *table, device float *sums, constant StreamMixParams &p, uint which, uint row,
                          threadgroup float *reductions, uint tid, uint lane, uint sg) {
-  const bool tabled = kTables >> which & 1, coded = kCodes >> which & 1, plain = kPlain >> which & 1;
+  const bool tabled = kTables >> which & 1, tabled_f32 = kTables >> (STREAM_MIX_BRANCHES + which) & 1;
+  const bool coded = kCodes >> which & 1, plain = kPlain >> which & 1;
   float sum = 0.0f;
 #pragma unroll
   for (uint i = 0; i < kThreadPairs; ++i) {
@@ -52,10 +53,12 @@ inline void store_normed(thread const float2 (&x)[kMostPairs], device const pack
     if (plain) out[pair] = v;
     if (coded && i % 2) coded_rows[i / 2].zw = v;
     else if (coded) coded_rows[i / 2].xy = v;
-    if (tabled)
-      gguf_sg::Table16::write(table + ulong(row / 8) * kHidden * 8,
-                              sums + ulong(row / 8) * gguf_sg::Table16::sums_per_tile(kHidden), kHidden, pair / 32,
-                              row % 8, lane, v.x, v.y);
+    const auto prepare = [&](auto layout, auto values) {
+      layout.write(values + ulong(row / 8) * kHidden * 8, sums + ulong(row / 8) * layout.sums_per_tile(kHidden),
+                   kHidden, pair / 32, row % 8, lane, v.x, v.y);
+    };
+    if (tabled) prepare(gguf_sg::Table16(), table);
+    if (tabled_f32) prepare(gguf_sg::Table16F(), reinterpret_cast<device float *>(table));
   }
   if (!coded) return;
   const Int8TileRows codes{reinterpret_cast<device uint *>(table), reinterpret_cast<device uint *>(sums), kHidden,

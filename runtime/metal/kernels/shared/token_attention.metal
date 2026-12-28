@@ -93,8 +93,8 @@ TOKEN_ATTENTION_SPLIT(token_attention_split_q8, int8_t)
 TOKEN_ATTENTION_SPLIT(token_attention_split_bf16, bfloat)
 #undef TOKEN_ATTENTION_SPLIT
 
-// Adds a row's parts in their order. With writes_table also the register tile's table of its output and that table's
-// sums; when unused, bind any other buffer of the dispatch.
+// Adds a row's parts in their order. With writes_table also the register tile's table of its output, 2 for Apple7/8's fp32
+// one, and that table's sums; when unused, bind any other buffer of the dispatch.
 kernel void token_attention_reduce(device const float *partials [[buffer(0)]],
                                    device const float2 *statistics [[buffer(1)]],
                                    device const SplashLaneRows *layout [[buffer(2)]],
@@ -137,10 +137,12 @@ kernel void token_attention_reduce(device const float *partials [[buffer(0)]],
       sum += weights[head][part] * *reinterpret_cast<device const float2 *>(from + ulong(part) * kTokenWidth);
     const bfloat2 value = bfloat2(sum);
     *reinterpret_cast<device bfloat2 *>(hidden + at * kTokenWidth + column) = value;
-    if (p.writes_table)
-      gguf_sg::Table16::write(table + at / 8 * kTokenWidth * 8,
-                              table_sums + at / 8 * gguf_sg::Table16::sums_per_tile(kTokenWidth), kTokenWidth, span,
-                              at % 8, lane, value.x, value.y);
+    const auto prepare = [&](auto layout, auto values) {
+      layout.write(values + at / 8 * kTokenWidth * 8, table_sums + at / 8 * layout.sums_per_tile(kTokenWidth),
+                   kTokenWidth, span, at % 8, lane, value.x, value.y);
+    };
+    if (p.writes_table == 1) prepare(gguf_sg::Table16(), table);
+    if (p.writes_table == 2) prepare(gguf_sg::Table16F(), reinterpret_cast<device float *>(table));
   }
 }
 

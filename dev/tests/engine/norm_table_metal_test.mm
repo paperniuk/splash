@@ -53,18 +53,19 @@ MetalBuffer poisoned(MetalBackend &backend, uint64_t bytes) {
 }
 
 void tableMatchesPreparation(MetalBackend &backend, LinearInput layout, uint32_t width, uint32_t lanes,
-                             bool float32, float scale) {
+                             bool float32, float scale, double epsilon) {
   const uint32_t rows = lanes * kRows;
   const std::string what = std::string(layout == LinearInput::Table16F ? "Table16F" : "Table16") + " norm width " +
                            std::to_string(width) + " lanes " + std::to_string(lanes) +
-                           (float32 ? " F32" : " bf16") + " weights, inputs x" + std::to_string(scale);
+                           (float32 ? " F32" : " bf16") + " weights, inputs x" + std::to_string(scale) +
+                           ", epsilon " + std::to_string(epsilon);
   Random random(0x5EED0000ULL + width * 8 + lanes * 2 + float32);
   const uint64_t rowBytes = uint64_t{rows} * width * 2;
   MetalBuffer input = sharedBuffer(backend, rowBytes);
   auto *values = static_cast<uint16_t *>(input.contents());
   for (uint64_t index = 0; index < uint64_t{rows} * width; ++index)
     values[index] = floatToBf16(random.unit() * scale * std::exp(2.0F * random.unit()));
-  const NormWeights norm = makeNormWeights(backend, width, float32, [&](uint32_t) { return 1.0F + random.unit(); });
+  const NormWeights norm = makeNormWeights(backend, width, float32, [&](uint32_t) { return 1.0F + random.unit(); }, epsilon);
   const uint64_t tableSize = tableBytes(width, rows, layout), sumsSize = tableSumsBytes(layout, width, rows);
   MetalBuffer output = poisoned(backend, rowBytes), plain = poisoned(backend, rowBytes),
               table = poisoned(backend, tableSize), sums = poisoned(backend, sumsSize),
@@ -95,7 +96,8 @@ int main(int argc, char **argv) {
         for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
           for (const bool float32 : {false, true})
             for (const float scale : {1.0F, 300.0F, 1e-3F})
-              tableMatchesPreparation(backend, layout, width, lanes, float32, scale);
+              for (const double epsilon : {SPLASH_RMS_EPSILON, SPLASH_RMS_EPSILON_E5})
+                tableMatchesPreparation(backend, layout, width, lanes, float32, scale, epsilon);
     std::cout << "norm_table_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

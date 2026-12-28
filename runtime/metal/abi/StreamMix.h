@@ -14,7 +14,8 @@
 #define STREAM_MIX_THREADS 256u
 #define STREAM_MIX_MAXIMUM_HIDDEN 8192u
 
-// Function constant indices. TABLES has bit i where read i also goes into its consumer's Table16, CODES where into its
+// Function constant indices. TABLES has bit i where read i also goes into its consumer's Table16, and bit
+// STREAM_MIX_BRANCHES + i where into the fp32 one of Apple7/8's register tile (Table16F). CODES where into its
 // int8 rows by row tiles, which PLAIN's bit then says whether to store as they are too. No pass has both.
 #define STREAM_MIX_CONSTANT_HIDDEN 0
 #define STREAM_MIX_CONSTANT_TABLES 1

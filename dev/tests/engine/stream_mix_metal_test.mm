@@ -101,7 +101,7 @@ void checkOutput(metal::MetalBackend &backend, const ops::StreamOutput &to, cons
     }
   }
   if (to.layout == LinearInput::Plain) return;
-  if (to.layout >= LinearInput::Int8Tiles) return checkInt8Rows(backend, to, hidden, what);
+  if (!ops::isTable16(to.layout)) return checkInt8Rows(backend, to, hidden, what);
   const metal::MetalBuffer table = test::sharedBuffer(backend, to.scratch.input.sizeBytes()),
                            tableSums = test::sharedBuffer(backend, to.scratch.sums.sizeBytes());
   metal::CommandGraph graph;
@@ -119,6 +119,7 @@ void check(metal::MetalBackend &backend, const Case &c, std::mt19937 &rng) {
                            (c.stores ? "" : ", not stored,") + " of " + std::to_string(c.streams) + " streams of " +
                            std::to_string(c.hidden) + (c.element == FloatOutput::Float32 ? " fp32" : " bf16") +
                            (c.layout == LinearInput::Plain     ? ""
+                            : c.layout == LinearInput::Table16F ? ", with fp32 tables"
                             : c.layout == LinearInput::Table16 ? ", with tables"
                                                                : ", with int8 rows");
   std::uniform_real_distribution<float> unit(0.0f, 1.0f);
@@ -136,8 +137,8 @@ void check(metal::MetalBackend &backend, const Case &c, std::mt19937 &rng) {
     std::memset(rows.contents(), 0, rows.sizeBytes());
     if (c.layout == LinearInput::Plain) return to;
     to.layout = c.layout;
-    const bool table = c.layout == LinearInput::Table16;
-    to.scratch.input = test::sharedBuffer(backend, table ? ops::tableBytes(c.hidden, uint64_t{kTiles} * 8)
+    const bool table = ops::isTable16(c.layout);
+    to.scratch.input = test::sharedBuffer(backend, table ? ops::tableBytes(c.hidden, uint64_t{kTiles} * 8, c.layout)
                                                          : gguf_prefill_int8_table_bytes(c.hidden, kStorage));
     to.scratch.sums = test::sharedBuffer(backend, table ? ops::tableSumsBytes(to.layout, c.hidden, kRows)
                                                         : gguf_int8_tiles_sums_bytes(c.hidden, kStorage));
@@ -187,7 +188,7 @@ void check(metal::MetalBackend &backend, const Case &c, std::mt19937 &rng) {
     checkOutput(backend, pass.reads[i].to, weighted(pass.reads[i].weights), c.hidden,
                 what + ", read " + std::to_string(i));
   }
-  if (c.layout < LinearInput::Int8Tiles || c.stores) return;
+  if (c.layout == LinearInput::Plain || ops::isTable16(c.layout) || c.stores) return;
   // Coded alone, a read leaves out its rows and codes them the same.
   ops::StreamOutput &to = pass.reads.front().to;
   const auto take = [](const metal::MetalBuffer &buffer) {
@@ -243,6 +244,8 @@ int main(int argc, char **argv) {
                           // A row that ends within a thread's pairs.
                           Case{768, 3, 2, 2, true, LinearInput::Table16, FloatOutput::Float32},
                           Case{STREAM_MIX_MAXIMUM_HIDDEN, 4, 2, 2, true, LinearInput::Table16, FloatOutput::BFloat16},
+                          Case{3072, 3, 2, 2, true, LinearInput::Table16F, FloatOutput::Float32},
+                          Case{768, 3, 1, 1, false, LinearInput::Table16F, FloatOutput::BFloat16},
                           Case{3072, 3, 2, 2, true, LinearInput::Int8Tiles, FloatOutput::BFloat16},
                           Case{768, 3, 1, 1, false, LinearInput::Int8Tiles64, FloatOutput::Float32},
                           Case{5120, 3, 1, 1, false, LinearInput::Int8Tiles, FloatOutput::BFloat16}})

@@ -950,7 +950,8 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a, F, L, GGUF_DECODE_PLAIN, bfloat)                              \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a_f32, F, L, GGUF_DECODE_FLOAT32, float)                         \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_r, F, L, GGUF_DECODE_RESIDUAL, bfloat)                           \
-  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_g, F, L, GGUF_DECODE_UP_WITH_GATE, bfloat)                       \
+  GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_c, F, L, GGUF_DECODE_CLAMPED_SQUARE, bfloat)
 #define GGUF_SGF_LANES(F, f)                                                                                    \
   GGUF_SGF_EPILOGUES(F, f, 1) GGUF_SGF_EPILOGUES(F, f, 2) GGUF_SGF_EPILOGUES(F, f, 3) GGUF_SGF_EPILOGUES(F, f, 4) \
   GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l1_gu, F, 1) GGUF_SGF_GATE_UP_KERNEL(gguf_decode_sgf_##f##_l2_gu, F, 2) \

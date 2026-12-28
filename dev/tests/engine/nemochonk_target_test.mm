@@ -494,8 +494,8 @@ void runBitwise(Loaded &loaded) {
   checkStages(streamed, streamedModel);
   const std::span<const uint32_t> prompt = std::span(ids).first(kPromptRows);
   const Rows rounded = resident.prefill(prompt);
-  check((exact.prefill(prompt) == rounded) == (loaded.backend.capabilities().gpuClass() == GpuClass::Apple9),
-        "a prompt reads int8 rows but on Apple9");
+  check((exact.prefill(prompt) == rounded) == (loaded.backend.capabilities().gpuClass() <= GpuClass::Apple9),
+        "a prompt reads int8 rows but up to Apple9");
   check(rounded == streamed.prefill(prompt), "a prompt over streamed weights: the resident ones' bits");
   const Rows step = resident.verify(tree());
   check(step == streamed.verify(tree()), "a tree over streamed weights: the resident ones' bits");
@@ -557,8 +557,11 @@ int main(int argc, char **argv) {
       if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
-      bitwise ? runBitwise(loaded) : runComparisons(loaded);
-      std::printf(failures ? "nemochonk-target: %d failures\n" : "nemochonk-target: passed\n", failures);
+      splash::test::skipUnvalidatableOn(loaded.backend.capabilities().isApple7Or8());
+      if (bitwise) runBitwise(loaded);
+      else splash::test::unlessUnvalidatable("the target's comparisons", [&] { runComparisons(loaded); });
+      if (failures) std::printf("nemochonk-target: %d failures\n", failures);
+      else std::printf("nemochonk-target: %s\n", splash::test::passed("passed").c_str());
       return failures ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "nemochonk-target: " << error.what() << '\n';

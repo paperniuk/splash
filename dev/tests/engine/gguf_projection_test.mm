@@ -101,11 +101,6 @@ void section(const std::string &what) {
 // An Apple9 GPU computes the matrix tile outside its fp64 bounds: that family must not get quads unless these pass.
 bool matrixRuns(const Linear &linear) { return linear.calibration().matmulLanes == MatmulLanes::Quads; }
 
-// Apple7/8's MMA tiles have no instance that squares, which only Mistral 5 Nano's dense FFN asks for.
-bool compiled(const MetalBackend &backend, LinearEpilogue e) {
-  return e != LinearEpilogue::ClampedSquare || !backend.capabilities().isApple7Or8();
-}
-
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
 }
@@ -574,7 +569,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, ui
       for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
                                             LinearEpilogue::ClampedSquare, LinearEpilogue::HyperLow})
         for (const uint32_t splits : kSplits) {
-          if ((epilogue == LinearEpilogue::HyperLow && !matrix) || !compiled(backend, epilogue)) break;
+          if (epilogue == LinearEpilogue::HyperLow && !matrix) break;
           if (!takesSplits(tile, w.format, K, splits) || !takesSplits(tile, g.format, K, splits)) continue;
           mostSplits = std::max(mostSplits, splits);
           const std::string what = std::string(fmtName(w.format)) +
@@ -1202,7 +1197,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     const Projection p = projection({&w}, w.N);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate,
                                    LinearEpilogue::ClampedSquare})
-      if (compiled(backend, e)) chunks(p, {&w}, e, fmtName(w.format));
+      chunks(p, {&w}, e, fmtName(w.format));
     // A gate/up pair of a decode tile's rows as one plan: a gate pass into the gate scratch, then the up pass over it.
     const Tensor g = tensor(backend, formats[(i + 3) % formats.size()], w.N, K);
     const Projection gate = projection({&g}, g.N);

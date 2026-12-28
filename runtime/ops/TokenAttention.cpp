@@ -67,7 +67,7 @@ PreparedInput TokenAttention::add(metal::CommandGraph &graph, const TokenAttenti
   TokenAttentionParams params{.kv = layer,
                               .selected = shape.selected,
                               .parts = partsOf(shape.selected),
-                              .writes_table = table ? 1U : 0U,
+                              .writes_table = !table ? 0U : buffers.input == LinearInput::Table16F ? 2U : 1U,
                               .first_position = {}};
   uint32_t most = 0;
   for (size_t s = 0; s < sequences.size(); ++s) {

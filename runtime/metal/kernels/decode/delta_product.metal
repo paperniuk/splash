@@ -203,11 +203,11 @@ inline void delta_decode_read(thread const DeltaStateRows &state, DeltaTape tape
 
 // Grid {heads, lanes}. `lanes` holds four buffers a lane: the state read, the state written, then the tapes of the
 // pending rows and of the step.
-template <class State>
+template <class State, class Table>
 inline void delta_decode(device const bfloat *packed, device const bfloat *conv_weights, device const float *rates,
                          device const float *time_bias, device const float *norm, device bfloat *hidden,
                          device const SplashTreeRow *tree, device const SplashLaneRows *lane_rows,
-                         device bfloat *table, device float *sums, constant GDNDecodeBatchParams &params,
+                         device typename Table::Elem *table, device float *sums, constant GDNDecodeBatchParams &params,
                          constant ulong *lanes, threadgroup DeltaDecodeShared &shared, uint2 group, uint simd_group,
                          uint lane) {
   const uint head = group.x, batch = group.y, first_row = lane_rows[batch].first, rows = lane_rows[batch].rows;
@@ -263,10 +263,9 @@ inline void delta_decode(device const bfloat *packed, device const bfloat *conv_
   // Blocks may share a table tile, each writing its own rows of it.
   for (uint local = simd_group; local < rows; local += kSimdgroups) {
     const uint tile = (first_row + local) / gguf_sg::kRows;
-    gguf_sg::Table16::write(table + ulong(tile) * width * gguf_sg::kRows,
-                            sums + ulong(tile) * gguf_sg::Table16::sums_per_tile(width), width, head,
-                            (first_row + local) % gguf_sg::kRows, lane, shared.outputs[local][2 * lane],
-                            shared.outputs[local][2 * lane + 1]);
+    Table::write(table + ulong(tile) * width * gguf_sg::kRows, sums + ulong(tile) * Table::sums_per_tile(width), width,
+                 head, (first_row + local) % gguf_sg::kRows, lane, shared.outputs[local][2 * lane],
+                 shared.outputs[local][2 * lane + 1]);
   }
 }
 
@@ -278,22 +277,25 @@ inline void delta_decode(device const bfloat *packed, device const bfloat *conv_
 #define DELTA_DECODE_THREADS                                                                                         \
   uint2 group [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],                  \
       uint lane [[thread_index_in_simdgroup]]
-#define DELTA_DECODE_BODY(State, table, sums)                                                                        \
+#define DELTA_DECODE_BODY(State, Table, table, sums)                                                                 \
   threadgroup DeltaDecodeShared shared;                                                                              \
-  delta_decode<State>(packed, conv_weights, rates, time_bias, norm, hidden, tree, lane_rows, table, sums, params,    \
-                      lanes, shared, group, simd_group, lane);
-// Over an fp32 state and, as ..._bf16_state, a bf16 one; _table16 also writes the out-projection's table.
+  delta_decode<State, Table>(packed, conv_weights, rates, time_bias, norm, hidden, tree, lane_rows, table, sums,      \
+                             params, lanes, shared, group, simd_group, lane);
+// Over an fp32 state and, as ..._bf16_state, a bf16 one; _table16 and, for Apple7/8's register tile, _table16f also
+// write the out-projection's table.
+#define DELTA_DECODE_TABLE_ENTRY(Name, State, Table)                                                                 \
+  kernel void Name(DELTA_DECODE_BUFFERS, device gguf_sg::Table::Elem *table [[buffer(8)]],                           \
+                   device float *sums [[buffer(9)]], constant GDNDecodeBatchParams &params [[buffer(10)]],           \
+                   constant ulong *lanes [[buffer(11)]], DELTA_DECODE_THREADS) {                                     \
+    DELTA_DECODE_BODY(State, gguf_sg::Table, table, sums)                                                            \
+  }
 #define DELTA_DECODE_ENTRY(Suffix, State)                                                                            \
   kernel void delta_product_decode##Suffix(DELTA_DECODE_BUFFERS, constant GDNDecodeBatchParams &params [[buffer(8)]], \
                                            constant ulong *lanes [[buffer(9)]], DELTA_DECODE_THREADS) {              \
-    DELTA_DECODE_BODY(State, nullptr, nullptr)                                                                       \
+    DELTA_DECODE_BODY(State, gguf_sg::Table16, nullptr, nullptr)                                                     \
   }                                                                                                                  \
-  kernel void delta_product_decode_table16##Suffix(                                                                  \
-      DELTA_DECODE_BUFFERS, device bfloat *table [[buffer(8)]], device float *sums [[buffer(9)]],                    \
-      constant GDNDecodeBatchParams &params [[buffer(10)]], constant ulong *lanes [[buffer(11)]],                    \
-      DELTA_DECODE_THREADS) {                                                                                        \
-    DELTA_DECODE_BODY(State, table, sums)                                                                            \
-  }
+  DELTA_DECODE_TABLE_ENTRY(delta_product_decode_table16##Suffix, State, Table16)                                     \
+  DELTA_DECODE_TABLE_ENTRY(delta_product_decode_table16f##Suffix, State, Table16F)
 DELTA_DECODE_ENTRY(, float)
 DELTA_DECODE_ENTRY(_bf16_state, bfloat)
 

@@ -15,7 +15,9 @@ void requireShape(uint32_t hidden) {
                                 std::to_string(STREAM_MIX_MAXIMUM_HIDDEN) + " values");
 }
 
-bool int8Rows(const StreamOutput &to) { return to.layout >= LinearInput::Int8Tiles; }
+bool int8Rows(const StreamOutput &to) {
+  return to.layout == LinearInput::Int8Tiles || to.layout == LinearInput::Int8Tiles64;
+}
 
 // Binds the norm, its rows and their table or int8 rows, for which the rows stand in where they are read plain.
 PreparedInput bind(metal::BufferList &bindings, const StreamOutput &to, uint32_t hidden, uint32_t rows) {
@@ -29,7 +31,7 @@ PreparedInput bind(metal::BufferList &bindings, const StreamOutput &to, uint32_t
     requireBytes(to.scratch.input, gguf_prefill_int8_table_bytes(hidden, storage), "stream mix codes");
     requireBytes(to.scratch.sums, gguf_int8_tiles_sums_bytes(hidden, storage), "stream mix scales");
   } else if (table) {
-    if (to.layout != LinearInput::Table16) throw std::invalid_argument("a stream mix writes no such int8 rows");
+    if (!isTable16(to.layout)) throw std::invalid_argument("a stream mix writes no such int8 rows");
     requireTableScratch(to.scratch, to.layout, hidden, rows);
   }
   if (to.coded && !int8Rows(to)) throw std::invalid_argument("a stream mix leaves out rows that are read");
@@ -66,7 +68,8 @@ std::array<PreparedInput, 2> StreamMix::add(metal::CommandGraph &graph, const me
     const StreamOutput &to = pass.reads[i].to;
     std::ranges::copy(pass.reads[i].weights, params.read[i]);
     prepared[i] = bind(bindings, to, hidden, rows);
-    tables |= uint32_t{to.layout == LinearInput::Table16} << i;
+    tables |= uint32_t{to.layout == LinearInput::Table16} << i |
+              uint32_t{to.layout == LinearInput::Table16F} << (STREAM_MIX_BRANCHES + i);
     codes |= uint32_t{int8Rows(to)} << i;
     plain |= uint32_t{!to.coded} << i;
     if (int8Rows(to)) params.scale_inputs[i] = uint32_t(to.layout);

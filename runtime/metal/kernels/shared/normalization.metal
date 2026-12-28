@@ -434,5 +434,6 @@ NORM_RMS_TABLE(norm_rms_table16_decode_f32_input_e5_f32, gguf_sg::Table16, float
 NORM_RMS_TABLE(norm_rms_table16f_decode, gguf_sg::Table16F, bfloat, bfloat)
 NORM_RMS_TABLE(norm_rms_table16f_decode_f32, gguf_sg::Table16F, bfloat, float)
 NORM_RMS_TABLE(norm_rms_table16f_decode_e5, gguf_sg::Table16F, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS_TABLE(norm_rms_table16f_decode_e5_f32, gguf_sg::Table16F, bfloat, float, RmsEpsilonE5)
 NORM_RMS_TABLE(norm_rms_table16f_decode_f32_input_e5_f32, gguf_sg::Table16F, float, float, RmsEpsilonE5)
 #undef NORM_RMS_TABLE
