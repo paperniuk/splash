@@ -1637,8 +1637,8 @@ int moe(MetalBackend &backend) {
       Stats stats;
       MoeRun widest;
       uint32_t compared = 0, acrossKinds = 0;
-      // The column tile of the 8-row passes' column formats (moe_mma_column_format: IQ4_NL, and Q4_K, IQ4_XS and Q6_K
-      // beside Q4_0 down, which takes none) is reached by a one- or two-row route; the lanes' passes above check 8+
+      // The column tile of the 8-row passes (moe_mma_column_format; IQ4_NL, and Q4_K, IQ4_XS and Q6_K beside Q4_0
+      // down) is reached by a one- or two-row route; the lanes' passes above check 8+
       // rows. Run those cases at 1 and 2 rows against fp64 and require the column path to run (columnRuns).
       const bool columnCase = formats.find("iq4nl") != std::string::npos || formats.find("q40") != std::string::npos;
       if (kShape.selectionBias && columnCase) failures += columnRuns(backend, b, m, formats, products, stats);

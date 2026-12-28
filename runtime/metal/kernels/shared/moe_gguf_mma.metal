@@ -353,11 +353,7 @@ inline void moe_mma_projection(device bfloat *input, device const MoeTileDescrip
   // A tile of at most GGUF_COLUMN_ROWS live rows runs the column tile (kernels/common/gguf_column_tile.h), as
   // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
   // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
-  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile. Only the formats of
-  // moe_mma_column_format, each with its pair table (Q2_0's constant table, NVFP4's and IQ4_NL's codebooks):
-  // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
-  // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
-  // staged MMA.
+  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile (moe_mma_column_format).
   if (kMmaMoeColumnTiles && moe_mma_q20_pass<2>() && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
     float sums[GGUF_COLUMN_ROWS];
     column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
