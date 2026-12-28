@@ -444,10 +444,9 @@ int main(int argc, char **argv) {
         std::printf("Apple%u's kernel\n", device.appleGpuFamily);
         const DenseAttention attention(device);
         for (const Case &c : cases)
-          // Apple7/8 have no kernel of 128-wide heads, which only Pixtral's tower has.
           for (const uint32_t rows : {4U, 24U, 36U, 124U, 128U, 132U, 144U, 260U, 4100U})
             for (const Kind kind : {Kind::Random, Kind::Rising, Kind::Wide})
-              if (rows <= longest && (c.dimensions != 128 || !device.isApple7Or8()))
+              if (rows <= longest)
                 runCase(backend, attention, c, kind, rows);
         // From rows that are no whole tile of queries or of keys into their buffers.
         const Case rows96{"rows of heads of 96", 96, true};

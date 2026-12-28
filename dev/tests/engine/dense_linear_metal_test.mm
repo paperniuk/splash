@@ -319,7 +319,6 @@ void testOffsets(MetalBackend &backend, const DenseLinear &dense) {
   std::vector<float> shifted = randomBf16(size_t(DenseLinear::paddedRows(rows + shift)) * inputs, 1.0F);
   std::copy_n(x.begin(), size_t(rows) * inputs, shifted.begin() + size_t(shift) * inputs);
   for (const DenseEpilogue epilogue : kEpilogues) {
-    if (epilogue == DenseEpilogue::SiluGated && backend.capabilities().isApple7Or8()) continue;
     const size_t element = epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual ? 4 : 2;
     const MetalBuffer alone = sharedBuffer(backend, size_t(rows) * outputs * element);
     const MetalBuffer packed = sharedBuffer(backend, size_t(rows + shift) * outputs * element);
