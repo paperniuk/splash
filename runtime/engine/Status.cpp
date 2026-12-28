@@ -775,6 +775,13 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     }
     w.key("ane_ffn");
     writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
+    if (start.cacheIdentity.mixerGates)
+      w.object("ane_mixer", [&] {
+        const auto &m = sample.aneMixer;
+        w.field("state", m.state).field("mode", "gates").field("minimum_rows", ops::AneMixer::kMinimumRows)
+            .field("reason", m.reason).field("commands", m.commands).field("evaluations", m.evaluations)
+            .field("reruns", m.reruns).field("allocated_bytes", m.allocatedBytes).field("ane_ms", m.milliseconds);
+      });
     w.key("kv");
     writeKv(w, core.resources);
     w.key("state");

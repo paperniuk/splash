@@ -127,6 +127,7 @@ void writeModel(json::Writer &w, const ModelMemoryProfile &model) {
           .field("streamed_table_bytes", footprint.streamedTableBytes)
           .field("ane_ffn_bytes", footprint.aneFfnBytes)
           .field("state_staging_bytes", footprint.stateStagingBytes);
+      if (footprint.aneMixerBytes) w.field("ane_mixer_bytes", footprint.aneMixerBytes);
     });
   });
 }
@@ -150,6 +151,7 @@ void eachRuntimePart(const EngineMemoryBreakdown &budget, const auto &part) {
   part("runtime_overhead_reserve_bytes", "allocator/runtime reserve", budget.runtimeOverheadReserveBytes);
   part("streamed_table_bytes", "streamed table cache", budget.streamedTableBytes);
   part("ane_ffn_bytes", "Neural Engine split", budget.aneFfnBytes);
+  if (budget.aneMixerBytes) part("ane_mixer_bytes", "Neural Engine mixer", budget.aneMixerBytes);
   part("state_staging_bytes", "SSD cache state staging", budget.stateStagingBytes);
   part("host_held_back_bytes", "expert store above its floor at the start", budget.hostHeldBackBytes);
   part("fixed_runtime_bytes", "fixed runtime", budget.fixedRuntimeBytes);
@@ -303,7 +305,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.runtime.sharedPrefillPlannedAllocatedBytes,
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
            model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
-           footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
+           footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.aneMixerBytes, footprint.stateStagingBytes,
            footprint.hostHeldBackBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");

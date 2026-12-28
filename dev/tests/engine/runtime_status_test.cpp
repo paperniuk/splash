@@ -1026,6 +1026,16 @@ void testStreamedTableStatus() {
 // the chunks the GPU ran again.
 void testAneFfnStatus() {
   const auto memoryPlan = plan();
+  const StatusSample gated{.aneMixer = {"active", "", 2, 78, 0, 696303616, 455.5}};
+  RuntimeCacheIdentity identity;
+  identity.mixerGates = true;
+  const auto withGates = statusOf(memoryPlan, gated, {}, {}, identity);
+  require(withGates.find(R"("ane_mixer":{"state":"active","mode":"gates","minimum_rows":256,)") != std::string::npos &&
+              withGates.find(R"("commands":2,"evaluations":78,"reruns":0,"allocated_bytes":696303616)") !=
+                  std::string::npos &&
+              withGates.find(R"("ane_ffn":{"state":"off")") != std::string::npos &&
+              statusOf(memoryPlan, {}).find("ane_mixer") == std::string::npos,
+          "gate status overwrote the FFN split or appeared without opt-in");
   const auto status = [&](const AneFfnSnapshot &split, uint64_t reruns) {
     model::ModelTelemetry telemetry;
     telemetry.aneFfnReruns = reruns;

@@ -13,6 +13,7 @@
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/Linear.hpp"
 
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -291,6 +293,34 @@ uint32_t joined(MetalBackend &backend, const MetalBuffer &output, const std::vec
             {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
   run(backend, graph);
   return *contents<uint32_t>(status);
+}
+
+// A skipped host step grants no access to the ANE output. Once granted,
+// both signs of infinity and a NaN must be detected even under fast math.
+void mixerUnpack(MetalBackend &backend) {
+  constexpr uint32_t tile = ANE_FFN_TILE;
+  for (uint32_t ready : {0u, 1u}) {
+    for (uint16_t bits : {0x3c00, 0x7c00, 0xfc00, 0x7e00}) {
+      const bool finite = bits == 0x3c00;
+      std::vector<uint16_t> input(tile * tile, 0x7e00);
+      for (uint32_t c = 0; c < tile; ++c) input[c * tile] = bits;
+      const auto dst = filled(backend, 2 * tile * sizeof(uint16_t), kUntouched);
+      const auto status = filled(backend, sizeof(uint32_t), 0);
+      CommandGraph graph;
+      graph.add("ane_mixer_unpack",
+                {upload(backend, input), upload(backend, std::vector<float>{2.f}), dst, status,
+                 upload(backend, std::vector<uint32_t>{ready})},
+                AneMixerUnpackParams{tile, 1, tile, 2 * tile, tile, tile, 2 * tile},
+                {1, 1, 1}, {tile, ANE_FFN_TILE_ROWS, 1});
+      run(backend, graph);
+      if (*contents<uint32_t>(status) != (ready && !finite)) fail("incorrect mixer nonfinite status");
+      const uint16_t expected = ready && finite ? floatToBf16(2.0f) : 0;
+      const auto *out = contents<uint16_t>(dst);
+      for (uint32_t c = 0; c < tile; ++c)
+        if (out[c] != kUntouchedHalf || out[c + tile] != expected) fail("incorrect mixer unpack or offset");
+    }
+  }
+  section("mixer output permits and nonfinite detection");
 }
 
 // A value that is not finite sets the status word within the chunk's rows, and not past them.
@@ -1442,12 +1472,113 @@ void program(MetalBackend &backend) {
   cacheFiles(sum);
 }
 
+// Check both packed layouts against the GPU, including non-gate columns and a padded final row.
+void mixerGates(MetalBackend &backend) {
+  for (const uint32_t family : {7u, 8u, 9u, 10u, 11u}) {
+    DeviceCapabilities device;
+    device.appleGpuFamily = family;
+    unsetenv("SPLASH_ANE_MIXER");
+    if (AneMixer::enabled(device, true)) fail("mixer enabled without opt-in");
+    setenv("SPLASH_ANE_MIXER", "1", 1);
+    if (AneMixer::enabled(device, true) != (family <= 8) || AneMixer::enabled(device, false))
+      fail("mixer ignored the GPU family or --disable-ane");
+  }
+  unsetenv("SPLASH_ANE_MIXER");
+  if (!backend.capabilities().isApple7Or8() || ane::unavailable()) return;
+  using namespace gguf_reference;
+  constexpr uint32_t hidden = 256, rows = 257, width = 1024;
+  auto projection = [&](bool attention) {
+    BlockWeights blocks;
+    uint32_t offset = 0;
+    for (const uint32_t n : {512u, 256u, 256u}) {
+      const auto format = attention ? Q80 : Q4K;
+      const auto native = makeNative(format, n, hidden, rng, [] { return f2h(0.001f); });
+      const auto packed = repack(format, native, n, hidden, nullptr);
+      auto &s = blocks.segments.emplace_back(QuantizedSegment::planes(
+          format, n, hidden, upload(backend, packed.w0), MetalBuffer{}, upload(backend, packed.meta)));
+      s.columnOffset = offset;
+      offset += n;
+    }
+    return Projection(width, hidden, std::move(blocks));
+  };
+  Projection gdn = projection(false), attention = projection(true);
+  const std::array layers{AneMixer::Layer{&gdn, 0}, AneMixer::Layer{&attention, 128}};
+  attention.lora.rank = 1;
+  if (!AneMixer::unsupported(layers)) fail("mixer accepted a LoRA update");
+  attention.lora = {};
+  gdn.rotation.signs = filled(backend, hidden * sizeof(float), 0);
+  if (!AneMixer::unsupported(layers)) fail("mixer accepted rotated input");
+  gdn.rotation = {};
+
+  const Linear linear(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  const auto buffers = chunk(backend, rows, hidden);
+  fillRows(buffers, rows, [](uint64_t) { return 1.0f; }, hidden);
+  auto compute = [&](AneMixer *mixer) {
+    std::array<MetalBuffer, 2> out;
+    CommandGraph graph;
+    if (mixer && !mixer->begin(rows)) throw std::logic_error("mixer did not start");
+    for (uint32_t i = 0; i < layers.size(); ++i) {
+      out[i] = filled(backend, rows * width * 2, kUntouched);
+      const LinearBuffers b{.input = buffers.ffn.normalized, .output = out[i], .scratch = buffers.ffn.scratch};
+      const auto &input = *layers[i].input;
+      const auto plan = linear.plan(input, rows);
+      if (mixer) mixer->addInput(graph, i, linear, b, plan);
+      else linear.add(graph, b, input, plan);
+    }
+    run(backend, graph);
+    return out;
+  };
+  const auto gpu = compute(nullptr);
+  {
+    AneMixer mixer(backend, layers, {});
+    if (mixer.begin(AneMixer::kMinimumRows - 1)) fail("mixer accepted a short chunk");
+    const auto check = [&] {
+      const auto result = compute(&mixer);
+      if (!mixer.finish()) throw std::runtime_error(mixer.reason());
+      for (uint32_t i = 0; i < layers.size(); ++i) {
+        double ref = 0, diff = 0;
+        for (uint32_t j = 0; j < rows * width; ++j) {
+          const uint32_t c = j % width;
+          const bool gate = i ? c < 512 && c % 256 >= 128 : c >= 512 && c < 768;
+          const float a = bf16ToFloat(contents<uint16_t>(gpu[i])[j]);
+          const float b = bf16ToFloat(contents<uint16_t>(result[i])[j]);
+          if (!gate && a != b) throw std::runtime_error("a GPU column changed beside the ANE");
+          if (gate) {
+            ref += a * a;
+            diff += (a - b) * (a - b);
+          }
+        }
+        const double error = std::sqrt(diff / ref);
+        std::cout << (i ? "attention gate" : "GDN z") << " relative RMS error " << error << '\n';
+        if (!(error < 0.01)) fail("mixer gate error above 1%");
+      }
+    };
+    check();
+    if (mixer.allocatedBytes() > AneMixer::plannedBytes(layers) || !mixer.release() || mixer.allocatedBytes())
+      fail("mixer memory accounting or idle release");
+    mixer.restore(metal::admittedWithin);
+    check();
+    if (mixer.served().evaluations != 4) fail("wrong gate count after idle restore");
+  }
+  using Faults = ane::ProgramInstrumentation::Faults;
+  for (auto fault : {Faults{.throwingEnqueue = 1}, Faults{.failingEvaluation = 1}, Faults{.poisonedEvaluation = 2},
+                     Faults{.delayedEvaluation = 1, .delay = std::chrono::milliseconds(2500)}}) {
+    ane::ProgramInstrumentation::arm(fault);
+    AneMixer mixer(backend, layers, {});
+    compute(&mixer);
+    if (mixer.finish() || !mixer.retired() || mixer.begin(rows) || mixer.served().reruns != 1)
+      fail("a failed gate did not request a GPU rerun and stay off");
+    if (!mixer.release() || mixer.allocatedBytes()) fail("a stopped mixer retained its buffers");
+  }
+  section("FP16 mixer gate projections, idle restore and failures");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program" && mode != "mixer") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program|mixer\n";
     return 2;
   }
   try {
@@ -1459,6 +1590,9 @@ int main(int argc, char **argv) {
       for (const uint32_t hidden : {kHidden, kMuseHidden}) inputs(backend, signs, sign, hidden);
       weights(backend, signs, sign);
       join(backend);
+      mixerUnpack(backend);
+    } else if (mode == "mixer") {
+      mixerGates(backend);
     } else if (mode == "split") {
       split(backend);
     } else if (mode == "faults") {

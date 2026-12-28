@@ -70,6 +70,12 @@ struct AneFfnOutcome final {
   uint32_t context = 0, contextWithout = 0;
 };
 
+struct AneMixerSnapshot {
+  std::string state = "off", reason;
+  uint64_t commands = 0, evaluations = 0, reruns = 0, allocatedBytes = 0;
+  double milliseconds = 0;
+};
+
 struct AneFfnSnapshot {
   // Stopped: the split stopped while serving, and the GPU runs alone until the engine restarts.
   enum class State : uint8_t { Off, Split, Stopped };

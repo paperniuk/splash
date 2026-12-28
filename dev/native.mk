@@ -62,6 +62,7 @@ $T/lora-peft $(LIB) muse
 $T/lora-peft $(LIB) formats
 $(METAL_TEST_ENV) $T/ane-ffn $(LIB) kernels
 $T/ane-ffn $(LIB) split
+$T/ane-ffn $(LIB) mixer
 $T/ane-ffn $(LIB) faults
 $T/ane-ffn $(LIB) program
 $T/ane-program-faults $(LIB)

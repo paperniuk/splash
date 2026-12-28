@@ -64,6 +64,7 @@ struct StatusSample final {
   uint64_t pipelinesCreatedWhileServing = 0;
   MemoryGovernorSnapshot memoryGovernor;
   AneFfnSnapshot aneFfn;
+  AneMixerSnapshot aneMixer;
   ThermalState thermalState = ThermalState::Nominal;
   double loopMaxTickMilliseconds = 0.0;
   std::optional<model::SparseRowStats> streamedTable;

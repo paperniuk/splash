@@ -259,6 +259,8 @@ public:
   [[nodiscard]] bool ranks(uint32_t rows) const noexcept;
   // Segments [first, first + count), clipped, at their own columns, without the LoRA update.
   [[nodiscard]] Projection segmentView(size_t first, size_t count) const;
+  // The GPU columns beside an FP16 gate, at their original packed offsets. A zero head selects GDN.
+  [[nodiscard]] std::vector<Projection> mixerPasses(const metal::MetalBackend &backend, uint32_t head) const;
   // Whether leadingInputs() takes it: one unrotated quantized tensor, not itself a view.
   [[nodiscard]] bool takesPlaneViews() const noexcept;
   // The inputs a row of the planes holds if the projection reads only the first of them, else 0.

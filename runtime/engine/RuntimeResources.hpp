@@ -63,6 +63,7 @@ struct RuntimeCacheIdentity {
   // How every cached page and state was computed.
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
+  bool mixerGates = false;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
@@ -243,6 +244,7 @@ public:
   [[nodiscard]] bool aneFfnPending() const noexcept { return aneFfnPending_.has_value(); }
   void finishAneFfn(double prefillMilliseconds, model::RuntimeModel &runtime);
   [[nodiscard]] AneFfnSnapshot aneFfnSnapshot() const;
+  [[nodiscard]] AneMixerSnapshot aneMixerSnapshot() const;
   [[nodiscard]] std::optional<model::SparseRowStats> streamedTableStats() const;
   [[nodiscard]] std::optional<model::ExpertStoreStats> streamedExpertStats() const;
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
@@ -299,6 +301,8 @@ private:
   std::unique_ptr<KvPool> kvPool_;
   std::unique_ptr<engine::Cache> cache_;
   std::unique_ptr<ops::AneFfn> aneFfn_;
+  std::unique_ptr<ops::AneMixer> aneMixer_;
+  std::string mixerReason_;
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
   ReleasableMemory releasableMemory_;

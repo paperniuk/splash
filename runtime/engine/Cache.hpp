@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace splash::engine {
@@ -52,10 +54,14 @@ struct CacheLookup final {
 
 class Cache;
 
+// A mixer can retire once during serving. Its GPU rerun and all new
+// requests after that use a different cache key from the original path.
+enum class PrefillPath : uint8_t { Plain, Mixer, Fallback, Mixed };
+
 // A scheduling probe of one prompt; refresh() and lookup() must get the identity it was made from.
 class CacheProbe final {
 public:
-  [[nodiscard]] uint32_t cachedTokens() const noexcept { return cachedTokens_; }
+  [[nodiscard]] uint32_t cachedTokens() const noexcept;
   // None without a state. Read the chain only here: a reclaim may have taken blocks since the probe was made.
   [[nodiscard]] std::span<const uint64_t> restoredChain() const noexcept;
 
@@ -66,6 +72,7 @@ private:
   std::vector<uint64_t> blocks_;
   const Cache *owner_ = nullptr;
   uint64_t kvGeneration_ = 0;
+  PrefillPath path_ = PrefillPath::Plain;
   uint32_t cachedTokens_ = 0;
 };
 
@@ -294,6 +301,8 @@ public:
   Cache &operator=(const Cache &) = delete;
 
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
+  // The prefill accelerator was declined at startup or retired while serving.
+  void setPrefillFallback(std::function<bool()> probe) { prefillFallback_ = std::move(probe); }
   // False once a file stopped taking writes; its copies stay readable.
   [[nodiscard]] bool kvTierWritable() const noexcept { return tier_ && tier_->writable(); }
   // False also while the write budget is spent; Spill requests' writes ignore that budget.
@@ -370,6 +379,7 @@ public:
   void invalidateState(uint64_t block) noexcept { states_.invalidate(block); }
   // endRequest returns what remains of the request's spill commitment.
   void beginRequest(uint64_t requestId, KvMode mode = KvMode::Resident);
+  [[nodiscard]] bool prefillPathChanged(uint64_t requestId) const;
   void endRequest(uint64_t requestId);
 
   [[nodiscard]] SpillGate spillGate() const noexcept {
@@ -631,9 +641,15 @@ public:
 
 private:
   friend class CacheProbe;
+  std::function<bool()> prefillFallback_;
+  [[nodiscard]] PrefillPath prefillPath() const {
+    if (!prefillFallback_) return PrefillPath::Plain;
+    return prefillFallback_() ? PrefillPath::Fallback : PrefillPath::Mixer;
+  }
+  [[nodiscard]] BlockIdentity blockKey(uint64_t begin, PromptIdentity identity, PrefillPath path) const noexcept;
   // Matches on from blocks.back(), from the root when empty, and appends each block found; returns the pages hashed.
   size_t extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
-                     PromptIdentity identity) const;
+                     PromptIdentity identity, PrefillPath path) const;
   // The tokens up to the deepest of these blocks that holds a state.
   [[nodiscard]] uint32_t stateTokens(std::span<const uint64_t> blocks) const;
 
@@ -647,6 +663,7 @@ private:
     uint32_t unclearedEnd = 0;
     std::vector<uint64_t> cachedBlocks;
     KvMode mode = KvMode::Resident;
+    PrefillPath prefillPath = PrefillPath::Plain;
     // The last cut page list, and the first page changed since.
     uint64_t revision = 0;
     uint32_t firstChanged = 0;

@@ -8,6 +8,7 @@
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
+#include "ops/AneMixer.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 
@@ -138,6 +139,7 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  ops::AneMixer *aneMixer = nullptr;
 };
 
 // The key measured step costs are kept under: all they depend on.
@@ -165,6 +167,8 @@ loadModel(metal::MetalBackend &backend,
 
 // The FFN layers of a target whose every layer's FFN is dense, else none.
 [[nodiscard]] std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model);
+// Empty for dense, ungated or looped targets.
+[[nodiscard]] std::vector<ops::AneMixer::Layer> aneMixerLayers(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,

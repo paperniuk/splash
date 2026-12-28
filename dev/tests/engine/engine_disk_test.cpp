@@ -1586,6 +1586,43 @@ void testAsyncRestoreLifecycle() {
   }
 }
 
+// A successful read that outlives the mixer must retry on the GPU without
+// promoting or discarding the old path's state.
+void testMixerRetiresDuringDiskRestore() {
+  bool fallback = false;
+  test::TestKvStorage storage(128, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  cache.setPrefillFallback([&] { return fallback; });
+  Executor executor;
+  Events events;
+  engine::Engine engine(test::engineConfig(), cache, executor, events);
+  guardReleases(storage, engine);
+  const std::vector<uint32_t> prompt(65, 17);
+  publishDiskState(cache, prompt);
+  engine.submit(request(1, prompt));
+  static_cast<void>(engine.tick(0));
+  require(executor.diskReads == 1 && executor.lastRestoredTokens == 64 && events.starts.empty(),
+          "the mixer prefix was not being restored");
+
+  fallback = true;
+  executor.restoreControl->ready = true;
+  runUntilIdle(engine);
+  require(events.starts == std::vector<uint32_t>{0} && events.startsFound.front().reuseEnd == ReuseEnd::NothingMatched &&
+              executor.prefillRows == 65 && cache.snapshot().stateCache.promotions == 0,
+          "the GPU accepted the old prefix or reported a failed disk read");
+  engine.submit(request(2, prompt));
+  runUntilIdle(engine);
+  require(events.completedCount == 2 && events.starts == std::vector<uint32_t>{0, 64} &&
+              events.startsFound.back().stateSource == StateSource::Memory && executor.prefillRows == 66 &&
+              executor.diskReads == 1,
+          "the next GPU request did not reuse its own prefix");
+  fallback = false;
+  const auto original = cache.lookup(prompt, {});
+  require(original.resumeBoundary() == 64 && !original.state->state()->residentBytes(),
+          "the mixer prefix did not survive on disk");
+}
+
 // A stop of a lane that has output and is restoring its state from disk
 // waits for the read to drain, then finishes as Stop.
 void testStopWhileRestoringFinishesAfterTheRestore() {
@@ -2618,6 +2655,7 @@ std::span<const test::TestCase> diskTests() {
       {"testNothingInFlightIsNotPending", testNothingInFlightIsNotPending},
       {"testKvGrowthProceedsThroughDemotion", testKvGrowthProceedsThroughDemotion},
       {"testAsyncRestoreLifecycle", testAsyncRestoreLifecycle},
+      {"testMixerRetiresDuringDiskRestore", testMixerRetiresDuringDiskRestore},
       {"testStopWhileRestoringFinishesAfterTheRestore", testStopWhileRestoringFinishesAfterTheRestore},
       {"testDiskHitWithNoActiveMemory", testDiskHitWithNoActiveMemory},
       {"testABatchRefusalOfNothingOnItsWayBackHoldsNoOne", testABatchRefusalOfNothingOnItsWayBackHoldsNoOne},

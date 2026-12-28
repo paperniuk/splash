@@ -28,6 +28,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneMixer;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -303,6 +304,7 @@ struct QwenTargetPrefillChunk final {
   std::span<const QwenTargetPrefillSequence> sequences;
   uint32_t rows = 0;
   const QwenTargetDecodeBuffers *decode = nullptr;
+  ops::AneMixer *aneMixer = nullptr;
 };
 
 // The layers [first, end) of one pass; the first pass begins the chunks' rows and the last ends them.
@@ -500,6 +502,7 @@ protected:
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
     ops::AneFfn *aneFfn = nullptr;
+    ops::AneMixer *aneMixer = nullptr;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -597,7 +600,8 @@ protected:
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end && !steps.front().aneMixer)
+        steps.front().graph.split();
     }
     for (size_t at = 0; split && at < steps.size(); ++at) endLayer(at, range.end - 1);
     std::vector<metal::MetalBuffer> outputs;
@@ -628,6 +632,8 @@ protected:
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
+  void addMixerInput(PrefillStep &step, const ops::Projection &input, ops::PreparedInput normalized,
+                     const metal::MetalBuffer &packed) const;
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,

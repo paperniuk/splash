@@ -40,6 +40,7 @@ struct ActualMemoryReport {
     uint64_t spilledKvTableBytes = 0;
     uint64_t stateStagingBytes = 0;
     uint64_t aneFfnBytes = 0;
+    uint64_t aneMixerBytes = 0;
     // Host memory outside Metal's (--ple-memory).
     uint64_t streamedTableBytes = 0;
 

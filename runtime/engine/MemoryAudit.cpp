@@ -68,6 +68,7 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
       {"spilled KV readers' tables", actual.spilledKvTableBytes, budget.kvSpill.tableBytes},
       {"state staging", actual.stateStagingBytes, budget.stateStagingBytes},
       {"Neural Engine split", actual.aneFfnBytes, budget.aneFfnBytes},
+      {"Neural Engine mixer", actual.aneMixerBytes, budget.aneMixerBytes},
   };
   for (const Category &category : categories) {
     if (category.actual > category.planned) {

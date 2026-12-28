@@ -2399,8 +2399,30 @@ IOSurfaces, in a pipeline of the planes' format (`ANE_FFN_CONSTANT_FORMAT`), and
 adds the ANE's partial down projection to its own. A shared event for each step
 of the command orders its evaluations between the GPU's packing and that join
 inside the one prefill command (`metal::EventStep`); each signal ends a Metal
-command buffer, so the queue holds 512. MoE targets, the mixers and decode stay on the
-GPU.
+command buffer, so the queue holds 512. The dense split leaves MoE experts,
+mixers and decode on the GPU.
+
+On M1 and M2, `SPLASH_ANE_MIXER=1` enables a separate FP16 path for the
+GDN z and attention output gate projections of eligible Qwen MoE models.
+It applies to whole prefill commands of one chunk with at least 256 rows.
+Shorter chunks, partial passes, the last layer when only selected rows are
+needed, and decode use the GPU. Looped models, mixer projections with a LoRA
+update or input rotation, and incompatible weight layouts stay on the GPU.
+
+The GPU packs normalized rows into one FP16 surface. A host step starts
+one evaluation while Metal writes the remaining columns of that layer.
+Only a successful report allows the GPU to read the output and reuse the
+input. A timeout, failed evaluation or nonfinite gate retires the mixer
+and replays the uncommitted command on the GPU. The persistent cache
+separates this mode from ordinary prefill. After retirement the engine
+rechecks pending restores and isolates pages that crossed the change.
+
+The gate weights and scratch use about 664 MiB on Qwen4-35B-A3B. The
+memory plan accounts for them before enabling offload. Idle release drops
+the surfaces, which are rebuilt from the restored weights. When requested
+on an eligible device and a model without a dense FFN split, `/status`
+reports `ane_mixer` separately from `ane_ffn`. Check `state`, `reason`,
+`allocated_bytes`, `evaluations` and `reruns` to see what actually ran.
 
 A dense FFN whose output passes a post norm before it adds to the residual
 (Muse Glimmer's) splits too (`AneFfn::End::PostNorm`, from the layout's

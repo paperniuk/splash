@@ -453,6 +453,76 @@ void testProbeBindsImageIdentity() {
           "matching image probe lost its cached prefix");
 }
 
+void testPrefillFallbackSeparatesPrompts() {
+  bool fallback = false;
+  test::TestKvStorage storage{8, 100, 1};
+  KvPool pool{storage, 8};
+  engine::Cache cache{pool, nullptr, nullptr};
+  cache.setPrefillFallback([&] { return fallback; });
+  const std::vector<uint32_t> prompt(65, 77);
+  const auto publish = [&](uint64_t id) {
+    cache.beginRequest(id);
+    require(admitTokens(cache, id, 64).granted(), "KV pages were not acquired");
+    const auto block = test::publishBlocks(cache, id, prompt, 64);
+    cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
+    cache.endRequest(id);
+  };
+  publish(1);
+  CacheProbe probe = cache.probe(prompt, {});
+  require(probe.cachedTokens() == 64, "accelerated prefill missed its own state");
+  fallback = true;
+  require(probe.cachedTokens() == 0 && probe.restoredChain().empty() &&
+              cache.lookup(prompt, {}, &probe).resumeBoundary() == 0,
+          "a probe restored the accelerator's state after it stopped");
+  cache.refresh(probe, prompt, {});
+  require(probe.cachedTokens() == 0, "a refreshed probe crossed a change in prefill mode");
+  publish(2);
+  require(cache.lookup(prompt, {}).resumeBoundary() == 64, "GPU fallback missed its own state");
+  cache.refresh(probe, prompt, {});
+  require(probe.cachedTokens() == 64 && cache.lookup(prompt, {}, &probe).resumeBoundary() == 64,
+          "a refreshed probe missed the new GPU prefix");
+  const ImageSpan image{0, 32, 1, 1, 101, 202};
+  require(cache.lookup(prompt, {{}, {123, 456}}).kvBoundary == 0 &&
+              cache.lookup(prompt, {std::span(&image, 1), {}}).kvBoundary == 0,
+          "the prefill path replaced the request's cache salt or image identity");
+
+  // A mixed continuation can neither match a fresh all-GPU request nor
+  // extend the prefix an accelerator can restore after a restart.
+  const std::vector<uint32_t> partial(65, 78);
+  fallback = false;
+  cache.beginRequest(3);
+  require(admitTokens(cache, 3, 64).granted(), "KV pages were not acquired");
+  const auto first = test::publishBlocks(cache, 3, partial, 32);
+  cache.publishCompositeState(first, std::make_shared<TestState>(100), false);
+  fallback = true;
+  const auto tail = test::publishBlocks(cache, 3, partial, 64);
+  cache.publishCompositeState(tail, std::make_shared<TestState>(100), false);
+  cache.endRequest(3);
+  require(cache.lookup(partial, {}).kvBoundary == 0, "GPU fallback restored a mixed prompt");
+  fallback = false;
+  require(cache.lookup(partial, {}).kvBoundary == 32, "the accelerator matched a GPU continuation");
+
+  // A short lane in a larger prefill can still have a partial first page
+  // when another command retires the mixer.
+  const std::vector<uint32_t> shortLane(33, 79);
+  cache.beginRequest(4);
+  require(admitTokens(cache, 4, 32).granted(), "KV page was not acquired");
+  cache.publishCommittedBlocks(4, shortLane, 16, {});
+  cache.beginRequest(5);
+  require(admitTokens(cache, 5, 32).granted(), "second lane did not acquire its own KV page");
+  cache.publishCommittedBlocks(5, shortLane, 8, {});
+  fallback = true;
+  const auto mixed = test::publishBlocks(cache, 4, shortLane, 32);
+  require(test::publishBlocks(cache, 5, shortLane, 32) != mixed,
+          "concurrent mixed lanes traded KV pages computed across different prefill boundaries");
+  cache.endRequest(5);
+  cache.publishCompositeState(mixed, std::make_shared<TestState>(100), false);
+  cache.endRequest(4);
+  require(cache.lookup(shortLane, {}).kvBoundary == 0, "GPU fallback matched a mixed first page");
+  fallback = false;
+  require(cache.lookup(shortLane, {}).kvBoundary == 0, "the accelerator matched a mixed first page");
+}
+
 // A cache salt keys the first block: salted and unsalted prompts never match each other.
 void testCacheSaltSeparatesPrompts() {
   const CacheSalt red{0x1111, 0x2222}, blue{0x3333, 0x4444};
@@ -10875,6 +10945,7 @@ int main() {
     testProbeRechecksStateChanges();
     testProbeFallsBackWhenKvChanges();
     testProbeBindsImageIdentity();
+    testPrefillFallbackSeparatesPrompts();
     testCacheSaltSeparatesPrompts();
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();

@@ -156,6 +156,25 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   return result;
 }
 
+std::vector<Projection> Projection::mixerPasses(const metal::MetalBackend &backend, uint32_t head) const {
+  if (weights_.segments.size() != 3 || rotation || lora || planeInputs_)
+    throw std::invalid_argument("a mixer gate needs three unmodified segments");
+  // Keep the float rows (GDN beta/alpha) in a separate pass. A dense projection still rejects gaps.
+  if (!head) return {segmentView(0, 1), segmentView(2, 1)};
+  const Projection interleaved = segmentView(0, 1);
+  const uint32_t columns = weights_.segments.front().outputSize;
+  if (columns % 2 || (columns / 2) % head)
+    throw std::invalid_argument("incomplete query/gate pair");
+  Projection queries = interleaved;
+  queries.weights_.segments.clear();
+  for (uint32_t col = 0; col < columns; col += 2 * head) {
+    const Projection view = interleaved.rows(backend, {{col, head}});
+    auto &q = queries.weights_.segments.emplace_back(view.blocks().segments.front());
+    q.columnOffset = col;
+  }
+  return {std::move(queries), segmentView(1, 1), segmentView(2, 1)};
+}
+
 Projection Projection::leadingBits() const {
   Projection result = *this;
   for (QuantizedSegment &s : result.weights_.segments)
