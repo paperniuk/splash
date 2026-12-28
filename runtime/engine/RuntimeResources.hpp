@@ -64,6 +64,7 @@ struct RuntimeCacheIdentity {
   std::string_view cachedStates = "int8";
   ops::Int8Activations activations = ops::Int8Activations::On;
   bool mixerGates = false;
+  uint32_t mixerGpuPrefixTokens = 0;
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,

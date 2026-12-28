@@ -830,6 +830,26 @@ uint64_t decodeBytes(const model::RuntimeGeometry &geometry, model::DecodeTensor
   return model::decodeTensorBytes(geometry, plansOf())[static_cast<uint32_t>(tensor)];
 }
 
+void checkMixerPrefix() {
+  auto layout = model::kQwen4_35BLayout;
+  std::array<model::QwenTargetPrefillSequence, 2> sequences{};
+  model::QwenTargetPrefillChunk chunk{};
+  chunk.sequences = sequences;
+  chunk.rows = 512;
+  for (auto &s : sequences) s.rows = 256;
+  sequences[1].rowBegin = 256;
+  require(!chunk.pastDensePrefix(layout) && chunk.pastDensePrefix(model::Qwen3_6MoeLayout{}),
+          "the dense prefix must protect only targets with a block index");
+  const uint32_t prefix = layout.indexerTokens();
+  sequences[0].chunk.committed_tokens = prefix + 256;
+  sequences[1].chunk.committed_tokens = prefix - 1;
+  require(!chunk.pastDensePrefix(layout), "one resumed lane crossing the dense boundary must keep both on the GPU");
+  sequences[1].chunk.committed_tokens = prefix;
+  require(chunk.pastDensePrefix(layout), "the first chunk after the dense prefix lost mixer offload");
+  layout.indexerTopBlocks *= 2;
+  require(!chunk.pastDensePrefix(layout), "the mixer ignored the model's block budget");
+}
+
 // A block-sparse target's index tables lie beside its page tables; a target without a block index has none.
 void checkIndexTables() {
   const auto geometry = [](const model::LoadedModel &loaded) {
@@ -1218,6 +1238,7 @@ int main() {
     checkDraftGateScratch(loadedModel<model::Qwen4ExpWeights>());
     checkDraftGateScratch(loadedModel<model::MuseGlimmerWeights>());
     checkYarnGeometry();
+    checkMixerPrefix();
     checkIndexTables();
     checkSpilledKvGeometry();
     checkArenasWithoutGdnLayers();

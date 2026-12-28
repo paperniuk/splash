@@ -540,6 +540,13 @@ void testPersistentCacheNamespace() {
   gated.buildId = "another build";
   require(mixerName != name && persistentCacheNamespace(gated, model.stateLayout) == mixerName,
           "mixer gates shared the GPU namespace or lost their own after a rebuild");
+  gated.mixerGpuPrefixTokens = 2048;
+  const auto prefix = persistentCacheNamespace(gated, model.stateLayout);
+  gated.mixerGpuPrefixTokens = 4096;
+  require(prefix != mixerName && persistentCacheNamespace(gated, model.stateLayout) != prefix,
+          "different GPU prefixes shared a mixer cache");
+  gated.mixerGates = false;
+  require(persistentCacheNamespace(gated, model.stateLayout) == name, "the mixer prefix changed the GPU-only cache");
   // Format 3's name was 0b4ff9eaa3b883eed2a98ac9a4fc5b93: 1.9.1 wrote copies computed from misread experts under it.
   require(name == "615aee96cea4ae32683cf4f7085586e4" &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout) == name &&

@@ -2153,7 +2153,8 @@ struct Runtime::Impl {
       model.sequences = sequences[c];
     }
     // A GPU retry must be able to restart at the embeddings. A later pass has overwritten its inputs.
-    if (mixer && begins && ends && modelChunks.size() == 1 && mixer->begin(modelChunks.front().rows))
+    if (mixer && begins && ends && modelChunks.size() == 1 && modelChunks.front().pastDensePrefix(geometry.target) &&
+        mixer->begin(modelChunks.front().rows))
       modelChunks.front().aneMixer = mixer;
     const std::vector<MetalBuffer> finalHidden =
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);

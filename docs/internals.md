@@ -2409,6 +2409,13 @@ Shorter chunks, partial passes, the last layer when only selected rows are
 needed, and decode use the GPU. Looped models, mixer projections with a LoRA
 update or input rotation, and incompatible weight layouts stay on the GPU.
 
+For block-sparse targets the GPU also computes the gates of the initial
+dense history. On Qwen4-35B-A3B this covers 512 blocks of 4 tokens. A
+chunk can use the ANE once every sequence has that many committed tokens,
+including tokens restored from cache. This keeps FP16 rounding out of the
+initial state and block index. Later gates can still change greedy output.
+The persistent cache distinguishes the length of this GPU prefix.
+
 The GPU packs normalized rows into one FP16 surface. A host step starts
 one evaluation and waits for its report. Meanwhile the GPU computes the
 other columns and runs the GDN scan or the attention split. The graph

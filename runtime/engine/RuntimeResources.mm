@@ -576,7 +576,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
               << ' ' << rope.originalContextTokens << '\n';
   // Left out for auto, too. bf16 activations compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
-  if (identity.mixerGates) canonical << "mixer gates fp16 v1 " << ops::AneMixer::kMinimumRows << '\n';
+  if (identity.mixerGates) {
+    canonical << "mixer gates fp16 v1 " << ops::AneMixer::kMinimumRows << '\n';
+    if (identity.mixerGpuPrefixTokens) canonical << "mixer gpu prefix " << identity.mixerGpuPrefixTokens << '\n';
+  }
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -1044,6 +1047,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.activations = operators.linear().int8Activations();
     // Decide once, before opening a persistent cache or allocating any gate surfaces.
     cacheIdentity.mixerGates = !splitModel.dense && ops::AneMixer::enabled(device, config.aneFfn.enabled);
+    if (const auto &sparse = config.model.capabilities.sparseKv)
+      cacheIdentity.mixerGpuPrefixTokens = sparse->denseHistoryTokens;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
