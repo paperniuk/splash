@@ -42,10 +42,11 @@ void requirePlaneViews(const Projection &p) {
   throw std::invalid_argument("a view of leading inputs takes one unrotated quantized tensor, not a view");
 }
 
-LinearInput int8TileInput(const Projection &p) {
+LinearInput int8TileInput(const KernelCalibration &calibration, const Projection &p) {
   LinearInput layout = LinearInput::Plain;
   for (const QuantizedSegment &s : p.blocks().segments) {
-    const LinearInput own = s.isFloat() ? LinearInput::Plain : int8PrefillInput(s.kernelFormat());
+    const LinearInput own =
+        int8PrefillTakes(calibration, s) ? int8PrefillInput(s.kernelFormat()) : LinearInput::Plain;
     if (own < LinearInput::Int8Tiles || (layout != LinearInput::Plain && own != layout)) return LinearInput::Plain;
     layout = own;
   }
@@ -312,7 +313,8 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   if (const uint32_t first = apple7::decodePassRows(calibration_, step_, w, unit, &p, gate))
     return LinearPlan(plan({w.matrix, first, w.epilogue}, p, gate),
                       plan({w.matrix, w.rows - first, w.epilogue}, p, gate));
-  LinearConfig selection = selectProjection(calibration_, int8Activations_, step_, selected, unit);
+  LinearConfig selection = selectProjection(calibration_, p.bf16Inputs ? Int8Activations::Off : int8Activations_, step_,
+                                            selected, unit);
   // Only the prefill tiles can run a view of leading inputs.
   if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8)
     selection = {.tile = LinearTile::GgufPrefill, .mmaPrefill = mma()};
@@ -320,7 +322,8 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   if (p.planOutputs() && p.blocks().segments.size() == 1 && selection.mmaPrefill) selection.splits = 1;
   LinearPlan plan(w, selection, p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
-  if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora) plan.int8Input_ = int8TileInput(p);
+  if (selection.tile == LinearTile::GgufPrefillInt8 && !p.rotation && !p.lora)
+    plan.int8Input_ = int8TileInput(calibration_, p);
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufMatrixInt8)
     Int8PathsTaken::mark(taken_->everyStep);
   else if (taken_ && config.tile == LinearTile::GgufPrefillInt8)

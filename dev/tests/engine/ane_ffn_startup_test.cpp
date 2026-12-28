@@ -3,6 +3,7 @@
 #include "Supervision.hpp"
 #include "TestChecks.hpp"
 #include "TestModel.hpp"
+#include "TestRegistry.hpp"
 #include "TestStderr.hpp"
 #include "ane/Program.hpp"
 #include "engine/AneFfnStartup.hpp"
@@ -15,7 +16,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
-#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,6 +24,8 @@
 #include <vector>
 
 namespace {
+
+constexpr std::string_view testArea = "ane-ffn-startup";
 
 using namespace splash;
 using namespace splash::engine;
@@ -112,7 +114,7 @@ ChunkTimings timedChunks(double most, uint32_t top = AneFfn::kMaximumRows) {
 AneFfnPrepared preparedSplit(bool timed, double most, uint32_t top = AneFfn::kMaximumRows) {
   AneFfnPrepared prepared;
   if (timed) prepared.chunks = timedChunks(most, top);
-  prepared.error = 0.025;
+  prepared.verified = {0.025, 100.0};
   return prepared;
 }
 // Seven units split chunks from 603 rows, not six's 553.
@@ -145,13 +147,15 @@ struct Fake {
   uint32_t units = 34, layers = 64;
   double mixer = 2.0;
   std::function<Timings()> time = measured;
+  // The full chunk on the GPU alone, as timedChunks() has it.
+  double alone = 20.0;
   // The full chunk at the units calibration first chooses.
   std::function<double(uint32_t)> timeAt = [](uint32_t) { return 15.5; };
   // One share's program holds functions to 2048 rows, both shares' to 1024.
   std::function<AneFfnPrepared(AneFfn::Shares, bool)> prepare = [](AneFfn::Shares shares, bool timed) {
     AneFfnPrepared prepared;
     if (timed) prepared.chunks = shares.twoSteps ? timedChunks(8.0, AneFfn::kTwoStepRows) : timedChunks(15.5);
-    prepared.error = 0.025;
+    prepared.verified = {0.025, 100.0};
     return prepared;
   };
   // This Mac's calibration as the model keeps it, and what the start recalled and remembered.
@@ -196,6 +200,7 @@ struct Fake {
       timed.mixer = 0.0;
       return timed;
     };
+    result.timeAlone = [this] { return alone; };
     result.timeAt = [this](uint32_t aneUnits) {
       timedUnits.push_back(aneUnits);
       return Timing{aneUnits / 34.0, 0.0, timeAt(aneUnits), time().gpuAlone};
@@ -310,7 +315,7 @@ bool pending(const Fake &fake, const Started &started, uint32_t maxAneUnits) {
 }
 
 // --disable-ane says so only where the split could run.
-void testOff() {
+TEST(Off) {
   Fake fake;
   Started started = start(fake, {.enabled = false});
   require(started.start.outcome.kind == Kind::Off && nothingStarted(fake, started) && !fake.asked &&
@@ -325,7 +330,7 @@ void testOff() {
 }
 
 // No dense FFN layers: no line. Layers the split does not take, or no private interface: the reason.
-void testUnsupported() {
+TEST(Unsupported) {
   Fake fake;
   fake.dense = false;
   Started started = start(fake);
@@ -357,7 +362,7 @@ void testUnsupported() {
 
 // A --max-context no split leaves warns with the most any split leaves; one the GPU alone does not hold fails the
 // start.
-void testRefusedContext() {
+TEST(RefusedContext) {
   Fake fake;
   const uint32_t without = contextWith(0), most = contextWith(fake.bytes(2));
   require(most < without, "the split's memory does not come out of the KV cache");
@@ -382,7 +387,7 @@ void testRefusedContext() {
 }
 
 // A split half of whose units leave less than half of the GPU alone's context is refused before anything is timed.
-void testRefusedAutomatic() {
+TEST(RefusedAutomatic) {
   Fake fake;
   while (2 * contextWith(fake.bytes(17)) >= contextWith(0)) fake.unitBytes += 8 * kMiB;
   require(2 * contextWith(fake.bytes(16)) >= contextWith(0), "16 units do not leave half of the context");
@@ -409,7 +414,7 @@ void testRefusedAutomatic() {
 }
 
 // A plan's other memory can refuse a split that it would hold without.
-void testRefusalIsArithmetic() {
+TEST(RefusalIsArithmetic) {
   Fake fake;
   const auto beside = [](uint64_t other) { return [other](uint64_t bytes) { return planMemory(bytes + other); }; };
   const uint32_t least = contextWith(fake.bytes(2)), lessBeside = contextWith(fake.bytes(2) + kGiB);
@@ -447,7 +452,7 @@ void testRefusalIsArithmetic() {
 }
 
 // A start that may split only decides: it leaves the split pending with the plan of the largest split.
-void testPending() {
+TEST(Pending) {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
   const uint32_t most = fake.largestUnits();
@@ -481,7 +486,7 @@ void testPending() {
           "a relaunch's start did not carry the context it was asked to leave");
 }
 
-void testFinishingAStartNotPendingThrows() {
+TEST(FinishingAStartNotPendingThrows) {
   struct Case {
     std::string name;
     Fake fake;
@@ -511,7 +516,7 @@ void testFinishingAStartNotPendingThrows() {
 }
 
 // The start adopts the largest split's plan; its finish calibrates, remembers and logs the context served.
-void testAutomaticContext() {
+TEST(AutomaticContext) {
   Fake fake;
   const Ran ran = run(fake);
   const AneFfnOutcome &outcome = ran.outcome();
@@ -540,7 +545,7 @@ void testAutomaticContext() {
 }
 
 // The context is the largest split's, whatever the start or its finish makes of the split.
-void testDeterministicContext() {
+TEST(DeterministicContext) {
   const auto noGain = [] {
     Timings timings = measured();
     timings.gpuAlone = 14.0;
@@ -608,7 +613,7 @@ void testDeterministicContext() {
 }
 
 // The split takes at most the units whose plan holds --max-context.
-void testExplicitContext() {
+TEST(ExplicitContext) {
   Fake fake;
   const uint32_t context = contextWith(fake.bytes(5));
   const Ran ran = run(fake, {}, {context});
@@ -621,7 +626,7 @@ void testExplicitContext() {
 }
 
 // A relaunch holds the context the server's first engine served, its split at most the units whose plan holds that.
-void testRelaunchContext() {
+TEST(RelaunchContext) {
   const auto relaunch = [](uint32_t context) { return RequestedContext{.tokens = context, .relaunch = true}; };
   const auto mostHolding = [](uint32_t context) {
     uint32_t aneUnits = 33;
@@ -674,7 +679,7 @@ void testRelaunchContext() {
 
 // A failure leaves the GPU alone and nothing remembered; cancellation or a backend that stopped serving ends the
 // finish.
-void testFailures() {
+TEST(Failures) {
   Fake fake;
   fake.time = []() -> Timings { throw std::runtime_error("calibration timings are not usable"); };
   Ran ran = run(fake);
@@ -719,7 +724,7 @@ void testFailures() {
 
 // A command that ran out of GPU memory is CommandMemory at any step, which no start retries; any other failed command
 // is Internal.
-void testACommandOutOfMemoryIsCommandMemory() {
+TEST(ACommandOutOfMemoryIsCommandMemory) {
   using FailureKind = protocol::StartFailureKind;
   for (const bool setup : {false, true}) {
     for (const bool outOfMemory : {true, false}) {
@@ -773,7 +778,7 @@ void testACommandOutOfMemoryIsCommandMemory() {
 }
 
 // No gain remembers nothing: one start beside other work must not decide for every later one.
-void testNoGain() {
+TEST(NoGain) {
   Fake fake;
   fake.time = [] {
     Timings timings = measured();
@@ -801,7 +806,7 @@ void testNoGain() {
 }
 
 // The mixer is the prefill's milliseconds a layer less the GPU alone's FFN layer, and none where that is less.
-void testTheMixerComesFromThePrefill() {
+TEST(TheMixerComesFromThePrefill) {
   Fake fake;
   Started started = start(fake);
   Finished finished = finish(fake, started, (18.990 + 10.0) * 64);
@@ -841,7 +846,7 @@ void testTheMixerComesFromThePrefill() {
 }
 
 // Two steps take every command from AneFfn::kTwoStepRows, whatever one step's least rows.
-void testTwoStepsFromFixedRows() {
+TEST(TwoStepsFromFixedRows) {
   require(Fake{}.largestUnits() >= 13, "the plan does not hold the 13 units two steps choose");
   Fake fake;
   fake.time = pipelined;
@@ -885,7 +890,7 @@ void testTwoStepsFromFixedRows() {
           "a start did not set up two steps from 1024 rows beside one step from 897: " + text(fake.preparations));
 }
 
-void testApple9Refusal() {
+TEST(Apple9Refusal) {
   Fake fake;
   fake.time = pipelined;
   fake.mixer = 10.0;
@@ -902,7 +907,7 @@ void testApple9Refusal() {
 
 // A refused Apple7/8 split tries a smaller two-step share or one step alone.
 // The split that prepares serves again after recall.
-void testApple7Calibration() {
+TEST(Apple7Calibration) {
   for (const bool oneStepOnly : {false, true}) {
     Fake fake;
     fake.simdgroupMma = true;
@@ -949,7 +954,7 @@ void testApple7Calibration() {
 // Two steps the Neural Engine refuses give way to one step, whose chunks then gain too little: the start ends with no
 // gain and counts the refusal, so the next start calibrates again and a second such start leaves the GPU alone at
 // Calibration::kRefusals, as a split refused outright does (testARefusedSplitIsNotCalibratedInALoop).
-void testTwoStepsThatGaveWayCountTheirRefusal() {
+TEST(TwoStepsThatGaveWayCountTheirRefusal) {
   Fake fake;
   fake.simdgroupMma = true;
   fake.time = pipelined;
@@ -982,11 +987,8 @@ void testTwoStepsThatGaveWayCountTheirRefusal() {
           "a start after two refusals in a row calibrated again: " + ran.log);
 }
 
-// Two steps run only where a command of them queues no more evaluations than the Neural Engine holds in flight
-// (AneFfn::fits): a model of 64 FFN layers takes them beside a mixer of 10 ms, one of 65 does not, and its split,
-// one share in the program of one share, timed to 2048 rows, records none. Without two steps one step may take
-// chunks from 1,024 rows or more: here from 1,100.
-void testTwoStepsOnlyWhereTheyFit() {
+// Two steps run only where the Neural Engine holds a command's evaluations in flight (AneFfn::fits): 64 layers, not 65.
+TEST(TwoStepsOnlyWhereTheyFit) {
   for (const uint32_t layers : {64u, 65u}) {
     Fake fake;
     fake.layers = layers;
@@ -1020,7 +1022,7 @@ void testTwoStepsOnlyWhereTheyFit() {
 }
 
 // Each kind of command stands on its own: two steps serve alone where no one-step chunk splits, and are remembered so.
-void testTwoStepsStandAlone() {
+TEST(TwoStepsStandAlone) {
   // Within 1.02 of the GPU alone's 10.0 ms at 1,024 rows, not at 1,023.
   const auto from1024 = [](AneFfn::Shares shares, bool timed) {
     AneFfnPrepared prepared;
@@ -1041,7 +1043,7 @@ void testTwoStepsStandAlone() {
     else
       fake.prepare = [&](AneFfn::Shares shares, bool timed) {
         AneFfnPrepared prepared = from1024(shares, timed);
-        prepared.error = 0.025;
+        prepared.verified = {0.025, 100.0};
         return prepared;
       };
     const std::string form = none ? "none of whose one-step chunks splits" : "whose one step splits from 1024 rows";
@@ -1063,8 +1065,8 @@ void testTwoStepsStandAlone() {
             "a start did not set up the remembered two steps alone: " + text(fake.preparations) + ran.log);
     fake.mixer = 5.0;
     ran = run(fake);
-    require(fake.timings == 2 && has(ran.log, "taken on a busier Mac (its mixer 9.0 ms a full chunk's layer, 5.0 "
-                                              "now); the start calibrates it again."),
+    require(fake.timings == 2 && has(ran.log, "taken on a busier Mac (its mixer 10.0 ms, 6.0 now); the start "
+                                              "calibrates it again."),
             "a busier record of two steps alone was not calibrated again: " + ran.log);
   }
   // Where one step's fit chooses no units, two steps' name the program.
@@ -1101,7 +1103,7 @@ void testTwoStepsStandAlone() {
 
 // The chosen units' full chunk, timed on the fit's layers, refits the bandwidth; the refitted split serves where it
 // takes no chunk longer.
-void testRefitMovesTheChoice() {
+TEST(RefitMovesTheChoice) {
   Fake fake = refitted();
   fake.prepare = [](AneFfn::Shares shares, bool timed) {
     return preparedSplit(timed, shares.oneStep == 6 ? 13.84 : 13.55);
@@ -1161,7 +1163,7 @@ void testRefitMovesTheChoice() {
 }
 
 // The refit moves one step's units in the one program of both shares.
-void testTheRefitKeepsBothShares() {
+TEST(TheRefitKeepsBothShares) {
   for (const bool slower : {false, true}) {
     Fake fake;
     fake.time = [] { return refitting(23.017); };
@@ -1174,7 +1176,7 @@ void testTheRefitKeepsBothShares() {
         // Splits chunks from 603 rows, not 553.
         if (slower && shares.oneStep == 7) prepared.chunks.functions[3].split = 6.0;
       }
-      prepared.error = 0.025;
+      prepared.verified = {0.025, 100.0};
       return prepared;
     };
     const Ran ran = run(fake);
@@ -1192,7 +1194,7 @@ void testTheRefitKeepsBothShares() {
 
 // A refitted split that cannot be prepared leaves the first, prepared again; a stopped backend or a cancel ends the
 // finish.
-void testARefittedSplitThatFailsKeepsTheFirst() {
+TEST(ARefittedSplitThatFailsKeepsTheFirst) {
   Fake fake = refitted();
   fake.prepare = [](AneFfn::Shares shares, bool timed) {
     if (shares.oneStep == 7) throw std::runtime_error("the Neural Engine refused the program of 7 units");
@@ -1233,7 +1235,7 @@ void testARefittedSplitThatFailsKeepsTheFirst() {
 }
 
 // A first split that does not prepare again leaves the GPU alone to this start, and its calibration to the next.
-void testAFirstSplitThatDoesNotPrepareAgainIsRemembered() {
+TEST(AFirstSplitThatDoesNotPrepareAgainIsRemembered) {
   Fake fake = refitted();
   uint32_t preparedSix = 0;
   fake.prepare = [&](AneFfn::Shares shares, bool timed) {
@@ -1256,7 +1258,7 @@ void testAFirstSplitThatDoesNotPrepareAgainIsRemembered() {
 
 // The second refusal in a row leaves the GPU alone until the calibration's key changes; the log says what the next
 // start does.
-void testARefusedSplitIsNotCalibratedInALoop() {
+TEST(ARefusedSplitIsNotCalibratedInALoop) {
   const auto refusedUntimed = [](AneFfn::Shares shares, bool timed) {
     if (!timed)
       throw ane::Refused("ANE load failed: the Neural Engine refused the program of " +
@@ -1310,7 +1312,7 @@ void testARefusedSplitIsNotCalibratedInALoop() {
 }
 
 // A split that serves clears the refusals its record counts.
-void testRefusalsCountInARow() {
+TEST(RefusalsCountInARow) {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
@@ -1356,7 +1358,7 @@ void testRefusalsCountInARow() {
 }
 
 // A failure other than a refusal, as an arena refused under memory pressure, keeps the calibration.
-void testAFailureThatIsNotARefusalKeepsTheCalibration() {
+TEST(AFailureThatIsNotARefusalKeepsTheCalibration) {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
@@ -1376,7 +1378,7 @@ void testAFailureThatIsNotARefusalKeepsTheCalibration() {
 }
 
 // A remembered split is prepared untimed; a record the plan or the rows do not hold is calibrated again.
-void testRemembered() {
+TEST(Remembered) {
   const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
@@ -1435,7 +1437,7 @@ void testRemembered() {
 }
 
 // A given share is set up by the start, untimed, and neither recalled nor remembered.
-void testGivenShare() {
+TEST(GivenShare) {
   Fake fake;
   Started started = start(fake, {.given = AneFfnSetting::Given{0.2}});
   require(started.start.outcome.kind == Kind::Split && !fake.timings && fake.prepared == std::pair(7u, false) &&
@@ -1532,8 +1534,8 @@ void testGivenShare() {
 
 // A calibration whose mixer reads more than a tenth longer than this start's was taken on a busier Mac, and is taken
 // again.
-void testABusierCalibrationIsTakenAgain() {
-  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789};
+TEST(ABusierCalibrationIsTakenAgain) {
+  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789, 36.9545938};
   const auto prefill = [&](const Fake &fake, double mixer) { return (underLoad.gpu[1].milliseconds + mixer) * fake.layers; };
   const auto recalled = [&](double mixer) {
     struct Result {
@@ -1543,6 +1545,7 @@ void testABusierCalibrationIsTakenAgain() {
     };
     auto result = std::make_unique<Result>();
     result->fake.stored = underLoad;
+    result->fake.alone = underLoad.alone;
     result->started = start(result->fake);
     require(pending(result->fake, result->started, result->fake.largestUnits()) && result->started.start.calibration &&
                 result->started.start.calibration->minimumRows == 1798,
@@ -1553,7 +1556,7 @@ void testABusierCalibrationIsTakenAgain() {
   // Idle, the mixer reads 19.33 ms beside the record's 36.95.
   const auto idle = recalled(36.9225625 + 19.3630671 - underLoad.gpu[1].milliseconds);
   require(has(idle->finished.log, "The Neural Engine FFN split's calibration was taken on a busier Mac (its mixer 23.8 "
-                                  "ms a full chunk's layer, 19.3 now); the start calibrates it again.") &&
+                                  "ms, 19.3 now); the start calibrates it again.") &&
               idle->fake.timings == 1 && idle->fake.remembered && idle->fake.remembered->minimumRows != 1798 &&
               idle->finished.finished.outcome.kind == Kind::Split && has(idle->finished.log, "(calibrated in"),
           "a calibration taken on a busier Mac was not calibrated again: " + idle->finished.log);
@@ -1561,7 +1564,8 @@ void testABusierCalibrationIsTakenAgain() {
   const auto within = recalled(21.7), past = recalled(21.6);
   require(!within->fake.timings && !within->fake.remembered &&
               within->fake.preparations == std::vector<Preparation>{{13, 0, 1798, 0, false}} &&
-              has(within->finished.log, "set up as calibrated before, its mixer 23.8 ms a full chunk's layer, 21.7 now") &&
+              has(within->finished.log, "set up as calibrated before, its FFN on the GPU alone 37.0 ms, 37.0 now, its "
+                                        "mixer 23.8 ms, 21.7 now") &&
               past->fake.timings == 1 && has(past->finished.log, "busier Mac"),
           "a calibration within a tenth of the start's mixer was not set up, or one past it was");
   // The record's mixer is beside its own GPU alone, or the same prefill would calibrate again at every start.
@@ -1572,17 +1576,90 @@ void testABusierCalibrationIsTakenAgain() {
   Started second = start(same);
   Finished again = finish(same, second, samePrefill);
   require(same.timings == 1 && again.finished.outcome.kind == Kind::Split &&
-              has(again.log, "set up as calibrated before, its mixer 1.0 ms a full chunk's layer, 1.0 now"),
+              has(again.log, "its mixer 2.0 ms, 2.0 now"),
           "a start whose prefill read as its calibration's calibrated again: " + again.log);
   // A busier start sets the quiet calibration up.
   const auto busier = recalled(30.0);
   require(!busier->fake.timings && !busier->fake.remembered && busier->finished.finished.outcome.kind == Kind::Split &&
-              has(busier->finished.log, "its mixer 23.8 ms a full chunk's layer, 30.0 now"),
+              has(busier->finished.log, "its mixer 23.8 ms, 30.0 now"),
           "a busier start dropped a quiet calibration: " + busier->finished.log);
 }
 
+// Load on a calibration's FFN that spared its prefill shortens the mixer in between, so a start reads the FFN again,
+// and what the check takes the Neural Engine (issue 1531).
+TEST(ACalibrationTimedBesideLoadIsTakenAgain) {
+  struct Load {
+    const char *what;
+    double prefill, low, high, chunks, evaluations;
+    const char *reading;
+  };
+  const auto loaded = [](Fake &fake, const Load &load) {
+    fake.time = [load] {
+      Timings timings = measured();
+      timings.low.alone = load.low * 20.0;
+      timings.high.alone = timings.gpuAlone = load.high * 20.0;
+      return timings;
+    };
+    fake.alone = load.chunks * 20.0;
+    fake.prepare = [load](AneFfn::Shares, bool timed) {
+      AneFfnPrepared prepared = preparedSplit(timed, 15.5);
+      for (ChunkTimings::Gpu &gpu : prepared.chunks.gpu) gpu.milliseconds *= load.chunks;
+      prepared.verified.milliseconds *= load.evaluations;
+      return prepared;
+    };
+  };
+  const Load quiet{"none", 1.0, 1.0, 1.0, 1.0, 1.0, ""};
+  const auto start = [&](Fake &fake, const Load &load) {
+    loaded(fake, load);
+    fake.timings = 0;
+    fake.remembered.reset();
+    return finish(fake, ::start(fake), load.prefill * (20.0 + 10.0) * fake.layers);
+  };
+  const Load loads[] = {
+      {"on the GPU once it had prefilled", 1.0, 1.3, 1.3, 1.3, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"while the low share was timed", 1.0, 1.3, 1.0, 1.0, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"while the high share was timed", 1.0, 1.0, 1.3, 1.0, 1.0, "its FFN on the GPU alone 26.0 ms, 20.0 now"},
+      {"on the GPU all along", 1.3, 1.3, 1.3, 1.3, 1.0, "its mixer 13.0 ms, 10.0 now"},
+      {"while it prefilled", 1.3, 1.0, 1.0, 1.0, 1.0, "its mixer 19.0 ms, 10.0 now"},
+      {"on the Neural Engine", 1.0, 1.0, 1.0, 1.0, 1.3, "its check on the Neural Engine 130.0 ms, 100.0 now"},
+  };
+  for (const Load &load : loads) {
+    const std::string what = std::string("load ") + load.what + ": ";
+    Fake fake;
+    static_cast<void>(start(fake, load));
+    require(fake.timings == 1 && fake.stored, what + "the first start did not calibrate");
+    const Finished next = start(fake, quiet);
+    require(fake.timings == 1 && next.finished.outcome.kind == Kind::Split && has(next.log, "(calibrated in") &&
+                has(next.log, std::string("calibration was taken on a busier Mac (") + load.reading +
+                                  "); the start calibrates it again."),
+            what + "a quiet start kept the record: " + next.log);
+    // The quiet record stays, also through a start beside the load.
+    const Finished again = start(fake, quiet);
+    require(!fake.timings && !fake.remembered && again.finished.outcome.kind == Kind::Split,
+            what + "a quiet start did not keep a quiet record: " + again.log);
+    const Finished beside = start(fake, load);
+    require(!fake.timings && !fake.remembered && beside.finished.outcome.kind == Kind::Split,
+            what + "a start beside it dropped a quiet record: " + beside.log);
+  }
+  // The GPU of a warm M6 takes a tenth longer than that of a cool one, for the prefill and the FFN alike.
+  {
+    Fake cool;
+    cool.stored = Calibration{9, 512, {{{512, 11.217}, {2048, 44.041}}}, 0, 13, 19.088, 51.413, 100.0};
+    cool.alone = 45.931;
+    const Finished kept = finish(cool, ::start(cool), 57.44 * cool.layers);
+    require(!cool.timings && !cool.remembered && kept.finished.outcome.kind == Kind::Split,
+            "a start on a cooler Mac dropped a quiet record: " + kept.log);
+  }
+  // The timings of a quiet Mac spread within a tenth.
+  Fake fake;
+  static_cast<void>(start(fake, quiet));
+  const Finished spread = start(fake, {"", 0.92, 0.92, 0.92, 0.92, 0.92, ""});
+  require(!fake.timings && spread.finished.outcome.kind == Kind::Split,
+          "a record within a tenth of the start's timings was dropped: " + spread.log);
+}
+
 // --recalibrate-ane reads no record, and counts refusals from none.
-void testRecalibrate() {
+TEST(Recalibrate) {
   for (const Calibration &record :
        {Calibration{9, 700, {{{512, 5.0}, {2048, 20.0}}}}, Calibration{.refusals = Calibration::kRefusals}}) {
     Fake fake;
@@ -1614,13 +1691,13 @@ constexpr std::string_view kLimited =
     "units at most.";
 
 // 32 of 34 units of 512 channels, and all but one of fewer.
-void testLimitedUnits() {
+TEST(LimitedUnits) {
   require(AneFfn::limitedUnits(34) == 32 && AneFfn::kMostAneChannels == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
               AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32,
           "the units within the limit");
 }
 
-void testApple7CalibrationTriesTheCapAfterGivingWay() {
+TEST(Apple7CalibrationTriesTheCapAfterGivingWay) {
   for (const bool refuseCapped : {false, true}) {
     Fake fake;
     fake.simdgroupMma = true;
@@ -1654,14 +1731,8 @@ void testApple7CalibrationTriesTheCapAfterGivingWay() {
           "Apple7/8 reduced the given share: " + text(fixed.preparations) + started.log);
 }
 
-// The M6's timings choose 33 units for two steps, which its Neural Engine compiles and serves; a Neural Engine that
-// compiles no function of more than 16,384 channels refuses them (#1062). There the calibration prepares the split of
-// 32 units instead, the most within them, logs why, serves and remembers it and counts no refusal, and the start that
-// takes the record prepares it at once; every split it serves gives the ANE 16,384 channels at most. The M6 prepares,
-// serves and remembers its 33 units as before. A refusal within the limit counts as any refusal does: the split of 32
-// refused too leaves the GPU alone and the record of one refusal, and so does a refusal of a split of 32 or fewer from
-// the first, which is not prepared again.
-void testASplitPastTheLimitTakesTheUnitsWithin() {
+// A split past the limit that is refused is prepared at the most units within it, and counts no refusal.
+TEST(ASplitPastTheLimitTakesTheUnitsWithin) {
   const auto mac = [](bool limited) {
     Fake fake;
     fake.unitBytes = 16 * kMiB;
@@ -1689,9 +1760,10 @@ void testASplitPastTheLimitTakesTheUnitsWithin() {
               ran.log.find(kLimited) == ran.log.rfind(kLimited) &&
               has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.94 in two steps from 1024 rows: "),
           "a split refused past the limit did not serve the units within it: " + text(limited.preparations) + ran.log);
-  // A later start whose prefill reads the record's mixer.
+  // A later start as quiet as the record.
   limited.preparations.clear();
   limited.mixer = limited.remembered->mixer;
+  limited.alone = limited.remembered->alone;
   ran = run(limited);
   require(ran.outcome().kind == Kind::Split && limited.timings == 1 &&
               limited.preparations == std::vector<Preparation>{{26, 32, 553, 1024, false}} && !has(ran.log, "refused"),
@@ -1720,7 +1792,7 @@ void testASplitPastTheLimitTakesTheUnitsWithin() {
 }
 
 // Here the refit's full chunk is past the limit.
-void testARefitPastTheLimitTakesTheUnitsWithin() {
+TEST(ARefitPastTheLimitTakesTheUnitsWithin) {
   for (const bool limited : {false, true}) {
     Fake fake;
     fake.unitBytes = 16 * kMiB;
@@ -1740,7 +1812,7 @@ void testARefitPastTheLimitTakesTheUnitsWithin() {
 }
 
 // The plan is that of 33 units either way.
-void testAGivenSharePastTheLimitTakesTheUnitsWithin() {
+TEST(AGivenSharePastTheLimitTakesTheUnitsWithin) {
   for (const bool limited : {false, true}) {
     Fake fake;
     fake.unitBytes = 16 * kMiB;
@@ -1761,7 +1833,7 @@ void testAGivenSharePastTheLimitTakesTheUnitsWithin() {
 
 // A limit changes nothing for a split within it, and past it only the units, over four Macs' timings and two steps'
 // prices.
-void testSharesWithinTheLimitAreUnchanged() {
+TEST(SharesWithinTheLimitAreUnchanged) {
   uint32_t within = 0, past = 0;
   for (const auto &timed : {measured, pipelined, m5Pro, m6})
     for (const double highHalf : {10.0, 15.0, 22.3415, 35.0, 70.0})
@@ -1803,50 +1875,4 @@ void testSharesWithinTheLimitAreUnchanged() {
 
 } // namespace
 
-int main() {
-  try {
-    testOff();
-    testUnsupported();
-    testRefusedContext();
-    testRefusedAutomatic();
-    testRefusalIsArithmetic();
-    testPending();
-    testFinishingAStartNotPendingThrows();
-    testAutomaticContext();
-    testDeterministicContext();
-    testExplicitContext();
-    testRelaunchContext();
-    testFailures();
-    testACommandOutOfMemoryIsCommandMemory();
-    testNoGain();
-    testTheMixerComesFromThePrefill();
-    testTwoStepsFromFixedRows();
-    testApple9Refusal();
-    testApple7Calibration();
-    testTwoStepsThatGaveWayCountTheirRefusal();
-    testTwoStepsOnlyWhereTheyFit();
-    testTwoStepsStandAlone();
-    testRefitMovesTheChoice();
-    testTheRefitKeepsBothShares();
-    testARefittedSplitThatFailsKeepsTheFirst();
-    testAFirstSplitThatDoesNotPrepareAgainIsRemembered();
-    testARefusedSplitIsNotCalibratedInALoop();
-    testRefusalsCountInARow();
-    testAFailureThatIsNotARefusalKeepsTheCalibration();
-    testRemembered();
-    testABusierCalibrationIsTakenAgain();
-    testRecalibrate();
-    testGivenShare();
-    testLimitedUnits();
-    testApple7CalibrationTriesTheCapAfterGivingWay();
-    testASplitPastTheLimitTakesTheUnitsWithin();
-    testARefitPastTheLimitTakesTheUnitsWithin();
-    testAGivenSharePastTheLimitTakesTheUnitsWithin();
-    testSharesWithinTheLimitAreUnchanged();
-    std::cout << "ane ffn startup tests passed\n";
-    return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    std::cerr << "ane ffn startup tests failed: " << error.what() << '\n';
-    return EXIT_FAILURE;
-  }
-}
+int main(int argc, char **argv) { return splash::test::runTests("ane-ffn-startup", argc, argv); }

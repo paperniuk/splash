@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdint>
+#include <ctime>
 #include <span>
 #include <cstdio>
 #include <cstdlib>
@@ -161,7 +163,14 @@ inline constexpr double kBuildSlowdown =
     1.0;
 #endif
 
-// A wall-clock bound of the tests' own build, as this build holds it.
+// The milliseconds of its thread's CPU time run() takes, which a busy Mac stretches less than the wall clock.
+template <class F> double threadMilliseconds(F run) {
+  const uint64_t start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+  run();
+  return static_cast<double>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6;
+}
+
+// A bound on the time of the tests' own build, as this build holds it.
 inline constexpr double timeBound(double milliseconds) noexcept { return milliseconds * kBuildSlowdown; }
 
 // run must fail with an error whose message contains expected, so that an

@@ -769,6 +769,22 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
   });
 }
 
+// Three steps of a split whose key scales grow from zero. In most heads the second step's weights overflow fp32 while
+// its value scales are all zero, and must still raise the reference.
+void checkZeroValueScales(metal::MetalBackend &backend, bool int8Queries) {
+  constexpr uint32_t kStepPages = 4, kScales = kKvHeads * kPageTokens;
+  Case data = makeCase(backend, kv::Format::Int8, int8Queries, kFull, 1, 1, {3 * kStepPages * kPageTokens});
+  for (uint32_t page = 0; page < 3 * kStepPages; ++page) {
+    const uint32_t id = data.pages[0][page], place = page / kStepPages;
+    std::fill_n(data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id), kScales, 2.0f * float(place));
+    if (place == 1) std::fill_n(data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id), kScales, 0.0f);
+    std::fill_n(data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id), kScales * kHeadDimension, int8_t{1});
+  }
+  const Step step = makeStep(backend, data, 0, 1, kPageTokens);
+  run(backend, data, step, planOf(backend, data, step, ops::StepKind::Prefill, 1));
+  checkOutput(data, step, "value scales of zero");
+}
+
 // A row's bits are its own: each lane's output in a step of lanes of unequal
 // rows, whatever rows its neighbours take, at one split count.
 void checkNeighboursCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
@@ -1230,6 +1246,8 @@ int main(int argc, char **argv) {
         checkNeighbours(backend, format, int8Queries, variant);
       }
       checkWindowWithinHistory(backend, format, int8Queries);
+      if (format == kv::Format::Int8)
+        test::unlessUnvalidatable("checkZeroValueScales", [&] { checkZeroValueScales(backend, int8Queries); });
     }
     gRegisterRelative = std::nullopt;
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})

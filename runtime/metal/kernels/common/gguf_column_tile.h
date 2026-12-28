@@ -27,7 +27,9 @@ constant constexpr bool kFp4Raw = Fp4Raw && (F::Id == GGUF_FMT_NVFP4 || F::Id ==
 // rows of K, a multiple of 64, start 16-byte aligned in page-aligned buffers).
 // Row r of the rows lies at row_at(r), each row's K inputs in order: a matrix's rows (column_dot), or rows a
 // table names (the MoE gate/up pass's rows read in place, kernels/shared/moe_gguf.metal).
-template <class F, ushort Rows, bool Fp4Raw = false, class RowAt>
+// The sums run in registers: in a function that is not inlined, `sums` is the caller's memory. SumScales multiplies a
+// grid's scales, of elements 0..15 and 16..31, into their sums, not into each weight: Apple9 may lose by it.
+template <class F, ushort Rows, bool SumScales = false, bool Fp4Raw = false, class RowAt>
 inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                             thread float (&sums)[Rows]) {
@@ -36,16 +38,28 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
   device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  float totals[Rows];
 #pragma unroll
-  for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
+  for (ushort r = 0; r < Rows; ++r) totals[r] = 0.0f;
   typename F::Payload w =
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  constexpr bool Grid = SumScales && F::Kind == QuantGrid;
   for (uint g = g_begin; g < g_end; ++g) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
-    float2 scale = float2(0.0f);
-    if constexpr (kFp4Raw<F, Fp4Raw>) {
-      scale = F::coef(m, ushort(g % F::MetaGroups)).s;
+    float2 scales;
+    if constexpr (Grid) {
+      scales = F::coef(m, F::chunk(w, 0)).s;
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const typename F::Chunk q = F::chunk(w, c);
+        const uint2 words = F::words(q);
+        v[c] = as_type<half4>(F::halves(words.x));
+        v[4 + c] = as_type<half4>(F::halves(words.y));
+        quant_grid_signs<F>(q, v[c], v[4 + c]);
+      }
+    } else if constexpr (kFp4Raw<F, Fp4Raw>) {
+      scales = F::coef(m, ushort(g % F::MetaGroups)).s;
 #pragma unroll
       for (ushort c = 0; c < 4; ++c) {
         const uchar4 b = as_type<uchar4>(F::indices(F::chunk(w, c)));
@@ -68,31 +82,34 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
       const auto xr = input_cast<uint4>(row_at(r) + g * 32);
-      float sum = 0.0f, half_sums[2];
+      float sum = 0.0f, first = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
+        if ((Grid || kFp4Raw<F, Fp4Raw>) && i == 4) {
+          first = sum;
+          sum = 0.0f;
+        }
         const uint4 q = xr[i / 2];
         const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
         sum = sum + wv.x * xv.x;
         sum = sum + wv.y * xv.y;
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
-        if (kFp4Raw<F, Fp4Raw> && (i == 3 || i == 7)) {
-          half_sums[i / 4] = sum;
-          sum = 0.0f;
-        }
       }
-      if constexpr (kFp4Raw<F, Fp4Raw>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
-      sums[r] += sum;
+      if constexpr (kFp4Raw<F, Fp4Raw>) sum = first * scales.x + sum * scales.y;
+      // As fma(): of two products in one sum the compiler would fuse either, and a row's bits would hang on r.
+      totals[r] = Grid ? fma(sum, scales.y, fma(first, scales.x, totals[r])) : totals[r] + sum;
     }
   }
+#pragma unroll
+  for (ushort r = 0; r < Rows; ++r) sums[r] = totals[r];
 }
 // The rows of the matrix x of rows of K inputs.
 template <class F, ushort Rows, bool Fp4Raw = false, class Input>
 inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
-  column_dot_rows<F, Rows, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
+  column_dot_rows<F, Rows, false, Fp4Raw>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
                            g_begin, g_end, tl, sums);
 }
 
@@ -104,7 +121,7 @@ inline void column_dot_rows_independent(RowInput row_input, uint rows, uint inpu
                             device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                             thread float (&sums)[Rows]) {
   if (Rows >= 2 && rows >= 2) {
-    column_dot_rows<F, Rows, Fp4Raw>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+    column_dot_rows<F, Rows, false, Fp4Raw>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
     return;
   }
   for (ushort r = 0; r < Rows; ++r) {

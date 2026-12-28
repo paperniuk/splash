@@ -86,7 +86,7 @@ struct ExpertSlotGroup final {
 // where the floor fits one chunk, or where these would pass MOE_EXPERT_MAX_CHUNKS: the size then takes upstream's layout.
 [[nodiscard]] inline ExpertChunkLayout cappedFloorLayout(const ExpertSlotGroup &group, uint64_t slots, uint64_t kept,
                                                          uint64_t largestSlots, uint64_t elasticSlots,
-                                                         uint64_t floorChunkBytes) noexcept {
+                                                         uint64_t floorChunkBytes, uint32_t smallest) noexcept {
   const uint64_t cap = std::min(std::max(floorChunkBytes / group.bytes * group.slots, group.slots), largestSlots);
   if (!cap || kept <= cap) return {};
   const auto alignUp = [&](uint64_t value) { return (value + group.slots - 1) / group.slots * group.slots; };
@@ -94,7 +94,8 @@ struct ExpertSlotGroup final {
   const bool whole = kept == slots;
   const uint64_t elasticChunks = MOE_EXPERT_MAX_CHUNKS - (whole ? 1 : 2);
   const uint64_t fewest = alignUp((slots - cap + elasticChunks - 1) / elasticChunks);
-  const uint64_t chunkSlots = std::min(std::max(fewest, elasticSlots), largestSlots);
+  const uint64_t leastChunk = std::min(alignUp(smallest), largestSlots);
+  const uint64_t chunkSlots = std::min(std::max({fewest, elasticSlots, leastChunk}), largestSlots);
   if (chunkSlots < fewest) return {};
   uint64_t first = cap, floorElastic = 0;
   if (!whole) {
@@ -102,7 +103,7 @@ struct ExpertSlotGroup final {
     if (kept <= floorElastic * chunkSlots) --floorElastic;
     first = kept - floorElastic * chunkSlots;
   }
-  const uint64_t rest = slots - first, elastic = std::min(chunkSlots, rest);
+  const uint64_t rest = slots - first, elastic = rest < smallest ? leastChunk : std::min(chunkSlots, rest);
   const uint64_t chunks = 1 + (rest + elastic - 1) / elastic;
   if (chunks > MOE_EXPERT_MAX_CHUNKS) return {};
   return {static_cast<uint32_t>(slots), static_cast<uint32_t>(first), static_cast<uint32_t>(elastic),
@@ -113,13 +114,14 @@ struct ExpertSlotGroup final {
 } // namespace detail
 
 // Lays out a streamed size in buffers of at most `largest` bytes; the floor is `floor` slots, at least `minimum`, and a
-// loan's whole chunks, or every slot up to `most` if it holds them. A nonzero
-// `floorChunkBytes` splits a larger floor, which then takes no loan (Apple7/8). Throws for too many chunks.
+// loan's whole chunks, or every slot up to `most` if it holds them. Later chunks are of `smallest` slots or more, but
+// the last may hold fewer. A nonzero `floorChunkBytes` splits a larger floor, which then takes no loan (Apple7/8).
+// Throws for too many chunks.
 [[nodiscard]] inline ExpertChunkLayout streamedExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t slots,
                                                                  uint32_t floor, uint32_t minimum,
                                                                  uint64_t largest, uint64_t elasticBytes,
                                                                  uint64_t loanSlots = 0,
-                                                                 uint64_t most = UINT64_MAX,
+                                                                 uint64_t most = UINT64_MAX, uint32_t smallest = 1,
                                                                  uint64_t floorChunkBytes = 0) {
   if (!slots || minimum > slots) throw std::invalid_argument("invalid streamed expert size");
   const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
@@ -131,7 +133,7 @@ struct ExpertSlotGroup final {
   if (floorChunkBytes) {
     const ExpertChunkLayout capped = detail::cappedFloorLayout(group, slots, kept, largestSlots,
                                                                elasticBytes / group.bytes * group.slots,
-                                                               floorChunkBytes);
+                                                               floorChunkBytes, smallest);
     if (capped.chunks) return capped;
   }
   const uint64_t floorSlots = std::min(kept, largestSlots);
@@ -139,15 +141,16 @@ struct ExpertSlotGroup final {
   const uint64_t above = slots - floorSlots,
                  loan = kept == floorSlots ? alignDown(std::min(loanSlots, most - floorSlots)) : 0;
   const uint64_t fewest = alignUp((above + MOE_EXPERT_MAX_CHUNKS - 2) / (MOE_EXPERT_MAX_CHUNKS - 1));
+  const uint64_t leastChunk = std::min(alignUp(smallest), largestSlots);
   uint64_t chunkSlots =
-      std::min(std::max({fewest, elasticBytes / group.bytes * group.slots, group.slots}), largestSlots);
+      std::min(std::max({fewest, elasticBytes / group.bytes * group.slots, leastChunk}), largestSlots);
   if (chunkSlots < fewest) throw detail::tooManyExpertChunks(slots);
   // The loan's chunks divide the slots above the floor, which whole regions may cut by a 32nd. The store takes back one
   // chunk at a time, so twice as many must hold a sixteenth more of the loan.
   uint64_t loanChunks = 0;
   const uint64_t cut = above ? above : loan, fewestParts = (cut + chunkSlots - 1) / chunkSlots;
   double best = 0.0;
-  for (uint64_t parts = fewestParts; loan && parts + 2 < MOE_EXPERT_MAX_CHUNKS && cut / parts >= group.slots; ++parts) {
+  for (uint64_t parts = fewestParts; loan && parts + 2 < MOE_EXPERT_MAX_CHUNKS && cut / parts >= leastChunk; ++parts) {
     const uint64_t chunk = alignDown(cut / parts);
     if (32 * parts * chunk < 31 * cut) continue;
     // Beside the floor's chunk and those that hold the slots above it, up to two more than `parts`.
@@ -164,7 +167,7 @@ struct ExpertSlotGroup final {
   }
   const uint64_t all = std::min(slots + loanChunks * chunkSlots, most), rest = all - floorSlots;
   if (!rest) return {slots, slots, slots, 1, 1, 0, slots};
-  const uint64_t elastic = std::min(chunkSlots, rest);
+  const uint64_t elastic = rest < smallest ? leastChunk : std::min(chunkSlots, rest);
   return {static_cast<uint32_t>(all), static_cast<uint32_t>(floorSlots), static_cast<uint32_t>(elastic),
           static_cast<uint32_t>(1 + (rest + elastic - 1) / elastic),
           static_cast<uint32_t>(1 + (kept - floorSlots + elastic - 1) / elastic + loanChunks),
