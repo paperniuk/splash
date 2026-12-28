@@ -176,8 +176,8 @@ bool AneMixer::begin(uint32_t rows) {
   return true;
 }
 
-void AneMixer::addInput(metal::CommandGraph &graph, uint32_t layer, const Linear &linear,
-                        const LinearBuffers &buffers, const LinearPlan &plan) {
+std::function<void()> AneMixer::addInput(metal::CommandGraph &graph, uint32_t layer, const Linear &linear,
+                                         const LinearBuffers &buffers, const LinearPlan &plan) {
   const Gate &gate = gates_.at(layer);
   const uint32_t rows = plan.workload().rows;
   const uint32_t fn = (rows - kMinimumRows + kStep - 1) / kStep;
@@ -215,13 +215,15 @@ void AneMixer::addInput(metal::CommandGraph &graph, uint32_t layer, const Linear
       },
       metal::HostStepGpu::Idle, {ready});
   for (const Projection &pass : gate.gpu) linear.add(graph, buffers, pass, plan);
-  graph.joinHost();
   const uint32_t block = gate.head ? gate.head : width_;
-  graph.add("ane_mixer_unpack", {memory_.output.buffer, memory_.scales, buffers.output, memory_.status, ready},
-            AneMixerUnpackParams{width_, rows, memory_.output.strideBytes / 2, gate.stride,
-                                 gate.head ? gate.head : 2 * width_, block, gate.head ? 2 * block : block},
-            {(rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, width_ / ANE_FFN_TILE, 1},
-            {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  const AneMixerUnpackParams params{width_, rows, memory_.output.strideBytes / 2, gate.stride,
+                                    gate.head ? gate.head : 2 * width_, block, gate.head ? 2 * block : block};
+  return [this, &graph, packed = buffers.output, ready, params] {
+    graph.joinHost();
+    graph.add("ane_mixer_unpack", {memory_.output.buffer, memory_.scales, packed, memory_.status, ready}, params,
+              {(params.rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE, width_ / ANE_FFN_TILE, 1},
+              {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  };
 }
 
 void AneMixer::stop(std::string reason) {

@@ -1522,8 +1522,12 @@ void mixerGates(MetalBackend &backend) {
       const LinearBuffers b{.input = buffers.ffn.normalized, .output = out[i], .scratch = buffers.ffn.scratch};
       const auto &input = *layers[i].input;
       const auto plan = linear.plan(input, rows);
-      if (mixer) mixer->addInput(graph, i, linear, b, plan);
-      else linear.add(graph, b, input, plan);
+      if (mixer) {
+        auto join = mixer->addInput(graph, i, linear, b, plan);
+        join();
+      } else {
+        linear.add(graph, b, input, plan);
+      }
     }
     run(backend, graph);
     return out;

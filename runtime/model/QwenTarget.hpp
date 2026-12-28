@@ -632,8 +632,8 @@ protected:
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
   // `normalized` must have the input projection's layout; `blocks` holds one list per sequence.
-  void addMixerInput(PrefillStep &step, const ops::Projection &input, ops::PreparedInput normalized,
-                     const metal::MetalBuffer &packed) const;
+  [[nodiscard]] std::function<void()> addMixerInput(PrefillStep &step, const ops::Projection &input,
+                                                     ops::PreparedInput normalized, const metal::MetalBuffer &packed) const;
   void addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer, ops::PreparedInput normalized,
                        BlockOutput output) const;
   void addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &mixer, ops::PreparedInput normalized,

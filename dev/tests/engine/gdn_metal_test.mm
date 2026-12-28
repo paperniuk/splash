@@ -319,7 +319,12 @@ void submitPrefill(MetalBackend &backend, const GdnPrefillBuffers &buffers,
                    GdnHeadOrder order = GdnHeadOrder::Grouped,
                    GdnStateFormat state = GdnStateFormat::Float32, GdnPrefillPlan plan = kTokenScan) {
   CommandGraph graph;
-  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, plan);
+  bool joined = false;
+  GDN::addPrefill(graph, backend, buffers, shape, tokens, state, order, {}, true, plan, {}, [&] {
+    require(!joined && graph.dispatches().size() == 2, label + "expected one gate join after the scan");
+    joined = true;
+  });
+  require(joined, label + "the gate did not wait for z");
   const bool blocks = plan.inBlocks(tokens);
   require(graph.dispatches().size() == 3, label + "a run is not a prepare, a scan and the gate");
   for (const auto &[index, pass] : {std::pair{0, "prefill_gdn_prepare_blocks"}, {1, "prefill_gdn_scan_blocks"}}) {

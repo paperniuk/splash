@@ -38,8 +38,10 @@ public:
 
   // One whole, single-chunk prefill. No surfaces are reused between commands until finish().
   [[nodiscard]] bool begin(uint32_t rows);
-  void addInput(metal::CommandGraph &graph, uint32_t layer, const Linear &linear,
-                const LinearBuffers &buffers, const LinearPlan &plan);
+  // The returned function finishes the packed projection. Call it once while building this graph,
+  // just before the first dispatch that reads the gate columns.
+  [[nodiscard]] std::function<void()> addInput(metal::CommandGraph &graph, uint32_t layer, const Linear &linear,
+                                                const LinearBuffers &buffers, const LinearPlan &plan);
   // Only the pipeline warmup builds a graph without submitting it.
   void discardPreparation() noexcept { command_.reset(); }
   [[nodiscard]] bool finish();

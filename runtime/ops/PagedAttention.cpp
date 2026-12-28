@@ -615,7 +615,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            const LaneTable &pageTables, std::span<const AttentionHistory> histories,
                                            const AttentionRows &rows, const AttentionOutputRows &output,
-                                           metal::MetalBuffer sinks) {
+                                           metal::MetalBuffer sinks, std::function<void()> beforeGate) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -667,6 +667,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   requireSinks(sinks, plan.sinks, plan.queryHeads);
+  // All dispatches share the packed gates. Only the first one to read them needs to join.
+  const auto joinGate = [&] {
+    if (beforeGate) std::exchange(beforeGate, {})();
+  };
   // A dispatch binds one set of lists.
   const auto dispatchBlocks = [&](const AttentionPlan::Dispatch &dispatch) {
     AttentionBlocks blocks{};
@@ -737,6 +741,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       graph.alsoBind(rows.splits);
       graph.addresses(pageTables);
       for (const std::string &other : plan.otherStepSplits()) graph.alternate(other);
+      joinGate();
       graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
       graph.alsoBind(rows.splits);
       return slot;
@@ -750,6 +755,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
               threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
+    joinGate();
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
     if (!plan.sparse) graph.alsoBind(listed);
     return slot;
@@ -786,6 +792,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       SplashAttentionSequence &entry = params.attention.sequence[d];
       entry = sequenceRows(sequences[s], command, s, 0);
       entry.split_count = share.splits;
+      if (share.splits == 1) joinGate();
       entry.first_slot = slot * (kv::kAttentionListRows / planned[s].listRows);
       entry.block_stride = histories[s].blocks.stride;
       entry.block_list = histories[s].blocks.stride ? histories[s].blocks.list : 0;
@@ -815,6 +822,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     for (; params.sequence < dispatch.sequences; ++params.sequence) {
       const AttentionPlan::Sequence &sequence = planned[dispatch.first + params.sequence];
       if (sequence.splits == 1) continue;
+      joinGate();
       graph.add(plan.reducePipeline(dispatch), reduce, params, plan.chunkReduceGroups(sequence),
                 headThreads(plan.layout));
       if (sequence.listRows == kv::kAttentionPairRows) graph.alternate(plan.reducePipeline());

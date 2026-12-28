@@ -2410,7 +2410,12 @@ needed, and decode use the GPU. Looped models, mixer projections with a LoRA
 update or input rotation, and incompatible weight layouts stay on the GPU.
 
 The GPU packs normalized rows into one FP16 surface. A host step starts
-one evaluation while Metal writes the remaining columns of that layer.
+one evaluation and waits for its report. Meanwhile the GPU computes the
+other columns and runs the GDN scan or the attention split. The graph
+joins the host step and unpacks the gate once for all sequences, just
+before the GDN gate or the first attention reduce. When a split writes
+final rows itself, the join precedes that split.
+
 Only a successful report allows the GPU to read the output and reuse the
 input. A timeout, failed evaluation or nonfinite gate retires the mixer
 and replays the uncommitted command on the GPU. The persistent cache

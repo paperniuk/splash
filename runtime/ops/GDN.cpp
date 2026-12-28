@@ -123,7 +123,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
                      std::span<const GdnPrefillCapture> captures, bool codes, GdnPrefillPlan plan,
-                     const GdnOutputCodes &output) {
+                     const GdnOutputCodes &output, const std::function<void()> &beforeGate) {
   if (!tokens || !validFormat(state))
     throw std::invalid_argument("invalid GDN prefill geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
@@ -231,6 +231,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     recurrent = recurrentOut;
     begin = end;
   }
+  if (beforeGate) beforeGate();
   const GDNGatePrefillParams params{headFlags(shape, order), tokens};
   const uint64_t heads = uint64_t{tokens} * shape.valueHeads;
   const metal::DispatchSize groups{(heads + SPLASH_GDN_GATE_HEADS - 1) / SPLASH_GDN_GATE_HEADS, 1, 1},

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -322,7 +323,8 @@ public:
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    std::function<void()> beforeGate = {});
   // `mask` has `maskWords` words a packed row. No list may need more than blocks.stride entries.
   static void addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                             std::span<const BlockListRows> sequences, const AttentionRows &rows,

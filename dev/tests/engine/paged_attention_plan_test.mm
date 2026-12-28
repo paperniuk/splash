@@ -1244,8 +1244,13 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   if (listed) ops::PagedAttention::addStepSplits(graph, plan, command);
   const size_t attention = graph.dispatches().size();
   const ops::LaneTable pageTables = ops::laneTable({tables});
+  std::optional<size_t> gateJoin;
   const ops::PreparedInput prepared = ops::PagedAttention::addAttention(
-      graph, plan, data.queries, partials, statistics, data.sequences(), pageTables, histories, command, outputRows);
+      graph, plan, data.queries, partials, statistics, data.sequences(), pageTables, histories, command, outputRows,
+      {}, [&] {
+        require(!gateJoin, "attention joined the same gate twice");
+        gateJoin = graph.dispatches().size();
+      });
   require(prepared.layout == how.input, "the attention left its rows in another layout than the output's");
   require(how.stage || attention == first + (listed ? 2 : 1),
           "the case's store, and the splits the device lists, should encode a dispatch each before the attention");
@@ -1295,6 +1300,11 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     const metal::DispatchSize groups = plan.splitGroups(run);
     uint32_t passes = 1;
     for (uint32_t s = first; s < past; ++s) passes = std::max(passes, plan.sequences()[s].passes);
+    if (encoded == attention) {
+      const auto lanes = plan.sequences().subspan(first, past - first);
+      const bool direct = std::ranges::any_of(lanes, [](const auto &lane) { return lane.splits == 1; });
+      require(gateJoin == attention + (direct ? 0 : passes), "chunk joined at the wrong gate reader");
+    }
     for (uint32_t pass = 0; pass < passes; ++pass) {
       require(encoded < dispatches.size(), "a chunk runs fewer passes than its longest history takes");
       const metal::ComputeDispatch &split = dispatches[encoded++];
@@ -1391,6 +1401,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                 "a dense dispatch's list places a sequence's splits elsewhere");
       return next;
     };
+    if (encoded == attention) require(gateJoin == attention + 1, "the gate must join between split and reduce");
     require(dispatches.size() >= encoded + 2, "production attention encoded fewer dispatches than its runs");
     const uint32_t next = checkDispatch(dispatches[encoded], splitGroups,
                                         plan.splitPipeline(static_cast<bool>(blocks.locations)));

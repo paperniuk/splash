@@ -8,6 +8,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -173,7 +174,8 @@ public:
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true,
-                         GdnPrefillPlan plan = {}, const GdnOutputCodes &output = {});
+                         GdnPrefillPlan plan = {}, const GdnOutputCodes &output = {},
+                         const std::function<void()> &beforeGate = {});
   // Also writes the out-projection's `input` table into buffers.linearScratch when it is not Plain, and throws when
   // that cannot hold it. `simdgroups`, SPLASH_GDN_DECODE_SIMDGROUPS or 16, does not change the result.
   static PreparedInput addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,

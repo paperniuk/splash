@@ -309,16 +309,16 @@ void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &
                       1, width);
 }
 
-void QwenTarget::addMixerInput(PrefillStep &step, const ops::Projection &input, ops::PreparedInput normalized,
-                               const metal::MetalBuffer &packed) const {
+std::function<void()> QwenTarget::addMixerInput(PrefillStep &step, const ops::Projection &input,
+                                                ops::PreparedInput normalized, const metal::MetalBuffer &packed) const {
   const ops::Linear &op = linear(step);
   const auto plan = op.plan(input, step.rows);
   const ops::LinearBuffers buffers{.input = step.buffers.normalized, .output = packed,
                                    .scratch = step.buffers.linearScratch, .prepared = std::move(normalized)};
-  if (step.aneMixer && step.readRows.empty())
-    step.aneMixer->addInput(step.graph, step.gdnLayer + step.attentionLayer, op, buffers, plan);
-  else
-    op.add(step.graph, buffers, input, plan);
+  if (step.aneMixer && step.readRows.empty() && !step.decode)
+    return step.aneMixer->addInput(step.graph, step.gdnLayer + step.attentionLayer, op, buffers, plan);
+  op.add(step.graph, buffers, input, plan);
+  return {};
 }
 
 // A decode step scans each lane's rows along its tree into its tape, a prompt sequence's in order.
@@ -326,7 +326,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
                                  BlockOutput output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
-  addMixerInput(step, mixer.inputProjection, std::move(normalized), b.gdnPacked);
+  auto beforeGate = addMixerInput(step, mixer.inputProjection, std::move(normalized), b.gdnPacked);
   const uint32_t layer = step.gdnLayer++;
   const ops::LinearPlan outputPlan = linear.plan(
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
@@ -362,7 +362,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
           geometry_.stateLayout.cachedCodes, operators_.gdnPrefill(geometry_.gdnShape()),
-          {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin});
+          {b.linearScratch, hidden.layout, outputPlan.storageRows(), sequence.rowBegin},
+          std::exchange(beforeGate, {}));
     }
   }
   linear.add(step.graph,
@@ -384,7 +385,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  addMixerInput(step, mixer.inputProjection, std::move(normalized), b.fullPacked);
+  auto beforeGate = addMixerInput(step, mixer.inputProjection, std::move(normalized), b.fullPacked);
   ++step.attentionLayer;
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
@@ -425,7 +426,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       b.attentionStatistics, sequences, historyTables, histories, rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+      mixer.sinks, std::move(beforeGate));
   // The residual is gathered into the normalized rows, which the input projection has read by now.
   metal::MetalBuffer residual =
       output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
