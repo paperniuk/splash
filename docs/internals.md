@@ -1817,9 +1817,10 @@ matrix operations. Later families never take them.
 - **Gated delta net.** A prompt's blocks keep their keys and queries in the order
   the scan reads them (`GdnPrefillPlan::ordered`): some 4% off a prompt of
   Qwen4-35B-A3B on an M1 Max, with the same bits.
-- **Experts.** Passes of 8- and 32-row MMA tiles (`MoeGgufTile::Mma`). oQh experts
-  and experts without a gate run the staged passes of the M3. The expert store's
-  floor lies in chunks of about 1 GiB (`floorChunkBytes`).
+- **Experts.** Passes of 8- and 32-row MMA tiles (`MoeGgufTile::Mma`), also for
+  Mistral 5 Nano's, which have no gate: a 2,048-row chunk of them takes 55% less
+  GPU time on an M1 Pro than in the staged passes of the M3. oQh experts run those.
+  The expert store's floor lies in chunks of about 1 GiB (`floorChunkBytes`).
 - **Neural Engine split.** Functions start at 128 rows, two steps at 769. An M1
   Max refuses a program whose functions bind more than 255 inputs and outputs
   (`AneFfn::kMostProgramSurfaces`), so a program gives up the halves its commands

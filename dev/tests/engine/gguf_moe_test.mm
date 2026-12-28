@@ -169,7 +169,7 @@ bool inside(float got, double exact, double bound) {
 bool mmaTiles(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily < 9; }
 // Experts without a gate have no MMA kernels.
 MoeGgufTile moeTile(const MetalBackend &backend) {
-  return mmaTiles(backend) && kShape.gated() ? MoeGgufTile::Mma : MoeGgufTile::Staged;
+  return mmaTiles(backend) ? MoeGgufTile::Mma : MoeGgufTile::Staged;
 }
 MoeConfig moeConfig(const MetalBackend &backend, MoeExpertTile tile) {
   return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend)};

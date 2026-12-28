@@ -511,7 +511,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
       step == StepKind::Prefill && shape.gateSoftcap ? calibration.moe.softcapPrefillSmallTileRoutes : 1;
   config.expertTile = routes <= uint64_t{smallTileRoutes} * shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
   // The MMA passes have no 16-row tiles, which oQh experts take, and no kernel that chains them.
-  config.ggufTile = calibration.simdgroupMma && !shape.trellisExperts && shape.gated() ? MoeGgufTile::Mma : MoeGgufTile::Staged;
+  config.ggufTile = calibration.simdgroupMma && !shape.trellisExperts ? MoeGgufTile::Mma : MoeGgufTile::Staged;
   // Beyond 32 rows on 8-row tiles separate passes are faster.
   config.chainedPasses = config.ggufTile == MoeGgufTile::Staged && step == StepKind::Decode && shape.gated() &&
                          rows <= kMaximumDecodeTileRows &&

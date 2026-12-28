@@ -839,8 +839,7 @@ void trellisMoeTiles() {
                               (trellis ? " with trellis blocks" : "") + ": " + std::to_string(rows) +
                               " rows plan MMA passes on " + std::to_string(unsigned(c.expertTile)) +
                               "-row tiles, which have no kernel");
-            // Experts without a gate run the staged passes.
-            if (!trellis && shape.gated() && family < 9)
+            if (!trellis && family < 9)
               test::require(c.ggufTile == MoeGgufTile::Mma, std::string(f.family) +
                                                                 ": an Apple7/8 plan without trellis blocks left its MMA tiles");
           }

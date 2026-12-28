@@ -375,8 +375,8 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
     return moe_mma_split_format(p.routed.formatId, plan.tileRows()) &&
            (!shape.sharedSlices || moe_mma_split_format(p.shared.formatId, plan.tileRows()));
   };
-  const bool split = !trellis && plan.configuration().ggufTile == MoeGgufTile::Mma && splits(weights.gate) &&
-                     splits(weights.up);
+  const bool split = !trellis && plan.configuration().ggufTile == MoeGgufTile::Mma && shape.gated() &&
+                     splits(weights.gate) && splits(weights.up);
   MoeGroupParams group{plan.rows(), shape.expertsPerToken, plan.tileRows(), shape.experts,
                        shape.expertIntermediateSize /
                            (shape.gated()               ? int8.gateUp ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS

@@ -139,14 +139,14 @@ struct StepPlan final {
   std::array<SplashLaneRows, splash::model::ExecutionLimits::maximumBatchWidth> blocks{};
 };
 
-MoeConfig expertTile(const MetalBackend &backend, const MoeShape &shape, MoeExpertTile tile) {
+MoeConfig expertTile(const MetalBackend &backend, MoeExpertTile tile) {
   return {.expertTile = tile,
-          .ggufTile = backend.capabilities().appleGpuFamily < 9 && shape.gated() ? MoeGgufTile::Mma : MoeGgufTile::Staged};
+          .ggufTile = backend.capabilities().appleGpuFamily < 9 ? MoeGgufTile::Mma : MoeGgufTile::Staged};
 }
 
 // A decode step of `lanes` lanes of `laneRows` rows each, on 8-row tiles.
 StepPlan decodeStep(const MetalBackend &backend, const MoeShape &shape, uint32_t lanes, uint32_t laneRows = kLaneRows) {
-  StepPlan step{MoE::plan(shape, lanes * laneRows, expertTile(backend, shape, MoeExpertTile::M8)), lanes, {}};
+  StepPlan step{MoE::plan(shape, lanes * laneRows, expertTile(backend, MoeExpertTile::M8)), lanes, {}};
   for (uint32_t lane = 0; lane < lanes; ++lane) step.blocks[lane] = {lane * laneRows, laneRows};
   return step;
 }
@@ -154,7 +154,7 @@ StepPlan decodeStep(const MetalBackend &backend, const MoeShape &shape, uint32_t
 // A decode step of 16 rows whose two lanes hold 5 and 3 of them, its other 8
 // rows of no lane (VerifyRowsParams), which route no expert.
 StepPlan shortLanesStep(const MetalBackend &backend, const MoeShape &shape) {
-  StepPlan step{MoE::plan(shape, 16, expertTile(backend, shape, MoeExpertTile::M8)), 2, {}};
+  StepPlan step{MoE::plan(shape, 16, expertTile(backend, MoeExpertTile::M8)), 2, {}};
   step.blocks[0] = {0, 5};
   step.blocks[1] = {5, 3};
   return step;
@@ -162,7 +162,7 @@ StepPlan shortLanesStep(const MetalBackend &backend, const MoeShape &shape) {
 
 // A prefill chunk of `rows` rows on the staged 32-row tiles.
 StepPlan prefillStep(const MetalBackend &backend, const MoeShape &shape, uint32_t rows) {
-  return {MoE::plan(shape, rows, expertTile(backend, shape, MoeExpertTile::M32))};
+  return {MoE::plan(shape, rows, expertTile(backend, MoeExpertTile::M32))};
 }
 
 // `step` as the device's plans run it on streamed experts: a prefill chunk on the matrix tile where they take it. The
