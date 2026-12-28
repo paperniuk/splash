@@ -4,6 +4,11 @@
 #include <stdexcept>
 
 namespace splash {
+bool DraftContextPlan::tailContinuesFrom(uint64_t tokens) const noexcept {
+  return boundaries.size() > 1 && boundaries[boundaries.size() - 2].boundary == tokens &&
+         replayEnd - tokens < model::ExecutionLimits::draftContextTokens;
+}
+
 DraftContextPlan
 planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
                  std::span<const uint32_t> materializationBoundaries) {

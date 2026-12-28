@@ -579,6 +579,7 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.mixerGates) {
     canonical << "mixer gates fp16 v1 " << ops::AneMixer::kMinimumRows << '\n';
     if (identity.mixerGpuPrefixTokens) canonical << "mixer gpu prefix " << identity.mixerGpuPrefixTokens << '\n';
+    if (!gdn.cachedCodes) canonical << "mixer exact replay v1\n";
   }
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }

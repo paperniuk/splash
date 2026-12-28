@@ -1802,6 +1802,10 @@ struct Runtime::Impl {
     return chunks;
   }
 
+  bool separatePromptTail(uint32_t promptTokens) const noexcept {
+    return aneMixer && !states.layout().target.cachedCodes && promptTokens > geometry.target.indexerTokens();
+  }
+
   void addDraftRebuild(CommandGraph &graph, uint32_t lane, const Request::DraftRebuild &rebuild) const {
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, prefillArena->get(PrefillTensor::DraftInverseFrequencies),
@@ -3515,6 +3519,12 @@ Runtime::prefillAsync(const BatchPlan &plan,
           item.tokenCount - Impl::captureRows(outputs[lane].captures);
       impl->states.updateLengths(entry.stateLane, lengths);
       entry.promptComplete = nextLength == entry.promptTokens;
+      // A hit rebuilds the draft from the 4-bit window even with exact recurrent states.
+      // Feed the same ring to the final prompt rows on a miss, before they replace that window.
+      if (!entry.replayingGeneration && entry.maxNewTokens > 1 && impl->separatePromptTail(entry.promptTokens) &&
+          entry.draftContextPlan->tailContinuesFrom(nextLength)) {
+        entry.draftRebuild = Impl::Request::DraftRebuild{static_cast<uint32_t>(lengths.draftBase), lengths.draftLength};
+      }
       ModelStepResult result{entry.id, item.tokenCount, {}, false,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
@@ -4086,6 +4096,10 @@ uint32_t Runtime::prefillCommandBuffers() const noexcept {
 
 uint32_t Runtime::prefillTailAlignment() const noexcept {
   return impl_->operators.calibration().simdgroupMma ? 128 : 0;
+}
+
+bool Runtime::separatePromptTail(uint32_t promptTokens) const noexcept {
+  return impl_->separatePromptTail(promptTokens);
 }
 
 void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items) {

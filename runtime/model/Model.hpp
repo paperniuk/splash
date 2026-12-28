@@ -269,6 +269,9 @@ struct DraftContextPlan final {
   std::vector<DraftBoundaryPlan> boundaries;
   // Whether the first capture continues the restored draft ring; if not, the restore skips the ring.
   bool restoresDraftState = false;
+
+  // Would a hit at this last materialized boundary rebuild the draft ring for the prompt tail?
+  [[nodiscard]] bool tailContinuesFrom(uint64_t tokens) const noexcept;
 };
 
 struct DispatchDraftCaptureSpan final {
@@ -865,6 +868,8 @@ public:
   // commands hold a multiple of (SchedulerConfig::tailAlignment); none by
   // default.
   [[nodiscard]] virtual uint32_t prefillTailAlignment() const noexcept { return 0; }
+  // Whether the prompt's replay point must end a command so a cold tail runs like a cache hit.
+  [[nodiscard]] virtual bool separatePromptTail(uint32_t) const noexcept { return false; }
   virtual void end(uint64_t requestId) = 0;
 };
 

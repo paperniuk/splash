@@ -760,6 +760,32 @@ void testReplayStateEndsBeforeTheGenerationPrompt() {
           "a generation prompt within the first page left a replay state");
 }
 
+// The generation prompt can put the replay point a page earlier than the last whole page.
+void testColdTailMatchesReplay() {
+  for (bool split : {false, true}) {
+    test::EngineHarness h({.pages = 256});
+    h.model.splitReplay = split;
+    const uint32_t length = 2048 + 225, replay = 2048 + 192;
+    const auto run = [&](uint64_t id) {
+      auto turn = h.request(id, std::vector<uint32_t>(length, 7));
+      turn.generationPromptTokens = 5;
+      h.engine.submit(std::move(turn));
+      h.runUntilIdle();
+    };
+    run(1);
+    const auto &captures = h.model.captures;
+    require(captures.size() == 1 && captures.front().tokens == replay &&
+                captures.front().end == (split ? replay : length),
+            "the cold command did not respect the model's replay boundary");
+    run(2);
+    require(h.events.completedCount == 2 && h.events.starts.back() == replay &&
+                h.model.prefillRows == length + (length - replay),
+            "separating the prompt tail lost a cached page or repeated prompt rows");
+    require(h.model.prefillChunks.at(1) == (split ? 3u : 2u) && h.model.prefillChunks.at(2) == 1,
+            "a replay point split a restored tail or left the cold tail inside its prefix");
+  }
+}
+
 // A next turn that renders the generation prompt differently resumes only from a replay state before it.
 void testFollowUpResumesBeforeTheGenerationPrompt() {
   const auto followUp = [](uint32_t generationPromptTokens) {
@@ -3689,6 +3715,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testColdPublishesReplayStateAndRebuildsALostOne", testColdPublishesReplayStateAndRebuildsALostOne},
       {"testConcurrentDuplicateStateIsCapturedOnce", testConcurrentDuplicateStateIsCapturedOnce},
       {"testReplayStateEndsBeforeTheGenerationPrompt", testReplayStateEndsBeforeTheGenerationPrompt},
+      {"testColdTailMatchesReplay", testColdTailMatchesReplay},
       {"testFollowUpResumesBeforeTheGenerationPrompt", testFollowUpResumesBeforeTheGenerationPrompt},
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},

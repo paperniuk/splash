@@ -591,6 +591,8 @@ public:
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  bool separatePromptTail(uint32_t) const noexcept override { return splitReplay; }
+  bool splitReplay = false;
   bool lendPrefill = false;
   struct Borrowed final : StateReservation {};
   uint64_t borrower = 0;

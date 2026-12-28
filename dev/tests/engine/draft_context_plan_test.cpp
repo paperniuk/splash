@@ -281,6 +281,19 @@ void testRestoresDraftStateFlag() {
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
 }
 
+void testPromptTailContinuesFromLastCapture() {
+  constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
+  const auto plan = cachedPlan(0, 8444, {4096, 8416});
+  require(plan.tailContinuesFrom(8416) && !plan.tailContinuesFrom(4096) && !plan.tailContinuesFrom(8444),
+          "the draft should rebuild only at the prompt's replay point");
+  require(!activePlan(8416, 8444).tailContinuesFrom(8416), "a hit would rebuild the draft twice");
+  for (const uint32_t tail : {window - 1, window, window + 1}) {
+    const auto cold = cachedPlan(0, 4096 + tail, {4096});
+    require(cold.tailContinuesFrom(4096) == activePlan(4096, 4096 + tail).restoresDraftState,
+            "cold and restored tails disagree on whether they use the cached draft window");
+  }
+}
+
 void testInvalidInputs() {
   const auto plan = activePlan(0, 4096);
   rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
@@ -305,6 +318,7 @@ int main() {
     testSparseCheckpointWindowsAndShortResume();
     testCheckpointWindowsAcrossSmallDispatches();
     testRestoresDraftStateFlag();
+    testPromptTailContinuesFromLastCapture();
     testInvalidInputs();
     std::cout << "draft context plan tests passed\n";
     return EXIT_SUCCESS;

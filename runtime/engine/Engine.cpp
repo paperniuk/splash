@@ -1518,12 +1518,16 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   }
   if (reshaped())
     return Prepared::Replan;
-  // A lane's rows stop at the state a waiting request starts from.
+  // A waiting peer may need an earlier state than the prompt's own replay point.
   bool cut = false;
   for (size_t index = 0; prefill && index < plan.items.size(); ++index) {
     const BatchItem &item = plan.items[index];
     Request &active = request(item.requestId);
-    const uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
+    uint32_t end = awaitedBoundary(active, item.promptOffset + item.tokenCount);
+    if (active.replayTokens == active.promptTokens && model_.separatePromptTail(active.promptTokens)) {
+      const uint32_t replay = promptReplayBoundary(active);
+      if (item.promptOffset < replay) end = std::min(end, replay);
+    }
     if (end != item.promptOffset + item.tokenCount) {
       active.rowCap = end - item.promptOffset;
       ++counters_.captureCuts;

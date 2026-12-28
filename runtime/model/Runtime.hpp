@@ -71,6 +71,7 @@ public:
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) override;
   [[nodiscard]] uint32_t prefillCommandBuffers() const noexcept override;
   [[nodiscard]] uint32_t prefillTailAlignment() const noexcept override;
+  [[nodiscard]] bool separatePromptTail(uint32_t promptTokens) const noexcept override;
   void end(uint64_t requestId) override;
 
   [[nodiscard]] std::vector<uint32_t> prefillRowClasses() const override;

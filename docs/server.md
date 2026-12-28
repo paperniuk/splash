@@ -1183,6 +1183,16 @@ cached state keeps, so its output need not repeat a cold request's
 codes. The two keep their caches apart on the SSD, so switching starts the
 persistent cache cold. Restart to switch.
 
+For repeatable generation with ANE mixer offload, use `--cached-states exact`
+with `--verify-rows all` and one request at a time. Past the model's initial
+dense history, a cold prefill stops at the prompt's replay point, then
+processes the remaining rows in a separate command. It also rebuilds the
+draft ring from the same 4-bit window a cache hit would read. This can
+change the first run's output. Exact mixer caches from earlier builds start
+cold. The default INT8 cache and GPU-only caches keep their namespaces.
+Adaptive verification, competing requests and a different shared prefix
+can still change the result.
+
 Select the running state's storage when starting the server:
 
 ```bash
