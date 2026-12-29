@@ -28,16 +28,18 @@ struct Job final {
 } // namespace
 
 struct Handoff::State final {
-  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
-      : events(std::move(events)), bound(bound) {}
+  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound, Join join)
+      : events(std::move(events)), bound(bound), join(join) {}
 
-  // Keeps the first reason and raises the events to the highest values allocated. Under `mutex`.
+  // Keeps the first reason and raises the events to the highest values allocated for Metal waits. Under `mutex`.
   void retire(std::string why) {
     if (!retired) {
       retired = true;
       reason = std::move(why);
     }
-    for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
+    if (join == Join::Metal) {
+      for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
+    }
     changed.notify_all();
   }
   // Under `mutex`.
@@ -96,6 +98,7 @@ struct Handoff::State final {
   std::condition_variable changed;
   const std::array<metal::SharedEvent, kLanes> events;
   const AwakeClock::duration bound;
+  const Join join;
   // The highest value of each event allocated.
   std::array<uint64_t, kLanes> values{};
   AwakeClock::time_point lastReport{};
@@ -108,8 +111,9 @@ struct Handoff::State final {
   std::string reason;
 };
 
-Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound)) {}
+Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound, Join join)
+    : backend_(backend),
+      state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound, join)) {}
 
 Handoff::~Handoff() {
   try {
@@ -123,7 +127,7 @@ const metal::SharedEvent &Handoff::event(uint32_t lane) const { return state_->e
 uint64_t Handoff::next(uint32_t lane) {
   std::lock_guard lock(state_->mutex);
   const uint64_t value = ++state_->values.at(lane);
-  if (state_->retired) state_->events[lane].signal(value);
+  if (state_->retired && state_->join == Join::Metal) state_->events[lane].signal(value);
   return value;
 }
 
@@ -132,7 +136,7 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
   uint64_t id = 0;
   {
     std::lock_guard lock(state_->mutex);
-    id = ++state_->lastJob;
+    id = state_->join == Join::Host ? done : ++state_->lastJob;
     if (state_->retired) {
       state_->jobs.emplace(id, Job{Phase::Failed});
       return;
@@ -153,6 +157,19 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
   std::lock_guard lock(state_->mutex);
   state_->outstanding.erase(id);
   state_->fail(state_->jobs.at(id).phase, std::move(failure));
+}
+
+std::function<bool()> Handoff::hostJoin(uint64_t done) const {
+  return [state = state_, done] {
+    std::unique_lock lock(state->mutex);
+    const auto settled = [&] {
+      const auto job = state->jobs.find(done);
+      return state->retired || (job != state->jobs.end() && job->second.phase == Phase::Succeeded);
+    };
+    if (!state->changed.wait_until(lock, AwakeClock::now() + state->bound, settled))
+      state->fail(state->jobs[done].phase, "an evaluation did not report before its host join timed out");
+    return !state->retired;
+  };
 }
 
 std::optional<Handoff::Ran> Handoff::finish() {
@@ -179,6 +196,9 @@ std::optional<Handoff::Ran> Handoff::finish() {
     ran->total += job.ran;
     ran->longest = std::max(ran->longest, job.ran);
   }
+  if (state.retired && state.join == Join::Host) {
+    for (uint32_t lane = 0; lane < kLanes; ++lane) state.events[lane].signal(state.values[lane]);
+  }
   state.jobs.clear();
   return ran;
 }
@@ -187,6 +207,11 @@ void Handoff::cancel(std::string reason) {
   State &state = *state_;
   std::unique_lock lock(state.mutex);
   state.retire(std::move(reason));
+  // A partially encoded command can still have a producer running. Its
+  // backend keeps those buffers and its submission alive after the throw.
+  if (state.join == Join::Host && !backend_.commandInFlight()) {
+    for (uint32_t lane = 0; lane < kLanes; ++lane) state.events[lane].signal(state.values[lane]);
+  }
   state.jobs.clear();
   state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
 }
