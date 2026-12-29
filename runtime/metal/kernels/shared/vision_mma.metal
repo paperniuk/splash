@@ -14,7 +14,8 @@ using sgmatrix::Lane;
 using sgmatrix::lane_map;
 using sgmatrix::te;
 
-enum Activation { None, GeluTanh, GeluErf };
+// SiluGated: the output holds the gate.
+enum Activation { None, GeluTanh, GeluErf, SiluGated };
 
 // c += a x b on fp32 fragments.
 __attribute__((always_inline)) inline void mma(thread float2 &c, float2 a, float2 b) {
@@ -101,6 +102,7 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
         float value = acc[i][j][e] + b;
         if constexpr (Act == GeluTanh) value = splash_gelu_tanh(value);
         if constexpr (Act == GeluErf) value = splash_gelu_erf(value);
+        if constexpr (Act == SiluGated) value *= splash_silu(float(output[o]));
         if constexpr (Scaled) value *= float(scale[n]);
         if constexpr (AddResidual) value += float(output[o]);
         output[o] = Output(value);
@@ -109,20 +111,22 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
 }
 
 // Non-causal flash attention of 64 query rows of one head, as
-// dense_attention: eight simdgroups of eight rows, keys in blocks of 32
+// dense_attention: eight simdgroups of eight rows, keys in blocks of kKeys
 // staged in threadgroup memory as fp32. S^T = K Q^T leaves each lane's scores
 // in the fragment layout PV = V^T P^T takes as its B operand, so the online
 // softmax runs in registers; P is rounded to bf16 as the MPP kernel rounds
 // its probabilities, and the row sums keep the unrounded exponents.
-constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS, kKeys = 32;
+constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS;
 constexpr constant uint kThreads = SPLASH_DENSE_ATTENTION_MMA_THREADS;
 static_assert(kThreads / 32 * 8 == kRows, "eight rows per simdgroup");
+// 32 staged keys and values of a 128-wide head would pass the 32 KB that a threadgroup may hold.
+template <uint kHeadDim> constant constexpr uint kStagedKeys = kHeadDim > 96 ? 16 : 32;
 template <uint kHeadDim>
 inline void attention(device const bfloat *queries, device const bfloat *keys,
                       device const bfloat *values, device bfloat *output,
                       constant DenseAttentionParams &p, uint2 tg, uint sg, uint lane,
                       threadgroup float *stage_k, threadgroup float *stage_v) {
-  constexpr uint kQkDim = splash_dense_attention_padded(kHeadDim);
+  constexpr uint kKeys = kStagedKeys<kHeadDim>, kQkDim = splash_dense_attention_padded(kHeadDim);
   constexpr uint kKeyStride = kQkDim + 4; // bank-spread rows
   // The two rows of a dimension PV takes are interleaved as one float2.
   constexpr uint kPairStride = 2 * kHeadDim;
@@ -269,7 +273,8 @@ using DenseScaledKernel = void(device bfloat *, device bfloat *, device bfloat *
   DENSE_MMA_GEMM(name, rows, columns, None, false, bfloat, 0, 0) \
   DENSE_MMA_GEMM(name##_residual, rows, columns, None, true, float, 0, 0) \
   DENSE_MMA_GEMM(name##_gelu_tanh, rows, columns, GeluTanh, false, bfloat, 0, 0) \
-  DENSE_MMA_GEMM(name##_gelu_erf, rows, columns, GeluErf, false, bfloat, 0, 0)
+  DENSE_MMA_GEMM(name##_gelu_erf, rows, columns, GeluErf, false, bfloat, 0, 0) \
+  DENSE_MMA_GEMM(name##_silu_gated, rows, columns, SiluGated, false, bfloat, 0, 0)
 
 DENSE_MMA_TILE(dense_linear_mma_m8n64, 8, 64)
 DENSE_MMA_TILE(dense_linear_mma_m16n64, 16, 64)
@@ -290,8 +295,8 @@ kernel void dense_attention_mma(device bfloat *queries [[buffer(0)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup float stage_k[vision_mma::kKeys * (splash_dense_attention_padded(Dimensions) + 4)];
-  alignas(16) threadgroup float stage_v[vision_mma::kKeys * Dimensions];
+  alignas(16) threadgroup float stage_k[vision_mma::kStagedKeys<Dimensions> * (splash_dense_attention_padded(Dimensions) + 4)];
+  alignas(16) threadgroup float stage_v[vision_mma::kStagedKeys<Dimensions> * Dimensions];
   vision_mma::attention<Dimensions>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
 }
 
@@ -301,3 +306,5 @@ template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel den
 template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
 // Muse Glimmer's vision heads.
 template [[host_name("dense_attention_mma_96")]] kernel DenseAttentionKernel dense_attention_mma<96>;
+// Mistral 5 Nano's.
+template [[host_name("dense_attention_mma_128")]] kernel DenseAttentionKernel dense_attention_mma<128>;

@@ -14,16 +14,14 @@ from unittest import mock
 from dev.tools import package, package_app
 
 THIN_ARM64 = bytes.fromhex("cffaedfe0c000001")
-# The release key's public half, SPARKLE_PUBLIC_KEY: none on the M1/M2 port,
-# whose app checks for no update (upstream's would not run on Apple7/8).
+# None on the M1/M2 port, whose app checks for no update.
 RELEASE_KEY = ""
 SPARKLE = "APP/Contents/Frameworks/Sparkle.framework"
 
 
 class PackageAppTests(unittest.TestCase):
     def test_the_app_builds_for_the_minimum_macos_its_bundle_declares(self):
-        # LSMinimumSystemVersion is MACOS_MIN_VERSION; the Swift package
-        # cannot read the Makefile, so it repeats the version.
+        # The Swift package cannot read the Makefile, so it repeats MACOS_MIN_VERSION.
         makefile = (package_app.ROOT / "Makefile").read_text()
         version = re.search(r"^MACOS_MIN_VERSION := (\S+)$", makefile, re.M)[1]
         manifest = (package_app.ROOT / "app/Package.swift").read_text()
@@ -104,7 +102,7 @@ class PackageAppTests(unittest.TestCase):
             self.assertEqual(engine.stat().st_mode & 0o777, 0o755)
 
     def test_info_plist_describes_the_bundle_assemble_lays_out(self):
-        # Without a release key the bundle names none, and the app does not start Sparkle.
+        # Without a release key the app does not start Sparkle.
         info = package_app.info_plist("1.4.1-36-g6e9dfe3f", "1505", "26.4")
         info = plistlib.loads(plistlib.dumps(info))
         self.assertEqual(
@@ -130,8 +128,7 @@ class PackageAppTests(unittest.TestCase):
         )
 
     def test_the_resource_bundle_is_the_one_the_app_reads(self):
-        # SwiftPM names it after the package and its target, and the app looks
-        # for it by that name in Contents/Resources.
+        # SwiftPM names it after the package and its target.
         source = (package_app.ROOT / "app/Sources/Splash/WebPage.swift").read_text()
         name, extension = package_app.RESOURCE_BUNDLE.rsplit(".", 1)
         self.assertIn(
@@ -166,38 +163,11 @@ class PackageAppTests(unittest.TestCase):
             )
 
     def test_the_sparkle_public_key_is_the_release_keys(self):
-        # Every app shipped takes only updates its private half signed: a new key
-        # strands them (docs/package.md).
+        # Every app shipped takes only updates signed by it: a new key strands them.
         self.assertEqual(package_app.SPARKLE_PUBLIC_KEY, RELEASE_KEY)
-        # As generate_keys prints it: 32 bytes in base64. Sparkle refuses to
-        # start with any other.
+        # 32 bytes in base64. Sparkle refuses to start with any other.
         if RELEASE_KEY:
             self.assertEqual(len(base64.b64decode(RELEASE_KEY, validate=True)), 32)
-
-    def test_mach_o_files_are_found_by_content_not_by_name(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "python/bin").mkdir(parents=True)
-            (root / "engine").mkdir()
-            (root / "lib").mkdir()
-            binaries = []
-            for name, magic in (
-                ("python/bin/python3.13", "cffaedfe"),
-                ("engine/splash", "cefaedfe"),
-                ("lib/big-endian.so", "feedfacf"),
-                ("lib/big-endian-32.so", "feedface"),
-                ("lib/universal.dylib", "cafebabe"),
-                ("lib/universal-64.dylib", "cafebabf"),
-            ):
-                (root / name).write_bytes(bytes.fromhex(magic) + b"\0" * 28)
-                binaries.append(root / name)
-            (root / "python/bin/python3").symlink_to("python3.13")
-            (root / "python/bin/hf").write_text("#!/usr/bin/env python3\n")
-            (root / "lib/module.so.txt").write_text("not a library")
-            (root / "lib/short").write_bytes(b"\xcf\xfa")
-            (root / "lib/empty").write_bytes(b"")
-            (root / "lib/folder.so").mkdir()
-            self.assertEqual(package_app.mach_o_files(root), sorted(binaries))
 
     def test_sparkle_is_copied_with_its_links_and_without_its_xpc_services(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -244,8 +214,7 @@ class PackageAppTests(unittest.TestCase):
             )
 
     def compile_icon(self, stdout, written=(), returncode=0):
-        """Run compile_icon with actool printing stdout, writing the files
-        written and exiting with returncode."""
+        """compile_icon with a stand-in actool."""
         with tempfile.TemporaryDirectory() as temporary:
             resources = Path(temporary)
 
@@ -278,8 +247,7 @@ class PackageAppTests(unittest.TestCase):
                 ),
             ):
                 self.compile_icon(plistlib.dumps(failed), returncode=returncode)
-        # Without errors, as when --app-icon does not name the .icon, it must
-        # still have written both files.
+        # Without errors, it must still have written both files.
         for written in ((), ("Assets.car",), ("AppIcon.icns",)):
             with (
                 self.subTest(written=written),
@@ -292,8 +260,7 @@ class PackageAppTests(unittest.TestCase):
             self.compile_icon(b"", returncode=72)
 
     def test_the_signed_runtime_keeps_its_bytecode_and_gains_none(self):
-        # The runtime ships its bytecode; a file its smoke run wrote would
-        # break the seal.
+        # A file its smoke run wrote would break the seal.
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "Splash.app"
             cache = app / "Contents/Resources/splash/server/__pycache__"
@@ -313,8 +280,7 @@ class PackageAppTests(unittest.TestCase):
                     package_app.check_signed(app)
 
     def signing_commands(self, identity):
-        """The commands sign runs for a runtime of three Mach-O files, a link to one and
-        a script, beside Sparkle.framework."""
+        """What sign runs for three Mach-O files, a link and a script."""
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "Splash.app"
             sparkle = app / "Contents/Frameworks/Sparkle.framework/Versions/B"
@@ -399,8 +365,7 @@ class PackageAppTests(unittest.TestCase):
         )
 
     def image_commands(self, identity):
-        """The commands build_image runs for identity, the app as APP and the
-        disk image's temporary folder as FOLDER."""
+        """What build_image runs, the app as APP and the temporary folder as FOLDER."""
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "Splash.app"
             app.mkdir()

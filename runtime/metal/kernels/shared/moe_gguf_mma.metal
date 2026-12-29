@@ -3,6 +3,7 @@
 // matmul2d runs far below the MMA rate there. A tile runs the 8-, 16-, 24- or 32-row MMAs that hold its live rows, over the
 // tiles of its pass's range (MOE_TILES_*, metal/abi/MoE.h).
 #pragma clang fp reassociate(off)
+#include "metal/kernels/common/clamped_square.h"
 #include "metal/kernels/common/gguf_mma_tile.h"
 #include "metal/kernels/common/gguf_column_tile.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -128,7 +129,7 @@ template <ushort Rows, uint Count, class Body> inline void moe_mma_grid_column(u
 // - Q6_K and Q3_K (kCenteredRaw): decode (code - zero) / Scale into exact halves without per-weight float scaling or
 //   half rounding, and multiply each 16-group's chain by its scale once (same deferred-scale trade-off as Fp4Raw in
 //   gguf_column_tile.h; Q3_K also unpacks its 12 packed scale bytes once per 8-group unit in Q3KMeta).
-// - Q5_K and gate/up Q4_K (kQ5KRaw, kQ4KSubnormal when !Codes): repack the K4 header once per 8-group unit
+// - Q5_K and Q4_K without a code table (gate/up and 8-row down): repack the K4 header once per 8-group unit
 //   (MmaK4Meta) and unpack unsigned codes as fp16 subnormals (code * 2^-24) scaled by 2^24 * s + m (bit-identical to
 //   staged_linear, avoiding quant_nibble_pairs / 1024 + code - 1024 and per-group quant_k4_coef).
 // Other formats, whose decode mma_chunks does not change, run gguf_column_tile.h's.
@@ -137,10 +138,13 @@ template <class F> constant constexpr bool kQ3KRaw = F::Id == GGUF_FMT_Q3K;
 template <class F> constant constexpr bool kQ5KRaw = F::Id == GGUF_FMT_Q5K;
 template <class F, bool Codes> constant constexpr bool kQ4KSubnormal = !Codes && is_same_v<F, FmtQ4K>;
 template <class F> constant constexpr bool kCenteredRaw = kQ6KRaw<F> || kQ3KRaw<F>;
+template <class F>
+constant constexpr bool kAf3Raw =
+    F::Id == GGUF_FMT_AF3G32 || F::Id == GGUF_FMT_AF3G64 || F::Id == GGUF_FMT_AF3G128;
 template <class F, bool Codes>
 constant constexpr bool kMmaColumnChunks =
-    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kQ5KRaw<F> ||
-                          kQ4KSubnormal<F, Codes>);
+    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kAf3Raw<F> ||
+                          kQ5KRaw<F> || kQ4KSubnormal<F, Codes>);
 inline half2 q6k_raw_pair(uint2 q, uint f) {
   const uint at = f == 0 ? q.x << 4 : f == 1 ? q.x : q.x >> (4 * (f - 1));
   const uint high = f == 3 ? q.y >> 4 : q.y << (8 - 4 * f);
@@ -157,6 +161,11 @@ inline half2 q5k_raw_pair(uint2 q, uint f) {
 }
 inline half2 q4k_raw_pair(uint q, uint f) {
   return as_type<half2>((f == 0 ? q : q >> (4 * f)) & 0x000F000Fu);
+}
+inline half2 af3_raw_pair(uint2 q, uint f) {
+  const uint low = (f == 0 ? q.x : q.x >> (4 * f)) & 0x00030003u;
+  const uint high = (f == 0 ? q.y << 2 : f == 1 ? q.y : q.y >> (2 * f - 2)) & 0x00040004u;
+  return as_type<half2>(low | high);
 }
 struct Q3KMeta {
   float d8;
@@ -186,7 +195,7 @@ inline float2 q3k_scale(Q3KMeta m, ushort j) {
   const uint pair = aux >> (16u * (j & 1));
   return m.d8 * float2(float(int(pair & 0xFFu) - 32), float(int((pair >> 8) & 0xFFu) - 32));
 }
-template <class F, ushort Rows, bool Codes, class RowAt>
+template <class F, ushort Rows, bool Codes, bool DirectDown = false, class RowAt>
 inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                                 device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                                 thread float (&sums)[Rows]) {
@@ -224,6 +233,15 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
           v[4 + c] = half4(q3k_raw_pair(q, 2), q3k_raw_pair(q, 3));
         }
       }
+    } else if constexpr (kAf3Raw<F>) {
+      const QuantCoef k = F::coef(m, ushort(g % F::MetaGroups));
+      scale = float2(k.s.x * 0x1p24f, k.m.x);
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 q = F::chunk(w, c);
+        v[c] = half4(af3_raw_pair(q, 0), af3_raw_pair(q, 1));
+        v[4 + c] = half4(af3_raw_pair(q, 2), af3_raw_pair(q, 3));
+      }
     } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
       const QuantCoef k = mma_coef<F>(m, ushort(g % F::MetaGroups));
       const float s = k.s.x * 0x1p24f, bias = k.m.x;
@@ -252,9 +270,13 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
-      if (r >= rows) break;
+      // moe_mma_column sends singletons to Rows == 1. Both rows are live here for Rows == 2, so the
+      // IQ4_XS gate/up and direct Q4_K down loops can unroll without a runtime bound.
+      if constexpr (!(Rows == 2 && (DirectDown || (!Codes && is_same_v<F, FmtIQ4XS>)))) {
+        if (r >= rows) break;
+      }
       device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
-      float sum = 0.0f, half_sums[2];
+      float sum = 0.0f, xsum = 0.0f, half_sums[2];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
         const uint4 q = xr[i / 2];
@@ -263,6 +285,7 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         sum = sum + wv.y * xv.y;
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
+        if constexpr (kAf3Raw<F>) xsum += (xv.x + xv.y) + (xv.z + xv.w);
         if constexpr (kCenteredRaw<F>) {
           if (i == 3 || i == 7) {
             half_sums[i / 4] = sum;
@@ -271,11 +294,13 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         }
       }
       if constexpr (kCenteredRaw<F>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
+      else if constexpr (kAf3Raw<F>) sum = fma(sum, scale.x, xsum * scale.y);
+      (void)xsum;
       sums[r] += sum;
     }
   }
 }
-template <class F, ushort Rows, bool Codes, class RowInput>
+template <class F, ushort Rows, bool Codes, bool DirectDown = false, class RowInput>
 inline void moe_mma_column(RowInput row_input, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                            device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                            thread float (&sums)[Rows]) {
@@ -283,7 +308,12 @@ inline void moe_mma_column(RowInput row_input, uint rows, uint input_size, devic
     column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
                                                sums);
   } else if (Rows >= 2 && rows >= 2) {
-    moe_mma_column_rows<F, Rows, Codes>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
+    if constexpr (kAf3Raw<F>)
+      column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+                                                 sums);
+    else
+      moe_mma_column_rows<F, Rows, Codes, DirectDown>(row_input, rows, input_size, w0, w1, meta, column, g_begin,
+                                                      g_end, tl, sums);
   } else {
     for (ushort r = 0; r < Rows; ++r) {
       float one[1] = {0.0f};
@@ -330,8 +360,75 @@ template <ushort Rows, class Body> inline void moe_mma_live_rows(uint rows, Body
   else body(integral_constant<uint, 4>{});
 }
 
-// The down pass: projection 2 of the tiles' experts over the intermediate into bf16 outputs. Threadgroup (x, y)
-// computes 64 columns of tile y of the pass's range, two simdgroups of 32 columns each.
+// A pass over one projection of the tiles' experts, `value` its stored element. Threadgroup (x, y) computes 64 columns
+// of tile y of the pass's range, two simdgroups of 32 columns each.
+template <ushort Rows, uint Shared, uint Projection, class Value>
+inline void moe_mma_projection(device bfloat *input, device const MoeTileDescriptor *tiles,
+                               device const uint *tile_count, device uchar *sw0, device uchar *sw1,
+                               device uchar *smeta, device bfloat *output, device const uint *slots,
+                               device const float *expert_scales, constant MoeGgufExpertParams &p,
+                               constant ulong *chunks, uint2 group, uint simd_lane, uint simd_group,
+                               threadgroup half *stage, threadgroup half2 *tl, Value value) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const MoeGgufSegment s =
+      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                               slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
+  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
+  device bfloat *x = input + ulong(tile.first_row) * p.input_size;
+  const ulong out = ulong(tile.first_row) * p.output_size;
+  const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
+  // A tile of at most GGUF_COLUMN_ROWS live rows runs the column tile (kernels/common/gguf_column_tile.h), as
+  // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
+  // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
+  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile (moe_mma_column_format).
+  if (kMmaMoeColumnTiles && moe_mma_q20_pass<2>() && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
+    float sums[GGUF_COLUMN_ROWS];
+    column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
+                                             p.input_size / 32, tl, sums);
+    for (uint row = 0; row < tile.rows; ++row)
+      output[out + ulong(row) * p.output_size + origin + simd_lane] = value(sums[row] * scale);
+    return;
+  }
+  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
+      moe_mma_grid_column_format<Rows>(s.format)) {
+    // For Q4_K the 8-row down tile decodes nibbles directly in both paths, saving the code table
+    // fill, its barrier and the lookups. Larger tiles reuse the table across more rows.
+    float sums[GGUF_COLUMN_ROWS];
+    moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
+      typedef decltype(f) F;
+      constexpr bool Codes = !(Rows == 8 && is_same_v<F, FmtQ4K>);
+      mma_pair_table<F, Codes>(tl, thread_index, GGUF_STAGED_THREADS);
+      moe_mma_column<F, GGUF_COLUMN_ROWS, Codes, !Codes>(
+          [&](uint r) { return x + ulong(r) * p.input_size; }, tile.rows, p.input_size, s.w0, s.w1, s.meta,
+          origin + simd_lane, 0, p.input_size / 32, tl, sums);
+    });
+    for (uint row = 0; row < tile.rows; ++row)
+      output[out + ulong(row) * p.output_size + origin + simd_lane] = value(sums[row] * scale);
+    return;
+  }
+  moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
+    constexpr uint FM = decltype(fragments)::value;
+    float2 acc[FN][FM];
+    zero(acc);
+    moe_mma_formats<2>()(s.format, [&](auto f) {
+      typedef decltype(f) F;
+      constexpr bool Codes = !(Rows == 8 && is_same_v<F, FmtQ4K>);
+      mma_pair_table<F, Codes>(tl, thread_index, GGUF_STAGED_THREADS);
+      accumulate<F, FM, Rows == 8, Codes>(x, s.w0, s.w1, s.meta, p.input_size, origin,
+                                         stage + simd_group * kSimdgroupStage, tl, simd_lane, 0, p.input_size / kStep,
+                                         acc);
+    });
+    // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
+    // across accumulate.
+    const MoeTileDescriptor dst = tiles[t];
+    moe_mma_store(acc, sgmatrix::lane_map(simd_lane), dst.rows,
+                  output + (ulong(dst.first_row) * p.output_size + origin), p.output_size,
+                  [&](float v, uint, uint) { return value(v * scale); });
+  });
+}
+// The down pass, into bf16 outputs.
 template <ushort Rows, uint Shared>
 kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                                      device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
@@ -344,68 +441,8 @@ kernel void moe_expert_gguf_mma_down(device bfloat *input [[buffer(0)]], device 
                                      uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup half2 tl[kQuantPairTableEntries];
-  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
-  if (t >= moe_end_tile(tile_count, p.tiles)) return;
-  const MoeTileDescriptor tile = tiles[t];
-  const MoeGgufSegment s =
-      moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
-  const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
-  device bfloat *x = input + ulong(tile.first_row) * p.input_size;
-  const ulong out = ulong(tile.first_row) * p.output_size;
-  const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + simd_lane;
-  // A tile of at most GGUF_COLUMN_ROWS live rows runs the column tile (kernels/common/gguf_column_tile.h), as
-  // moe_expert_gguf's does: a GEMV in registers without a stage or barrier, where the staged MMA tile's padded 8-row
-  // steps and their per-step stage barrier bound a one- or two-row tile, not DRAM. A decode tile of a sparse route
-  // (Qwen3.8-Flash-Next: ten of 512 experts a layer) is almost always such a tile. Only the formats of
-  // moe_mma_column_format, each with its pair table (Q2_0's constant table, NVFP4's and IQ4_NL's codebooks):
-  // measured on M1 Max, the column tile halves these tiles' time on Q2_0 but runs ~11% slower than the staged MMA
-  // on IQ3_XXS, whose heavier weights and dequant outweigh the stage it skips; formats not measured stay on the
-  // staged MMA.
-  if (kMmaMoeColumnTiles && moe_mma_q20_pass<2>() && moe_column_tile(tiles, t) && s.format == FmtQ20::Id) {
-    float sums[GGUF_COLUMN_ROWS];
-    column_dot<FmtQ20, GGUF_COLUMN_ROWS>(x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
-                                             p.input_size / 32, tl, sums);
-    for (uint row = 0; row < tile.rows; ++row)
-      output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
-    return;
-  }
-  if (kMmaMoeColumnTiles && moe_mma_grid_column_pass<Rows, 2>() && moe_column_tile(tiles, t) &&
-      moe_mma_grid_column_format<Rows>(s.format)) {
-    // The column formats but Q2_0 (moe_mma_grid_column_pass): the grids' constant tables, or NVFP4's and IQ4_NL's
-    // pair tables, or a 4-bit linear format's codes (mma_pair_table), which every thread fills first.
-    float sums[GGUF_COLUMN_ROWS];
-    moe_mma_grid_column<Rows, 2>(s.format, [&](auto f) {
-      typedef decltype(f) F;
-      mma_pair_table<F, true>(tl, thread_index, GGUF_STAGED_THREADS);
-      moe_mma_column<F, GGUF_COLUMN_ROWS, true>([&](uint r) { return x + ulong(r) * p.input_size; }, tile.rows,
-                                                p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0,
-                                                p.input_size / 32, tl, sums);
-    });
-    for (uint row = 0; row < tile.rows; ++row)
-      output[out + ulong(row) * p.output_size + origin + simd_lane] = bfloat(sums[row] * scale);
-    return;
-  }
-  moe_mma_live_rows<Rows>(tile.rows, [&](auto fragments) {
-    constexpr uint FM = decltype(fragments)::value;
-    float2 acc[FN][FM];
-    zero(acc);
-    // A 4-bit linear format takes its codes from the pair table (mma_pair_table), which its decode otherwise leaves
-    // unused: a lookup for two codes, where making them halves took ~5 operations.
-    moe_mma_formats<2>()(s.format, [&](auto f) {
-      typedef decltype(f) F;
-      mma_pair_table<F, true>(tl, thread_index, GGUF_STAGED_THREADS);
-      accumulate<F, FM, Rows == 8, true>(x, s.w0, s.w1, s.meta, p.input_size, origin,
-                                         stage + simd_group * kSimdgroupStage, tl, simd_lane, 0, p.input_size / kStep,
-                                         acc);
-    });
-    // Reload the tile descriptor after the K loop so the 64-bit output offset and live row count are not held live
-    // across accumulate.
-    const MoeTileDescriptor dst = tiles[t];
-    moe_mma_store(acc, sgmatrix::lane_map(simd_lane), dst.rows,
-                  output + (ulong(dst.first_row) * p.output_size + origin), p.output_size,
-                  [&](float v, uint, uint) { return bfloat(v * scale); });
-  });
+  moe_mma_projection<Rows, Shared, 2>(input, tiles, tile_count, sw0, sw1, smeta, output, slots, expert_scales, p, chunks,
+                                      group, simd_lane, simd_group, stage, tl, [](float v) { return bfloat(v); });
 }
 using MoeExpertGgufMmaDownKernel = void(device bfloat *, device const MoeTileDescriptor *, device const uint *,
                                         device uchar *, device uchar *, device uchar *, device bfloat *,
@@ -419,6 +456,27 @@ template [[host_name("moe_expert_gguf_mma_m32_down_s2")]] kernel MoeExpertGgufMm
 
 template [[host_name("moe_expert_gguf_mma_m8_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<8, 0>;
 template [[host_name("moe_expert_gguf_mma_m32_down_s0")]] kernel MoeExpertGgufMmaDownKernel moe_expert_gguf_mma_down<32, 0>;
+
+// An ungated expert's up pass (Mistral 5 Nano's), whose activation goes into the intermediate: the bindings and grid of
+// moe_expert_gguf_m<rows>_up (kernels/shared/moe_gguf.metal).
+template <ushort Rows, class Activation>
+kernel void moe_expert_gguf_mma_up(device bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                   device const uint *tile_count [[buffer(2)]], device bfloat *output [[buffer(3)]],
+                                   device const uint *slots [[buffer(4)]], device const float *expert_scales [[buffer(5)]],
+                                   constant MoeGgufUpParams &p [[buffer(7)]], constant ulong *chunks [[buffer(8)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint simd_lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  moe_mma_projection<Rows, 0, 1>(input, tiles, tile_count, nullptr, nullptr, nullptr, output, slots, expert_scales, p.up,
+                                 chunks, group, simd_lane, simd_group, stage, tl,
+                                 [](float v) { return bfloat(Activation::value(v)); });
+}
+template [[host_name("moe_expert_gguf_mma_m8_up_s0_relu2c16")]] kernel
+    decltype(moe_expert_gguf_mma_up<8, ClampedSquare>) moe_expert_gguf_mma_up<8, ClampedSquare>;
+template [[host_name("moe_expert_gguf_mma_m32_up_s0_relu2c16")]] kernel
+    decltype(moe_expert_gguf_mma_up<32, ClampedSquare>) moe_expert_gguf_mma_up<32, ClampedSquare>;
 
 // Gate and up in one pass: the bindings and grid of moe_expert_gguf_m<rows>_gate_up (kernels/shared/moe_gguf.metal),
 // threadgroup (x, y) a gate and an up simdgroup on the same 32 columns of tile y of the pass's range. The gate

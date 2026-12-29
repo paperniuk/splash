@@ -7,9 +7,9 @@
 An unofficial port of [Inco's Splash](https://github.com/incoai/splash) to
 Macs with an M1 or M2 chip. Splash is a local inference engine that serves
 Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Flint,
-Inkling-2-Mini, Ternary Bonsai 2.5 and Muse Glimmer 1.5 30B to
+Inkling-2-Mini, Ternary Bonsai 2.5, Muse Glimmer 1.5 30B and Mistral 5 Nano to
 coding agents and to any OpenAI or Anthropic compatible client. Official Splash needs an M3 or
-newer; this fork runs the same engine, version 1.9.2, on M1 and M2.
+newer; this fork runs the same engine, version 1.9.3, on M1 and M2.
 
 **On an M3 or newer, use official Splash:** `brew install incoai/tap/splash`.
 Nothing here is faster there.
@@ -86,6 +86,7 @@ there to free its space.
 |---|---|---|---|
 | 36 GB or more | Qwen4-35B-A3B, MoE, fastest, 1M context, reads images | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 23 GB |
 | 64 GB | Qwen3.8-Flash-Next, MoE | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 66 GB |
+| 64 GB | Mistral 5 Nano, MoE, reads images ([run by users](https://github.com/paperniuk/splash/pull/217)) | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | 42 GB |
 | 64 GB | Flint | `unsloth/flint-GGUF:UD-Q4_K_XL` | 25 GB |
 | 36 GB or more | Qwen3.8-27B, dense | `mlx-community/Qwen3.8-27B-4bit` | 15 GB |
 | 36 GB or more | Qwen3.6-35B-A3B, MoE | `mlx-community/Qwen3.6-35B-A3B-4bit` | 20 GB |
@@ -98,7 +99,7 @@ there to free its space.
 The old `incoai/...-Splash` packages no longer load since Splash 1.3; serve
 the MLX checkpoint of the same model instead.
 
-Everything here was measured on a 64 GB Mac. On 32 GB, Muse Glimmer was run
+Everything here but Mistral 5 Nano was measured on a 64 GB Mac. On 32 GB, Muse Glimmer was run
 with `--language-only` ([by a user, on an M2 Max](https://github.com/paperniuk/splash/pull/192)).
 The memory column for the 27B and 35B rows is upstream's requirement. Qwen4-35B-A3B keeps its 11 GB per-layer
 embedding table on the SSD and runs in about 27 GB; on a 32 GB M1 Pro with
@@ -122,22 +123,23 @@ splash-m1 serve --model prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0 --language-only
 
 ## Speed on an M1 Max
 
-M1 Max, 32-core GPU, 64 GB, release 1.9.2-m1.1 unless noted below, temperature 0,
+M1 Max, 32-core GPU, 64 GB, release 1.9.3-m1 unless noted below, temperature 0,
 up to 400 tokens on a short prompt. Decode in tok/s, one request / two at once:
 
 | Model | 1 request | 2 requests |
 |---|---:|---:|
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 145 | 191 |
-| `mlx-community/Qwen4-35B-A3B-4bit` | 147 | 200 |
-| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 93 | 108 |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 155 | 210 |
+| `mlx-community/Qwen4-35B-A3B-4bit` | 134 | 191 |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` | 96 | 113 |
 | `unsloth/flint-GGUF:UD-Q4_K_XL` | 77 | 94 |
 | `mlx-community/Qwen3.8-27B-4bit` | 61 | 72 |
-| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 51 | 66 |
-| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 67 | 92 |
-| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 54 | 68 |
+| `unsloth/Qwen3.8-27B-GGUF:UD-Q5_K_M` | 55 | 67 |
+| `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | 78 | 105 |
+| `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` | 53 | 64 |
 
 Prose is slower than code because the draft model guesses fewer tokens, and the
-numbers move by several percent with the text of the answer.
+numbers move by several percent with the text of the answer. On 20 other
+prompts both Qwen4 builds wrote at about 125 tok/s.
 Flint was measured on 1.5.0-m1 with its fork pull request and the 27B MLX on
 1.7.0-m1. The first token of a cold 20K-token Qwen4 prompt takes about 18 s.
 `--kv-format nvfp4` (4-bit KV) holds about 71% more Qwen4
@@ -215,14 +217,14 @@ feed-forward layers cost 16 to 18% of the decode speed on Qwen4-35B-A3B and
 6 to 11% on Qwen3.8-27B. On the 27B, an adapter that changes the feed-forward
 layers also keeps long prompts off the Neural Engine, so they are read more
 slowly. Inkling-2-Mini takes a GGUF attention adapter instead, set up by hand
-as in the [1.8.0-m1.1 notes](https://github.com/paperniuk/splash/releases/tag/1.8.0-m1.1). [Supported layers](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.2/docs/models.md#lora-adapters).
+as in the [1.8.0-m1.1 notes](https://github.com/paperniuk/splash/releases/tag/1.8.0-m1.1). [Supported layers](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.3/docs/models.md#lora-adapters).
 
 ## API and settings
 
 The API is upstream's: OpenAI Chat Completions, OpenAI Responses and
 Anthropic Messages on `127.0.0.1:8000`, with streaming, tool calls, images
 and PDFs. `splash-m1 serve --help` lists the options. For the rest, read
-[the README of the 1.9.2 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.2/README.md)
+[the README of the 1.9.3 branch](https://github.com/paperniuk/splash/blob/apple7-m1-1.9.3/README.md)
 with `splash-m1` in place of `splash`. Since 1.4, `--max-context` can go past
 a model's native window with YaRN (`--yarn-factor`).
 
@@ -233,19 +235,23 @@ Reasoning is turned off per request with `"reasoning_effort": "none"`.
 Needs Xcode with the Metal Toolchain.
 
 ```bash
-git clone -b apple7-m1-1.9.2 https://github.com/paperniuk/splash.git
+git clone -b apple7-m1-1.9.3 https://github.com/paperniuk/splash.git
 cd splash
 make -j4
 ./splash serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
-Branch `apple7-m1-1.9.2` is upstream 1.9.2 plus the M1/M2 commits. `main`
+Branch `apple7-m1-1.9.3` is upstream 1.9.3 plus the M1/M2 commits. `main`
 follows upstream and does not run on M1/M2.
 
 ## Status
 
-- Stable: [1.9.2-m1.1](https://github.com/paperniuk/splash/releases/latest),
-  upstream 1.9.2 plus the M1/M2 work. New in 1.9.2-m1.1: Inkling-2-Mini reads
+- Stable: [1.9.3-m1](https://github.com/paperniuk/splash/releases/latest),
+  upstream 1.9.3 plus the M1/M2 work. New in 1.9.3-m1: Mistral 5 Nano runs,
+  text and images (#217 by @CarloArpini). Qwen4, Flash-Next and Inkling-2-Mini
+  take 4 to 6% less time a step with one request (#214 by @joelwebb), and MoE
+  files in IQ3, IQ2, MXFP4 and IQ4_XS run faster (#217, #219 by @sady4850).
+- New in 1.9.2-m1.1: Inkling-2-Mini reads
   a 120K prompt in 260 s instead of 303 (#211, #212 by @tristanazote-star),
   Qwen4 reads prompts about 4% faster (#206 by @CarloArpini) and Qwen4 GGUF
   writes a little faster with three or four requests at once (#208 by
@@ -260,8 +266,9 @@ follows upstream and does not run on M1/M2.
   draft), with an opt-in 4-bit KV cache (`--kv-format q4_gs32_zpf16`). Up to
   64 requests run at once (was 8); the default stays 4. The port to 1.9.0 is
   by @CarloArpini (#192).
-- Known gap: this release was tested on a 64 GB M1 Max only, not on smaller
-  Macs or an M2, and Muse Glimmer only with text.
+- Known gap: I tested this release on a 64 GB M1 Max only, not on smaller
+  Macs or an M2, and Muse Glimmer only with text. Mistral 5 Nano was run by
+  users on M1 Max Macs with 64 GB, not by me.
 
 Problems on M1/M2 belong in [this fork's issues](https://github.com/paperniuk/splash/issues),
 not upstream's.

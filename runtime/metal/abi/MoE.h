@@ -59,35 +59,20 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 }
 
 // Whether Apple7/8's MMA expert passes (kernels/shared/moe_gguf_mma.metal) of `tile_rows`-row tiles run a projection
-// in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: Q2_0 in every pass, IQ2_XXS,
-// IQ2_S, MLX affine (quant_affine_format), NVFP4 (either block size), IQ4_NL, Q4_K, IQ4_XS, Q6_K and Q3_K in the
-// 8-row (decode) passes only. The kernels and the MoE test's expected tile kinds ask this. Affine 4-bit and NVFP4: an
-// Inkling-2-Mini expert layer of one decode row took 0.186 ms instead of 0.419 on an M1 Max (gguf-moe-benchmark
-// inkling, NVFP4), where the 8-row MMA's padded step and stage barrier bound a one-row tile.
+// in `format` on the column tile of a moe_column_tile tile, rather than the 8-row MMA: every format in the 8-row
+// (decode) passes, Q2_0 in all. The MMA's padded step and stage barrier bound a tile of one or two rows: an expert layer
+// of one decode row took 0.37 ms instead of 0.59 in IQ3_XXS on a 14-core M1 Pro (gguf-moe-benchmark ungated) and 0.186
+// instead of 0.419 in NVFP4 on an M1 Max (inkling). The kernels and the MoE test's expected tile kinds ask this.
+constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
+  return tile_rows == 8 || format == GGUF_FMT_Q20;
+}
+
 constexpr inline bool moe_mma_nvfp4_format(uint32_t format) {
   return format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464;
 }
-// Q5_K, Q8_0 and MXFP8: Inkling-2-Mini's coda experts (layers 20-23: Q5_K gate/up and Q8_0 down in unsloth's GGUF,
-// MXFP8 in mlx-community's 4-bit). Their one-row expert layer took 0.234 ms instead of 0.363 (Q5_K/Q8_0) and 0.254
-// instead of 0.367 (MXFP8) on the column tile with split gate/up on an M1 Max (gguf-moe-benchmark inkling).
+// Inkling-2-Mini's coda experts: Q5_K gate/up and Q8_0 down in unsloth's GGUF, MXFP8 in mlx-community's 4-bit.
 constexpr inline bool moe_mma_eight_bit_format(uint32_t format) {
   return format == GGUF_FMT_Q5K || format == GGUF_FMT_Q80 || format == GGUF_FMT_MXFP8;
-}
-// IQ4_NL: Inkling-2-Mini-Fast's experts (layers 0-19; its coda is Q8_0). Their one-row expert layer took 0.236 ms
-// instead of 0.375 on the column tile with split gate/up on a 24-core M1 Max (gguf-moe-benchmark inkling, IQ4_NL).
-// Q4_K, IQ4_XS and Q6_K: the experts of the Qwen 35B-A3B GGUFs (Qwen3.6's UD-Q4_K_M: Q4_K gate/up, Q5_K and Q6_K
-// down; Qwen4's UD-IQ4_XS: IQ4_XS gate/up, Q4_K and Q5_K down). Their expert layer of one decode row took 0.218 ms
-// instead of 0.333 (IQ4_XS gate/up, Q4_K down) on the column tile on a 14-core M1 Pro (gguf-moe-benchmark 35b), and
-// of 16 rows routed at random 1.70 instead of 2.55. They keep one column tile a gate/up pass: split, it took 2-5%
-// more from four rows.
-// Q3_K and the remaining MLX affine formats (quant_affine_format): a 35B expert layer of one decode row on a 32-core
-// M1 Max took 0.136 ms instead of 0.197 in AF6G64 and 0.146 instead of 0.204 in Q3_K (gguf-moe-benchmark 35b).
-constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows) {
-  return format == GGUF_FMT_Q20 ||
-         (tile_rows == 8 && (format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2S || quant_affine_format(format) ||
-                             moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
-                             moe_mma_eight_bit_format(format) || format == GGUF_FMT_Q4K || format == GGUF_FMT_IQ4XS ||
-                             format == GGUF_FMT_Q6K || format == GGUF_FMT_Q3K));
 }
 
 // Whether an Apple7/8 MMA gate/up pass of `tile_rows`-row tiles whose formats are all `format` runs its grid at
@@ -95,7 +80,7 @@ constexpr inline bool moe_mma_column_format(uint32_t format, uint32_t tile_rows)
 // the others return, while a column tile's threadgroups take a part of its columns each, a lane's column over a part
 // of K beside the lanes that sum the other parts: MLX affine 4-bit, NVFP4 and IQ4_NL in the 8-row passes.
 // Inkling-2-Mini's gate/up tiles took 11.16 ms a 3-row decode cycle at 2 parts, 11.39 at 4 and 12.04 at 8 on an M1 Max; its down
-// pass took no gain from parts.
+// pass took no gain from parts. Q4_K, IQ4_XS and Q6_K took 2-5% more in parts from four rows on an M1 Pro.
 #define MOE_MMA_SPLIT 2u
 constexpr inline bool moe_mma_split_format(uint32_t format, uint32_t tile_rows) {
   return tile_rows == 8 && (format == GGUF_FMT_AF4G64 || moe_mma_nvfp4_format(format) || format == GGUF_FMT_IQ4NL ||
@@ -137,6 +122,11 @@ static_assert(sizeof(MoeGroupParams) == 40,
 
 // The most rows of a narrow step (ops::MoePlan::narrow), one 8-row matmul.
 #define MOE_NARROW_ROWS 8u
+
+// The simdgroups that share the inputs of a parted down pass's 32 columns, whole coefficient units of 256 each, and
+// the most rows of its step.
+#define MOE_DOWN_PARTS 4u
+#define MOE_PARTED_DOWN_ROWS GGUF_FRAGMENT_ROWS
 
 // Tiles [0, resident) need no load; [resident, tiles) are of experts marked MOE_SLOT_ABSENT. The
 // grids are indirect dispatch arguments; the chained passes' counters follow this in its buffer.
@@ -249,6 +239,27 @@ struct MoeGgufGateUpParams {
 static_assert(sizeof(MoeGgufGateUpParams) == 48,
               "MoE GGUF gate/up parameters are 48 bytes on both sides");
 
+// An ungated expert's first pass. The matrix tile reads grouped row g in place, from row
+// grouped_routes[g] / routes_per_row.
+struct MoeGgufUpParams {
+  struct MoeGgufExpertParams up;
+  uint32_t routes_per_row;
+};
+
+static_assert(sizeof(MoeGgufUpParams) == 36,
+              "MoE GGUF up parameters are 36 bytes on both sides");
+
+// The same where it or the down pass takes int8 rows; routes: the rows of the intermediate; coded: as in
+// MoeInt8GateUpParams.
+struct MoeInt8UpParams {
+  struct MoeGgufUpParams up;
+  uint32_t routes;
+  uint32_t coded;
+};
+
+static_assert(sizeof(MoeInt8UpParams) == 44,
+              "MoE int8 up parameters are 44 bytes on both sides");
+
 // coded: the down pass reads the intermediate as int8 codes [routes][I] with their scales after them, else as bf16.
 struct MoeInt8GateUpParams {
   struct MoeGgufGateUpParams gate_up;
@@ -257,6 +268,21 @@ struct MoeInt8GateUpParams {
 
 static_assert(sizeof(MoeInt8GateUpParams) == 52,
               "MoE int8 gate/up parameters are 52 bytes on both sides");
+
+// Rows of the ungated passes in a byte an input, codes [rows][K] and then [rows][K / MOE_INT8_BLOCK] of what they stand
+// for: a code times `scale` is the input, and a column's products of codes, scaled, lack `shift`. moe_int8_position: the
+// byte of input k of a run, the 16 that a lane multiplies side by side.
+struct MoeInt8Block {
+  float scale;
+  float shift;
+};
+#define MOE_INT8_BLOCK 256u
+#define MOE_INT8_RUN 64u
+// The most inputs of an ungated pass on int8 rows.
+#define MOE_INT8_MOST_INPUTS 4096u
+inline constexpr uint32_t moe_int8_position(uint32_t k) {
+  return (k & 32u) + (k / 4 % 4) * 8 + (k / 16 % 2) * 4 + ((k & 1u) << 1 | (k & 2u) >> 1);
+}
 
 // polls: the loads of its tile's word after which a down threadgroup hands its work to the tile's
 // last gate/up threadgroup.
@@ -291,7 +317,7 @@ struct MoeExpertLoadParams {
   uint32_t floor_slots;
   uint32_t chunk_slots;
   uint32_t source_planes;
-  uint32_t reserved;
+  uint32_t first_projection; // 1 where the experts have no gate; the grid starts there
 };
 
 static_assert(sizeof(MoeExpertLoadParams) == 184,

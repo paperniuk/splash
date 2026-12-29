@@ -21,12 +21,13 @@ struct DenseWeights final {
   [[nodiscard]] bool isQuantized() const noexcept { return !quantized.empty(); }
 };
 
-// Each sum plus its bias is stored as bf16, as it is or through a GELU, or added to the output's fp32 rows.
-enum class DenseEpilogue : uint8_t { None, GeluTanh, GeluErf, Residual, ScaledResidual };
+// Each sum plus its bias is stored as bf16, as it is, through a GELU or times the SiLU of the gate the output holds, or
+// added to the output's fp32 rows.
+enum class DenseEpilogue : uint8_t { None, GeluTanh, GeluErf, SiluGated, Residual, ScaledResidual };
 
 class DenseLinear final {
 public:
-  // The kernels' K chunk, and the columns of their widest tile.
+  // The kernels' K chunk, and the columns that every dispatch takes a multiple of.
   static constexpr uint32_t kInputMultiple = 128;
   static constexpr uint32_t kOutputMultiple = 128;
 

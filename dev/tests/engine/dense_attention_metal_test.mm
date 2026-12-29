@@ -438,14 +438,16 @@ int main(int argc, char **argv) {
                             {"output rows", 72, true},
                             {"padded input rows", 72, true, 8},
                             {"heads of 64", 64, true},
-                            {"heads of 96", 96, true}};
+                            {"heads of 96", 96, true},
+                            {"heads of 128", 128, true}};
       const auto runKernel = [&](const DeviceCapabilities &device, uint32_t longest) {
         std::printf("Apple%u's kernel\n", device.appleGpuFamily);
         const DenseAttention attention(device);
         for (const Case &c : cases)
           for (const uint32_t rows : {4U, 24U, 36U, 124U, 128U, 132U, 144U, 260U, 4100U})
             for (const Kind kind : {Kind::Random, Kind::Rising, Kind::Wide})
-              if (rows <= longest) runCase(backend, attention, c, kind, rows);
+              if (rows <= longest)
+                runCase(backend, attention, c, kind, rows);
         // From rows that are no whole tile of queries or of keys into their buffers.
         const Case rows96{"rows of heads of 96", 96, true};
         for (const auto &[first, rows] : {std::pair{37U, 4U}, std::pair{37U, 36U}, std::pair{1U, 124U},
