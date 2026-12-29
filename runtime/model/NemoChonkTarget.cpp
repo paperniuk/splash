@@ -23,6 +23,12 @@ namespace {
 
 constexpr uint32_t kStreams = NemoChonkLayout::kStreams;
 
+bool resident(const NemoChonkWeights &weights) {
+  return !weights.streamedTable && std::ranges::none_of(weights.layers, [](const NemoChonkLayerWeights &layer) {
+    return layer.mixture && layer.mixture->experts.stream;
+  });
+}
+
 // A read's, or a write's `part`: 0 for what it keeps, 1 for its gain.
 ops::StreamFactors streamFactors(const metal::MetalBuffer &buffer, uint32_t part = 0) {
   if (!buffer.contents() || buffer.sizeBytes() < uint64_t{part + 1} * kStreams * sizeof(float))
@@ -34,12 +40,55 @@ ops::StreamFactors streamFactors(const metal::MetalBuffer &buffer, uint32_t part
 
 } // namespace
 
+std::unique_ptr<ops::AneNemoMixer> makeNemoMixer(metal::MetalBackend &backend, const NemoChonkWeights &weights,
+                                                uint32_t blocksPerGdp, uint32_t maxBlocks, bool attention,
+                                                uint32_t maxRows, std::function<bool()> cancelled) {
+  constexpr uint32_t width = NemoChonkLayout{}.attention().packedWidth();
+  constexpr ops::DeltaProductShape delta = NemoChonkLayout{}.deltaProduct;
+  constexpr uint32_t qkvz = delta.channels() + delta.outputWidth();
+  static_assert(width == 4608 && qkvz == width * ops::AneNemoMixer::kMaxBlocksPerLayer);
+  if (weights.layout.sizes != kNemoChonkNano || weights.layers.size() != kNemoChonkNano.blocks || !resident(weights))
+    throw std::invalid_argument("ANE mixer requires resident NemoChonk Nano weights");
+  if (blocksPerGdp > ops::AneNemoMixer::kMaxBlocksPerLayer || maxRows < ops::AneNemoMixer::kMinimumFunctionRows)
+    throw std::invalid_argument("invalid NemoChonk ANE mixer geometry");
+
+  std::vector<ops::NemoAneMixerLayer> specs(weights.layers.size());
+  // Prioritize attention. Only mixture layers have routed work to run beside the ANE.
+  for (bool dsa : {true, false}) {
+    const uint32_t count = dsa ? uint32_t{attention} : blocksPerGdp;
+    if (!count) continue;
+    for (size_t i = 0; i < weights.layers.size() && maxBlocks; ++i) {
+      const NemoChonkLayerWeights &layer = weights.layers[i];
+      if (!layer.mixture || std::holds_alternative<NemoChonkAttentionWeights>(layer.mixer) != dsa) continue;
+      const ops::Projection &p = std::visit(
+          [](const auto &mixer) -> const ops::Projection & { return mixer.inputProjection; }, layer.mixer);
+      const auto &segments = p.blocks().segments;
+      // Only a complete plane tensor can be sliced. In GDP the trailing float rows
+      // stay at their original offset in the padded destination, outside QKVZ.
+      if (p.inputSize != kNemoChonkNano.hiddenSize || p.outputSize != (dsa ? width : delta.packedWidth) ||
+          p.rotation || p.lora || p.planeInputs() || p.destination != ops::FloatOutput::BFloat16 ||
+          segments.size() != (dsa ? 1u : 2u) || segments[0].columnOffset ||
+          segments[0].layout != ops::QuantizedSegment::Layout::Planes ||
+          segments[0].codes != ops::QuantizedSegment::Codes::Whole || segments[0].outputSize != (dsa ? width : qkvz) ||
+          (!dsa && (!segments[1].isFloat() || segments[1].columnOffset != qkvz ||
+                    segments[1].outputSize != delta.packedValues() - qkvz)))
+        throw std::invalid_argument("unsupported NemoChonk ANE mixer projection layout");
+      const uint32_t blocks = std::min(count, maxBlocks);
+      specs[i] = {&segments[0], p.outputSize, blocks, p.bf16Inputs};
+      maxBlocks -= blocks;
+    }
+  }
+  return std::make_unique<ops::AneNemoMixer>(backend, specs, width, ops::AneNemoMixer::kMinimumFunctionRows,
+                                             maxRows, std::move(cancelled));
+}
+
 NemoChonkTarget::NemoChonkTarget(const NemoChonkWeights &weights, const QwenTargetGeometry &geometry,
                                  metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                  uint32_t prefillChunks)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights),
       steps_(geometry_, backend, prefillChunks, weights.streamedTable ? weights.streamedTable->table().rowBytes : 0),
-      readout_(streamFactors(weights.headRead)), pairsExperts_(geometry_.pairsExperts(operators)) {
+      readout_(streamFactors(weights.headRead)), pairsExperts_(geometry_.pairsExperts(operators)),
+      resident_(prefillChunks == 1 && resident(weights)) {
   static_assert(NemoChonkLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
   requireLayers(weights_.layers.size(),
@@ -96,6 +145,9 @@ std::vector<metal::MetalBuffer> NemoChonkTarget::addPrefill(metal::CommandGraph 
   if (pairsExperts_ && steps.front().decode) graph.overlap();
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
+    if (aneMixer_ && resident_ && step.alone && !step.decode && !aneFfn && !spilled.active() &&
+        !graph.preparesAlternates() && aneMixer_->offloads(step.rows))
+      step.aneMixer = aneMixer_;
     std::vector<metal::MetalBuffer> tables;
     for (const QwenTargetPrefillSequence &sequence : step.sequences) tables.push_back(sequence.indexTable);
     step.indexTables = ops::laneTable({tables});
@@ -164,6 +216,8 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
       ops::StreamMix::add(step.graph, s.streams, pass, streamShape(step), step.rows);
   step.normalized = prepared[0];
   addDraftCapture(step, block, b.normalized);
+  step.block = block;
+  if (step.offloadsMixer()) step.aneMixer->start(step.graph, block, b.normalized, step.rows);
   if (layer.mixture)
     linear.add(step.graph,
                {.input = s.routerInput, .output = s.latentInput, .scratch = b.linearScratch, .prepared = prepared[1]},
@@ -193,6 +247,9 @@ void NemoChonkTarget::addPrefillBeside(PrefillStep &step, uint32_t block) const 
   const QwenTargetPrefillBuffers &b = step.buffers;
   const NemoChonkScratch &s = step.scratch;
   const ops::Linear &linear = this->linear(step);
+  // Run routed work while the ANE projects. Its scratch aliases the packed
+  // mixer rows and indexer scratch, so finish before writing either.
+  if (step.offloadsMixer()) ops::MoE::addRouted(step.graph, step.ffn, *moe(block), *step.moe);
   std::visit([&](const auto &mixer) { addMixer(step, mixer); }, layer.mixer);
   // The mixer wrote its read rows alone, from row 0 on.
   const uint32_t rows = step.outputRows();
@@ -216,7 +273,7 @@ void NemoChonkTarget::addPrefillBeside(PrefillStep &step, uint32_t block) const 
 }
 
 void NemoChonkTarget::addPrefillExperts(PrefillStep &step, uint32_t block) const {
-  ops::MoE::addRouted(step.graph, step.ffn, *moe(block), *step.moe);
+  if (!step.offloadsMixer()) ops::MoE::addRouted(step.graph, step.ffn, *moe(block), *step.moe);
 }
 
 void NemoChonkTarget::addPrefillLayerEnd(PrefillStep &step, uint32_t block) const {
@@ -266,7 +323,16 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkDeltaWeights &m
   const GdnStateLayout &state = geometry_.stateLayout;
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.gdnLayer++;
-  addMixerInput(step, mixer.inputProjection, b.gdnPacked);
+  if (step.offloadsMixer()) {
+    const ops::Projection &p = mixer.inputProjection;
+    const ops::QuantizedSegment &betaAlpha = p.blocks().segments.back();
+    if (const auto &prefix = step.aneMixer->gpuProjection(step.block)) addMixerInput(step, *prefix, b.gdnPacked);
+    ops::addGgufFloat(step.graph, b.normalized, betaAlpha, b.gdnPacked, step.rows, p.outputSize,
+                      betaAlpha.columnOffset, p.destination, linear.floatPlan(step.rows, betaAlpha));
+    step.aneMixer->join(step.graph, b.gdnPacked);
+  } else {
+    addMixerInput(step, mixer.inputProjection, b.gdnPacked);
+  }
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, step.outputRows());
   ops::PreparedInput hidden;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
@@ -331,7 +397,8 @@ void NemoChonkTarget::addMixer(PrefillStep &step, const NemoChonkAttentionWeight
         ops::TokenIndexer::addSelect(step.graph, indexed, index, s.positions, sequences, rows, indexer);
       },
       [&] {
-        addMixerInput(step, mixer.inputProjection, b.fullPacked);
+        if (step.offloadsMixer()) step.aneMixer->join(step.graph, b.fullPacked);
+        else addMixerInput(step, mixer.inputProjection, b.fullPacked);
         ops::TokenAttention::addStore(step.graph, b.fullPacked, step.kvLayers[layer], pageTables, sequences, rows,
                                       shape, geometry_.kvLayout);
       });

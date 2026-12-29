@@ -5,10 +5,13 @@
 #include "NemoChonkFixtures.hpp"
 #include "TargetHarness.hpp"
 #include "TestBuffers.hpp"
+#include "TestChecks.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
+#include "model/ExpertStore.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/NemoChonkTarget.hpp"
 #include "model/RuntimeArenas.hpp"
 
 #import <Foundation/Foundation.h>
@@ -475,6 +478,48 @@ void checkStages(Stepper &stepper, const model::LoadedModel &model) {
         "a decode step of two rows stages them as a step's");
 }
 
+// Only metadata is needed to refuse an incompatible split, before allocating ANE surfaces.
+void checkMixerRefusals(metal::MetalBackend &backend, const model::NemoChonkWeights &streamed) {
+  model::NemoChonkWeights nano;
+  nano.layers.resize(nano.layout.layers);
+  constexpr uint32_t rows = ops::AneNemoMixer::kMinimumFunctionRows;
+  const auto split = [&](uint32_t blocks, uint32_t limit) {
+    static_cast<void>(model::makeNemoMixer(backend, nano, blocks, 2, true, limit));
+  };
+  test::rejects([&] { split(5, rows); }, "mixer geometry", "the split accepted five GDP blocks");
+  test::rejects([&] { split(2, rows - 1); }, "mixer geometry", "the split raised a command's row limit");
+
+  auto &layer = nano.layers[4];
+  layer.mixture.emplace();
+  auto &projection = std::get<model::NemoChonkDeltaWeights>(layer.mixer).inputProjection;
+  const auto &delta = nano.layout.deltaProduct;
+  const uint32_t hidden = nano.layout.hiddenSize, qkvz = delta.channels() + delta.outputWidth();
+  const auto plane = ops::QuantizedSegment::planes(GGUF_FMT_Q80, qkvz, hidden, {}, {}, {});
+  projection = ops::Projection(delta.packedWidth, hidden, {{plane}});
+  const auto offer = [&] { split(2, rows); };
+  test::rejects(offer, "mixer projection layout", "a missing beta/alpha segment was treated as padding");
+  auto tail = ops::QuantizedSegment::floats(delta.packedWidth - qkvz, hidden, {});
+  tail.columnOffset = qkvz;
+  projection = ops::Projection(delta.packedWidth, hidden, {{plane, tail}});
+  test::rejects(offer, "mixer projection layout", "the split projected beta/alpha into the padding");
+
+  auto &attention = nano.layers[3];
+  attention.mixture.emplace();
+  const uint32_t queries = nano.layout.attentionWidth, width = nano.layout.attention().packedWidth();
+  const auto q = ops::QuantizedSegment::planes(GGUF_FMT_Q80, queries, hidden, {}, {}, {});
+  auto kv = ops::QuantizedSegment::planes(GGUF_FMT_BF16, width - queries, hidden, {}, {}, {});
+  kv.columnOffset = queries;
+  attention.mixer.emplace<model::NemoChonkAttentionWeights>().inputProjection =
+      ops::Projection(width, hidden, {{q, kv}});
+  test::rejects([&] { split(0, rows); }, "mixer projection layout", "the split treated Q alone as QKV");
+
+  nano.streamedTable = streamed.streamedTable;
+  test::rejects(offer, "resident NemoChonk Nano", "the split accepted a streamed token table");
+  nano.streamedTable.reset();
+  layer.mixture->experts.stream = streamed.experts.get();
+  test::rejects(offer, "resident NemoChonk Nano", "the split accepted streamed experts");
+}
+
 // On the kernels as serving compiles them: a prompt's inputs round where the GPU multiplies int8 faster, and experts and
 // token rows read from their file change no bit, in a command of one chunk or of several.
 void runBitwise(Loaded &loaded) {
@@ -487,6 +532,7 @@ void runBitwise(Loaded &loaded) {
         "the delta products and the projections around the experts take bf16 rows, as Mistral's");
   const std::vector<uint32_t> ids = tokens(5000, kPromptSeed);
   model::LoadedModel streamedModel = loaded.streamed();
+  checkMixerRefusals(loaded.backend, std::get<model::NemoChonkWeights>(streamedModel.target));
   constexpr auto kOn = ops::Int8Activations::On, kOff = ops::Int8Activations::Off;
   Stepper resident(loaded.backend, loaded.model, kv::Format::Int8, kOn),
       streamed(loaded.backend, streamedModel, kv::Format::Int8, kOn),
