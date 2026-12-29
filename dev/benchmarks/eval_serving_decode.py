@@ -44,9 +44,7 @@ PREFILL_BASE_PARAGRAPH = (
 
 def run_cmd(cmd, cwd=None):
     try:
-        r = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=15
-        )
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=15)
         return r.stdout.strip()
     except Exception as e:
         return f"ERROR: {e}"
@@ -89,12 +87,14 @@ def get_status(port):
 def extract_spec_cycles(status_obj):
     """Recursively search /status JSON for cumulative speculation cycle counters."""
     found = {}
+
     def walk(obj, prefix=""):
         if isinstance(obj, dict):
             for k, v in obj.items():
                 key = f"{prefix}.{k}" if prefix else k
                 if isinstance(v, (int, float)) and any(
-                    tok in k.lower() for tok in ("cycle", "draft", "accept", "decode_ms")
+                    tok in k.lower()
+                    for tok in ("cycle", "draft", "accept", "decode_ms")
                 ):
                     found[key] = v
                 elif isinstance(v, (dict, list)):
@@ -102,6 +102,7 @@ def extract_spec_cycles(status_obj):
         elif isinstance(obj, list):
             for i, item in enumerate(obj):
                 walk(item, f"{prefix}[{i}]")
+
     walk(status_obj)
     return found
 
@@ -172,7 +173,14 @@ def stream_chat(port, prompt, max_tokens, temperature=0.0, seed=42, timeout=300)
 def summarize(values):
     vals = [v for v in values if v is not None and math.isfinite(v)]
     if not vals:
-        return {"n": 0, "median": None, "min": None, "max": None, "stdev": None, "iqr": None}
+        return {
+            "n": 0,
+            "median": None,
+            "min": None,
+            "max": None,
+            "stdev": None,
+            "iqr": None,
+        }
     s = sorted(vals)
     n = len(s)
     med = statistics.median(s)
@@ -199,7 +207,7 @@ def check_math_quality(text):
         got = int(nums[-1]) if nums else None
     else:
         got = int(m.group(1))
-    passed = (got == 9425)
+    passed = got == 9425
     return {"passed": passed, "expected": 9425, "got": got}
 
 
@@ -223,7 +231,10 @@ def check_code_quality(text):
         for inp, exp in cases:
             got = fn([list(x) for x in inp])
             if got != exp:
-                return {"passed": False, "error": f"input={inp} expected={exp} got={got}"}
+                return {
+                    "passed": False,
+                    "error": f"input={inp} expected={exp} got={got}",
+                }
         return {"passed": True, "cases_passed": len(cases)}
     except Exception as e:
         return {"passed": False, "error": str(e)}
@@ -269,8 +280,11 @@ def main():
     ap.add_argument("--prefill-trials", type=int, default=5)
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[2]),
-                    help="repository checkout whose build/splash and git revision are recorded")
+    ap.add_argument(
+        "--repo",
+        default=str(pathlib.Path(__file__).resolve().parents[2]),
+        help="repository checkout whose build/splash and git revision are recorded",
+    )
     ap.add_argument("--out-dir", default="/tmp/splash_eval_results")
     args = ap.parse_args()
 
@@ -290,7 +304,9 @@ def main():
         "label": args.label,
         "timestamp": datetime.datetime.now().astimezone().isoformat(),
         "power": get_power_info(),
-        "git_branch": run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=args.repo),
+        "git_branch": run_cmd(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=args.repo
+        ),
         "git_commit": run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=args.repo),
         "git_dirty": bool(run_cmd(["git", "status", "--porcelain"], cwd=args.repo)),
         "binary_sha256": binary_sha,
@@ -303,14 +319,24 @@ def main():
 
     # 1. Warmup
     print("Running warmup request...")
-    _ = stream_chat(args.port, "Reply with the word READY.", max_tokens=16, temperature=0.0, seed=42)
+    _ = stream_chat(
+        args.port, "Reply with the word READY.", max_tokens=16, temperature=0.0, seed=42
+    )
 
     # 2. Decode benchmark (strictly separated from prefill)
     decode_trials = []
-    print(f"Running {args.decode_trials} decode trials ({args.max_tokens} tokens each)...")
+    print(
+        f"Running {args.decode_trials} decode trials ({args.max_tokens} tokens each)..."
+    )
     for i in range(args.decode_trials):
         st_before = extract_spec_cycles(get_status(args.port))
-        res = stream_chat(args.port, DECODE_PROMPT, max_tokens=args.max_tokens, temperature=0.0, seed=42)
+        res = stream_chat(
+            args.port,
+            DECODE_PROMPT,
+            max_tokens=args.max_tokens,
+            temperature=0.0,
+            seed=42,
+        )
         st_after = extract_spec_cycles(get_status(args.port))
         rss_mb = get_engine_rss_mb()
 
@@ -326,7 +352,11 @@ def main():
         )
         draft_n = t.get("draft_n")
         draft_acc = t.get("draft_n_accepted")
-        acc_pct = (100.0 * draft_acc / draft_n) if (draft_n and draft_acc is not None) else None
+        acc_pct = (
+            (100.0 * draft_acc / draft_n)
+            if (draft_n and draft_acc is not None)
+            else None
+        )
 
         # Derive cycles from /status delta if present, else from draft_n / 7 or accepted tokens
         # In DFlash2, each verify cycle produces (1 + accepted_in_cycle) tokens, so
@@ -349,7 +379,9 @@ def main():
         row = {
             "trial": i + 1,
             "pred_tps": round(pred_tps, 3) if pred_tps else None,
-            "client_decode_tps": round(client_decode_tps, 3) if client_decode_tps else None,
+            "client_decode_tps": round(client_decode_tps, 3)
+            if client_decode_tps
+            else None,
             "ms_per_cycle": round(ms_per_cycle, 3) if ms_per_cycle else None,
             "cycles": est_cycles,
             "acceptance_pct": round(acc_pct, 2) if acc_pct is not None else None,
@@ -365,17 +397,23 @@ def main():
         }
         decode_trials.append(row)
         print(
-            f"  Decode {i+1}: pred_tps={row['pred_tps']} tok/s | "
+            f"  Decode {i + 1}: pred_tps={row['pred_tps']} tok/s | "
             f"ms/cycle={row['ms_per_cycle']} | acc={row['acceptance_pct']}% | "
             f"n={row['pred_n']} | rss={rss_mb} MB | sha={out_sha}"
         )
 
     # 3. Uncached prefill benchmark (strictly separated from decode)
     prefill_trials = []
-    print(f"Running {args.prefill_trials} uncached prefill trials (~635 tokens each)...")
+    print(
+        f"Running {args.prefill_trials} uncached prefill trials (~635 tokens each)..."
+    )
     for i in range(args.prefill_trials):
-        nonce = f"[UNCACHED-PREFILL-RUN-{args.label}-{i}-{int(time.time()*1000)}] "
-        prompt = nonce + (PREFILL_BASE_PARAGRAPH * 6) + "Summarize the main tradeoff in one word."
+        nonce = f"[UNCACHED-PREFILL-RUN-{args.label}-{i}-{int(time.time() * 1000)}] "
+        prompt = (
+            nonce
+            + (PREFILL_BASE_PARAGRAPH * 6)
+            + "Summarize the main tradeoff in one word."
+        )
         res = stream_chat(args.port, prompt, max_tokens=1, temperature=0.0, seed=42)
         t = res["timings"]
         u = res["usage"]
@@ -389,7 +427,7 @@ def main():
         }
         prefill_trials.append(row)
         print(
-            f"  Prefill {i+1}: prompt_n={row['prompt_n']} (cache={row['cache_n']}) | "
+            f"  Prefill {i + 1}: prompt_n={row['prompt_n']} (cache={row['cache_n']}) | "
             f"prompt_tps={row['prompt_tps']} tok/s | ttft={row['ttft_ms']} ms"
         )
 
@@ -410,14 +448,23 @@ def main():
         "transfers, and KV cache capacity."
     )
 
-    r_math = stream_chat(args.port, q_math_prompt, max_tokens=256, temperature=0.0, seed=42)
-    r_code = stream_chat(args.port, q_code_prompt, max_tokens=384, temperature=0.0, seed=42)
-    r_expl = stream_chat(args.port, q_expl_prompt, max_tokens=700, temperature=0.0, seed=42)
+    r_math = stream_chat(
+        args.port, q_math_prompt, max_tokens=256, temperature=0.0, seed=42
+    )
+    r_code = stream_chat(
+        args.port, q_code_prompt, max_tokens=384, temperature=0.0, seed=42
+    )
+    r_expl = stream_chat(
+        args.port, q_expl_prompt, max_tokens=700, temperature=0.0, seed=42
+    )
 
     quality = {
         "math": {**check_math_quality(r_math["text"]), "text": r_math["text"]},
         "code": {**check_code_quality(r_code["text"]), "text": r_code["text"]},
-        "explanation": {**check_explanation_quality(r_expl["text"]), "text": r_expl["text"]},
+        "explanation": {
+            **check_explanation_quality(r_expl["text"]),
+            "text": r_expl["text"],
+        },
     }
     quality_pass = all(v["passed"] for v in quality.values())
     quality["overall_pass"] = quality_pass
@@ -455,9 +502,15 @@ def main():
         comparison = {
             "baseline_label": base["env"]["label"],
             "baseline_power": base["env"]["power"]["power_source"],
-            "decode_tps_delta_pct": round((c_dec - b_dec) * 100.0 / b_dec, 2) if (b_dec and c_dec) else None,
-            "ms_per_cycle_delta_pct": round((c_cyc - b_cyc) * 100.0 / b_cyc, 2) if (b_cyc and c_cyc) else None,
-            "prefill_tps_delta_pct": round((c_pre - b_pre) * 100.0 / b_pre, 2) if (b_pre and c_pre) else None,
+            "decode_tps_delta_pct": round((c_dec - b_dec) * 100.0 / b_dec, 2)
+            if (b_dec and c_dec)
+            else None,
+            "ms_per_cycle_delta_pct": round((c_cyc - b_cyc) * 100.0 / b_cyc, 2)
+            if (b_cyc and c_cyc)
+            else None,
+            "prefill_tps_delta_pct": round((c_pre - b_pre) * 100.0 / b_pre, 2)
+            if (b_pre and c_pre)
+            else None,
             "output_parity": parity,
         }
 
@@ -476,22 +529,32 @@ def main():
         json.dump(result, f, indent=2)
 
     print("\n=== SUMMARY ===")
-    print(f"Decode median:  {decode_summary['pred_tps']['median']} tok/s "
-          f"(min={decode_summary['pred_tps']['min']}, max={decode_summary['pred_tps']['max']}, "
-          f"sd={decode_summary['pred_tps']['stdev']}, iqr={decode_summary['pred_tps']['iqr']})")
-    print(f"ms/cycle med:   {decode_summary['ms_per_cycle']['median']} ms "
-          f"(acc med={decode_summary['acceptance_pct']['median']}%)")
-    print(f"Prefill median: {prefill_summary['prompt_tps']['median']} tok/s "
-          f"(TTFT med={prefill_summary['ttft_ms']['median']} ms)")
+    print(
+        f"Decode median:  {decode_summary['pred_tps']['median']} tok/s "
+        f"(min={decode_summary['pred_tps']['min']}, max={decode_summary['pred_tps']['max']}, "
+        f"sd={decode_summary['pred_tps']['stdev']}, iqr={decode_summary['pred_tps']['iqr']})"
+    )
+    print(
+        f"ms/cycle med:   {decode_summary['ms_per_cycle']['median']} ms "
+        f"(acc med={decode_summary['acceptance_pct']['median']}%)"
+    )
+    print(
+        f"Prefill median: {prefill_summary['prompt_tps']['median']} tok/s "
+        f"(TTFT med={prefill_summary['ttft_ms']['median']} ms)"
+    )
     print(f"Engine RSS med: {decode_summary['engine_rss_mb']['median']} MB")
-    print(f"Quality checks: math={quality['math']['passed']} code={quality['code']['passed']} "
-          f"expl={quality['explanation']['passed']}")
+    print(
+        f"Quality checks: math={quality['math']['passed']} code={quality['code']['passed']} "
+        f"expl={quality['explanation']['passed']}"
+    )
     print(f"QUALITY: {'PASS' if quality_pass else 'FAIL'}")
     if comparison:
-        print(f"vs {comparison['baseline_label']} ({comparison['baseline_power']}): "
-              f"decode={comparison['decode_tps_delta_pct']:+.2f}% | "
-              f"ms/cycle={comparison['ms_per_cycle_delta_pct']:+.2f}% | "
-              f"prefill={comparison['prefill_tps_delta_pct']:+.2f}%")
+        print(
+            f"vs {comparison['baseline_label']} ({comparison['baseline_power']}): "
+            f"decode={comparison['decode_tps_delta_pct']:+.2f}% | "
+            f"ms/cycle={comparison['ms_per_cycle_delta_pct']:+.2f}% | "
+            f"prefill={comparison['prefill_tps_delta_pct']:+.2f}%"
+        )
         for k, p in comparison["output_parity"].items():
             print(f"  parity[{k}]: exact={p['exact_match']} sim={p['similarity']}")
     print(f"Saved: {out_path}")
