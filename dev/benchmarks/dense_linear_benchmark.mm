@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
         for (const uint32_t patches : kPatches) {
           const uint32_t rows = p.merger ? patches / 4 : patches;
           // The rule's pick.
-          const std::string picked = dense.kernel(rows, p.outputs, p.epilogue);
+          const std::string picked = dense.kernel(rows, p.outputs, p.inputs, p.epilogue);
           const auto time = [&](const Tile &tile) {
             CommandGraph graph;
             for (uint32_t copy = 0; copy < kRepeats; ++copy)

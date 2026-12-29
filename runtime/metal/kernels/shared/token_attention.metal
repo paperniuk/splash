@@ -93,23 +93,16 @@ TOKEN_ATTENTION_SPLIT(token_attention_split_q8, int8_t)
 TOKEN_ATTENTION_SPLIT(token_attention_split_bf16, bfloat)
 #undef TOKEN_ATTENTION_SPLIT
 
-// Adds a row's parts in their order. With writes_table also the register tile's table of its output, 2 for Apple7/8's fp32
-// one, and that table's sums; when unused, bind any other buffer of the dispatch.
-kernel void token_attention_reduce(device const float *partials [[buffer(0)]],
-                                   device const float2 *statistics [[buffer(1)]],
-                                   device const SplashLaneRows *layout [[buffer(2)]],
-                                   device const SplashTreeRow *tree [[buffer(3)]],
-                                   device bfloat *hidden [[buffer(4)]],
-                                   device bfloat *table [[buffer(5)]],
-                                   device float *table_sums [[buffer(6)]],
-                                   constant TokenAttentionParams &p [[buffer(7)]],
-                                   uint2 group [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]],
-                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+// Adds a row's parts in their order. With writes_table also the register tile's table of its output and that table's
+// sums; when unused, bind any other buffer of the dispatch.
+template <class Table>
+[[gnu::always_inline]] inline void token_reduce(device const float *partials, device const float2 *statistics,
+                         device const SplashLaneRows *layout, device const SplashTreeRow *tree, device bfloat *hidden,
+                         device typename Table::Elem *table, device float *table_sums, constant TokenAttentionParams &p,
+                         threadgroup float (&weights)[kTokenHeads][TOKEN_ATTENTION_PARTS], uint2 group, uint tid,
+                         uint lane, uint sg) {
 #pragma clang fp reassociate(off)
   constexpr uint Simdgroups = TOKEN_ATTENTION_THREADS / 32, Spans = kTokenWidth / 64;
-  threadgroup float weights[kTokenHeads][TOKEN_ATTENTION_PARTS];
   const SplashLaneRows rows = layout[group.y];
   if (group.x >= rows.rows) return;
   const ulong at = ulong(rows.first) + group.x;
@@ -137,14 +130,26 @@ kernel void token_attention_reduce(device const float *partials [[buffer(0)]],
       sum += weights[head][part] * *reinterpret_cast<device const float2 *>(from + ulong(part) * kTokenWidth);
     const bfloat2 value = bfloat2(sum);
     *reinterpret_cast<device bfloat2 *>(hidden + at * kTokenWidth + column) = value;
-    const auto prepare = [&](auto layout, auto values) {
-      layout.write(values + at / 8 * kTokenWidth * 8, table_sums + at / 8 * layout.sums_per_tile(kTokenWidth),
+    if (p.writes_table)
+      Table::write(table + at / 8 * kTokenWidth * 8, table_sums + at / 8 * Table::sums_per_tile(kTokenWidth),
                    kTokenWidth, span, at % 8, lane, value.x, value.y);
-    };
-    if (p.writes_table == 1) prepare(gguf_sg::Table16(), table);
-    if (p.writes_table == 2) prepare(gguf_sg::Table16F(), reinterpret_cast<device float *>(table));
   }
 }
+#define TOKEN_ATTENTION_REDUCE(Name, Table)                                                                          \
+  kernel void Name(device const float *partials [[buffer(0)]], device const float2 *statistics [[buffer(1)]],        \
+                   device const SplashLaneRows *layout [[buffer(2)]], device const SplashTreeRow *tree [[buffer(3)]], \
+                   device bfloat *hidden [[buffer(4)]], device Table::Elem *table [[buffer(5)]],                     \
+                   device float *table_sums [[buffer(6)]], constant TokenAttentionParams &p [[buffer(7)]],           \
+                   uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],           \
+                   uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {            \
+    threadgroup float weights[kTokenHeads][TOKEN_ATTENTION_PARTS];                                                   \
+    token_reduce<Table>(partials, statistics, layout, tree, hidden, table, table_sums, p, weights, group, tid, lane, \
+                        sg);                                                                                         \
+  }
+TOKEN_ATTENTION_REDUCE(token_attention_reduce, gguf_sg::Table16)
+// For Apple7/8's fp32 register tile.
+TOKEN_ATTENTION_REDUCE(token_attention_reduce_table16f, gguf_sg::Table16F)
+#undef TOKEN_ATTENTION_REDUCE
 
 PAGED_ATTENTION_PATH_COMMIT(token_attention_commit_q8, 1, kTokenDimension, int8_t, true, false)
 PAGED_ATTENTION_PATH_COMMIT(token_attention_commit_bf16, 1, kTokenDimension, bfloat, true, false)

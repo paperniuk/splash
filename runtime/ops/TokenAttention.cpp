@@ -67,7 +67,7 @@ PreparedInput TokenAttention::add(metal::CommandGraph &graph, const TokenAttenti
   TokenAttentionParams params{.kv = layer,
                               .selected = shape.selected,
                               .parts = partsOf(shape.selected),
-                              .writes_table = !table ? 0U : buffers.input == LinearInput::Table16F ? 2U : 1U,
+                              .writes_table = table ? 1U : 0U,
                               .first_position = {}};
   uint32_t most = 0;
   for (size_t s = 0; s < sequences.size(); ++s) {
@@ -93,7 +93,7 @@ PreparedInput TokenAttention::add(metal::CommandGraph &graph, const TokenAttenti
             {buffers.packed, positions, rows.layout, rows.tree, buffers.partials, buffers.statistics}, params,
             {partsOf(std::min(most, shape.selected)), command.mostRows, sequences.size()}, kThreads);
   graph.addresses(pageTables);
-  graph.add("token_attention_reduce",
+  graph.add(buffers.input == LinearInput::Table16F ? "token_attention_reduce_table16f" : "token_attention_reduce",
             {buffers.partials, buffers.statistics, rows.layout, rows.tree, buffers.hidden,
              table ? buffers.scratch.input : buffers.hidden, table ? buffers.scratch.sums : buffers.hidden},
             params, {command.mostRows, sequences.size(), 1}, kThreads);
