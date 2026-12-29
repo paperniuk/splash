@@ -22,7 +22,11 @@ public:
   using Start = std::function<void(const metal::SharedEvent &event, uint64_t wait, uint64_t signal,
                                    Report report)>;
 
-  Handoff(metal::MetalBackend &backend, AwakeClock::duration bound);
+  // With host joins, no GPU wait needs to be unblocked on failure. Defer
+  // releasing queued work until the command has drained so that a failed
+  // evaluation cannot start a later layer on an input still being packed.
+  enum class Join { Metal, Host };
+  Handoff(metal::MetalBackend &backend, AwakeClock::duration bound, Join join = Join::Metal);
   // Retires, and waits at most one bound for the jobs it started.
   ~Handoff();
   Handoff(const Handoff &) = delete;
@@ -35,6 +39,10 @@ public:
 
   // The command may already be committed. Never throws for the agent's faults: the job then counts as failed.
   void queue(uint64_t ready, uint64_t done, const Start &start, uint32_t lane = 0);
+  // A bounded join for a Metal host step. The step may run before queue()
+  // starts the job. It owns the handoff state, including after cancellation,
+  // and returns true only after the agent reported this particular job complete.
+  [[nodiscard]] std::function<bool()> hostJoin(uint64_t done) const;
   // The agent's time over a command's jobs, in all and the longest job's; none for a job's wait behind another.
   struct Ran final {
     AwakeClock::duration total{}, longest{};
@@ -53,6 +61,7 @@ public:
 
 private:
   struct State;
+  metal::MetalBackend &backend_;
   std::shared_ptr<State> state_;
 };
 
