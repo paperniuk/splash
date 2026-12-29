@@ -10,6 +10,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/NemoChonkTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -21,6 +22,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneNemoMixer.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
@@ -450,6 +452,7 @@ struct Runtime::Impl {
   // How often lookup chains are accepted, taught by every unconstrained request under --verify-rows auto.
   LookupAcceptance lookupAcceptance;
   ops::AneFfn *aneFfn;
+  ops::AneNemoMixer *nemoMixer;
   // The readers of spilled K/V; null when the target's K/V does not spill.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
@@ -614,8 +617,11 @@ struct Runtime::Impl {
                    withoutLora(targetModel->vocabularyProjection()).leadingBits(),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
-        aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        aneFfn(value.aneFfn), nemoMixer(value.nemoMixer), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
+    if (nemoMixer && (aneFfn || blockCache || model.expertStore() || model.streamedTable() ||
+                      value.lanes != 1 || !dynamic_cast<NemoChonkTarget *>(targetModel.get())))
+      throw std::invalid_argument("the Nano ANE mixer requires a single fully resident Nano lane");
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -1171,7 +1177,8 @@ struct Runtime::Impl {
   }
 
   [[nodiscard]] CommandLimits limitsWith(const ops::AneFfn *split) const noexcept {
-    CommandLimits result = splash::model::commandLimits(geometry, split ? split->minimumRows() : 0);
+    const uint32_t minimum = split ? split->minimumRows() : nemoMixer ? nemoMixer->minimumRows() : 0;
+    CommandLimits result = splash::model::commandLimits(geometry, minimum);
     if (const ExpertStore *store = model.expertStore()) result.expertLoads = store->commandLoads();
     return result;
   }
@@ -3397,7 +3404,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
-  auto outputs = impl_->encodePrefillGraph(graph, items, entries, *reads, layers);
+  // A whole prompt command can replay from the unmodified input cell if the ANE retires.
+  // A later layer pass would also need a copy of the incoming residual streams.
+  auto *mixer = impl_->nemoMixer;
+  if (mixer && (!begins || !ends || items.size() != 1 || !mixer->offloads(items.front().tokenCount) ||
+                !mixer->begin()))
+    mixer = nullptr;
+  auto outputs = [&] {
+    if (!mixer) return impl_->encodePrefillGraph(graph, items, entries, *reads, layers);
+    auto &target = static_cast<NemoChonkTarget &>(*impl_->targetModel);
+    target.setAneMixer(mixer);
+    try {
+      auto result = impl_->encodePrefillGraph(graph, items, entries, *reads, layers);
+      target.setAneMixer(nullptr);
+      return result;
+    } catch (...) {
+      target.setAneMixer(nullptr);
+      mixer->cancelPending("encoding a Nano prompt failed");
+      throw;
+    }
+  }();
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A captured state starts from the lane's window as it is now. Copy it before the first pass runs: the command
   // overwrites the window, and a rerun would find it overwritten.
@@ -3408,11 +3434,11 @@ Runtime::prefillAsync(const BatchPlan &plan,
   // The completion's items hold the states' reservations through every run of the command.
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();
-  auto finish = [impl, entries, outputs, reads, layers, ends,
+  auto finish = [impl, entries, outputs, reads, layers, ends, mixer,
                  items = std::move(copiedItems)](CommandTiming &timing) mutable {
     // The GPU runs a chunk whose Neural Engine work failed again, alone. That is safe only because nothing of the
     // chunk is committed above: the rerun must find state, lengths and image rows as the first run did.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    if ((impl->aneFfn && !impl->aneFfn->finish(timing)) || (mixer && !mixer->finish(timing))) {
       reads->end();
       CommandGraph again;
       // The rerun may split the rows differently, so its row and capture spans replace the first run's.
@@ -3571,10 +3597,17 @@ Runtime::prefillAsync(const BatchPlan &plan,
   WorkCount count(prefillCommandWork(impl_->geometry.target, std::span(lanes).first(items.size()), plan.layer,
                                      plan.passes - plan.pass),
                   impl_->model.expertStore(), reads);
-  auto ticket = std::make_unique<DeferredMetalTicket>(
-      impl->aneFfn ? impl->aneFfn->commit(graph, completion)
-                   : impl->backend.submitCommandAsync(graph.command(), completion),
-      std::move(finish), std::move(count));
+  auto submit = [&] {
+    if (impl->aneFfn) return impl->aneFfn->commit(graph, completion);
+    try {
+      if (mixer && mixer->hasJobs()) mixer->enqueuePending();
+      return impl->backend.submitCommandAsync(graph.command(), completion);
+    } catch (...) {
+      if (mixer) mixer->cancelPending("submitting a Nano prompt failed");
+      throw;
+    }
+  };
+  auto ticket = std::make_unique<DeferredMetalTicket>(submit(), std::move(finish), std::move(count));
   for (uint32_t lane = 0; lane < items.size(); ++lane)
     Impl::followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
   return ticket;
@@ -3849,7 +3882,9 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
 
 CommandLimits Runtime::commandLimits() const noexcept {
   CommandLimits limits = impl_->limits;
-  if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows)) limits.minimumUnitRows = 1;
+  if ((impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows)) ||
+      (impl_->nemoMixer && !impl_->nemoMixer->offloads(limits.minimumUnitRows)))
+    limits.minimumUnitRows = 1;
   // --verify-rows all promises a request alone the same rows each time, whatever the store holds and the SSD takes.
   if (!impl_->verifyBudget)
     limits.tableLayer = 0;
@@ -4127,7 +4162,8 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows, PrefillWarmup warmup) {
                    .decodeStage = DecodeStage::Regular};
     // The Neural Engine needs all layers in one pass, even during warmup.
     if (warmup == PrefillWarmup::RunFirstLayers &&
-        !(impl_->aneFfn && impl_->aneFfn->splits(rows)))
+        !(impl_->aneFfn && impl_->aneFfn->splits(rows)) &&
+        !(impl_->nemoMixer && impl_->nemoMixer->offloads(rows)))
       plan.passes = std::min(impl_->limits.layers, impl_->geometry.target.kvLayout.attentionLayers);
     ModelBatchItem item = warmupItem(id, 0, rows, pages);
     item.inputTokens = request.prompt;

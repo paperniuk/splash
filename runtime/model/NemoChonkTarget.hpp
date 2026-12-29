@@ -6,18 +6,31 @@
 #include "model/NemoChonk.hpp"
 #include "model/NemoChonkSteps.hpp"
 #include "model/QwenTarget.hpp"
+#include "ops/AneNemoMixer.hpp"
 #include "ops/StreamMix.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <span>
 #include <vector>
 
 namespace splash::model {
 
+// One block is one attention projection or a quarter of a delta product's QKVZ.
+[[nodiscard]] std::unique_ptr<ops::AneNemoMixer> makeNemoMixer(metal::MetalBackend &backend,
+                                                               const NemoChonkWeights &weights,
+                                                               uint32_t blocksPerGdp, uint32_t maxBlocks,
+                                                               bool attention, uint32_t maxRows,
+                                                               std::function<bool()> cancelled = {});
+
 class NemoChonkTarget final : public QwenTarget {
 public:
   NemoChonkTarget(const NemoChonkWeights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
                   const ops::ExecutionPlans &operators, uint32_t prefillChunks);
+
+  // Borrowed from the runtime while it encodes an ANE command.
+  void setAneMixer(ops::AneNemoMixer *mixer) noexcept { aneMixer_ = mixer; }
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
@@ -44,6 +57,9 @@ private:
     uint32_t indexLayerBytes = 0;
     // The mixer's input rows, from the block's mix to its projection.
     ops::PreparedInput normalized{};
+    ops::AneNemoMixer *aneMixer = nullptr;
+    uint32_t block = 0;
+    [[nodiscard]] bool offloadsMixer() const noexcept { return aneMixer && aneMixer->offloadsLayer(block); }
   };
   // A block's constants. One without an FFN keeps all that its mixer left.
   struct Factors final {
@@ -83,6 +99,8 @@ private:
   std::vector<Factors> factors_;
   ops::StreamFactors readout_{};
   bool pairsExperts_ = false;
+  bool resident_ = false;
+  ops::AneNemoMixer *aneMixer_ = nullptr;
 };
 
 } // namespace splash::model
