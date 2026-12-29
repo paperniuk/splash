@@ -138,10 +138,13 @@ template <class F> constant constexpr bool kQ3KRaw = F::Id == GGUF_FMT_Q3K;
 template <class F> constant constexpr bool kQ5KRaw = F::Id == GGUF_FMT_Q5K;
 template <class F, bool Codes> constant constexpr bool kQ4KSubnormal = !Codes && is_same_v<F, FmtQ4K>;
 template <class F> constant constexpr bool kCenteredRaw = kQ6KRaw<F> || kQ3KRaw<F>;
+template <class F>
+constant constexpr bool kAf3Raw =
+    F::Id == GGUF_FMT_AF3G32 || F::Id == GGUF_FMT_AF3G64 || F::Id == GGUF_FMT_AF3G128;
 template <class F, bool Codes>
 constant constexpr bool kMmaColumnChunks =
-    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kQ5KRaw<F> ||
-                          kQ4KSubnormal<F, Codes>);
+    !kFp4Raw<F, true> && (F::Kind == QuantCodebook || (Codes && kNibbleCodes<F>) || kCenteredRaw<F> || kAf3Raw<F> ||
+                          kQ5KRaw<F> || kQ4KSubnormal<F, Codes>);
 inline half2 q6k_raw_pair(uint2 q, uint f) {
   const uint at = f == 0 ? q.x << 4 : f == 1 ? q.x : q.x >> (4 * (f - 1));
   const uint high = f == 3 ? q.y >> 4 : q.y << (8 - 4 * f);
@@ -158,6 +161,11 @@ inline half2 q5k_raw_pair(uint2 q, uint f) {
 }
 inline half2 q4k_raw_pair(uint q, uint f) {
   return as_type<half2>((f == 0 ? q : q >> (4 * f)) & 0x000F000Fu);
+}
+inline half2 af3_raw_pair(uint2 q, uint f) {
+  const uint low = (f == 0 ? q.x : q.x >> (4 * f)) & 0x00030003u;
+  const uint high = (f == 0 ? q.y << 2 : f == 1 ? q.y : q.y >> (2 * f - 2)) & 0x00040004u;
+  return as_type<half2>(low | high);
 }
 struct Q3KMeta {
   float d8;
@@ -225,6 +233,15 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
           v[4 + c] = half4(q3k_raw_pair(q, 2), q3k_raw_pair(q, 3));
         }
       }
+    } else if constexpr (kAf3Raw<F>) {
+      const QuantCoef k = F::coef(m, ushort(g % F::MetaGroups));
+      scale = float2(k.s.x * 0x1p24f, k.m.x);
+#pragma unroll
+      for (ushort c = 0; c < 4; ++c) {
+        const uint2 q = F::chunk(w, c);
+        v[c] = half4(af3_raw_pair(q, 0), af3_raw_pair(q, 1));
+        v[4 + c] = half4(af3_raw_pair(q, 2), af3_raw_pair(q, 3));
+      }
     } else if constexpr (kQ5KRaw<F> || kQ4KSubnormal<F, Codes>) {
       const QuantCoef k = mma_coef<F>(m, ushort(g % F::MetaGroups));
       const float s = k.s.x * 0x1p24f, bias = k.m.x;
@@ -259,7 +276,7 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         if (r >= rows) break;
       }
       device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
-      float sum = 0.0f, half_sums[2];
+      float sum = 0.0f, xsum = 0.0f, half_sums[2];
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
         const uint4 q = xr[i / 2];
@@ -268,6 +285,7 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         sum = sum + wv.y * xv.y;
         sum = sum + wv.z * xv.z;
         sum = sum + wv.w * xv.w;
+        if constexpr (kAf3Raw<F>) xsum += (xv.x + xv.y) + (xv.z + xv.w);
         if constexpr (kCenteredRaw<F>) {
           if (i == 3 || i == 7) {
             half_sums[i / 4] = sum;
@@ -276,6 +294,8 @@ inline void moe_mma_column_rows(RowAt row_at, uint rows, uint input_size, device
         }
       }
       if constexpr (kCenteredRaw<F>) sum = half_sums[0] * scale.x + half_sums[1] * scale.y;
+      else if constexpr (kAf3Raw<F>) sum = fma(sum, scale.x, xsum * scale.y);
+      (void)xsum;
       sums[r] += sum;
     }
   }
@@ -288,8 +308,12 @@ inline void moe_mma_column(RowInput row_input, uint rows, uint input_size, devic
     column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
                                                sums);
   } else if (Rows >= 2 && rows >= 2) {
-    moe_mma_column_rows<F, Rows, Codes, DirectDown>(row_input, rows, input_size, w0, w1, meta, column, g_begin,
-                                                     g_end, tl, sums);
+    if constexpr (kAf3Raw<F>)
+      column_dot_rows_independent<F, Rows, true>(row_input, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
+                                                 sums);
+    else
+      moe_mma_column_rows<F, Rows, Codes, DirectDown>(row_input, rows, input_size, w0, w1, meta, column, g_begin,
+                                                      g_end, tl, sums);
   } else {
     for (ushort r = 0; r < Rows; ++r) {
       float one[1] = {0.0f};
