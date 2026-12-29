@@ -10,6 +10,7 @@
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/MessageGate.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/TokenIndexer.h"
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -354,6 +355,9 @@ NSUInteger apple7Or8ThreadLimit(std::string_view name) noexcept {
         return SPLASH_TARGET_VOCABULARY_THREADS;
     if (name == "block_indexer_select" || name == "block_indexer_select_tree")
         return BLOCK_INDEXER_SELECT_THREADS;
+    // Shader validation on an M1 Max leaves 448 threads for this 512-thread selection.
+    if (name == "token_index_select")
+        return TOKEN_INDEXER_SELECT_THREADS;
     if (name == "norm_rms_staged" || name == "norm_rms_staged_f32")
         return SPLASH_STAGED_NORM_THREADS;
     if (name == "moe_combine_convolution")

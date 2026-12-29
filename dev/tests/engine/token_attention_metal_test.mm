@@ -289,6 +289,84 @@ std::vector<uint32_t> selected(const Lanes &lanes, const Step &step, uint32_t la
   return places;
 }
 
+// Exercise the real 512-thread dispatches even when shader validation cannot compile the
+// separate score and attention products. Seed their inputs instead of changing any pipeline.
+void checkSelection(metal::MetalBackend &backend) {
+  constexpr uint32_t count = kIndexer.selected;
+  for (const uint32_t history : {count - 1, count, TOKEN_INDEXER_DENSE_TOKENS - 1, TOKEN_INDEXER_DENSE_TOKENS, 12'500U}) {
+    const Lanes lanes = makeLanes(backend, kv::Format::Int8, Index::Ties, {history}, 1);
+    Step step = makeStep(backend, lanes, {1}, {});
+    const metal::MetalBuffer storage = filled(backend, (count + 1) * sizeof(uint32_t));
+    step.positions = storage.view(0, count * sizeof(uint32_t));
+    metal::CommandGraph graph;
+    ops::TokenIndexer::addSelect(graph, step.index, lanes.index(), step.positions, step.sequences, step.rows, kIndexer);
+    const auto dispatches = graph.dispatches();
+    if (history + 1 == count) {
+      require(dispatches.empty(), "unexpected selection at the exact context threshold");
+      continue;
+    }
+    const auto execute = [&](const std::string &name) {
+      const auto it = std::ranges::find(dispatches, name, &metal::ComputeDispatch::pipelineName);
+      require(it != dispatches.end(), "missing " + name);
+      static_cast<void>(backend.submitCommandAsync(dispatches.subspan(it - dispatches.begin(), 1)).wait());
+    };
+    auto &scores = *contents<TokenIndexScores>(step.index.scores);
+    std::memset(&scores, 0, sizeof(scores));
+    auto *out = contents<uint32_t>(storage);
+    const auto compare = [&](std::span<const uint32_t> expected) {
+      std::fill_n(out, count + 1, UINT32_MAX);
+      execute("token_index_select");
+      require(out[count] == UINT32_MAX, "selection overran output");
+      require(std::ranges::equal(expected, step.list(0)), "wrong selection at history " + std::to_string(history));
+    };
+    std::vector<uint32_t> earliest(count);
+    std::iota(earliest.begin(), earliest.end(), 0U);
+    if (history < TOKEN_INDEXER_DENSE_TOKENS) {
+      require(dispatches.size() == 2, "expected dense scoring and selection");
+      compare(earliest);
+      // A unique high score in the last slot must displace the last tied winner.
+      scores.candidates[history / 2][history % 2] = 0x3f800000U; // fp32 +1
+      earliest.back() = history;
+      compare(earliest);
+      continue;
+    }
+
+    // All sampled scores are +0. The threshold should admit precisely the first 112 samples.
+    static_assert(kPageTokens == 32 && count == 2048);
+    scores.least = NAN;
+    scores.latest = UINT32_MAX;
+    scores.passed = UINT32_MAX;
+    execute("token_index_bound");
+    uint32_t admitted = 0;
+    for (uint32_t page = 0; page < (history + 1) / kPageTokens; ++page) {
+      const uint32_t slot = page * kPageTokens + ((page * 0x9e3779b9U) >> 27);
+      admitted += scores.least < 0 || (scores.least == 0 && slot <= scores.latest);
+    }
+    require(scores.passed == 0 && admitted == 112, "wrong sampled bound");
+    const auto expected = selected(lanes, step, 0, 0);
+    compare(expected); // Too few candidates. The kernel must recompute the scores.
+    scores.passed = TOKEN_INDEXER_CANDIDATES + 1;
+    compare(expected); // Too many candidates.
+    // Tied candidates arrive in reverse order. Check the first and last legal list lengths too.
+    for (const uint32_t n : {count, count + 1, TOKEN_INDEXER_CANDIDATES}) {
+      if (n > history + 1) continue;
+      scores.passed = n;
+      for (uint32_t i = 0; i < n; ++i) {
+        scores.candidates[i][0] = 0x80000000U;
+        scores.candidates[i][1] = n - 1 - i;
+      }
+      compare(earliest);
+      if (n > count) {
+        scores.candidates[0][0] = 0xbf800000U; // rank of +1, at slot n - 1
+        auto winners = earliest;
+        winners.back() = n - 1;
+        compare(winners);
+      }
+    }
+  }
+  std::cout << "token index bound and selection PASS\n";
+}
+
 // Returns the largest error of the row's outputs, in parts of the weighted magnitudes they add up.
 double checkRow(const Lanes &lanes, const Step &step, uint32_t lane, uint32_t row, const std::string &what) {
   const uint32_t at = step.at(lane, row);
@@ -524,8 +602,11 @@ void checkProject(metal::MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "usage: token-attention METALLIB");
+    const bool indexOnly = argc == 3 && std::string(argv[2]) == "index-only";
+    require(argc == 2 || indexOnly, "usage: token-attention METALLIB [index-only]");
     metal::MetalBackend backend(argv[1]);
+    checkSelection(backend);
+    if (indexOnly) return 0;
     checkProject(backend);
     for (const ops::LinearInput layout : {ops::LinearInput::Table16, ops::LinearInput::Table16F})
       checkTable(backend, layout);
