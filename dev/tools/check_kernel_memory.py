@@ -118,7 +118,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup has its row's scores to itself",
     ),
     (
-        "token_index_shortlist",
+        "token_index_shortlist token_index_shortlist_apple7",
         "scores",
         "a threadgroup reads a row's bound, which the dispatch before left, and writes beside it at places that an"
         " atomic count gives it",

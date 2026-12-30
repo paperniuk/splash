@@ -494,7 +494,7 @@ void checkAlone(metal::MetalBackend &backend, kv::Format format, std::vector<uin
               what + ": other values");
     }
   };
-  for (const uint32_t more : {0U, 4U}) {
+  for (const uint32_t more : {0U, 4U, 7U, 8U}) {
     const Step alone = makeStep(backend, lanes, std::vector<uint32_t>(count, 1 + more), kParents, rows);
     run(backend, lanes, alone);
     same(alone, true, "a row alone, with " + std::to_string(more) + " others");
@@ -614,6 +614,8 @@ int main(int argc, char **argv) {
       // The rows of a step reach over a part's end and over the selected count; two lanes differ in length and rows.
       for (const uint32_t history : {0U, 126U, 2040U, 2047U, 2048U, 40'000U})
         check(backend, format, {history, 2045}, {16, 7}, false);
+      // Adjacent lanes straddle the Apple7/8 shortlist tile boundary.
+      check(backend, format, {20'000, 20'001}, {8, 9}, false, Index::Any);
       check(backend, format, {131'072}, {1}, false);
       check(backend, format, {1'048'000, 3}, {8, 2}, false);
       check(backend, format, {1900, 2049}, {300, 90}, true);
