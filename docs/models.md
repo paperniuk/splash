@@ -142,9 +142,9 @@ SPLASH_NEMO_DFLASH_ANE=1 ./splash serve --model local/nano \
   --max-cache-disk 0 --idle-release off
 ```
 
-Both splits cover the eight attention inputs. With INT8 KV, the 68 blocks
-also cover three quarters of the QKVZ columns in 20 delta-product layers
-and require about 1,902 MiB of FP16 weights and workspace. With BF16 KV,
+Both splits cover the eight attention inputs. With INT8 KV, the 60 blocks
+also cover all QKVZ columns in 13 delta-product layers and require about
+1,704 MiB of FP16 weights and workspace. With BF16 KV,
 28 blocks cover half the QKVZ columns in ten layers and require about
 804 MiB. The GPU runs the routed experts in parallel and retains the
 original beta and alpha projections. Commands below 256 tokens stay on the

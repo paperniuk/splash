@@ -55,7 +55,7 @@ struct DflashMixer final {
 // free memory cannot change which projections round to FP16.
 constexpr DflashMixer dflashMixer(kv::Format format) {
   if (format == kv::Format::Int8)
-    return {.blocksPerGdp = 3, .maxBlocks = 68, .attention = true, .maxRows = 2048};
+    return {.blocksPerGdp = 4, .maxBlocks = 60, .attention = true, .maxRows = 2048};
   return {.blocksPerGdp = 2, .maxBlocks = 28, .attention = true, .maxRows = 2048};
 }
 
