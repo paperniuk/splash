@@ -125,20 +125,21 @@ constant constexpr ushort kTileRows = TOKEN_INDEXER_SCORE_ROWS, kTileScores = kT
 
 // Each simdgroup scores tiles of a sequence's rows against page `step` or the sampled tokens of 32 pages, a head a
 // product, and calls store(score, cell, row, end, step): a lane's score e is of the tile's column cell(e).x and row
-// cell(e).y, `row` its first. A tile reads the projections past its sequence's last row.
-template <bool Sampled, class Store>
-inline void token_index_tiles(device float *projected, device const SplashLaneRows *layout,
+// cell(e).y, `row` its first. A tile reads the projections past its sequence's last row. Returns false before doing
+// any work if the GPU pads the narrow tile, so the caller can use the full tile's lane layout.
+template <bool Sampled, ushort R = kTileRows, class Store>
+inline bool token_index_tiles(device float *projected, device const SplashLaneRows *layout,
                               constant TokenIndexerParams &p, constant ulong *tables, uint3 group, uint3 groups,
                               uint sg, Store store) {
 #pragma clang fp reassociate(off)
-  constexpr ushort R = kTileRows, N = kPageTokens, D = kDimension;
+  constexpr ushort N = kPageTokens, D = kDimension, Scores = R * N / 32;
   constexpr uint Simdgroups = TOKEN_INDEXER_SCORE_THREADS / 32;
   constexpr auto descriptor = matmul2d_descriptor(R, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<descriptor, execution_simdgroup> product;
   const uint first = p.first_position[group.z], row0 = group.y * TOKEN_INDEXER_GROUP_ROWS;
   const SplashLaneRows lane = layout[group.z];
   const uint end = min(row0 + TOKEN_INDEXER_GROUP_ROWS, lane.rows);
-  if (row0 >= end || first + end <= p.selected) return;
+  if (row0 >= end || first + end <= p.selected) return true;
   device const SplashKvPage *table = splash_lane_buffer<const SplashKvPage>(tables, group.z);
   const uint tiles = (end - row0 + R - 1) / R, pages = (first + end + N - 1) / N;
   const uint steps = Sampled ? min((pages + N - 1) / N, kSampledPages / N) : pages;
@@ -152,6 +153,9 @@ inline void token_index_tiles(device float *projected, device const SplashLaneRo
     };
     auto keys = product.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
     auto dots = product.template get_destination_cooperative_tensor<decltype(head(0)), decltype(keys), int>();
+    if constexpr (R < kTileRows) {
+      if (dots.get_capacity() != Scores) return false;
+    }
     // The page of a column, whose token is the sampled one there.
     const auto page_of = [=](uint column) { return Sampled ? min(step * N + column, pages - 1) : step; };
     if constexpr (Sampled) {
@@ -168,13 +172,13 @@ inline void token_index_tiles(device float *projected, device const SplashLaneRo
     } else {
       keys.load(tensor(token_index_page(table, p.index_offset, step).codes, extents<int, D, N>(), array<int, 2>{1, D}));
     }
-    float sums[kTileScores] = {};
+    float sums[Scores] = {};
 #pragma clang loop unroll(disable)
     for (ushort h = 0; h < kHeads; ++h) {
       auto rows = head(h);
       product.run(rows, keys, dots);
 #pragma unroll
-      for (ushort e = 0; e < kTileScores; ++e)
+      for (ushort e = 0; e < Scores; ++e)
         sums[e] = fma(max(float(dots[e]), 0.0f), own[uint(dots.get_multidimensional_index(e)[1]) * kProjected + D + h],
                       sums[e]);
     }
@@ -182,10 +186,10 @@ inline void token_index_tiles(device float *projected, device const SplashLaneRo
       const auto index = dots.get_multidimensional_index(e);
       return uint2(index[0], index[1]);
     };
-    float score[kTileScores];
+    float score[Scores];
     // Two sums side by side in a lane are of tokens side by side.
 #pragma unroll
-    for (ushort e = 0; e < kTileScores; e += 2) {
+    for (ushort e = 0; e < Scores; e += 2) {
       const uint column = cell(e).x;
       float2 scales;
       if constexpr (Sampled)
@@ -202,6 +206,7 @@ inline void token_index_tiles(device float *projected, device const SplashLaneRo
     }
     store(score, cell, row, end, step);
   }
+  return true;
 }
 
 // Scores every token of a row or the sampled ones, those it does not see too.
@@ -226,6 +231,59 @@ TOKEN_INDEX_SCORE(token_index_sample, true, half)
 #undef TOKEN_INDEX_SCORE
 
 // Lists the tokens of a row that pass its bound, in no order.
+template <ushort R>
+inline bool token_index_list(device float *projected, device const SplashLaneRows *layout,
+                             device const SplashTreeRow *tree, device TokenIndexScores *scores,
+                             constant TokenIndexerParams &p, constant ulong *tables, uint3 group, uint3 groups,
+                             uint sg) {
+  static_assert(R == 8 || R == 16);
+  constexpr ushort Scores = R * kPageTokens / 32;
+  const uint first = p.first_position[group.z], lane = layout[group.z].first;
+  device const SplashTreeRow *trees = p.trees ? tree + lane : nullptr;
+  return token_index_tiles<false, R>(
+      projected, layout, p, tables, group, groups, sg,
+      [&](thread const float (&score)[Scores], auto cell, uint row, uint end, uint step) {
+        // A lane holds scores of row y and, for the full tile, y + 8.
+        const uint x = cell(0).x, y = row + cell(0).y % 8;
+        float2 least = 0.0f;
+        uint2 seen = 0, equals = 0, passed = 0;
+#pragma unroll
+        for (ushort r = 0; r < R / 8; ++r) {
+          if (y + 8 * r >= end) continue;
+          device const TokenIndexScores &own = scores[lane + y + 8 * r];
+          least[r] = own.least;
+          equals[r] = radix_word_bits(own.latest + 1, step);
+          seen[r] = splash_token_row(first, y + 8 * r, trees).seen(step);
+        }
+        uint passing = 0;
+#pragma unroll
+        for (ushort e = 0; e < Scores; ++e) {
+          const uint r = R == 8 ? 0 : cell(e).y / 8, column = cell(e).x;
+          const bool passes = score[e] > least[r] || (score[e] == least[r] && (equals[r] >> column & 1));
+          const uint bit = uint(passes) & seen[r] >> column;
+          passing |= bit << e;
+          passed[r] |= bit << column;
+        }
+        passed = matmul_row_sum(passed);
+        uint2 place = 0;
+#pragma unroll
+        for (ushort r = 0; r < R / 8; ++r)
+          if (x == 0 && passed[r]) {
+            auto count = reinterpret_cast<device atomic_uint *>(&scores[lane + y + 8 * r].passed);
+            place[r] = atomic_fetch_add_explicit(count, popcount(passed[r]), memory_order_relaxed);
+          }
+        place = matmul_row_sum(place);
+        for (; passing; passing &= passing - 1) {
+          const uint e = ctz(passing), r = R == 8 ? 0 : cell(e).y / 8, column = cell(e).x;
+          const uint to = place[r] + popcount(passed[r] & ((1u << column) - 1));
+          if (to < TOKEN_INDEXER_CANDIDATES)
+            reinterpret_cast<device uint2 *>(scores[lane + y + 8 * r].candidates)[to] =
+                uint2(token_index_rank(score[e]), step * kPageTokens + column);
+        }
+      });
+}
+
+template <bool Apple7>
 kernel void token_index_shortlist(device float *projected [[buffer(0)]],
                                   device const SplashLaneRows *layout [[buffer(1)]],
                                   device const SplashTreeRow *tree [[buffer(2)]],
@@ -235,49 +293,18 @@ kernel void token_index_shortlist(device float *projected [[buffer(0)]],
                                   uint3 group [[threadgroup_position_in_grid]],
                                   uint3 groups [[threadgroups_per_grid]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  const uint first = p.first_position[group.z], lane = layout[group.z].first;
-  device const SplashTreeRow *trees = p.trees ? tree + lane : nullptr;
-  token_index_tiles<false>(
-      projected, layout, p, tables, group, groups, sg,
-      [&](thread const float (&score)[kTileScores], auto cell, uint row, uint end, uint step) {
-        // A lane holds scores of rows y and y + 8.
-        const uint x = cell(0).x, y = row + cell(0).y % 8;
-        device TokenIndexScores *own[2] = {scores + lane + y, scores + lane + y + 8};
-        float2 least = 0.0f;
-        uint2 seen = 0, equals = 0, passed = 0;
-#pragma unroll
-        for (ushort r = 0; r < 2; ++r) {
-          if (y + 8 * r >= end) continue;
-          least[r] = own[r]->least;
-          equals[r] = radix_word_bits(own[r]->latest + 1, step);
-          seen[r] = splash_token_row(first, y + 8 * r, trees).seen(step);
-        }
-        uint passing = 0;
-#pragma unroll
-        for (ushort e = 0; e < kTileScores; ++e) {
-          const uint r = cell(e).y / 8, column = cell(e).x;
-          const bool passes = score[e] > least[r] || (score[e] == least[r] && (equals[r] >> column & 1));
-          const uint bit = uint(passes) & seen[r] >> column;
-          passing |= bit << e;
-          passed[r] |= bit << column;
-        }
-        passed = matmul_row_sum(passed);
-        uint2 place = 0;
-#pragma unroll
-        for (ushort r = 0; r < 2; ++r)
-          if (x == 0 && passed[r])
-            place[r] = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint *>(&own[r]->passed),
-                                                 popcount(passed[r]), memory_order_relaxed);
-        place = matmul_row_sum(place);
-        for (; passing; passing &= passing - 1) {
-          const uint e = ctz(passing), r = cell(e).y / 8, column = cell(e).x;
-          const uint to = place[r] + popcount(passed[r] & ((1u << column) - 1));
-          if (to < TOKEN_INDEXER_CANDIDATES)
-            reinterpret_cast<device uint2 *>(own[r]->candidates)[to] =
-                uint2(token_index_rank(score[e]), step * kPageTokens + column);
-        }
-      });
+  // Short verification trees occupy at most half a tile. Avoid scoring the unused rows of every page on Apple7/8.
+  if constexpr (Apple7) {
+    if (p.trees && layout[group.z].rows <= 8 &&
+        token_index_list<8>(projected, layout, tree, scores, p, tables, group, groups, sg))
+      return;
+  }
+  token_index_list<kTileRows>(projected, layout, tree, scores, p, tables, group, groups, sg);
 }
+template [[host_name("token_index_shortlist")]] kernel decltype(token_index_shortlist<false>)
+    token_index_shortlist<false>;
+template [[host_name("token_index_shortlist_apple7")]] kernel decltype(token_index_shortlist<true>)
+    token_index_shortlist<true>;
 
 constant constexpr uint kSelectThreads = TOKEN_INDEXER_SELECT_THREADS;
 constant constexpr uint kMostSlot = (1u << TOKEN_INDEXER_SLOT_BITS) - 1;
