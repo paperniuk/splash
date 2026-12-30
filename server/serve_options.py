@@ -1156,7 +1156,9 @@ SERVE_OPTIONS = (
             metavar="MILLISECONDS",
             help="longest bounded prefill GPU command buffer in milliseconds (default: "
             f"SPLASH_PREFILL_BOUND_MS or {PREFILL_BOUND_DEFAULT_MS}); halved after "
-            "each macOS display-stall abort once the bound holds whole commands",
+            "each macOS display-stall abort once the bound holds whole commands; "
+            "a command never drops below the Neural Engine split's least rows "
+            "(--disable-ane removes that floor)",
         ),
         environment="SPLASH_PREFILL_BOUND_MS",
         apple7_or_8_only=True,

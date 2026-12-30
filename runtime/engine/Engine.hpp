@@ -54,8 +54,9 @@ struct EngineConfig final {
   uint64_t pixelStagingBytes = kImageStagingBytes;
   SchedulerConfig scheduling;
   // Keep isolated prefill commands short enough that macOS does not abort
-  // them for starving the display (SchedulerConfig::isolatedBoundMilliseconds);
-  // kUnboundedPrefillCommand runs whole chunks.
+  // them for starving the display (SchedulerConfig::isolatedBoundMilliseconds),
+  // though never below the model's least rows; kUnboundedPrefillCommand runs
+  // whole chunks.
   double prefillCommandMilliseconds = kUnboundedPrefillCommand;
   // Whether that bound holds each command buffer of a prefill command
   // (model::Model::prefillCommandBuffers()) or the whole command. Some Macs
