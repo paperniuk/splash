@@ -14,7 +14,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
-	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
+	gguf-planner linear-plan operator-workspace cpu-attention ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
@@ -217,6 +217,7 @@ $T/vision-preparation: dev/tests/engine/vision_preparation_test.cpp
 $T/native-arguments: dev/tests/engine/native_arguments_test.cpp
 $T/ane-ffn-startup: dev/tests/engine/ane_ffn_startup_test.cpp
 $T/operator-workspace: dev/tests/engine/operator_workspace_test.cc
+$T/cpu-attention: dev/tests/engine/cpu_attention_test.cc
 $T/execution-plans: dev/tests/engine/execution_plans_test.cc
 $T/kernel-selection: dev/tests/engine/kernel_selection_test.cc $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/model-execution-plans: dev/tests/engine/model_execution_plan_test.cpp

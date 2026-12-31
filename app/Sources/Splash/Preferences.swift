@@ -461,8 +461,9 @@ extension LaunchOption {
     }()
 
     static func options(apple7Or8: Bool) -> [LaunchOption] {
-        let portOptions: Set<String> = ["--ane-ffn-share", "--ane-ffn-minimum-rows", "--prefill-mode",
-                                        "--prefill-bound-ms", "--prefill-bound-scope", "--contended-prefill-rows"]
+        let portOptions: Set<String> = ["--ane-ffn-share", "--ane-ffn-minimum-rows", "--cpu-attention-share",
+                                        "--prefill-mode", "--prefill-bound-ms", "--prefill-bound-scope",
+                                        "--contended-prefill-rows"]
         return launchOptions.filter { apple7Or8 || !portOptions.contains($0.flag) }
     }
 
@@ -632,6 +633,17 @@ extension LaunchOption {
             section: .inference,
             kind: .choice(standard: "256", choices: [], custom: Value(prompt: "512", message: "Rows, a whole number.", parse: whole())),
             requires: [neuralEngine, Requirement("Choose a Neural Engine share first.") { $0["--ane-ffn-share"] != nil }]),
+        LaunchOption(
+            flag: "--cpu-attention-share", title: "CPU attention share",
+            help: "The CPU (AMX) share of Inkling’s full-layer prefill attention: Auto adapts from timing, a number in (0, 0.9] holds fixed, and 0 leaves it on the GPU.",
+            section: .inference,
+            kind: .choice(standard: "Off", choices: [("auto", "Auto")],
+                          custom: Value(prompt: "0.25", message: "Auto or a number from 0 to 0.9.",
+                                        parse: { value in
+                                            let trimmed = value.trimmingCharacters(in: .whitespaces)
+                                            if trimmed == "auto" { return "auto" }
+                                            return Double(trimmed).flatMap { (0...0.9).contains($0) ? String($0) : nil }
+                                        }))),
         LaunchOption(
             flag: "--activations", title: "Activation precision",
             help: "Auto uses 8-bit activations for some operations on M5 and newer Macs to improve speed. There it also rounds the residual streams of Qwen4 and Qwen3.8-Flash-Next. Choose 16-bit to avoid this loss of precision.",

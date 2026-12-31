@@ -8,6 +8,7 @@
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
 #include "metal/abi/ShortConvolution.h"
+#include "ops/CpuRelativeAttention.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
@@ -403,7 +404,8 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWe
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
-                                                         uint32_t prefillChunks);
+                                                         uint32_t prefillChunks,
+                                                         ops::CpuAttentionSetting cpuAttention = {});
 [[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Inkling2LoopLayout &layout,
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes);

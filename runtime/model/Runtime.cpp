@@ -605,8 +605,12 @@ struct Runtime::Impl {
         sampling(geometry.target.vocabularySize),
         targetModel(std::visit(
                         [&](const auto &weights) {
-                          return makeQwenTarget(weights, geometry.target, value.backend, operators,
-                                                geometry.prefillChunks);
+                          if constexpr (std::is_same_v<std::decay_t<decltype(weights)>, Inkling2LoopWeights>)
+                            return makeQwenTarget(weights, geometry.target, value.backend, operators,
+                                                  geometry.prefillChunks, value.cpuAttention);
+                          else
+                            return makeQwenTarget(weights, geometry.target, value.backend, operators,
+                                                  geometry.prefillChunks);
                         },
                         value.model.target)),
         // The draft runs without the adapter, and reads a split head by its leading bits.

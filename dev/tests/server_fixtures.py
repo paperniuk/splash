@@ -1060,6 +1060,7 @@ def main_args(**overrides):
             "contended_prefill_rows": None,
             "ane_ffn_share": None,
             "ane_ffn_minimum_rows": None,
+            "cpu_attention_share": None,
             "activations": None,
             "loop_adapter": None,
             "verify_rows": "auto",

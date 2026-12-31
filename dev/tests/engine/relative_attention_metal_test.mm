@@ -10,6 +10,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/RelativeAttention.h"
+#include "ops/CpuRelativeAttention.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/PagedAttention.hpp"
@@ -342,7 +343,7 @@ std::optional<bool> gRegisterRelative;
 // whose caches hold so many pages and which few parts fill.
 ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case &data, const Step &step,
                                   ops::StepKind kind, std::optional<uint32_t> splits = std::nullopt,
-                                  uint32_t passPages = 0) {
+                                  uint32_t passPages = 0, uint32_t skipRows = 0) {
   ops::AttentionCalibration calibration = ops::KernelCalibration::of(backend.capabilities()).attention;
   calibration.int8QueriesFromPages = data.int8Queries ? 1 : ops::kNever;
   if (gRegisterRelative) calibration.registerRelative = *gRegisterRelative;
@@ -357,7 +358,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
       decode ? RelativeAttention::stepWorkspace(data.layout, splits ? lanes : data.lanes)
              : ops::AttentionWorkspace{sequence.partialsBytes * lanes, sequence.statisticsBytes * lanes};
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, calibration, ops::Int8Activations::On, workspace,
-                                 data.variant, kind, splits);
+                                 data.variant, kind, splits, skipRows);
 }
 
 // A step as the runtime encodes it, its attention after the store of its K/V
@@ -1173,6 +1174,96 @@ void checkPlans(const metal::MetalBackend &backend) {
   std::cout << "plans: kernels, parts and refusals PASS\n";
 }
 
+// Skipping whole 32-row parts on the register tile keeps GPU rows bit-identical
+// (single-pass and multi-pass), leaves skipped rows untouched, and pairs cleanly
+// with CpuRelativeAttention on the leading rows.
+void checkSkipRows(metal::MetalBackend &backend) {
+  test::unlessUnvalidatable("checkSkipRows", [&] {
+    gRegisterRelative = true;
+    const Case data = makeCase(backend, kv::Format::Int8, false, kFull, 1, 128, {8200}, true);
+    const Step step = makeStep(backend, data, 0, 128, 128);
+    constexpr uint64_t rowBytes = uint64_t{kQueryHeads} * kHeadDimension * sizeof(uint16_t);
+
+    // Refusals: unaligned, >= rows, decode, non-register.
+    rejects([&] { static_cast<void>(planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, 0, 16)); },
+            "whole 32-row parts", "unaligned skipRows accepted");
+    rejects([&] { static_cast<void>(planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, 0, 128)); },
+            "not all of it", "skipRows == chunk_tokens accepted");
+    {
+      gRegisterRelative = false;
+      rejects([&] { static_cast<void>(planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, 0, 32)); },
+              "register tile", "skipRows accepted without register tile");
+      gRegisterRelative = true;
+    }
+    // A finite int8QueriesFromPages threshold must not attach a non-register
+    // alternate (relative_attention_q8q) when skipRows > 0.
+    {
+      ops::AttentionCalibration withAlternate = ops::KernelCalibration::of(backend.capabilities()).attention;
+      withAlternate.matmulLanes = ops::MatmulLanes::Quads;
+      withAlternate.registerRelative = true;
+      withAlternate.int8QueriesFromPages = 100000;
+      const ops::AttentionWorkspace ws = RelativeAttention::sequenceWorkspace(data.layout);
+      const auto noSkip = RelativeAttention::plan(sequencesOf(data, step), data.layout, withAlternate,
+                                                  ops::Int8Activations::On, ws, kFull, ops::StepKind::Prefill,
+                                                  std::nullopt, 0);
+      const auto withSkip = RelativeAttention::plan(sequencesOf(data, step), data.layout, withAlternate,
+                                                    ops::Int8Activations::On, ws, kFull, ops::StepKind::Prefill,
+                                                    std::nullopt, 32);
+      require(!noSkip.alternate().empty() && withSkip.alternate().empty(),
+              "skipRows attached a non-register alternate pipeline");
+    }
+
+    for (const uint32_t passPages : {0U, 64U}) {
+      const ops::RelativeAttentionPlan fullPlan =
+          planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, passPages, 0);
+      run(backend, data, step, fullPlan);
+      std::vector<uint16_t> fullOut(128 * kQueryHeads * kHeadDimension);
+      std::memcpy(fullOut.data(), step.output.contents(), fullOut.size() * sizeof(uint16_t));
+
+      for (const uint32_t skip : {32U, 64U}) {
+        const ops::RelativeAttentionPlan skipPlan =
+            planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, passPages, skip);
+        require(skipPlan.sequences()[0].splits == fullPlan.sequences()[0].splits &&
+                    skipPlan.sequences()[0].passes == fullPlan.sequences()[0].passes,
+                "skipPlan changed splits or passes");
+        std::memset(step.output.contents(), 0x5a, 128 * rowBytes);
+        run(backend, data, step, skipPlan);
+        const auto *actual = static_cast<const std::byte *>(step.output.contents());
+        for (uint64_t b = 0; b < skip * rowBytes; ++b)
+          require(actual[b] == std::byte{0x5a}, "GPU wrote into skipped rows");
+        require(std::memcmp(actual + skip * rowBytes,
+                            reinterpret_cast<const std::byte *>(fullOut.data()) + skip * rowBytes,
+                            (128 - skip) * rowBytes) == 0,
+                "GPU rows after skipRows diverged from full GPU run");
+
+        if (ops::CpuRelativeAttention::available()) {
+          const std::vector<kv::HostExtent> hostExtents = data.pool.hostExtents();
+          ops::CpuRelativeAttention cpu({.share = 0.5, .threads = 4});
+          ops::CpuRelativeAttention::Rows rows{
+              .projection = contents<uint16_t>(step.inputs.projection),
+              .queryScale = contents<float>(data.weights.queryScale),
+              .relativeScale = contents<float>(data.weights.relativeScale),
+              .biasTable = contents<uint16_t>(data.weights.bias.table),
+              .biasLow = data.weights.bias.low,
+              .pageTable = contents<SplashKvPage>((*data.tables)[0]),
+              .pageTableEntries = static_cast<uint32_t>(data.pages[0].size()),
+              .layer = data.layer,
+              .extents = hostExtents,
+              .dataBytes = data.layout.dataBytesPerLayerPage(),
+              .scaleBytes = data.layout.scaleBytesPerLayerPage(),
+              .committed = data.histories[0],
+              .rows = skip,
+              .hidden = contents<uint16_t>(step.output)};
+          cpu.run(rows);
+          static_cast<void>(checkOutput(data, step, "cpu+gpu combined skip " + std::to_string(skip)));
+        }
+      }
+    }
+    gRegisterRelative = std::nullopt;
+    std::cout << "skipRows (single-pass, multi-pass, GPU bit-identity & CPU parity) PASS\n";
+  });
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1181,6 +1272,7 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkPlans(backend);
+    checkSkipRows(backend);
     checkOutProjection(backend);
     checkRegisterDecode(backend);
     const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;

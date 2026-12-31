@@ -2,6 +2,7 @@
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
+#include "ops/PageStorage.hpp"
 #include "ops/PagedKv.hpp"
 
 #include <algorithm>
@@ -107,6 +108,16 @@ public:
   [[nodiscard]] std::span<std::byte> bytes(uint32_t index) const {
     const Extent &extent = extents_.at(index);
     return {extent.contents, extentBytes(layout_, extentPages_, extent.form)};
+  }
+  [[nodiscard]] std::vector<kv::HostExtent> hostExtents() const {
+    std::vector<kv::HostExtent> result;
+    result.reserve(extents_.size());
+    for (size_t i = 0; i < extents_.size(); ++i) {
+      const uint64_t size = extentBytes(layout_, extentPages_, extents_[i].form);
+      result.push_back({extents_[i].gpuAddress, extents_[i].contents, size,
+                        i < buffers_.size() ? buffers_[i] : metal::MetalBuffer{}});
+    }
+    return result;
   }
   [[nodiscard]] SplashKvLayer layer(uint32_t index) const {
     if (index >= layout_.attentionLayers)

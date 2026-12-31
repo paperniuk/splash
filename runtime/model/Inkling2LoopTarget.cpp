@@ -3,12 +3,16 @@
 #include "model/Inkling2Loop.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockResidualMix.hpp"
+#include "ops/CpuRelativeAttention.hpp"
 #include "ops/InklingLora.hpp"
 #include "ops/MessageGate.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -30,13 +34,22 @@ ops::MessageGateWeights gateWeights(const Inkling2LoopGateWeights &gate) {
   return {segment(gate.down), segment(gate.forget), segment(gate.gain)};
 }
 
+bool cpuAttentionActive(const ops::CpuAttentionSetting &setting, const QwenTargetGeometry &geometry,
+                        const ops::ExecutionPlans &operators) noexcept {
+  return setting.enabled() && ops::CpuRelativeAttention::available() &&
+         operators.calibration().attention.registerRelative && geometry.kvLayout.format == kv::Format::Int8;
+}
+
 } // namespace
 
 Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const QwenTargetGeometry &geometry,
                                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                       uint32_t prefillChunks)
+                                       uint32_t prefillChunks, ops::CpuAttentionSetting cpuAttention)
     : QwenTarget(weights, geometry, backend, operators), weights_(weights), schedule_(weights.layout.schedule()),
-      steps_(geometry_, schedule_, backend, prefillChunks),
+      steps_(geometry_, schedule_, backend, prefillChunks, cpuAttentionActive(cpuAttention, geometry_, operators)),
+      cpuAttention_(cpuAttentionActive(cpuAttention, geometry_, operators)
+                        ? std::make_shared<ops::CpuRelativeAttention>(cpuAttention)
+                        : nullptr),
       attention_(weights.loraRank ? &Inkling2LoopTarget::addAttention<true> : &Inkling2LoopTarget::addAttention<false>) {
   static_assert(!Inkling2LoopLayout{}.relativeAttention().empty(),
                 "the layout states the attention its target's layers run");
@@ -79,10 +92,15 @@ std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGra
                                                                const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                                QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
   std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+  std::shared_ptr<const std::vector<kv::HostExtent>> hostExtents;
   for (uint32_t index = 0; index < steps.size(); ++index) {
     PrefillStep &step = steps[index];
     step.scratch = step.decode ? steps_.verifyScratch() : steps_.prefillScratch(index);
     planRelativeAttention(step);
+    if (step.cpuRows) {
+      if (!hostExtents) hostExtents = std::make_shared<const std::vector<kv::HostExtent>>(kv.hostExtents());
+      step.hostExtents = hostExtents;
+    }
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       step.ffn.lanes = d->step.lanes;
       step.ffn.laneRows = step.buffers.laneRows;
@@ -95,13 +113,23 @@ void Inkling2LoopTarget::planRelativeAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   const ops::Linear &linear = this->linear(step);
-  const auto plan = [&](ops::RelativeAttentionVariant variant) {
+  const auto plan = [&](ops::RelativeAttentionVariant variant, uint32_t skipRows = 0) {
     return ops::RelativeAttention::plan(step.attentionSequences(), geometry_.kvLayout,
                                         operators_.calibration().attention, linear.int8Activations(), workspace,
-                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+                                        variant, step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill,
+                                        std::nullopt, skipRows);
   };
   step.fullAttention.emplace(plan(weights_.layout.fullAttention()));
   step.slidingAttention.emplace(plan(weights_.layout.slidingAttention()));
+  if (cpuAttention_ && !step.decode && step.sequences.size() == 1 && step.fullAttention->registerTile()) {
+    const kv::ChunkedPrefillParams &chunk = step.attentionSequences().front();
+    const uint32_t cpuRows =
+        ops::CpuRelativeAttention::rowsFor(cpuAttention_->currentShare(), chunk.committed_tokens, chunk.chunk_tokens);
+    if (cpuRows) {
+      step.cpuRows = cpuRows;
+      step.cpuAttention.emplace(plan(weights_.layout.fullAttention(), cpuRows));
+    }
+  }
 }
 
 metal::MetalBuffer Inkling2LoopTarget::rows(const PrefillStep &step, Inkling2LoopRows where) const {
@@ -328,16 +356,80 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   if (attention.storesApart())
     ops::RelativeAttention::addStore(step.graph, layerRows, step.kvLayers[kvLayer], pageTables, sequences,
                                      attentionRows, geometry_.kvLayout);
-  const ops::PreparedInput gated = ops::RelativeAttention::addAttention(
-      step.graph, attention, layerRows, weights,
-      {b.attentionPartials, b.attentionStatistics, s.attentionCounters}, sequences, pageTables, histories,
-      attentionRows, output);
+  const auto attend = [&](const ops::RelativeAttentionPlan &plan) {
+    return ops::RelativeAttention::addAttention(step.graph, plan, layerRows, weights,
+                                                {b.attentionPartials, b.attentionStatistics, s.attentionCounters},
+                                                sequences, pageTables, histories, attentionRows, output);
+  };
+  const ops::PreparedInput gated =
+      full && step.cpuAttention && cpuTakesRows(step, kvLayer, weights, outputPlan.input())
+          ? addCpuAttention(step, kvLayer, weights, attend)
+          : attend(attention);
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = b.attentionOutput, .scratch = b.linearScratch, .prepared = gated},
              mixer.outputProjection, outputPlan);
   if constexpr (Adapted)
     addAdapter(step, layer.loraO, b.attentionHidden, b.attentionOutput, weights_.layout.attentionWidth,
                geometry_.hiddenSize, geometry_.hiddenSize);
+}
+
+bool Inkling2LoopTarget::cpuTakesRows(const PrefillStep &step, uint32_t kvLayer,
+                                      const ops::RelativeAttentionWeights &weights, ops::LinearInput input) const {
+  const uint32_t blockPage = geometry_.kvLayout.blockPage(kvLayer);
+  if (!cpuAttention_ || !step.cpuRows || !step.hostExtents || step.sequences.size() != 1 ||
+      blockPage >= step.sequences[0].pageTables.size() || input != ops::LinearInput::Plain)
+    return false;
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const Inkling2LoopScratch &s = step.scratch;
+  return b.fullPacked.contents() && weights.queryScale.contents() && weights.relativeScale.contents() &&
+         weights.bias.table.contents() && s.cpuAttention.contents() &&
+         step.sequences[0].pageTables[blockPage].contents();
+}
+
+ops::PreparedInput Inkling2LoopTarget::addCpuAttention(
+    PrefillStep &step, uint32_t kvLayer, const ops::RelativeAttentionWeights &weights,
+    const std::function<ops::PreparedInput(const ops::RelativeAttentionPlan &)> &attend) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const Inkling2LoopScratch &s = step.scratch;
+  const kv::ChunkedPrefillParams &chunk = step.attentionSequences().front();
+  const kv::Layout &layout = geometry_.kvLayout;
+  const metal::MetalBuffer pageTable = step.sequences[0].pageTables[layout.blockPage(kvLayer)];
+  constexpr uint32_t width = ops::RelativeAttention::kQueryHeads * ops::RelativeAttention::kHeadDimension;
+  ops::CpuRelativeAttention::Rows cpuRows;
+  cpuRows.projection = static_cast<const uint16_t *>(b.fullPacked.contents());
+  cpuRows.queryScale = static_cast<const float *>(weights.queryScale.contents());
+  cpuRows.relativeScale = static_cast<const float *>(weights.relativeScale.contents());
+  cpuRows.biasTable = static_cast<const uint16_t *>(weights.bias.table.contents());
+  cpuRows.biasLow = weights.bias.low;
+  cpuRows.pageTable = static_cast<const SplashKvPage *>(pageTable.contents());
+  cpuRows.pageTableEntries = kv::chunkedPrefillRequiredPages(chunk);
+  cpuRows.layer = step.kvLayers[kvLayer];
+  cpuRows.extents = *step.hostExtents;
+  cpuRows.dataBytes = layout.dataBytesPerLayerPage();
+  cpuRows.scaleBytes = layout.scaleBytesPerLayerPage();
+  cpuRows.committed = chunk.committed_tokens;
+  cpuRows.rows = step.cpuRows;
+  cpuRows.hidden = static_cast<uint16_t *>(s.cpuAttention.contents());
+
+  const double totalPairs = double(chunk.chunk_tokens) * (chunk.committed_tokens + chunk.chunk_tokens / 2.0);
+  const double cpuPairs = double(step.cpuRows) * (chunk.committed_tokens + step.cpuRows / 2.0);
+  const double appliedShare = totalPairs > 0.0 ? cpuPairs / totalPairs : 0.0;
+
+  // Retain every referenced buffer and the worker pool through the host step.
+  const metal::MetalBuffer cpuRowsBuffer = s.cpuAttention;
+  const auto compute = [cpu = cpuAttention_, cpuRows, extents = step.hostExtents, projection = b.fullPacked,
+                        queryScale = weights.queryScale, relativeScale = weights.relativeScale,
+                        biasTable = weights.bias.table, pageTable, cpuRowsBuffer] {
+    cpu->run(cpuRows);
+  };
+  const auto timed = [cpu = cpuAttention_, appliedShare](const metal::HostStepTiming &t) {
+    cpu->observe(appliedShare, t);
+  };
+  ops::PreparedInput gated;
+  step.graph.host(compute, timed, metal::HostStepGpu::Idle, {}, [&] { gated = attend(*step.cpuAttention); },
+                  {cpuRowsBuffer});
+  ops::RowCopy::add(step.graph, cpuRowsBuffer, {0, width, 0}, b.attentionHidden, {0, width, 0}, step.cpuRows, width);
+  return gated;
 }
 
 void Inkling2LoopTarget::addAdapter(const PrefillStep &step, const std::optional<Inkling2LoopLora> &adapter,
@@ -451,8 +543,8 @@ void Inkling2LoopTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout 
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Inkling2LoopWeights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                           uint32_t prefillChunks) {
-  return std::make_unique<Inkling2LoopTarget>(weights, geometry, backend, operators, prefillChunks);
+                                           uint32_t prefillChunks, ops::CpuAttentionSetting cpuAttention) {
+  return std::make_unique<Inkling2LoopTarget>(weights, geometry, backend, operators, prefillChunks, cpuAttention);
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Inkling2LoopLayout &layout, const QwenTargetGeometry &geometry,
