@@ -30,12 +30,13 @@ enum class Phase : uint8_t {
   Failed,
 };
 
-// On M1 and M2 a full prefill chunk over a long context takes up to a
-// minute, and macOS aborts a Metal command buffer that holds the GPU while
-// the display needs it (ImpactingInteractivity); under desktop load an M2 Max
-// aborted 3-5 s buffers but not 3 s ones. A prefill command ends a buffer at
-// every layer, and an isolated prefill command keeps each buffer within this
-// bound; short contexts still get a whole chunk.
+// On M1 and M2 a full prefill chunk over a long context takes up to a minute,
+// and macOS aborts a Metal command buffer that holds the GPU while the display
+// needs it (ImpactingInteractivity); under desktop load an M2 Max aborted 3-5 s
+// buffers but not 3 s ones. A prefill command ends a buffer at every layer, and
+// an isolated prefill command keeps each buffer within this bound. From this
+// default up it never goes below the model's least rows, which it holds until a
+// command was measured; a shorter bound has no such floor.
 inline constexpr double kDefaultPrefillCommandMilliseconds = 2000.0;
 inline constexpr double kUnboundedPrefillCommand = std::numeric_limits<double>::infinity();
 
@@ -52,9 +53,9 @@ struct SchedulerConfig final {
   // An isolated command (one run whole while nothing of its priority
   // decodes) holds no more rows than the last measured command's time a row
   // fits in this many milliseconds per Metal command buffer times `buffers`
-  // of them (model::Model::prefillCommandBuffers); kUnboundedPrefillCommand,
-  // the scheduler's default (the engine's is
-  // kDefaultPrefillCommandMilliseconds), keeps whole chunks.
+  // of them (model::Model::prefillCommandBuffers), yet at least the model's
+  // least rows unless the bound is below kDefaultPrefillCommandMilliseconds, the
+  // engine's default; kUnboundedPrefillCommand, the scheduler's, keeps whole chunks.
   double isolatedBoundMilliseconds = kUnboundedPrefillCommand;
   uint32_t isolatedBuffers = 1;
   bool reportPrefillBound = false;
@@ -371,7 +372,9 @@ private:
   [[nodiscard]] double predicted(std::span<const model::PrefillLane> lanes) const;
   // The rows that the decode gap holds, never fewer than the floor's, or the prompt's rest whole or in two even halves.
   [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most) const;
-  // The rows of an isolated command of the leader within the isolated bound, at the last command's time a row.
+  // The rows of an isolated command of the leader within the isolated bound, at the last command's time a row; under
+  // a bound of the default or more never below the model's least rows rounded up to the tail alignment, which it takes
+  // until a command was measured.
   [[nodiscard]] uint32_t isolatedRows(const Lane &leader) const;
   // The leader's rows less a short tail past a multiple of the tail alignment, where they finish its prompt.
   [[nodiscard]] uint32_t trimmedTail(const Lane &leader, uint32_t rows) const;

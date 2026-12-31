@@ -579,11 +579,21 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
 }
 
 uint32_t Scheduler::isolatedRows(const Lane &leader) const {
-  if (!measured_ || !std::isfinite(config_.isolatedBoundMilliseconds) || measured_->milliseconds <= 0.0)
+  if (!std::isfinite(config_.isolatedBoundMilliseconds))
     return kChunk;
-  // As cutRows: the last command's time a row, more where this lane's layers
-  // reach more pairs than its heaviest did. Its fixed part counts as rows,
-  // which only lowers the bound's rows.
+  // From the default up, the bound yields to the model's least rows, rounded up to the tail alignment, up to a
+  // chunk: on an M2 Pro with Qwen3.8-27B a whole-command bound of 2 s took 64-128 rows below the Neural Engine
+  // split's 155, and the split ran 2 of 1476 commands. A shorter bound, as after a second display-stall abort,
+  // yields to nothing: macOS may have aborted a command of just those rows.
+  const bool yields = config_.isolatedBoundMilliseconds >= kDefaultPrefillCommandMilliseconds;
+  const uint32_t align = config_.tailAlignment, least = limits_.minimumUnitRows;
+  const uint32_t floor =
+      yields && least > 1 ? std::min(align ? (least + align - 1) / align * align : least, kChunk) : 0;
+  // Unmeasured, a chunk deep in a context could run 30-40 s: take the floor.
+  if (!measured_ || measured_->milliseconds <= 0.0)
+    return floor ? floor : yields && align ? align : kMinimumPrefillRows;
+  // As cutRows: the last command's time a row, more where this lane's layers reach more pairs than its heaviest
+  // did. Its fixed part counts as rows, which only lowers the bound's rows.
   const model::PrefillLane probe{leader.processed, measured_->rows};
   const double pairs = double(layerPairs({&probe, 1}));
   const double deeper =
@@ -592,15 +602,14 @@ uint32_t Scheduler::isolatedRows(const Lane &leader) const {
                          measured_->milliseconds * deeper;
   if (fitting >= kChunk)
     return kChunk;
-  // With tail alignment the bound keeps the most whole multiples of it that
-  // fit, rather than halving: on an M1 Max a whole-command bound of 2 s at
-  // 10K of context halved to 256-row commands where 384 rows fit.
-  if (const uint32_t align = config_.tailAlignment; align && fitting >= align)
-    return static_cast<uint32_t>(fitting) / align * align;
+  // With tail alignment the bound keeps the most whole multiples of it that fit, rather than halving: on an M1
+  // Max a whole-command bound of 2 s at 10K of context halved to 256-row commands where 384 rows fit.
+  if (align && fitting >= align)
+    return std::max(static_cast<uint32_t>(fitting) / align * align, floor);
   uint32_t rows = kChunk;
   while (rows > kMinimumPrefillRows && rows > fitting)
     rows /= 2;
-  return rows;
+  return std::max(rows, floor);
 }
 
 uint32_t Scheduler::trimmedTail(const Lane &leader, uint32_t rows) const {
