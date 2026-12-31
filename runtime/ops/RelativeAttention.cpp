@@ -270,8 +270,8 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                            .low_table = weights.bias.low ? 1U : 0U,
                                            .pass = 0,
                                            .pass_pages = plan.passPages(),
-                                           .skip_parts = skipParts,
-                                           .passes = {}};
+                                           .passes = {},
+                                           .skip_parts = skipParts};
       kv::AttentionParams &attention = params.attention;
       uint32_t slots = 0, most = 1;
       for (; next < end && sameLayer(histories[next].kv, layer); ++next) {
