@@ -605,25 +605,37 @@ int main(int argc, char **argv) {
     const bool indexOnly = argc == 3 && std::string(argv[2]) == "index-only";
     require(argc == 2 || indexOnly, "usage: token-attention METALLIB [index-only]");
     metal::MetalBackend backend(argv[1]);
+    splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
     checkSelection(backend);
     if (indexOnly) return 0;
     checkProject(backend);
     for (const ops::LinearInput layout : {ops::LinearInput::Table16, ops::LinearInput::Table16F})
-      checkTable(backend, layout);
+      splash::test::unlessUnvalidatable(layout == ops::LinearInput::Table16F ? "Table16F" : "Table16",
+                                        [&] { checkTable(backend, layout); });
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      // One case, skipped where shader validation cannot compile a pipeline it needs.
+      const std::string name(kv::formatName(format));
+      const auto steps = [&](std::vector<uint32_t> histories, std::vector<uint32_t> rows, bool prompt,
+                             auto... index) {
+        splash::test::unlessUnvalidatable(name + (prompt ? " prompt" : " step") + " after " +
+                                              std::to_string(histories.front()),
+                                          [&] { check(backend, format, histories, rows, prompt, index...); });
+      };
       // The rows of a step reach over a part's end and over the selected count; two lanes differ in length and rows.
       for (const uint32_t history : {0U, 126U, 2040U, 2047U, 2048U, 40'000U})
-        check(backend, format, {history, 2045}, {16, 7}, false);
-      check(backend, format, {131'072}, {1}, false);
-      check(backend, format, {1'048'000, 3}, {8, 2}, false);
-      check(backend, format, {1900, 2049}, {300, 90}, true);
-      check(backend, format, {40'000}, {71}, true);
+        steps({history, 2045}, {16, 7}, false);
+      steps({131'072}, {1}, false);
+      steps({1'048'000, 3}, {8, 2}, false);
+      steps({1900, 2049}, {300, 90}, true);
+      steps({40'000}, {71}, true);
       // Scores that lie as close as fp32 tells apart, every one ranked and those past a bound.
-      for (const uint32_t history : {5'000U, 20'000U}) check(backend, format, {history}, {300}, true, Index::Any);
-      check(backend, format, {12'500}, {16}, false, Index::Misleads);
-      for (const uint32_t history : {100U, 2044U, 20'000U}) checkAlone(backend, format, {history, 2100});
+      for (const uint32_t history : {5'000U, 20'000U}) steps({history}, {300}, true, Index::Any);
+      steps({12'500}, {16}, false, Index::Misleads);
+      for (const uint32_t history : {100U, 2044U, 20'000U})
+        splash::test::unlessUnvalidatable(name + " alone after " + std::to_string(history),
+                                          [&] { checkAlone(backend, format, {history, 2100}); });
     }
-    std::cout << "token attention PASS\n";
+    std::cout << "token attention " << splash::test::passed() << "\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "token attention FAIL: " << error.what() << "\n";

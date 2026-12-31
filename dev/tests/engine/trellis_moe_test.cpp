@@ -645,7 +645,9 @@ int main(int argc, char **argv) {
     for (const bool tile : {false, true})
       for (const auto &[block, rows, verified] :
            {std::tuple{&small, 1u, false}, std::tuple{&wide, 64u, true}, std::tuple{&wide, 129u, false}})
-        checkStreamed(backend, *block, rows, verified, tile);
+        // Skipped where shader validation cannot compile the block's tiles.
+        test::unlessUnvalidatable("streamed R" + std::to_string(rows) + (tile ? " staged" : ""),
+                                  [&] { checkStreamed(backend, *block, rows, verified, tile); });
     // Staged as on a device without the matrix tile: column sums, and fragments that end in 8 and in 16 rows.
     const Block fine = makeBlock(backend, 1024, 8, 2, TrellisT4, TrellisT6, 5);
     uint32_t staged[5] = {};
