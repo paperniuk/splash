@@ -1833,8 +1833,10 @@ matrix operations. Later families never take them.
   that keeps the GPU from the display (`ImpactingInteractivity`). After an abort
   the server restarts the engine with the bound on whole commands, then halves it
   down to 500 ms. Commands keep multiples of 128 rows, and a prompt's last one
-  leaves a tail of at most 32. Under either scope a command keeps the least rows of
-  the Neural Engine split (`CommandLimits::minimumUnitRows`), rounded up to such a
-  multiple, so it may run past the bound; `--disable-ane` removes that floor. Until
-  a command was timed, a bounded one takes just that floor, or 128 rows without the
-  split.
+  leaves a tail of at most 32. At a bound of 2 s or more, in either scope, a command
+  run alone keeps the least rows of the Neural Engine split
+  (`CommandLimits::minimumUnitRows`), rounded up to such a multiple, so it may run
+  past the bound. A shorter bound drops that floor, down to 64 rows, as macOS may
+  have aborted a command of just those rows; so does `--disable-ane`. Until a
+  command was timed, one alone takes just that floor, 128 rows without the split, or
+  64 under a shorter bound.

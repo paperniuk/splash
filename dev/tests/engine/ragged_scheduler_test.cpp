@@ -3022,9 +3022,10 @@ TEST(IsolatedPrefillStaysWithinItsBound) {
 
 // The isolated bound yields to the model's least rows (the Neural Engine
 // split's), rounded up to the tail alignment, up to a chunk, in either bound
-// scope: at 20 ms and 12 ms a row two seconds fit 100 and 166 rows, 64 and
-// 128 without the split but 256 with its 155; 155 unaligned; a chunk where a
-// chunk fits or the least rows pass one; four buffers fitting 100 rows, 256.
+// scope, at the default bound: at 20 ms and 12 ms a row two seconds fit 100 and
+// 166 rows, 64 and 128 without the split but 256 with its 155; 155 unaligned; a
+// chunk where a chunk fits or the least rows pass one; four buffers fitting 100
+// rows, 256.
 TEST(IsolatedPrefillHoldsTheSplitFloor) {
   struct Case final {
     uint32_t buffers, alignment, leastRows;
@@ -3051,11 +3052,11 @@ TEST(IsolatedPrefillHoldsTheSplitFloor) {
   }
 }
 
-// Before any command was measured, a bounded isolated command holds the floor
-// however deep its lane: at 80K of history and four seconds, 256 rows for the
-// Neural Engine split's 155 aligned to 128, in either bound scope (16
-// buffers); without the split one alignment, 128, or the least matrix rows,
-// 64; unbounded, a chunk.
+// Before any command was measured, an isolated command bounded by the default
+// or more holds the floor however deep its lane: at 80K of history and four
+// seconds, 256 rows for the Neural Engine split's 155 aligned to 128, in either
+// bound scope (16 buffers); without the split one alignment, 128, or the least
+// matrix rows, 64; unbounded, a chunk.
 TEST(TheFirstIsolatedCommandHoldsTheFloor) {
   struct Case final {
     uint32_t buffers, alignment, leastRows;
@@ -3077,6 +3078,44 @@ TEST(TheFirstIsolatedCommandHoldsTheFloor) {
             "an unmeasured isolated command of " + std::to_string(buffers) + " buffers, alignment " +
                 std::to_string(alignment) + ", least rows " + std::to_string(leastRows) + " under a bound of " +
                 std::to_string(bound) + " ms took " + std::to_string(rowsOf(plan)) + " rows");
+  }
+}
+
+// A bound below the default, as after a second display-stall abort, drops the
+// Neural Engine split's floor, so a command can shrink to 64 rows. With
+// the split's 155 rows aligned to 128: at 20 ms a row 1000 and 500 ms fit 50
+// and 25 rows, 64, where the default keeps 256; at 5 ms a row they fit 200 and
+// 100, 128 and 64; 1999 ms drops it too, and so do four buffers of 1000 ms,
+// though together they pass the default. Unmeasured, a command takes 64 rows.
+TEST(ABoundBelowTheDefaultDropsTheSplitFloor) {
+  struct Case final {
+    uint32_t buffers;
+    double bound, rowMilliseconds;
+    uint32_t rows, unmeasuredRows;
+  };
+  for (const auto [buffers, bound, rowMilliseconds, rows, unmeasuredRows] :
+       {Case{1, kDefaultPrefillCommandMilliseconds, 20.0, 256, 256}, Case{1, 1999.0, 20.0, 64, 64},
+        Case{1, 1000.0, 20.0, 64, 64}, Case{1, 500.0, 20.0, 64, 64}, Case{1, 1000.0, 5.0, 128, 64},
+        Case{1, 500.0, 5.0, 64, 64}, Case{4, 1000.0, 80.0, 64, 64}}) {
+    model::CommandLimits commandLimits = limits();
+    commandLimits.minimumUnitRows = 155;
+    const M1Rules rules{.limits = commandLimits,
+                        .isolatedBoundMilliseconds = bound,
+                        .isolatedBuffers = buffers,
+                        .tailAlignment = 128};
+    const std::string what = " command of " + std::to_string(buffers) + " buffers under a bound of " +
+                             std::to_string(bound) + " ms at " + std::to_string(rowMilliseconds) + " ms a row took ";
+    Sim sim(test::kDense27B, rules);
+    measureACommand(sim, 1, rowMilliseconds);
+    sim.lane(2, 0, 20'000);
+    const BatchPlan plan = sim.plan();
+    require(plan.width() == 1 && rowsOf(plan) == rows && sim.scheduler.snapshot().boundCuts == 0,
+            "an isolated" + what + std::to_string(rowsOf(plan)) + " rows");
+    Sim first(test::kDense27B, rules);
+    first.lane(1, 80'000, 20'000);
+    const BatchPlan unmeasured = first.plan();
+    require(unmeasured.width() == 1 && rowsOf(unmeasured) == unmeasuredRows,
+            "an unmeasured" + what + std::to_string(rowsOf(unmeasured)) + " rows");
   }
 }
 
