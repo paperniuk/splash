@@ -23,10 +23,10 @@ namespace splash::ops {
 // (= 1 x [4608, 3072]) share the exact [4608, 3072] block geometry, allowing a
 // single compiled ANE MIL program to serve all offloaded blocks across the model.
 struct NemoAneMixerLayer final {
-  const QuantizedSegment *segment = nullptr; // Full qkvg or dsaQkv quantized segment
-  uint32_t dstStride = 0;                    // Packed row width, including any beta/alpha columns and padding
-  uint32_t aneBlocks = 0;                    // Trailing blocks of blockWidth (4608) assigned to ANE (0..4)
-  bool bf16Inputs = false;                   // Preserve the source projection's GPU activation precision
+  std::span<const QuantizedSegment> segments; // Contiguous plane segments covering qkvz or dsaQkv
+  uint32_t dstStride = 0;                     // Packed row width, including any beta/alpha columns and padding
+  uint32_t aneBlocks = 0;                     // Trailing blocks of blockWidth (4608) assigned to ANE (0..4)
+  bool bf16Inputs = false;                    // Preserve the source projection's GPU activation precision
 };
 
 // Prefill-only Neural Engine offload for NemoChonk mixer projections.
@@ -91,7 +91,7 @@ public:
 
 private:
   struct LayerSpec final {
-    QuantizedSegment segment;
+    std::vector<QuantizedSegment> segments;
     uint32_t dstStride = 0;
     uint32_t aneBlocks = 0;
     uint32_t aneStartCol = 0;

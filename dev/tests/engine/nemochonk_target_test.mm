@@ -484,10 +484,11 @@ void checkMixerRefusals(metal::MetalBackend &backend, const model::NemoChonkWeig
   nano.layers.resize(nano.layout.layers);
   constexpr uint32_t rows = ops::AneNemoMixer::kMinimumFunctionRows;
   const auto split = [&](uint32_t blocks, uint32_t limit) {
-    static_cast<void>(model::makeNemoMixer(backend, nano, blocks, 2, true, limit));
+    return model::makeNemoMixer(backend, nano, blocks, 2, true, limit);
   };
-  test::rejects([&] { split(5, rows); }, "mixer geometry", "the split accepted five GDP blocks");
-  test::rejects([&] { split(2, rows - 1); }, "mixer geometry", "the split raised a command's row limit");
+  test::rejects([&] { static_cast<void>(split(5, rows)); }, "mixer geometry", "the split accepted five GDP blocks");
+  test::rejects([&] { static_cast<void>(split(2, rows - 1)); }, "mixer geometry",
+                "the split raised a command's row limit");
 
   auto &layer = nano.layers[4];
   layer.mixture.emplace();
@@ -496,28 +497,31 @@ void checkMixerRefusals(metal::MetalBackend &backend, const model::NemoChonkWeig
   const uint32_t hidden = nano.layout.hiddenSize, qkvz = delta.channels() + delta.outputWidth();
   const auto plane = ops::QuantizedSegment::planes(GGUF_FMT_Q80, qkvz, hidden, {}, {}, {});
   projection = ops::Projection(delta.packedWidth, hidden, {{plane}});
-  const auto offer = [&] { split(2, rows); };
-  test::rejects(offer, "mixer projection layout", "a missing beta/alpha segment was treated as padding");
+  test::require(!split(2, rows), "a missing beta/alpha segment was not skipped");
   auto tail = ops::QuantizedSegment::floats(delta.packedWidth - qkvz, hidden, {});
   tail.columnOffset = qkvz;
   projection = ops::Projection(delta.packedWidth, hidden, {{plane, tail}});
-  test::rejects(offer, "mixer projection layout", "the split projected beta/alpha into the padding");
+  test::require(!split(2, rows), "beta/alpha extending into padding was not skipped");
 
   auto &attention = nano.layers[3];
   attention.mixture.emplace();
   const uint32_t queries = nano.layout.attentionWidth, width = nano.layout.attention().packedWidth();
   const auto q = ops::QuantizedSegment::planes(GGUF_FMT_Q80, queries, hidden, {}, {}, {});
-  auto kv = ops::QuantizedSegment::planes(GGUF_FMT_BF16, width - queries, hidden, {}, {}, {});
+  auto kv = ops::QuantizedSegment::floats(width - queries, hidden, {});
   kv.columnOffset = queries;
-  attention.mixer.emplace<model::NemoChonkAttentionWeights>().inputProjection =
-      ops::Projection(width, hidden, {{q, kv}});
-  test::rejects([&] { split(0, rows); }, "mixer projection layout", "the split treated Q alone as QKV");
+  auto &qkv = attention.mixer.emplace<model::NemoChonkAttentionWeights>().inputProjection;
+  qkv = ops::Projection(width, hidden, {{q}});
+  test::require(!split(0, rows), "Q alone was treated as a full attention QKV");
+  qkv = ops::Projection(width, hidden, {{q, kv}});
+  test::require(!split(0, rows), "float rows inside attention QKV were not skipped");
 
   nano.streamedTable = streamed.streamedTable;
-  test::rejects(offer, "resident NemoChonk Nano", "the split accepted a streamed token table");
+  test::rejects([&] { static_cast<void>(split(2, rows)); }, "resident NemoChonk Nano",
+                "the split accepted a streamed token table");
   nano.streamedTable.reset();
   layer.mixture->experts.stream = streamed.experts.get();
-  test::rejects(offer, "resident NemoChonk Nano", "the split accepted streamed experts");
+  test::rejects([&] { static_cast<void>(split(2, rows)); }, "resident NemoChonk Nano",
+                "the split accepted streamed experts");
 }
 
 // On the kernels as serving compiles them: a prompt's inputs round where the GPU multiplies int8 faster, and experts and

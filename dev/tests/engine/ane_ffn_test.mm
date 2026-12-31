@@ -1203,18 +1203,34 @@ void surfacesFit(MetalBackend &backend, const Linear &linear) {
 
 // A small Nano GDP projection. Two GPU blocks, two ANE blocks and 72 float beta/alpha rows
 // all write directly into the same padded rows. Distinct signed diagonals make each slice identifiable.
-void nemoMixer(MetalBackend &backend, bool refuseRestore = false) {
+// `mixed` stores Q, K, V and Z in formats of their own, whose bounds fall inside a GPU block and an ANE block.
+void nemoMixer(MetalBackend &backend, bool refuseRestore = false, bool mixed = false) {
   constexpr uint32_t hidden = 256, qkvz = 4 * hidden, stride = qkvz + 128, tail = 72, rows = 257;
   constexpr std::array<float, 4> gains{127, -127, 254, -254};
   std::vector<float> weights(qkvz * hidden), betaAlpha(tail * hidden);
   for (uint32_t col = 0; col < qkvz; ++col) weights[col * hidden + col % hidden] = gains[col / hidden];
   for (uint32_t col = 0; col < tail; ++col) betaAlpha[col * hidden + col] = 1;
-  const auto planes = gguf_reference::repack(gguf_reference::Q80, gguf_reference::quantizeQ8_0(weights), qkvz,
-                                              hidden, nullptr);
-  const auto plane = QuantizedSegment::planes(GGUF_FMT_Q80, qkvz, hidden, upload(backend, planes.w0), {},
-                                               upload(backend, planes.meta));
+  std::vector<QuantizedSegment> planes;
+  const auto add = [&](uint32_t format, uint32_t rows) {
+    const uint32_t first = planes.empty() ? 0 : planes.back().columnOffset + planes.back().outputSize;
+    const std::vector<float> values(weights.begin() + first * hidden, weights.begin() + (first + rows) * hidden);
+    std::vector<uint8_t> stored;
+    if (format == GGUF_FMT_Q80) stored = gguf_reference::quantizeQ8_0(values);
+    else
+      for (const float value : values) {
+        const uint16_t bits = floatToBf16(value);
+        stored.insert(stored.end(), {uint8_t(bits), uint8_t(bits >> 8)});
+      }
+    const auto packed = gguf_reference::repack(format == GGUF_FMT_Q80 ? gguf_reference::Q80 : gguf_reference::BF16,
+                                               stored, rows, hidden, nullptr);
+    planes.push_back(QuantizedSegment::planes(format, rows, hidden, upload(backend, packed.w0), {},
+                                              upload(backend, packed.meta)));
+    planes.back().columnOffset = first;
+  };
+  if (mixed) add(GGUF_FMT_Q80, 192), add(GGUF_FMT_BF16, 512), add(GGUF_FMT_Q80, 256), add(GGUF_FMT_BF16, 64);
+  else add(GGUF_FMT_Q80, qkvz);
   const auto control = QuantizedSegment::floats(tail, hidden, upload(backend, betaAlpha));
-  const std::array<NemoAneMixerLayer, 2> layers{{{}, {&plane, stride, 2, true}}};
+  const std::array<NemoAneMixerLayer, 2> layers{{{}, {planes, stride, 2, true}}};
   AneNemoMixer mixer(backend, layers, hidden, 256, 384);
   const uint64_t allocated = mixer.allocatedBytes();
   const auto release = [&] {
@@ -1236,7 +1252,9 @@ void nemoMixer(MetalBackend &backend, bool refuseRestore = false) {
   const auto &prefix = mixer.gpuProjection(1);
   test::require(!mixer.offloadsLayer(0) && mixer.offloadsLayer(1) && !mixer.offloads(255) && mixer.offloads(rows) &&
                     !mixer.offloads(385) && prefix && prefix->bf16Inputs && prefix->outputSize == stride &&
-                    prefix->blocks().segments.front().outputSize == 2 * hidden,
+                    prefix->blocks().segments.size() == (mixed ? 2 : 1) &&
+                    prefix->blocks().segments.back().columnOffset + prefix->blocks().segments.back().outputSize ==
+                        2 * hidden,
                 "incorrect Nano mixer split, activation precision or row limits");
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   const auto plan = linear.plan(*prefix, rows);
@@ -1275,7 +1293,8 @@ void nemoMixer(MetalBackend &backend, bool refuseRestore = false) {
   test::require(mixer.allocatedBytes() == allocated && mixer.offloads(rows) && !mixer.retired(),
                 "Nano mixer did not restore its surfaces");
   project();
-  section("Nano mixed GPU and ANE Q8_0 projection, float beta/alpha and padding before and after restore");
+  section(std::string("Nano mixed GPU and ANE ") + (mixed ? "Q8_0 and BF16" : "Q8_0") +
+          " projection, float beta/alpha and padding before and after restore");
 }
 
 // The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
@@ -1543,6 +1562,7 @@ int main(int argc, char **argv) {
       split(backend);
     } else if (mode == "nemo") {
       nemoMixer(backend);
+      nemoMixer(backend, false, /*mixed=*/true);
     } else if (mode == "faults") {
       faults(backend);
     } else {

@@ -131,29 +131,42 @@ AneNemoMixer::AneNemoMixer(metal::MetalBackend &backend, std::span<const NemoAne
   for (size_t i = 0; i < layers.size(); ++i) {
     const NemoAneMixerLayer &src = layers[i];
     if (!src.aneBlocks) continue;
-    if (!src.segment || src.segment->isFloat() || src.segment->formatId >= GGUF_FMT_COUNT)
+    if (src.segments.empty())
       throw std::invalid_argument("AneNemoMixer requires quantized GGUF weight planes");
     if (src.aneBlocks > kMaxBlocksPerLayer)
       throw std::invalid_argument("AneNemoMixer aneBlocks exceeds kMaxBlocksPerLayer");
-    const uint32_t aneCols = src.aneBlocks * blockWidth_;
-    if (aneCols > src.segment->outputSize || src.segment->outputSize > src.dstStride)
-      throw std::invalid_argument("AneNemoMixer block assignment exceeds segment output width");
-    if (!hidden_) {
-      hidden_ = src.segment->inputSize;
-      if (!hidden_ || hidden_ % 256u != 0)
-        throw std::invalid_argument("AneNemoMixer hidden size must be divisible by 256");
-    } else if (hidden_ != src.segment->inputSize) {
-      throw std::invalid_argument("AneNemoMixer layers differ in hidden size");
+    uint32_t totalCols = 0;
+    for (const QuantizedSegment &seg : src.segments) {
+      if (seg.layout != QuantizedSegment::Layout::Planes || seg.codes != QuantizedSegment::Codes::Whole ||
+          seg.formatId >= GGUF_FMT_COUNT || !seg.outputSize || seg.outputSize % QUANT_TILE_ROWS ||
+          seg.columnOffset != totalCols) {
+        throw std::invalid_argument("AneNemoMixer requires contiguous tile-aligned GGUF weight planes");
+      }
+      if (!hidden_) {
+        hidden_ = seg.inputSize;
+        if (!hidden_ || hidden_ % 256u != 0)
+          throw std::invalid_argument("AneNemoMixer hidden size must be divisible by 256");
+      } else if (hidden_ != seg.inputSize) {
+        throw std::invalid_argument("AneNemoMixer layers differ in hidden size");
+      }
+      totalCols += seg.outputSize;
     }
-    const uint32_t gpuCols = src.segment->outputSize - aneCols;
+    const uint32_t aneCols = src.aneBlocks * blockWidth_;
+    if (aneCols > totalCols || totalCols > src.dstStride)
+      throw std::invalid_argument("AneNemoMixer block assignment exceeds segment output width");
+    const uint32_t gpuCols = totalCols - aneCols;
     LayerSpec &spec = layerSpecs_[i];
-    spec.segment = *src.segment;
+    spec.segments.assign(src.segments.begin(), src.segments.end());
     spec.dstStride = src.dstStride;
     spec.aneBlocks = src.aneBlocks;
     spec.aneStartCol = gpuCols;
     if (gpuCols > 0) {
       BlockWeights bw;
-      bw.segments.push_back(sliceSegment(backend_, *src.segment, 0u, gpuCols, 0u));
+      for (const QuantizedSegment &seg : spec.segments) {
+        if (seg.columnOffset >= gpuCols) break;
+        const uint32_t take = std::min(seg.outputSize, gpuCols - seg.columnOffset);
+        bw.segments.push_back(sliceSegment(backend_, seg, 0u, take, seg.columnOffset));
+      }
       auto passes = Projection::sparsePasses(src.dstStride, hidden_, std::move(bw));
       if (passes.size() != 1) throw std::logic_error("AneNemoMixer expected a single GPU projection pass");
       spec.gpuProj = std::move(passes.front());
@@ -192,7 +205,9 @@ void AneNemoMixer::allocate(ane::Program::Limits limits) {
   }
 
   // One-time GPU dequantization of all offloaded [blockWidth, hidden] slices into resident FP16 IOSurfaces.
-  metal::CommandGraph dequant(totalBlocks_ + 8u);
+  size_t dequantDispatches = 8u;
+  for (const LayerSpec &spec : layerSpecs_) dequantDispatches += spec.aneBlocks * spec.segments.size();
+  metal::CommandGraph dequant(dequantDispatches);
   layerWeights_.resize(layerSpecs_.size());
   const ane::Surface *sampleWeight = nullptr;
   for (size_t i = 0; i < layerSpecs_.size(); ++i) {
@@ -201,8 +216,20 @@ void AneNemoMixer::allocate(ane::Program::Limits limits) {
     layerWeights_[i].reserve(spec.aneBlocks);
     for (uint32_t s = 0; s < spec.aneBlocks; ++s) {
       ane::Surface w = makeSurface(blockWidth_, hidden_);
-      addDequantDispatch(dequant, spec.segment, w.buffer, blockWidth_,
-                         w.strideBytes / uint32_t{sizeof(_Float16)}, spec.aneStartCol + s * blockWidth_);
+      const uint32_t blockStart = spec.aneStartCol + s * blockWidth_;
+      const uint32_t blockEnd = blockStart + blockWidth_;
+      for (const QuantizedSegment &seg : spec.segments) {
+        const uint32_t segEnd = seg.columnOffset + seg.outputSize;
+        if (segEnd <= blockStart || seg.columnOffset >= blockEnd) continue;
+        const uint32_t lo = std::max(blockStart, seg.columnOffset);
+        const uint32_t hi = std::min(blockEnd, segEnd);
+        const uint32_t pieceRows = hi - lo;
+        const uint32_t dstRow = lo - blockStart;
+        const metal::MetalBuffer dst =
+            backend_.view(w.buffer, uint64_t{dstRow} * w.strideBytes, uint64_t{pieceRows} * w.strideBytes);
+        addDequantDispatch(dequant, seg, dst, pieceRows, w.strideBytes / uint32_t{sizeof(_Float16)},
+                           lo - seg.columnOffset);
+      }
       layerWeights_[i].push_back(std::move(w));
       if (!sampleWeight) sampleWeight = &layerWeights_[i].back();
     }

@@ -53,6 +53,7 @@ std::unique_ptr<ops::AneNemoMixer> makeNemoMixer(metal::MetalBackend &backend, c
     throw std::invalid_argument("invalid NemoChonk ANE mixer geometry");
 
   std::vector<ops::NemoAneMixerLayer> specs(weights.layers.size());
+  uint32_t assigned = 0;
   // Prioritize attention. Only mixture layers have routed work to run beside the ANE.
   for (bool dsa : {true, false}) {
     const uint32_t count = dsa ? uint32_t{attention} : blocksPerGdp;
@@ -63,21 +64,36 @@ std::unique_ptr<ops::AneNemoMixer> makeNemoMixer(metal::MetalBackend &backend, c
       const ops::Projection &p = std::visit(
           [](const auto &mixer) -> const ops::Projection & { return mixer.inputProjection; }, layer.mixer);
       const auto &segments = p.blocks().segments;
-      // Only a complete plane tensor can be sliced. In GDP the trailing float rows
-      // stay at their original offset in the padded destination, outside QKVZ.
+      // Only whole tile-aligned plane segments can be sliced and dequantized. In GDP the trailing float
+      // beta/alpha segment stays at its original offset in the padded destination, outside QKVZ.
+      const uint32_t planeTarget = dsa ? width : qkvz;
       if (p.inputSize != kNemoChonkNano.hiddenSize || p.outputSize != (dsa ? width : delta.packedWidth) ||
           p.rotation || p.lora || p.planeInputs() || p.destination != ops::FloatOutput::BFloat16 ||
-          segments.size() != (dsa ? 1u : 2u) || segments[0].columnOffset ||
-          segments[0].layout != ops::QuantizedSegment::Layout::Planes ||
-          segments[0].codes != ops::QuantizedSegment::Codes::Whole || segments[0].outputSize != (dsa ? width : qkvz) ||
-          (!dsa && (!segments[1].isFloat() || segments[1].columnOffset != qkvz ||
-                    segments[1].outputSize != delta.packedValues() - qkvz)))
-        throw std::invalid_argument("unsupported NemoChonk ANE mixer projection layout");
+          segments.size() < (dsa ? 1u : 2u) ||
+          (!dsa && (!segments.back().isFloat() || segments.back().columnOffset != qkvz ||
+                    segments.back().outputSize != delta.packedValues() - qkvz)))
+        continue;
+      const std::span<const ops::QuantizedSegment> planeSegs(segments.data(),
+                                                             dsa ? segments.size() : segments.size() - 1u);
+      uint32_t covered = 0;
+      bool supported = true;
+      for (const ops::QuantizedSegment &seg : planeSegs) {
+        if (seg.columnOffset != covered || seg.layout != ops::QuantizedSegment::Layout::Planes ||
+            seg.codes != ops::QuantizedSegment::Codes::Whole || seg.formatId >= GGUF_FMT_COUNT ||
+            seg.inputSize != p.inputSize || !seg.outputSize || seg.outputSize % QUANT_TILE_ROWS || seg.outputSize > planeTarget - covered) {
+          supported = false;
+          break;
+        }
+        covered += seg.outputSize;
+      }
+      if (!supported || covered != planeTarget) continue;
       const uint32_t blocks = std::min(count, maxBlocks);
-      specs[i] = {&segments[0], p.outputSize, blocks, p.bf16Inputs};
+      specs[i] = {planeSegs, p.outputSize, blocks, p.bf16Inputs};
+      assigned += blocks;
       maxBlocks -= blocks;
     }
   }
+  if (!assigned) return nullptr;
   return std::make_unique<ops::AneNemoMixer>(backend, specs, width, ops::AneNemoMixer::kMinimumFunctionRows,
                                              maxRows, std::move(cancelled));
 }

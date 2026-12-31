@@ -59,6 +59,8 @@ constexpr DflashMixer dflashMixer(kv::Format format) {
   return {.blocksPerGdp = 2, .maxBlocks = 28, .attention = true, .maxRows = 2048};
 }
 
+constexpr std::string_view kNoMixer = "The Neural Engine NemoChonk mixer did not start";
+
 // Bound the mixer's FP16 weights and handoff surfaces before any weights load.
 // The final plan uses the mixer's actual block count and Metal allocations.
 uint64_t dflashMixerBytes(const RuntimeResourcesConfig &config, const DeviceCapabilities &device,
@@ -74,8 +76,10 @@ uint64_t dflashMixerBytes(const RuntimeResourcesConfig &config, const DeviceCapa
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
                                 "Nano DFlash2 ANE needs an explicit --max-context, --max-concurrent-requests 1, "
                                 "--idle-release off and no KV spill or persistent cache");
-  if (const auto why = ops::AneNemoMixer::unavailable())
-    throw RuntimeResourcesError(RuntimeResourceStage::CapabilityValidation, "Nano DFlash2 ANE unavailable: " + *why);
+  if (const auto why = ops::AneNemoMixer::unavailable()) {
+    logWarning(kNoMixer, " (", *why, "); prompts run on the GPU alone.");
+    return 0;
+  }
   const uint32_t width = layout->attention().packedWidth();
   const auto surface = [](uint32_t rows, uint32_t columns) {
     return ane::Surface::bytes(rows, columns, ane::Surface::Element::Float16);
@@ -1023,17 +1027,33 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                                   .relaunch = config.relaunchContext != 0};
     AneFfnStart aneFfn;
     std::unique_ptr<ops::AneNemoMixer> nemoMixer;
+    std::string noMixer;
     if (mixerBytes) {
       const auto *nano = std::get_if<model::NemoChonkWeights>(&loaded.target);
-      if (!nano || loaded.expertStore() || loaded.streamedTable())
-        throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
-                                    "Nano DFlash2 ANE needs a resident Nano target");
-      admitMetalOperation(mixerBytes);
-      const auto split = dflashMixer(config.kvFormat);
-      nemoMixer = model::makeNemoMixer(*backend, *nano, split.blocksPerGdp, split.maxBlocks, split.attention,
-                                       split.maxRows, config.cancelled);
-      if (!nemoMixer)
-        throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, "Nano DFlash2 ANE mixer could not start");
+      if (!nano || loaded.expertStore() || loaded.streamedTable()) {
+        noMixer = "Nano DFlash2 ANE needs a resident Nano target";
+      } else {
+        try {
+          admitMetalOperation(mixerBytes);
+          const auto split = dflashMixer(config.kvFormat);
+          nemoMixer = model::makeNemoMixer(*backend, *nano, split.blocksPerGdp, split.maxBlocks, split.attention,
+                                           split.maxRows, config.cancelled);
+          if (!nemoMixer) noMixer = "no compatible NemoChonk mixer projection layers";
+        } catch (const ane::Interrupted &) {
+          throw;
+        } catch (const std::exception &error) {
+          if ((config.cancelled && config.cancelled()) || !backend->healthy()) throw;
+          noMixer = error.what();
+        }
+      }
+      if (!nemoMixer) {
+        logWarning(kNoMixer, " (", noMixer, "); prompts run on the GPU alone.");
+        memoryPlan = requirePlan(0);
+        requireContext(memoryPlan);
+        aneFfn.outcome = {.kind = AneFfnOutcome::Kind::Unsupported, .reason = noMixer, .context = asked};
+      }
+    }
+    if (nemoMixer) {
       memoryPlan = requirePlan(nemoMixer->allocatedBytes());
       requireContext(memoryPlan);
       aneFfn.outcome = {.kind = AneFfnOutcome::Kind::Split,
@@ -1041,7 +1061,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                         .context = asked};
       logLine(aneFfn.outcome.reason, " on the Neural Engine, ", mebibytes(nemoMixer->allocatedBytes()),
               " MiB, prefill from ", nemoMixer->minimumRows(), " rows.");
-    } else {
+    } else if (!mixerBytes) {
       aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
       if (aneFfn.plan)
         memoryPlan = std::move(*aneFfn.plan);
