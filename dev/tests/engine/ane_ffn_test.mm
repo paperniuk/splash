@@ -14,6 +14,7 @@
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
 #include "ops/AneFfnMeasurement.hpp"
+#include "ops/AneNemoMixer.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
@@ -1200,9 +1201,106 @@ void surfacesFit(MetalBackend &backend, const Linear &linear) {
   section("surfaces: Muse Glimmer's program at 19 and 23 of 39 units compiles");
 }
 
+// A small Nano GDP projection. Two GPU blocks, two ANE blocks and 72 float beta/alpha rows
+// all write directly into the same padded rows. Distinct signed diagonals make each slice identifiable.
+// `mixed` stores Q, K, V and Z in formats of their own, whose bounds fall inside a GPU block and an ANE block.
+void nemoMixer(MetalBackend &backend, bool refuseRestore = false, bool mixed = false) {
+  constexpr uint32_t hidden = 256, qkvz = 4 * hidden, stride = qkvz + 128, tail = 72, rows = 257;
+  constexpr std::array<float, 4> gains{127, -127, 254, -254};
+  std::vector<float> weights(qkvz * hidden), betaAlpha(tail * hidden);
+  for (uint32_t col = 0; col < qkvz; ++col) weights[col * hidden + col % hidden] = gains[col / hidden];
+  for (uint32_t col = 0; col < tail; ++col) betaAlpha[col * hidden + col] = 1;
+  std::vector<QuantizedSegment> planes;
+  const auto add = [&](uint32_t format, uint32_t rows) {
+    const uint32_t first = planes.empty() ? 0 : planes.back().columnOffset + planes.back().outputSize;
+    const std::vector<float> values(weights.begin() + first * hidden, weights.begin() + (first + rows) * hidden);
+    std::vector<uint8_t> stored;
+    if (format == GGUF_FMT_Q80) stored = gguf_reference::quantizeQ8_0(values);
+    else
+      for (const float value : values) {
+        const uint16_t bits = floatToBf16(value);
+        stored.insert(stored.end(), {uint8_t(bits), uint8_t(bits >> 8)});
+      }
+    const auto packed = gguf_reference::repack(format == GGUF_FMT_Q80 ? gguf_reference::Q80 : gguf_reference::BF16,
+                                               stored, rows, hidden, nullptr);
+    planes.push_back(QuantizedSegment::planes(format, rows, hidden, upload(backend, packed.w0), {},
+                                              upload(backend, packed.meta)));
+    planes.back().columnOffset = first;
+  };
+  if (mixed) add(GGUF_FMT_Q80, 192), add(GGUF_FMT_BF16, 512), add(GGUF_FMT_Q80, 256), add(GGUF_FMT_BF16, 64);
+  else add(GGUF_FMT_Q80, qkvz);
+  const auto control = QuantizedSegment::floats(tail, hidden, upload(backend, betaAlpha));
+  const std::array<NemoAneMixerLayer, 2> layers{{{}, {planes, stride, 2, true}}};
+  AneNemoMixer mixer(backend, layers, hidden, 256, 384);
+  const uint64_t allocated = mixer.allocatedBytes();
+  const auto release = [&] {
+    test::require(allocated && mixer.release() && !mixer.begin() && !mixer.allocatedBytes(),
+                  "Nano mixer kept allocations after release");
+  };
+  if (refuseRestore) {
+    release();
+    uint64_t requested = 0;
+    mixer.restore([&](uint64_t size, const auto &) {
+      requested = size;
+      return splash::metal::AllocationResult{splash::metal::AllocationFailure::HostPressure};
+    });
+    test::require(requested == allocated && mixer.retired() && !mixer.offloads(rows) && !mixer.allocatedBytes(),
+                  "Nano mixer did not fall back on a refused restore");
+    section("faults: a refused Nano mixer restore retires the split");
+    return;
+  }
+  const auto &prefix = mixer.gpuProjection(1);
+  test::require(!mixer.offloadsLayer(0) && mixer.offloadsLayer(1) && !mixer.offloads(255) && mixer.offloads(rows) &&
+                    !mixer.offloads(385) && prefix && prefix->bf16Inputs && prefix->outputSize == stride &&
+                    prefix->blocks().segments.size() == (mixed ? 2 : 1) &&
+                    prefix->blocks().segments.back().columnOffset + prefix->blocks().segments.back().outputSize ==
+                        2 * hidden,
+                "incorrect Nano mixer split, activation precision or row limits");
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  const auto plan = linear.plan(*prefix, rows);
+  std::vector<uint16_t> input(plan.storageRows() * hidden);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t c = 0; c < hidden; ++c)
+      input[r * hidden + c] = floatToBf16((r + c) % 3 ? 1.0f : -0.5f);
+  const MetalBuffer x = upload(backend, input);
+  const auto size = plan.scratchSize();
+  const auto bytes = [&](uint64_t n) { return n ? test::sharedBuffer(backend, n) : MetalBuffer{}; };
+  const auto project = [&] {
+    const auto before = mixer.served().evaluations;
+    const MetalBuffer y = filled(backend, (plan.storageRows() + 1) * stride * 2, kUntouched);
+    CommandGraph graph;
+    test::require(mixer.begin(), "Nano mixer did not begin");
+    mixer.start(graph, 1, x, rows);
+    linear.addProjection(graph, x, *prefix, y, rows,
+                         {bytes(size.input), bytes(size.sums), bytes(size.partials), bytes(size.counters)});
+    addGgufFloat(graph, x, control, y, rows, stride, qkvz, FloatOutput::BFloat16, linear.floatPlan(rows, control));
+    mixer.join(graph, y);
+    mixer.enqueuePending();
+    run(backend, graph);
+    test::require(mixer.finish() && mixer.served().evaluations == before + 2, "Nano mixer did not finish two blocks");
+    for (uint32_t r = 0; r <= plan.storageRows(); ++r)
+      for (uint32_t c = r < rows ? 0 : 2 * hidden; c < stride; ++c) {
+        uint16_t want = kUntouchedHalf;
+        if (r < rows && c < qkvz + tail)
+          want = floatToBf16(bf16ToFloat(input[r * hidden + c % hidden]) * (c < qkvz ? gains[c / hidden] : 1.0f));
+        if (contents<uint16_t>(y)[r * stride + c] != want)
+          fail("Nano mixer row " + std::to_string(r) + " column " + std::to_string(c));
+      }
+  };
+  project();
+  release();
+  mixer.restore();
+  test::require(mixer.allocatedBytes() == allocated && mixer.offloads(rows) && !mixer.retired(),
+                "Nano mixer did not restore its surfaces");
+  project();
+  section(std::string("Nano mixed GPU and ANE ") + (mixed ? "Q8_0 and BF16" : "Q8_0") +
+          " projection, float beta/alpha and padding before and after restore");
+}
+
 // The split of the MLX and the GGUF model over normalized rows of normal values, and the numerics of rows the ANE's
 // fp16 barely holds.
 void split(MetalBackend &backend) {
+  nemoMixer(backend);
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   const Model mlx = mlxModel(backend), gguf = ggufModel(backend);
   takes(mlx, gguf);
@@ -1228,6 +1326,7 @@ void split(MetalBackend &backend) {
 
 // Each fault, at each layer, stops the split; an evaluation that signals its event below its value leaves it there.
 void faults(MetalBackend &backend) {
+  nemoMixer(backend, /*refuseRestore=*/true);
   using Faults = ane::ProgramInstrumentation::Faults;
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   const Model model = mlxModel(backend);
@@ -1446,8 +1545,8 @@ void program(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   const std::string_view mode = argc == 3 ? argv[2] : "";
-  if (mode != "kernels" && mode != "split" && mode != "faults" && mode != "program") {
-    std::cerr << "usage: ane-ffn METALLIB kernels|split|faults|program\n";
+  if (mode != "kernels" && mode != "split" && mode != "nemo" && mode != "faults" && mode != "program") {
+    std::cerr << "usage: ane-ffn METALLIB kernels|split|nemo|faults|program\n";
     return 2;
   }
   try {
@@ -1461,6 +1560,9 @@ int main(int argc, char **argv) {
       join(backend);
     } else if (mode == "split") {
       split(backend);
+    } else if (mode == "nemo") {
+      nemoMixer(backend);
+      nemoMixer(backend, false, /*mixed=*/true);
     } else if (mode == "faults") {
       faults(backend);
     } else {

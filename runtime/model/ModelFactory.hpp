@@ -23,6 +23,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class AneNemoMixer;
 } // namespace splash::ops
 
 namespace splash::model {
@@ -138,6 +139,8 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  // Borrowed only for resident Nano prompt commands. Decode always uses the complete GPU weights.
+  ops::AneNemoMixer *nemoMixer = nullptr;
 };
 
 // The key measured step costs are kept under: all they depend on.

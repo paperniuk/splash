@@ -7,17 +7,22 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
+#include "model/NemoChonkTarget.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
+#include "ops/AneNemoMixer.hpp"
 #include "ops/KvSlotFormat.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <utility>
+#include <variant>
 
 namespace splash::engine {
 namespace {
@@ -40,6 +45,51 @@ uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 // Bump on a change to the files, copies, labels or block identities, or a kernel fix of wrong values, not of rounding.
 constexpr uint32_t kPersistentCacheFormat = 6;
 constexpr auto kProbation = supervision::kProbation;
+
+struct DflashMixer final {
+  uint32_t blocksPerGdp, maxBlocks;
+  bool attention;
+  uint32_t maxRows;
+};
+// Keep the split fixed for a given KV format so a different amount of
+// free memory cannot change which projections round to FP16.
+constexpr DflashMixer dflashMixer(kv::Format format) {
+  if (format == kv::Format::Int8)
+    return {.blocksPerGdp = 3, .maxBlocks = 68, .attention = true, .maxRows = 2048};
+  return {.blocksPerGdp = 2, .maxBlocks = 28, .attention = true, .maxRows = 2048};
+}
+
+constexpr std::string_view kNoMixer = "The Neural Engine NemoChonk mixer did not start";
+
+// Bound the mixer's FP16 weights and handoff surfaces before any weights load.
+// The final plan uses the mixer's actual block count and Metal allocations.
+uint64_t dflashMixerBytes(const RuntimeResourcesConfig &config, const DeviceCapabilities &device,
+                          uint32_t requestedContextTokens) {
+  const char *requested = std::getenv("SPLASH_NEMO_DFLASH_ANE");
+  if (!requested || std::string_view(requested) != "1" || !config.aneFfn.enabled) return 0;
+  const auto *layout = std::get_if<model::NemoChonkLayout>(&config.model.target);
+  if (!layout || !device.isApple7Or8())
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                "SPLASH_NEMO_DFLASH_ANE requires Mistral 5 Nano on Apple7/8");
+  if (!requestedContextTokens || config.lanes != 1 || config.kvSpillAlways || !config.persistentCacheKey.empty() ||
+      config.idleReleaseSeconds != std::numeric_limits<double>::infinity())
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                "Nano DFlash2 ANE needs an explicit --max-context, --max-concurrent-requests 1, "
+                                "--idle-release off and no KV spill or persistent cache");
+  if (const auto why = ops::AneNemoMixer::unavailable()) {
+    logWarning(kNoMixer, " (", *why, "); prompts run on the GPU alone.");
+    return 0;
+  }
+  const uint32_t width = layout->attention().packedWidth();
+  const auto surface = [](uint32_t rows, uint32_t columns) {
+    return ane::Surface::bytes(rows, columns, ane::Surface::Element::Float16);
+  };
+  const auto split = dflashMixer(config.kvFormat);
+  const uint32_t slots = std::max(split.blocksPerGdp, uint32_t{split.attention});
+  return split.maxBlocks * surface(width, layout->hiddenSize) + surface(layout->hiddenSize, split.maxRows) +
+         slots * surface(width, split.maxRows) + alignUp(split.maxRows * sizeof(float)) + alignUp(sizeof(uint32_t)) +
+         alignUp((ops::AneNemoMixer::kMaxJobsPerCommand + 1) * sizeof(uint32_t));
+}
 
 RuntimeResourcesError planRefusal(const StreamedMemoryResult &result, uint64_t configuredLimitBytes,
                                   uint64_t hardBudgetBytes, const model::StreamableWeights &streamable,
@@ -465,16 +515,20 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
                                    ops::ExecutionPlans operators, const EngineMemoryPlan &memoryPlan,
                                    RuntimeCacheIdentity cacheIdentity, const model::CompositeStateLayout &states,
                                    DiskTier disk, std::unique_ptr<MemoryGovernor> memoryGovernor, ClaimId startClaim,
-                                   std::unique_ptr<MemoryGovernor::Scope> startScope, AneFfnStart aneFfn)
+                                   std::unique_ptr<MemoryGovernor::Scope> startScope, AneFfnStart aneFfn,
+                                   std::unique_ptr<ops::AneNemoMixer> nemoMixer)
     : persistentCache_(std::move(disk.persistent)), backend_(std::move(backend)), readers_(std::move(readers)),
       model_(std::move(model)), operators_(std::move(operators)), memoryPlan_(memoryPlan),
       cacheIdentity_(std::move(cacheIdentity)), memoryGovernor_(std::move(memoryGovernor)), startClaim_(startClaim),
       startScope_(std::move(startScope)), diskSpace_(std::move(disk.space)), aneFfn_(std::move(aneFfn.split)),
+      nemoMixer_(std::move(nemoMixer)),
       releasableMemory_(model_.images.get(), model_.expertStore(),
-                        ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
-                                                [this] {
-                                                  if (aneFfn_) aneFfn_->restore();
-                                                }}),
+                        ReleasableMemory::Split{
+                            [this] { return nemoMixer_ ? nemoMixer_->release() : aneFfn_ && aneFfn_->release(); },
+                            [this] {
+                              if (nemoMixer_) nemoMixer_->restore(memoryGovernor_->allocationAdmission());
+                              if (aneFfn_) aneFfn_->restore();
+                            }}),
       aneFfnOutcome_(aneFfn.outcome), kvFormat_(config.kvFormat), buildId_(config.buildId),
       cancelled_(config.cancelled), spillAlways_(config.kvSpillAlways), verifyRows_(config.verifyRows) {
   const EngineMemoryBreakdown &budget = memoryPlan_.breakdown();
@@ -653,6 +707,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     throw RuntimeResourcesError(RuntimeResourceStage::CapabilityValidation,
                                 *error);
   }
+  const uint64_t mixerBytes = dflashMixerBytes(config, device, requestedContextTokens);
 
   const auto admitMetalOperation = [cancelled = config.cancelled, pressure = config.memoryPressure,
                                     hostMemory = config.hostMemory,
@@ -683,7 +738,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     stateStagingBytes = 0;
   };
   // Without room for a state, KV on disk restores no prefix, so the tier stays off. Only a spilling plan depends on it.
-  if (cacheDiskBytes >= model::SlotFile::slotBytesFor(stateBytes))
+  if (mixerBytes && config.cacheDisk.automatic)
+    diskOff("the Nano mixer uses resident KV");
+  else if (cacheDiskBytes >= model::SlotFile::slotBytesFor(stateBytes))
     stateStagingBytes = stateBytes;
   else if (diskQuotaBytes)
     diskOff("its quota holds no state of " + std::to_string(mebibytes(stateBytes)) + " MiB");
@@ -762,7 +819,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   // The stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
-    StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
+    StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, mixerBytes);
     if (!planned.plan && !planned.requiredBytes)
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, planned.error);
     return planned;
@@ -774,8 +831,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto planMemory = [&](uint64_t aneFfnBytes) {
     return planWith(stores, weights, inputs, stateStagingBytes, aneFfnBytes);
   };
-  const auto requirePlan = [&] {
-    EngineMemoryPlanResult planResult = planMemory(0);
+  const auto requirePlan = [&](uint64_t splitBytes) {
+    EngineMemoryPlanResult planResult = planMemory(splitBytes);
     if (!planResult.plan) {
       const BudgetValidationStatus &status = planResult.status;
       const EngineMemoryBreakdown &budget = status.breakdown;
@@ -787,11 +844,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
             .budgetBytes = budget.hardBudgetBytes};
       throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning, status.message, status.describe(), shortfall);
     }
+    if (mixerBytes && planResult.plan->breakdown().kvSpill.enabled)
+      throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
+                                  "Nano DFlash2 ANE needs resident KV (--max-cache-disk 0)");
     return std::move(*planResult.plan);
   };
   const auto requireContext = [&](const EngineMemoryPlan &plan) {
-    if (!config.relaunchContext && requestedContextTokens > plan.maximumContextTokens())
-      throw contextRefusal(requestedContextTokens, plan);
+    if ((!config.relaunchContext || mixerBytes) && asked > plan.maximumContextTokens())
+      throw contextRefusal(asked, plan);
   };
   try {
     files = readModelFiles(*backend, config, readers);
@@ -848,16 +908,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       throw planRefusal(planned, config.maximumMemoryBytes, inputs.hardBudgetBytes, files.weights, config.model,
                         config.lanes);
     stores = *planned.plan;
+    if (mixerBytes && (stores.expertBytes || stores.tableBytes))
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                  "Nano DFlash2 ANE needs resident experts and embeddings "
+                                  "(--expert-memory off --ple-memory off)");
     weights = weightsBeside(stores, files.weights);
     // Before the load only where the plan is final: stores round to whole slots, and spilled KV waits for its files.
     if (!stores.expertBytes && !stores.tableBytes)
-      if (const EngineMemoryPlan plan = requirePlan(); !plan.breakdown().kvSpill.enabled)
+      if (const EngineMemoryPlan plan = requirePlan(mixerBytes); !plan.breakdown().kvSpill.enabled)
         requireContext(plan);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       fewerStores =
           streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
     // Fail before loading what macOS cannot make room for; the guard keeps checking as residency grows.
-    admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes);
+    admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes + mixerBytes);
   } catch (const RuntimeResourcesError &) {
     throw;
   } catch (const metal::MetalAllocationError &error) {
@@ -915,7 +979,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
-  EngineMemoryPlan memoryPlan = requirePlan();
+  EngineMemoryPlan memoryPlan = requirePlan(mixerBytes);
 
   RuntimeCacheIdentity cacheIdentity;
   try {
@@ -938,7 +1002,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       kvFileOpen = !disk.kv.empty();
       if (disk.budget)
         activeLimitBytes = std::min(activeLimitBytes, disk.budget->activeLimitBytes());
-      memoryPlan = requirePlan();
+      memoryPlan = requirePlan(mixerBytes);
     }
     requireContext(memoryPlan);
     reportStreamedStores(loaded, files.weights, config.expertMemory, config.pleMemory);
@@ -961,9 +1025,47 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         requestedContextTokens ? RequestedContext{.tokens = requestedContextTokens}
                                : RequestedContext{.tokens = config.relaunchContext,
                                                   .relaunch = config.relaunchContext != 0};
-    AneFfnStart aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
-    if (aneFfn.plan)
-      memoryPlan = std::move(*aneFfn.plan);
+    AneFfnStart aneFfn;
+    std::unique_ptr<ops::AneNemoMixer> nemoMixer;
+    std::string noMixer;
+    if (mixerBytes) {
+      const auto *nano = std::get_if<model::NemoChonkWeights>(&loaded.target);
+      if (!nano || loaded.expertStore() || loaded.streamedTable()) {
+        noMixer = "Nano DFlash2 ANE needs a resident Nano target";
+      } else {
+        try {
+          admitMetalOperation(mixerBytes);
+          const auto split = dflashMixer(config.kvFormat);
+          nemoMixer = model::makeNemoMixer(*backend, *nano, split.blocksPerGdp, split.maxBlocks, split.attention,
+                                           split.maxRows, config.cancelled);
+          if (!nemoMixer) noMixer = "no compatible NemoChonk mixer projection layers";
+        } catch (const ane::Interrupted &) {
+          throw;
+        } catch (const std::exception &error) {
+          if ((config.cancelled && config.cancelled()) || !backend->healthy()) throw;
+          noMixer = error.what();
+        }
+      }
+      if (!nemoMixer) {
+        logWarning(kNoMixer, " (", noMixer, "); prompts run on the GPU alone.");
+        memoryPlan = requirePlan(0);
+        requireContext(memoryPlan);
+        aneFfn.outcome = {.kind = AneFfnOutcome::Kind::Unsupported, .reason = noMixer, .context = asked};
+      }
+    }
+    if (nemoMixer) {
+      memoryPlan = requirePlan(nemoMixer->allocatedBytes());
+      requireContext(memoryPlan);
+      aneFfn.outcome = {.kind = AneFfnOutcome::Kind::Split,
+                        .reason = "NemoChonk FP16 mixer (" + std::to_string(nemoMixer->totalBlocks()) + " blocks)",
+                        .context = asked};
+      logLine(aneFfn.outcome.reason, " on the Neural Engine, ", mebibytes(nemoMixer->allocatedBytes()),
+              " MiB, prefill from ", nemoMixer->minimumRows(), " rows.");
+    } else if (!mixerBytes) {
+      aneFfn = startAneFfn(splitModel, config.aneFfn, splitContext, planMemory, config.cancelled);
+      if (aneFfn.plan)
+        memoryPlan = std::move(*aneFfn.plan);
+    }
     const uint32_t served = asked ? std::min(asked, memoryPlan.maximumContextTokens()) : aneFfn.outcome.context;
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       reportLanesPastDefault(memoryPlan,
@@ -988,7 +1090,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         config, std::move(backend), std::move(readers), std::move(loaded), std::move(operators), memoryPlan,
         std::move(cacheIdentity), stateLayout, std::move(disk), std::move(memoryGovernor), startClaim,
-        std::move(startScope), std::move(aneFfn)));
+        std::move(startScope), std::move(aneFfn), std::move(nemoMixer)));
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1120,7 +1222,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](std::string_view line) { ane::remember(key, line); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
           memoryPlan_.model().footprint.runtime.joinsExperts,
-          memoryGovernor_->unheldAdmission()};
+          memoryGovernor_->unheldAdmission(), nemoMixer_.get()};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1158,6 +1260,14 @@ std::optional<model::ExpertStoreStats> RuntimeResources::streamedExpertStats() c
 }
 
 AneFfnSnapshot RuntimeResources::aneFfnSnapshot() const {
+  if (nemoMixer_) {
+    // Use the existing ANE counters. No FFN channels move to the mixer.
+    const bool stopped = nemoMixer_->retired();
+    const auto &served = nemoMixer_->served();
+    return {stopped ? AneFfnSnapshot::State::Stopped : AneFfnSnapshot::State::Split,
+            stopped ? nemoMixer_->reason() : aneFfnOutcome_.reason, 0.0, nemoMixer_->minimumRows(),
+            served.commands, served.evaluations, served.milliseconds};
+  }
   if (!aneFfn_)
     return {.reason = aneFfnOutcome_.reason};
   const bool stopped = aneFfn_->retired();
@@ -1196,6 +1306,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   }
   report.stateStagingBytes = modelMemory.stateStagingBytes;
   report.aneFfnBytes = aneFfn_ ? aneFfn_->allocatedBytes() : 0;
+  if (nemoMixer_) report.aneFfnBytes += nemoMixer_->allocatedBytes();
   if (const auto table = streamedTableStats()) report.streamedTableBytes = table->cacheBytes;
   // An optional warmup may end with a rolled-back allocation and no command after it, so refresh the counts.
   metal::MetalMemoryStats memory = backend_->refreshMemoryStats();

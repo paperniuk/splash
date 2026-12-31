@@ -30,18 +30,20 @@ struct Job final {
 } // namespace
 
 struct Handoff::State final : std::enable_shared_from_this<State> {
-  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound, bool raisesAgain)
-      : events(std::move(events)), bound(bound), raisesAgain(raisesAgain) {}
+  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound, bool raisesAgain, Join join)
+      : events(std::move(events)), bound(bound), raisesAgain(raisesAgain), join(join), raises(join == Join::Metal) {}
 
-  // Raises the events to the highest values allocated. Under `mutex`.
+  // Raises the events to the highest values allocated, for host joins once the command has drained. Under `mutex`.
   void raise() const {
+    if (!raises) return;
     for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
   }
-  // Again every kRaiseInterval while a command holds jobs: a signal under way undoes a raise for good, and the GPU would
-  // wait for a job that never runs. Once where not `raisesAgain`. Under `mutex`.
+  // Again every kRaiseInterval while a command holds jobs, or after a host join's while the agent does: a signal under
+  // way undoes a raise for good, and the GPU, or a job queued ahead, would wait for a job that never runs. Once where
+  // not `raisesAgain`. Under `mutex`.
   void keepRaised() {
     raise();
-    if (!raisesAgain || raising || jobs.empty()) return;
+    if (!raisesAgain || !raises || raising || (join == Join::Host ? outstanding.empty() : jobs.empty())) return;
     raising = true;
     const std::weak_ptr<State> state = weak_from_this();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(kRaiseInterval).count()),
@@ -120,6 +122,9 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
   const AwakeClock::duration bound;
   // Apple7/8 (M1/M2) only, until upstream takes incoai/splash#1539; later GPUs keep upstream's single raise.
   const bool raisesAgain;
+  const Join join;
+  // Whether raise() may: from the start for Metal waits, for host joins from the end of the command that failed.
+  bool raises;
   // The highest value of each event allocated.
   std::array<uint64_t, kLanes> values{};
   AwakeClock::time_point lastReport{};
@@ -132,9 +137,10 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
   std::string reason;
 };
 
-Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound,
-                                     backend.capabilities().isApple7Or8())) {}
+Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound, Join join)
+    : backend_(backend),
+      state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound,
+                                     backend.capabilities().isApple7Or8(), join)) {}
 
 Handoff::~Handoff() {
   try {
@@ -148,7 +154,7 @@ const metal::SharedEvent &Handoff::event(uint32_t lane) const { return state_->e
 uint64_t Handoff::next(uint32_t lane) {
   std::lock_guard lock(state_->mutex);
   const uint64_t value = ++state_->values.at(lane);
-  if (state_->retired) state_->events[lane].signal(value);
+  if (state_->retired && state_->join == Join::Metal) state_->events[lane].signal(value);
   return value;
 }
 
@@ -157,7 +163,7 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
   uint64_t id = 0;
   {
     std::lock_guard lock(state_->mutex);
-    id = ++state_->lastJob;
+    id = state_->join == Join::Host ? done : ++state_->lastJob;
     if (state_->retired) {
       state_->jobs.emplace(id, Job{Phase::Failed});
       if (state_->raisesAgain) state_->keepRaised();
@@ -179,6 +185,19 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
   std::lock_guard lock(state_->mutex);
   state_->outstanding.erase(id);
   state_->fail(state_->jobs.at(id).phase, std::move(failure));
+}
+
+std::function<bool()> Handoff::hostJoin(uint64_t done) const {
+  return [state = state_, done] {
+    std::unique_lock lock(state->mutex);
+    const auto settled = [&] {
+      const auto job = state->jobs.find(done);
+      return state->retired || (job != state->jobs.end() && job->second.phase == Phase::Succeeded);
+    };
+    if (!state->changed.wait_until(lock, AwakeClock::now() + state->bound, settled))
+      state->fail(state->jobs[done].phase, "an evaluation did not report before its host join timed out");
+    return !state->retired;
+  };
 }
 
 std::optional<Handoff::Ran> Handoff::finish() {
@@ -205,6 +224,10 @@ std::optional<Handoff::Ran> Handoff::finish() {
     ran->total += job.ran;
     ran->longest = std::max(ran->longest, job.ran);
   }
+  if (state.retired && state.join == Join::Host) {
+    state.raises = true;
+    state.keepRaised();
+  }
   state.jobs.clear();
   return ran;
 }
@@ -212,6 +235,9 @@ std::optional<Handoff::Ran> Handoff::finish() {
 void Handoff::cancel(std::string reason) {
   State &state = *state_;
   std::unique_lock lock(state.mutex);
+  // A partially encoded command can still have a producer running. Its
+  // backend keeps those buffers and its submission alive after the throw.
+  if (!backend_.commandInFlight()) state.raises = true;
   state.retire(std::move(reason));
   state.jobs.clear();
   if (!state.raisesAgain) {

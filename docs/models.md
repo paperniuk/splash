@@ -125,6 +125,45 @@ attention, the FFNs and the experts, of these in the IQ1 formats, IQ2_XXS, IQ3_X
 IQ3_S. The delta products and the projections around the experts stay in BF16, as
 Mistral's.
 
+#### Partial Neural Engine prefill on M1 and M2
+
+On Apple7/8, set `SPLASH_NEMO_DFLASH_ANE=1` to run part of Nano's prompt
+projections on the Neural Engine. The GPU still runs DFlash2 verification and
+decode. This mode requires a resident model, one lane, an explicit context
+limit and a GGUF, whose mixer tensors may each have a format of their own.
+Set `NANO_GGUF` to the [local GGUF file](#local-model-files) and `NANO_DRAFT`
+to the directory containing the Nano DFlash2 draft.
+
+```sh
+SPLASH_NEMO_DFLASH_ANE=1 ./splash serve --model local/nano \
+  --model-dir "$NANO_GGUF" --draft-model "$NANO_DRAFT" --language-only \
+  --max-context 400K --max-concurrent-requests 1 --weights auto \
+  --expert-memory off --ple-memory off --kv-format int8 \
+  --max-cache-disk 0 --idle-release off
+```
+
+Both splits cover the eight attention inputs. With INT8 KV, the 68 blocks
+also cover three quarters of the QKVZ columns in 20 delta-product layers
+and require about 1,902 MiB of FP16 weights and workspace. With BF16 KV,
+28 blocks cover half the QKVZ columns in ten layers and require about
+804 MiB. The GPU runs the routed experts in parallel and retains the
+original beta and alpha projections. Commands below 256 tokens stay on the
+GPU. FP16 rounding can change outputs.
+
+The GPU keeps the mixer of any layer the split cannot take, as with a LoRA adapter.
+If no layer is left, or the Neural Engine refuses the program, Splash prints a
+warning and serves on the GPU alone. `ane_ffn.reason` in `/status` then says why.
+
+In `/status`, `ane_ffn.reason` identifies the mixer and `ane_ffn.evaluations`
+counts its work. Its FFN share is zero. If an evaluation fails, the GPU
+replays the command and takes over until restart. Omit the environment
+variable or set it to `0` for GPU-only prefill.
+
+To check the split before and after releasing its weights, run
+`build/engine-tests/ane-ffn build/splash.metallib nemo`. As with the FFN
+split, run this check without Metal shader validation. The Neural Engine
+requires a shared event that the validation layer wraps.
+
 ### Starts and installations
 
 ```bash
