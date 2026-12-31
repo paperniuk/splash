@@ -69,6 +69,19 @@ double parseAneFfnShare(std::string_view value) {
   return result;
 }
 
+void parseCpuAttentionShare(std::string_view value, ops::CpuAttentionSetting &setting) {
+  if (value == "auto") {
+    setting.adaptive = true;
+    setting.share = 0.0;
+    return;
+  }
+  double result = 0.0;
+  if (!parseFinite(value, result) || !(result >= 0.0 && result <= ops::CpuRelativeAttention::kMaximumShare))
+    throw UsageError("--cpu-attention-share requires auto or a share in [0, 0.9]");
+  setting.adaptive = false;
+  setting.share = result;
+}
+
 // Whole milliseconds, up to the loop stall after which the server takes the engine for hung.
 double parseDecodeGap(std::string_view value) {
   uint32_t milliseconds = 0;
@@ -207,6 +220,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       resources.aneFfn.enabled = isFirst("on", "off");
     } else if (apple7Or8 && option == "--ane-ffn-share") {
       aneFfnShare = parseAneFfnShare(value);
+    } else if (apple7Or8 && option == "--cpu-attention-share") {
+      parseCpuAttentionShare(value, resources.cpuAttention);
     } else if (apple7Or8 && option == "--ane-ffn-minimum-rows") {
       uint32_t rows = 0;
       if (!parsePositive(value, rows))

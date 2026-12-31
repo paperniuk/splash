@@ -140,7 +140,7 @@ void printUsage(std::string_view executable) {
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS] [--loop-adapter DIRECTORY]" +
       (metal::hostUsesApple7Or8()
-           ? " [--ane-ffn-share SHARE] [--ane-ffn-minimum-rows ROWS]"
+           ? " [--ane-ffn-share SHARE] [--ane-ffn-minimum-rows ROWS] [--cpu-attention-share auto|SHARE]"
              " [--prefill-mode bounded|full] [--prefill-bound-ms MILLISECONDS]"
              " [--prefill-bound-scope buffer|command] [--contended-prefill-rows ROWS]"
            : ""));

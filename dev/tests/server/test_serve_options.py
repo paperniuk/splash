@@ -183,6 +183,20 @@ OPTIONS = {
             *values("--ane-ffn-minimum-rows", {}, ("0", "-1", "1.5", "rows"))[1],
         ],
     ),
+    "--cpu-attention-share": (
+        values(
+            "--cpu-attention-share",
+            {"auto": "auto", "0": 0.0, "0.25": 0.25, "0.9": 0.9},
+            (),
+        )[0],
+        [
+            *values(
+                "--cpu-attention-share",
+                {},
+                ("0.91", "1", "-0.1", "nan", "inf", "half", "AUTO"),
+            )[1],
+        ],
+    ),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],
         [["--recalibrate-ane", "--disable-ane"]],
@@ -444,7 +458,11 @@ class ServeOptionsTests(unittest.TestCase):
                 args = parse(required)
                 self.assertIsNone(args.prefill_bound_ms)
                 self.assertNotIn("--prefill-bound-ms", serve_options.serve_argv(args))
-                for flag in ("--prefill-mode=full", "--ane-ffn-share=0.5"):
+                for flag in (
+                    "--prefill-mode=full",
+                    "--ane-ffn-share=0.5",
+                    "--cpu-attention-share=0.25",
+                ):
                     self.assertIn(
                         "unrecognized arguments", self.refuse(parse, [*required, flag])
                     )

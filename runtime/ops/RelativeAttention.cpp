@@ -74,7 +74,7 @@ AttentionWorkspace RelativeAttention::stepWorkspace(kv::Layout layout, uint32_t 
 RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, kv::Layout layout,
                                               const AttentionCalibration &calibration, Int8Activations int8Activations,
                                               AttentionWorkspace capacity, RelativeAttentionVariant variant,
-                                              StepKind step, std::optional<uint32_t> splits) {
+                                              StepKind step, std::optional<uint32_t> splits, uint32_t skipRows) {
   requireLayout(layout);
   static_cast<void>(commandRows(sequences, layout));
   requireCores(calibration);
@@ -84,6 +84,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   if (splits && (!*splits || *splits > SPLASH_RELATIVE_ATTENTION_SPLITS))
     throw std::invalid_argument("relative attention takes 1 to 32 splits");
   const bool decode = step == StepKind::Decode;
+  if (skipRows && (decode || sequences.size() != 1 || skipRows % kSkipRowAlignment ||
+                   skipRows >= sequences.front().chunk_tokens))
+    throw std::invalid_argument("skipped rows are whole 32-row parts of one prompt sequence's chunk, not all of it");
   if (decode)
     for (const kv::ChunkedPrefillParams &chunk : sequences)
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
@@ -144,12 +147,18 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   };
   const bool int8Queries = reads >= int8FromPages;
   plan.registerTile_ = usesRegister(int8Queries);
+  if (skipRows) {
+    if (!plan.registerTile_)
+      throw std::invalid_argument("skipping relative attention rows requires the Apple7/8 register tile");
+    plan.sequences_[0].skipParts =
+        (skipRows * SPLASH_RELATIVE_ATTENTION_GROUP) / SPLASH_RELATIVE_ATTENTION_PART_ROWS;
+  }
   // Narrow register decode holds at most 24 fused rows (3 simdgroups = 96
   // threads), fitting 3 threadgroups per Apple7/8 core; wide parts hold up to
   // 32 fused rows (4 simdgroups = 128 threads).
   plan.threads_ = plan.registerTile_ && narrow ? 96 : kHeadDimension;
   plan.pipeline_ = kernel(int8Queries);
-  if (int8FromPages != kNever) plan.alternate_ = kernel(!int8Queries);
+  if (int8FromPages != kNever && !skipRows) plan.alternate_ = kernel(!int8Queries);
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) {
     const uint32_t threadgroups = plan.threadgroups(plan.sequences_[s]);
     if (threadgroups > slots) throw std::invalid_argument("the attention workspace holds no sequence's splits");
@@ -246,6 +255,9 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
     const uint32_t end = dispatch.first + dispatch.sequences;
     for (uint32_t first = dispatch.first, next = first; first < end; first = next) {
       const SplashKvLayer layer = histories[first].kv;
+      const uint32_t skipParts = planned[first].skipParts;
+      if (skipParts && table)
+        throw std::invalid_argument("relative attention skipping rows writes plain rows, not a prepared table");
       SplashRelativeAttentionParams params{.attention = {.sequences = 0,
                                                          .first_sequence = first,
                                                          .rows = rows.rows,
@@ -258,6 +270,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                            .low_table = weights.bias.low ? 1U : 0U,
                                            .pass = 0,
                                            .pass_pages = plan.passPages(),
+                                           .skip_parts = skipParts,
                                            .passes = {}};
       kv::AttentionParams &attention = params.attention;
       uint32_t slots = 0, most = 1;

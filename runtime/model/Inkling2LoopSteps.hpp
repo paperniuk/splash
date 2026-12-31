@@ -28,6 +28,9 @@ struct Inkling2LoopScratch final {
   metal::MetalBuffer valueTaps;
   metal::MetalBuffer convolvedKeys;
   metal::MetalBuffer convolvedValues;
+  // The CPU's rows of a full layer's attention (ops::CpuRelativeAttention),
+  // bf16 [row][queryHeads x headDimension]; empty unless CPU attention is active.
+  metal::MetalBuffer cpuAttention;
   metal::MetalBuffer gateSums;
   metal::MetalBuffer gatedRows;
   metal::MetalBuffer gateSquares;
@@ -45,7 +48,7 @@ struct Inkling2LoopScratch final {
 class Inkling2LoopSteps final {
 public:
   Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopSchedule &schedule,
-                    metal::MetalBackend &backend, uint32_t prefillChunks);
+                    metal::MetalBackend &backend, uint32_t prefillChunks, bool cpuAttention = false);
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
                                                            const Inkling2LoopSchedule &schedule,
                                                            uint32_t prefillChunks);

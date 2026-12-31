@@ -8,6 +8,7 @@
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "VisionLoader.hpp"
+#include "ops/CpuRelativeAttention.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/ExecutionPlans.hpp"
 
@@ -138,6 +139,8 @@ struct RuntimeContext final {
   bool joinsExperts = false;
   // For the deferred weights, which the memory budget counts from the start; empty takes the state storage's.
   metal::AllocationAdmission admitDeferred{};
+  // Apple7/8 CPU (AMX) share of Inkling's full-layer prefill attention.
+  ops::CpuAttentionSetting cpuAttention{};
 };
 
 // The key measured step costs are kept under: all they depend on.

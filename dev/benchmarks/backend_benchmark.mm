@@ -1008,6 +1008,7 @@ int main(int argc, char **argv) {
     std::optional<double> aneFfnShare;
     std::optional<uint32_t> aneFfnMinimumRows;
     bool recalibrateAne = false;
+    ops::CpuAttentionSetting cpuAttention{};
     std::vector<uint32_t> contextLengths{2048, 10000, 50000, 128000};
     uint32_t maxContext = 0;
     std::optional<ops::Int8Activations> int8Activations;
@@ -1069,6 +1070,21 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("--logits-cache takes evict or keep");
         logitsKeepCache = value == "keep";
         logitsOptions = true;
+      } else if (option == "--cpu-attention-share") {
+        const std::string_view value(argv[index + 1]);
+        if (value == "auto") {
+          cpuAttention.adaptive = true;
+          cpuAttention.share = 0.0;
+        } else {
+          char *end = nullptr;
+          const std::string text(value);
+          const double share = std::strtod(text.c_str(), &end);
+          if (!end || *end != '\0' || !std::isfinite(share) ||
+              !(share >= 0.0 && share <= ops::CpuRelativeAttention::kMaximumShare))
+            throw std::invalid_argument("--cpu-attention-share takes auto or a share in [0, 0.9]");
+          cpuAttention.adaptive = false;
+          cpuAttention.share = share;
+        }
       } else {
         throw std::invalid_argument("unknown benchmark option");
       }
@@ -1092,6 +1108,7 @@ int main(int argc, char **argv) {
     config.buildId = SPLASH_BUILD_ID;
     config.aneFfn = engine::AneFfnSetting::fromGiven(aneFfnShare, aneFfnMinimumRows);
     config.aneFfn.recalibrate = recalibrateAne;
+    config.cpuAttention = cpuAttention;
     config.int8Activations = int8Activations;
     config.weights = weights;
     config.verifyRows = verifyRows;

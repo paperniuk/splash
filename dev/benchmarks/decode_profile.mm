@@ -620,6 +620,7 @@ int main(int argc, char **argv) {
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
       std::optional<uint32_t> laneRows;
+      ops::CpuAttentionSetting cpuAttention{};
       // The engine's --activations: auto (int8 where the plans take it) or bf16 (none: a decode step's attention
       // queries stay bf16); not given, the model's default (ModelDescriptor::activations).
       std::optional<ops::Int8Activations> int8Activations;
@@ -708,6 +709,22 @@ int main(int argc, char **argv) {
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
         } else if (option == "--lane-rows") {
           laneRows = parseCount(value, 1, model::ExecutionLimits::targetVerifyRows, option);
+        } else if (option == "--cpu-attention-share") {
+          if (value == "auto") {
+            cpuAttention.adaptive = true;
+            cpuAttention.share = 0.0;
+          } else {
+            char *end = nullptr;
+            const std::string text(value);
+            const double share = std::strtod(text.c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(share) ||
+                !(share >= 0.0 && share <= ops::CpuRelativeAttention::kMaximumShare))
+              throw std::invalid_argument("--cpu-attention-share takes auto or a share in [0, 0.9]");
+            cpuAttention.adaptive = false;
+            cpuAttention.share = share;
+          }
+        } else if (option == "--cpu-attention-threads") {
+          cpuAttention.threads = parseCount(value, 1, 16, option);
         } else if (option == "--dispatch-list") {
           dispatchList = value;
         } else if (option == "--images") {
@@ -797,6 +814,7 @@ int main(int argc, char **argv) {
       context.verifyRows = verifyRows;
       context.lanes = runtimeLanes;
       context.joinsExperts = tools::servedJoinsExperts(operators);
+      context.cpuAttention = cpuAttention;
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the first layers of the prefill of
@@ -908,7 +926,10 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      const auto prefillStarted = std::chrono::steady_clock::now();
       prefill(executor, lanes[0], prompt, answer);
+      const double prefillWall =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - prefillStarted).count();
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {
@@ -922,7 +943,8 @@ int main(int argc, char **argv) {
         print("prefill " + std::to_string(prompt.size()) + " rows", prefillTable,
               1.0, prefillFused);
       } else {
-        std::printf("== prefill %zu rows: %.2f ms fused ==\n", prompt.size(), prefillFused * 1e3);
+        std::printf("== prefill %zu rows: %.2f ms fused, %.2f ms wall ==\n", prompt.size(), prefillFused * 1e3,
+                    prefillWall * 1e3);
       }
 
       const model::ExpertStore *experts = model.expertStore();

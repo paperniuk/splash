@@ -69,6 +69,19 @@ bool PageStorage::isAllocated(uint32_t page) const {
     return static_cast<bool>(extents_[extentIndex(page)].buffer);
 }
 
+std::vector<HostExtent> PageStorage::hostExtents() const {
+    const std::lock_guard lock(records_);
+    std::vector<HostExtent> result;
+    result.reserve(extents_.size());
+    for (const Extent &extent : extents_) {
+        if (extent.address && extent.buffer) {
+            result.push_back({extent.address, static_cast<const std::byte *>(extent.buffer.contents()),
+                              extent.buffer.sizeBytes(), extent.buffer});
+        }
+    }
+    return result;
+}
+
 metal::AllocationResult PageStorage::allocateExtent(uint32_t extent, PageForm form) {
     return allocateExtent(extent, form, admitAllocation_);
 }

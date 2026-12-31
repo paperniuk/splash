@@ -252,7 +252,7 @@ void testServerCommandLines(const char *path) {
            a.exactCachedStates == b.exactCachedStates && a.maximumImagePatches == b.maximumImagePatches &&
            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
-           sameGiven(a.aneFfn.given, b.aneFfn.given) &&
+           sameGiven(a.aneFfn.given, b.aneFfn.given) && a.cpuAttention == b.cpuAttention &&
            read.prefillCommandMilliseconds == meant.prefillCommandMilliseconds &&
            read.prefillBoundPerBuffer == meant.prefillBoundPerBuffer &&
            read.contendedPrefillRows == meant.contendedPrefillRows &&
@@ -284,6 +284,29 @@ void testNeuralEngine() {
               parse(model, {"auto", "auto", "--ane", "on"}).resources.aneFfn.enabled &&
               !parse(model, {"auto", "auto", "--ane", "off"}).resources.aneFfn.enabled,
           "--ane did not reach the arguments as given");
+}
+
+// CPU attention is off unless --cpu-attention-share selects auto or a positive share,
+// and only on Apple7/8 (Apple9+ rejects the option).
+void testCpuAttention() {
+  const ModelDirectory model;
+  const auto setting = [&](const std::vector<std::string> &arguments) {
+    return parse(model, arguments).resources.cpuAttention;
+  };
+  require(!setting({"auto", "auto"}).enabled() && !setting({"auto", "auto", "--cpu-attention-share", "0"}).enabled(),
+          "--cpu-attention-share must default to off");
+  const ops::CpuAttentionSetting automatic = setting({"auto", "auto", "--cpu-attention-share", "auto"});
+  require(automatic.enabled() && automatic.adaptive && automatic.share == 0.0,
+          "--cpu-attention-share auto did not enable adaptive mode");
+  const ops::CpuAttentionSetting fixed = setting({"auto", "auto", "--cpu-attention-share", "0.25"});
+  require(fixed.enabled() && !fixed.adaptive && fixed.share == 0.25,
+          "--cpu-attention-share 0.25 did not set a fixed share");
+  const std::vector<std::string> apple9{"splash", "serve-native", model.path().string(), "auto", "auto",
+                                        "--cpu-attention-share", "auto"};
+  std::vector<const char *> argv;
+  for (const std::string &word : apple9) argv.push_back(word.c_str());
+  rejects([&] { static_cast<void>(engine::parseNativeArguments(static_cast<int>(argv.size()), argv.data(), false)); },
+          "unexpected argument --cpu-attention-share", "Apple9+ accepted --cpu-attention-share");
 }
 
 // Activations may round to int8 under --activations auto and stay bf16 under
@@ -410,6 +433,9 @@ void testRefusals() {
             "--contended-prefill-rows requires a power of two in [64, ");
   for (const char *share : {"1", "-0.1", "nan", "inf", "half", ""})
     refuses({"auto", "auto", "--ane-ffn-share", share}, "--ane-ffn-share requires a share in [0, 1)");
+  for (const char *share : {"0.91", "1", "-0.1", "nan", "inf", "half", "AUTO", ""})
+    refuses({"auto", "auto", "--cpu-attention-share", share},
+            "--cpu-attention-share requires auto or a share in [0, 0.9]");
   for (const char *rows : {"0", "-1", "1.5", "rows"})
     refuses({"auto", "auto", "--ane-ffn-share", "0.35", "--ane-ffn-minimum-rows", rows},
             "--ane-ffn-minimum-rows requires a positive row count");
@@ -545,6 +571,7 @@ int main(int argc, char **argv) {
   try {
     testServerCommandLines(argv[1]);
     testNeuralEngine();
+    testCpuAttention();
     testInt8Activations();
     testVerifyRows();
     testContendedPrefillRows();

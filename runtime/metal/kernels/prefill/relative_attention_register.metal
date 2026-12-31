@@ -30,11 +30,14 @@ inline void relative_attention_register_prefill(
   constant SplashAttentionParams &params = relative.attention;
   const uint s = splash_attention_sequence_of_tile(params, group / SplashRelativeKvHeads);
   constant SplashAttentionSequence &sequence = params.sequence[s];
-  const uint parts = SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound);
+  const uint total_parts = SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound);
+  const uint skip_parts = relative.skip_parts;
+  if (skip_parts >= total_parts) return;
+  const uint parts = total_parts - skip_parts;
   const SplashRelativeAttentionPlace place =
       splash_relative_attention_place(group - sequence.first_slot, parts, sequence.split_count);
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
-  const uint fused = rows.rows * kG, first = place.part * kMostRows;
+  const uint fused = rows.rows * kG, first = (skip_parts + place.part) * kMostRows;
   if (!splash_attention_contract_valid(params, sequence) || sequence.split_count > SPLASH_RELATIVE_ATTENTION_SPLITS ||
       place.kv_head >= SplashRelativeKvHeads || first >= fused)
     return;

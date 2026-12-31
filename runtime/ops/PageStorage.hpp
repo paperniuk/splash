@@ -14,6 +14,16 @@
 
 namespace splash::kv {
 
+// An allocated extent as a CPU reader reaches it: the GPU address its pages'
+// entries hold, its host mapping, its size, and a retaining handle so the
+// buffer outlives any host step that captured it.
+struct HostExtent final {
+  uint64_t gpuAddress = 0;
+  const std::byte *contents = nullptr;
+  uint64_t sizeBytes = 0;
+  metal::MetalBuffer buffer{};
+};
+
 // Paged KV in extents, shared Metal buffers that KvPool alone allocates and releases: per page slot a region of every
 // page's keys, key scales, values and value scales (abi/KvExtent.h), then per layer one of every page's pooled keys.
 class PageStorage final : public ExtentStorage {
@@ -56,6 +66,8 @@ public:
   // Copies what both pages hold: only the index between an Index page and a Full one.
   void copyPages(std::span<const PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;
+  // Snapshot of allocated extents for a CPU reader; each entry retains its buffer.
+  [[nodiscard]] std::vector<HostExtent> hostExtents() const;
   // By layer, where its K/V region sits in every extent.
   [[nodiscard]] std::span<const SplashKvLayer> layers() const noexcept {
     return layers_;

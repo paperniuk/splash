@@ -51,17 +51,20 @@
 
 // low_table: the bias table's second rows hold something. Sequence d reads its history in passes[d] dispatches,
 // pass p the pages [p, p + 1) x pass_pages, leaving its state in the part's slot for the next.
+// skip_parts: leading 32-fused-row parts handled outside the GPU (0 on every path except single-sequence register
+// prefill with a CPU share).
 struct SplashRelativeAttentionParams {
   SplashAttentionParams attention;
   uint32_t writes_table;
   uint32_t low_table;
   uint32_t pass;
   uint32_t pass_pages;
+  uint32_t skip_parts;
   uint8_t passes[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
 static_assert(sizeof(SplashRelativeAttentionParams) ==
-                  sizeof(SplashAttentionParams) + 16 + SPLASH_MAXIMUM_BATCH_WIDTH,
+                  sizeof(SplashAttentionParams) + 20 + SPLASH_MAXIMUM_BATCH_WIDTH,
               "relative attention parameters are the same size on both sides");
 static_assert(sizeof(SplashRelativeAttentionParams) <= 4096, "a dispatch binds its parameters inline");
 

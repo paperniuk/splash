@@ -64,6 +64,7 @@ public:
     uint32_t historyTokens = 0;
     uint32_t splits = 0;
     uint32_t passes = 1;
+    uint32_t skipParts = 0;
   };
   // Consecutive sequences; each of their threadgroups takes a slot of the workspace.
   struct Dispatch final {
@@ -94,7 +95,7 @@ public:
     return SPLASH_RELATIVE_ATTENTION_PARTS(sequence.rows);
   }
   [[nodiscard]] uint32_t threadgroups(const Sequence &sequence) const noexcept {
-    return layout.kvHeads * parts(sequence) * sequence.splits;
+    return layout.kvHeads * (parts(sequence) - sequence.skipParts) * sequence.splits;
   }
 
 private:
@@ -115,6 +116,8 @@ public:
   static constexpr uint32_t kQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
   static constexpr uint32_t kKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
   static constexpr uint32_t kHeadDimension = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
+  // Whole query rows whose fused rows (G = 3) align to 32-fused-row GPU parts: lcm(32, 3) / 3 = 32.
+  static constexpr uint32_t kSkipRowAlignment = SPLASH_RELATIVE_ATTENTION_PART_ROWS;
   // A row's own key makes it 1024.
   static constexpr uint32_t kWindowTokens = 1023;
   static constexpr uint64_t kProjectionWidth = SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH;
@@ -136,11 +139,14 @@ public:
   [[nodiscard]] static AttentionWorkspace stepWorkspace(kv::Layout layout, uint32_t lanes);
 
   // Each dispatch of the plan fits `capacity`. `splits` forces the splits of every sequence, in one pass.
+  // A single-sequence register prefill may skip its first `skipRows` rows (a multiple of kSkipRowAlignment below
+  // chunk_tokens) while keeping the whole chunk's splits and passes so the GPU's rows keep their bits.
   [[nodiscard]] static RelativeAttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences,
                                                   kv::Layout layout, const AttentionCalibration &calibration,
                                                   Int8Activations int8Activations, AttentionWorkspace capacity,
                                                   RelativeAttentionVariant variant, StepKind step = StepKind::Prefill,
-                                                  std::optional<uint32_t> splits = std::nullopt);
+                                                  std::optional<uint32_t> splits = std::nullopt,
+                                                  uint32_t skipRows = 0);
 
   // Needed before the attention of a plan that storesApart().
   static void addStore(metal::CommandGraph &graph, const RelativeAttentionRows &layerRows, SplashKvLayer layer,

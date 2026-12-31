@@ -371,6 +371,20 @@ def parse_ane_ffn_share(value):
     return share
 
 
+def parse_cpu_attention_share(value):
+    if value == "auto":
+        return "auto"
+    try:
+        share = float(value)
+    except ValueError:
+        share = math.nan
+    if not 0 <= share <= 0.9:
+        raise argparse.ArgumentTypeError(
+            "must be auto or a share in [0, 0.9] such as 0.25"
+        )
+    return share
+
+
 def parse_ane_ffn_minimum_rows(value):
     try:
         rows = int(value)
@@ -1265,6 +1279,20 @@ SERVE_OPTIONS = (
             "--ane-ffn-share (default: 256)",
         ),
         needs="dense_ffn",
+        apple7_or_8_only=True,
+    ),
+    ServeOption(
+        "--cpu-attention-share",
+        "requests",
+        dict(
+            type=parse_cpu_attention_share,
+            default=None,
+            metavar="SHARE",
+            help="the CPU (AMX) share of Inkling's full-layer prefill "
+            "attention: auto adapts from timing, a share in (0, 0.9] holds "
+            "fixed, and 0 leaves full-layer attention on the GPU alone "
+            "(default: off)",
+        ),
         apple7_or_8_only=True,
     ),
     ServeOption(

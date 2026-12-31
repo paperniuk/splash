@@ -202,6 +202,7 @@ Completion suggests commands, installed and suggested models
 | `--recalibrate-ane` | Off | Measure the Neural Engine's share again at this start, as when another program used it during the last measurement. |
 | `--ane-ffn-share` (M1/M2) | Calibrated | Fix the Neural Engine's share of a prompt's FFN, from 0 up to 1; `0` leaves it to the GPU. |
 | `--ane-ffn-minimum-rows` (M1/M2) | `256` | The fewest rows that take the given `--ane-ffn-share`. |
+| `--cpu-attention-share` (M1/M2) | Off | Share Inkling's full-layer prefill attention with the CPU's matrix units: `auto` adapts from timing, a share in `(0, 0.9]` holds fixed, and `0` leaves it on the GPU. |
 | `--activations` | `auto`; Inkling-2: `bf16` | On M5 and later Macs `auto` reads prompts faster by rounding activations to int8; `bf16` is more exact, for evaluations, or beside a LoRA adapter on Muse Glimmer's attention. See [activation precision](#activation-precision). |
 | `--loop-adapter` | None | Qwen4-35B-A3B: a looped adapter's folder, local or `OWNER/REPO:FOLDER`. See [loop adapters](models.md#loop-adapters). |
 | `--verify-rows` | `auto` | How many proposed tokens each step checks: `auto` the number that pays off, which is fastest; `all` up to eight a request every time, so that greedy and seeded outputs [can be repeated](api.md#repeating-an-output). |

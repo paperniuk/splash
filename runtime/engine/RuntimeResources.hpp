@@ -137,6 +137,8 @@ struct RuntimeResourcesConfig {
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
   // A benchmark reuses the first round's split, so that rounds repeat one another.
   AneFfnSetting aneFfn;
+  // Apple7/8 CPU (AMX) share of Inkling's full-layer prefill attention.
+  ops::CpuAttentionSetting cpuAttention;
   // The context the server's first engine served, which a relaunched engine should serve again; zero for a first start.
   uint32_t relaunchContext = 0;
   // Reads the current pressure level; Normal without it.
@@ -294,6 +296,7 @@ private:
   std::function<bool()> cancelled_;
   bool spillAlways_ = false;
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  ops::CpuAttentionSetting cpuAttention_{};
   // Ends the persistent tier's probation after its time, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

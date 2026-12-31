@@ -4,11 +4,15 @@
 
 #include "model/Inkling2LoopSteps.hpp"
 #include "model/QwenTarget.hpp"
+#include "ops/CpuRelativeAttention.hpp"
+#include "ops/PageStorage.hpp"
 #include "ops/RelativeAttention.hpp"
 #include "ops/ShortConvolution.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -18,7 +22,8 @@ namespace splash::model {
 class Inkling2LoopTarget final : public QwenTarget {
 public:
   Inkling2LoopTarget(const Inkling2LoopWeights &weights, const QwenTargetGeometry &geometry,
-                     metal::MetalBackend &backend, const ops::ExecutionPlans &operators, uint32_t prefillChunks);
+                     metal::MetalBackend &backend, const ops::ExecutionPlans &operators, uint32_t prefillChunks,
+                     ops::CpuAttentionSetting cpuAttention = {});
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
@@ -49,6 +54,11 @@ private:
     Inkling2LoopScratch scratch{};
     std::optional<ops::RelativeAttentionPlan> fullAttention{};
     std::optional<ops::RelativeAttentionPlan> slidingAttention{};
+    // Leading rows of a full layer's attention handled on the CPU (AMX), with
+    // the GPU's matching skip-plan and retained KV host extents.
+    uint32_t cpuRows = 0;
+    std::optional<ops::RelativeAttentionPlan> cpuAttention{};
+    std::shared_ptr<const std::vector<kv::HostExtent>> hostExtents{};
   };
 
   // Also runs the first application's input: the embedding through the table's norm.
@@ -77,6 +87,11 @@ private:
   // application (attention_).
   template <bool Adapted>
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
+  [[nodiscard]] bool cpuTakesRows(const PrefillStep &step, uint32_t kvLayer,
+                                  const ops::RelativeAttentionWeights &weights, ops::LinearInput input) const;
+  [[nodiscard]] ops::PreparedInput addCpuAttention(
+      PrefillStep &step, uint32_t kvLayer, const ops::RelativeAttentionWeights &weights,
+      const std::function<ops::PreparedInput(const ops::RelativeAttentionPlan &)> &attend) const;
   // One projection's LoRA delta, added to `output`'s columns [column, column + to)
   // of rows `stride` wide from `input`'s rows of `from` values, through the
   // step's low-rank scratch; nothing where the layer has no adapter for it.
@@ -106,6 +121,8 @@ private:
   const Inkling2LoopWeights &weights_;
   Inkling2LoopSchedule schedule_;
   Inkling2LoopSteps steps_;
+  // Non-null only on Apple7/8 INT8 KV when CPU attention is enabled.
+  std::shared_ptr<ops::CpuRelativeAttention> cpuAttention_;
   // Key and value projections side by side, for decode steps where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
   // The attention every application runs, chosen once by whether the weights

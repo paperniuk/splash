@@ -21,7 +21,7 @@ static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer
 // Places a chunk's or a decode step's scratch tensors. Persistent tensors keep disjoint bytes; the Gate and Attention
 // phases never overlap in time and share one page-aligned region after them.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopSchedule &schedule,
-                                             bool decode, uint32_t chunks, uint64_t &bytes) {
+                                             bool decode, uint32_t chunks, bool cpuAttention, uint64_t &bytes) {
   const uint64_t hidden = g.hiddenSize, kv = schedule.kvWidth;
   // Whole tiles of GGUF_TILE_COLUMNS columns, those past the KV heads' taps padding.
   const uint64_t taps =
@@ -72,6 +72,10 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(attention, &Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false);
   append(attention, &Inkling2LoopScratch::convolvedKeys, bytesFor<uint16_t>(kv), 0, false);
   append(attention, &Inkling2LoopScratch::convolvedValues, bytesFor<uint16_t>(kv), 0, false);
+  if (cpuAttention && !decode)
+    append(attention, &Inkling2LoopScratch::cpuAttention,
+           bytesFor<uint16_t>(uint64_t{ops::RelativeAttention::kQueryHeads} * ops::RelativeAttention::kHeadDimension),
+           0, false);
   bytes = std::max(gate, attention);
   return placed;
 }
@@ -79,13 +83,13 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
 } // namespace
 
 Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopSchedule &schedule,
-                                     metal::MetalBackend &backend, uint32_t prefillChunks)
+                                     metal::MetalBackend &backend, uint32_t prefillChunks, bool cpuAttention)
     : geometry_(geometry), backend_(backend), prefillChunks_(prefillChunks) {
   if (!prefillChunks_ || !schedule.valid() || schedule.applications() != geometry_.layers)
     throw std::invalid_argument("invalid Inkling-2-Mini step geometry");
   uint64_t prefillBytes = 0, decodeBytes = 0;
-  prefillTensors_ = place(geometry_, schedule, false, prefillChunks_, prefillBytes);
-  decodeTensors_ = place(geometry_, schedule, true, 1, decodeBytes);
+  prefillTensors_ = place(geometry_, schedule, false, prefillChunks_, cpuAttention, prefillBytes);
+  decodeTensors_ = place(geometry_, schedule, true, 1, false, decodeBytes);
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
   const metal::MetalBuffer tables = verifyScratch().biasTables;
@@ -115,8 +119,8 @@ QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry 
                                                        const Inkling2LoopSchedule &schedule,
                                                        uint32_t prefillChunks) {
   QwenTargetScratchBytes bytes;
-  static_cast<void>(place(geometry, schedule, false, prefillChunks, bytes.prefill));
-  static_cast<void>(place(geometry, schedule, true, 1, bytes.decode));
+  static_cast<void>(place(geometry, schedule, false, prefillChunks, false, bytes.prefill));
+  static_cast<void>(place(geometry, schedule, true, 1, false, bytes.decode));
   return bytes;
 }
 
