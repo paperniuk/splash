@@ -395,7 +395,9 @@ private:
 };
 
 // A failure's raise that a signal under way undoes comes again: for the command, and for the jobs that cancel() awaits.
+// On Apple7/8 only: later GPUs raise once, as upstream.
 void lostRaises(MetalBackend &backend) {
+  if (!backend.capabilities().isApple7Or8()) return;
   constexpr int kLost = 2 * ane::Handoff::kLanes;
   const uint32_t one = 1;
   for (const bool before : {false, true}) {

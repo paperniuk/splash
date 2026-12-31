@@ -30,18 +30,18 @@ struct Job final {
 } // namespace
 
 struct Handoff::State final : std::enable_shared_from_this<State> {
-  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound)
-      : events(std::move(events)), bound(bound) {}
+  State(std::array<metal::SharedEvent, kLanes> events, AwakeClock::duration bound, bool raisesAgain)
+      : events(std::move(events)), bound(bound), raisesAgain(raisesAgain) {}
 
   // Raises the events to the highest values allocated. Under `mutex`.
   void raise() const {
     for (uint32_t lane = 0; lane < kLanes; ++lane) events[lane].signal(values[lane]);
   }
   // Again every kRaiseInterval while a command holds jobs: a signal under way undoes a raise for good, and the GPU would
-  // wait for a job that never runs. Under `mutex`.
+  // wait for a job that never runs. Once where not `raisesAgain`. Under `mutex`.
   void keepRaised() {
     raise();
-    if (raising || jobs.empty()) return;
+    if (!raisesAgain || raising || jobs.empty()) return;
     raising = true;
     const std::weak_ptr<State> state = weak_from_this();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(kRaiseInterval).count()),
@@ -118,6 +118,8 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
   std::condition_variable changed;
   const std::array<metal::SharedEvent, kLanes> events;
   const AwakeClock::duration bound;
+  // Apple7/8 (M1/M2) only, until upstream takes incoai/splash#1539; later GPUs keep upstream's single raise.
+  const bool raisesAgain;
   // The highest value of each event allocated.
   std::array<uint64_t, kLanes> values{};
   AwakeClock::time_point lastReport{};
@@ -131,7 +133,8 @@ struct Handoff::State final : std::enable_shared_from_this<State> {
 };
 
 Handoff::Handoff(metal::MetalBackend &backend, AwakeClock::duration bound)
-    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound)) {}
+    : state_(std::make_shared<State>(std::array{backend.newSharedEvent(), backend.newSharedEvent()}, bound,
+                                     backend.capabilities().isApple7Or8())) {}
 
 Handoff::~Handoff() {
   try {
@@ -157,7 +160,7 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start, uint32_t 
     id = ++state_->lastJob;
     if (state_->retired) {
       state_->jobs.emplace(id, Job{Phase::Failed});
-      state_->keepRaised();
+      if (state_->raisesAgain) state_->keepRaised();
       return;
     }
     state_->jobs.emplace(id, Job{});
@@ -211,6 +214,10 @@ void Handoff::cancel(std::string reason) {
   std::unique_lock lock(state.mutex);
   state.retire(std::move(reason));
   state.jobs.clear();
+  if (!state.raisesAgain) {
+    state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
+    return;
+  }
   // Jobs may wait for a raise that was undone, as the GPU may.
   for (const auto end = AwakeClock::now() + state.bound; !state.outstanding.empty() && AwakeClock::now() < end;
        state.raise())
