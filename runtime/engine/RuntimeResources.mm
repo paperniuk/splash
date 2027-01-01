@@ -425,6 +425,12 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   // Left out while the Neural Engine may take its int8 share of a prompt.
   if (identity.aneOff) canonical << "ane off\n";
+  // Left out when off (default), so GPU-only caches stay valid and isolated from CPU-attention pages.
+  if (identity.cpuAttention.adaptive)
+    canonical << "cpu-attention auto\n";
+  else if (identity.cpuAttention.share > 0.0)
+    canonical << "cpu-attention " << std::setprecision(std::numeric_limits<double>::max_digits10)
+              << identity.cpuAttention.share << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 
@@ -926,6 +932,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.cachedStates = !gdn.layers ? "none" : gdn.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
     cacheIdentity.aneOff = splitModel.dense && !config.aneFfn.enabled;
+    if (std::holds_alternative<model::Inkling2LoopWeights>(loaded.target) && config.cpuAttention.enabled() &&
+        ops::CpuRelativeAttention::available() && operators.calibration().attention.registerRelative &&
+        kvLayout.format == kv::Format::Int8)
+      cacheIdentity.cpuAttention = config.cpuAttention;
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }

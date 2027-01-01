@@ -41,6 +41,7 @@ public:
   static constexpr uint32_t kTaskRows = 64;
   static constexpr uint32_t kMinimumHistory = 8192;
   static constexpr uint32_t kMinimumRows = 512;
+  static constexpr uint32_t kAutoProbeInterval = 4;
   static constexpr double kMaximumShare = 0.9;
 
   // A chunk's first `rows` rows as the 1.9.2 projection holds them
@@ -69,6 +70,16 @@ public:
     double farShare = 0.0;
   };
 
+  // Aggregates all full-layer host steps of one chunk into a single observe() report.
+  struct Chunk final {
+    double appliedShare = 0.0;
+    uint32_t layers = 0;
+    uint32_t observed = 0;
+    double pickupSeconds = 0.0;
+    double workSeconds = 0.0;
+    double resumeSeconds = 0.0;
+  };
+
   explicit CpuRelativeAttention(CpuAttentionSetting setting = {});
   ~CpuRelativeAttention();
   CpuRelativeAttention(const CpuRelativeAttention &) = delete;
@@ -88,6 +99,11 @@ public:
 
   [[nodiscard]] uint32_t threads() const noexcept { return threads_; }
   [[nodiscard]] double currentShare() const noexcept { return share_.load(std::memory_order_relaxed); }
+  // Selects leading CPU rows for one chunk, periodically probing one aligned
+  // block in Auto mode if backoff dropped rowsFor() to zero.
+  [[nodiscard]] uint32_t selectRows(uint32_t committed, uint32_t rows) noexcept;
+  // Feeds one full layer's timing into a chunk accumulator, calling observe() once all layers finish.
+  void observeLayer(Chunk &chunk, const metal::HostStepTiming &timing) noexcept;
   // Feeds a completed host step's timing back into the Auto share controller.
   void observe(double appliedShare, const metal::HostStepTiming &timing) noexcept;
 
@@ -100,6 +116,7 @@ private:
   uint32_t threads_ = 1;
   bool adaptive_ = true;
   std::atomic<double> share_{0.0};
+  std::atomic<uint32_t> zeroChunks_{0};
 };
 
 } // namespace splash::ops

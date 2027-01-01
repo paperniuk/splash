@@ -123,8 +123,7 @@ void Inkling2LoopTarget::planRelativeAttention(PrefillStep &step) const {
   step.slidingAttention.emplace(plan(weights_.layout.slidingAttention()));
   if (cpuAttention_ && !step.decode && step.sequences.size() == 1 && step.fullAttention->registerTile()) {
     const kv::ChunkedPrefillParams &chunk = step.attentionSequences().front();
-    const uint32_t cpuRows =
-        ops::CpuRelativeAttention::rowsFor(cpuAttention_->currentShare(), chunk.committed_tokens, chunk.chunk_tokens);
+    const uint32_t cpuRows = cpuAttention_->selectRows(chunk.committed_tokens, chunk.chunk_tokens);
     if (cpuRows) {
       step.cpuRows = cpuRows;
       step.cpuAttention.emplace(plan(weights_.layout.fullAttention(), cpuRows));
@@ -415,6 +414,9 @@ ops::PreparedInput Inkling2LoopTarget::addCpuAttention(
   const double cpuPairs = double(step.cpuRows) * (chunk.committed_tokens + step.cpuRows / 2.0);
   const double appliedShare = totalPairs > 0.0 ? cpuPairs / totalPairs : 0.0;
 
+  if (!step.cpuChunk) step.cpuChunk = std::make_shared<ops::CpuRelativeAttention::Chunk>(appliedShare);
+  ++step.cpuChunk->layers;
+
   // Retain every referenced buffer and the worker pool through the host step.
   const metal::MetalBuffer cpuRowsBuffer = s.cpuAttention;
   const auto compute = [cpu = cpuAttention_, cpuRows, extents = step.hostExtents, projection = b.fullPacked,
@@ -422,8 +424,8 @@ ops::PreparedInput Inkling2LoopTarget::addCpuAttention(
                         biasTable = weights.bias.table, pageTable, cpuRowsBuffer] {
     cpu->run(cpuRows);
   };
-  const auto timed = [cpu = cpuAttention_, appliedShare](const metal::HostStepTiming &t) {
-    cpu->observe(appliedShare, t);
+  const auto timed = [cpu = cpuAttention_, chunk = step.cpuChunk](const metal::HostStepTiming &t) noexcept {
+    cpu->observeLayer(*chunk, t);
   };
   ops::PreparedInput gated;
   step.graph.host(compute, timed, metal::HostStepGpu::Idle, {}, [&] { gated = attend(*step.cpuAttention); },

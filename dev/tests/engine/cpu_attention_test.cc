@@ -300,6 +300,49 @@ void checkControllerAndRowsFor() {
   CpuRelativeAttention fixedCpu({.share = 0.25, .threads = 2});
   fixedCpu.observe(0.25, {.pickupSeconds = 0.0, .workSeconds = 0.050, .resumeSeconds = 0.0});
   require(fixedCpu.currentShare() == 0.25, "Fixed share must stay constant");
+
+  // One chunk with 8 full layers counts as a single backoff report (not 8x backoff to the floor).
+  {
+    CpuRelativeAttention chunkCpu({.adaptive = true, .threads = 1});
+    const double start = chunkCpu.currentShare();
+    const uint32_t firstRows = chunkCpu.selectRows(16384, 512);
+    require(firstRows == 64, "expected 64 initial rows on 512-row chunk");
+    const double applied = double(firstRows) * (16384.0 + firstRows / 2.0) / (512.0 * (16384.0 + 256.0));
+    CpuRelativeAttention::Chunk chunk{.appliedShare = applied, .layers = 8};
+    for (uint32_t layer = 0; layer < 7; ++layer) {
+      chunkCpu.observeLayer(chunk, {.pickupSeconds = 0.0002, .workSeconds = 0.050, .resumeSeconds = 0.0001});
+      require(chunkCpu.currentShare() == start, "observeLayer must wait for all full layers in the chunk");
+    }
+    chunkCpu.observeLayer(chunk, {.pickupSeconds = 0.0002, .workSeconds = 0.050, .resumeSeconds = 0.0001});
+    require(std::fabs(chunkCpu.currentShare() - start * 0.80) < 1e-12,
+            "8-layer chunk must apply exactly one backoff step");
+    require(chunkCpu.selectRows(16896, 512) == 32, "next 512-row chunk must stay non-zero after one overshoot");
+
+    // Repeated overshoots reach the 0.04 floor (0 rows on 512-row chunks), then Auto periodically probes 32 rows.
+    for (int i = 0; i < 6; ++i)
+      chunkCpu.observe(chunkCpu.currentShare(), {.pickupSeconds = 0.0002, .workSeconds = 0.050, .resumeSeconds = 0.0001});
+    require(CpuRelativeAttention::rowsFor(chunkCpu.currentShare(), 16384, 512) == 0,
+            "floor share should round to 0 rows on a 512-row chunk");
+    // Ineligible chunks do not advance the probe counter.
+    for (uint32_t i = 0; i < CpuRelativeAttention::kAutoProbeInterval * 2; ++i)
+      require(chunkCpu.selectRows(4096, 512) == 0 && chunkCpu.selectRows(16384, 256) == 0,
+              "ineligible chunks must return 0 without probing");
+    for (uint32_t i = 1; i < CpuRelativeAttention::kAutoProbeInterval; ++i)
+      require(chunkCpu.selectRows(16384, 512) == 0, "Auto should stay at 0 rows between probes");
+    const uint32_t probeRows = chunkCpu.selectRows(16384, 512);
+    require(probeRows == RelativeAttention::kSkipRowAlignment, "Auto must probe one aligned block to recover");
+    const double probeApplied = double(probeRows) * (16384.0 + probeRows / 2.0) / (512.0 * (16384.0 + 256.0));
+    chunkCpu.observe(probeApplied, {.pickupSeconds = 0.0002, .workSeconds = 0.004, .resumeSeconds = 0.040});
+    require(chunkCpu.selectRows(16896, 512) >= RelativeAttention::kSkipRowAlignment,
+            "Auto must recover from zero rows after a clean probe");
+  }
+
+  // A small fixed share that rounds to 0 rows never probes.
+  {
+    CpuRelativeAttention tinyFixed({.share = 0.04, .adaptive = false, .threads = 1});
+    for (uint32_t i = 0; i < CpuRelativeAttention::kAutoProbeInterval * 2; ++i)
+      require(tinyFixed.selectRows(16384, 512) == 0, "Fixed share must never probe when rowsFor is 0");
+  }
 }
 
 void checkBoundsAndErrors() {
