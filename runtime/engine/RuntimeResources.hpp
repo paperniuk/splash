@@ -64,6 +64,8 @@ struct RuntimeCacheIdentity {
   ops::Int8Activations activations = ops::Int8Activations::On;
   // Whether --disable-ane kept the Neural Engine out of a dense model's prompts. It computes nothing of others'.
   bool aneOff = false;
+  // Apple7/8 CPU (AMX) share active on Inkling's full-layer prompts; off (default) for everything else.
+  ops::CpuAttentionSetting cpuAttention{};
 };
 
 [[nodiscard]] RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,

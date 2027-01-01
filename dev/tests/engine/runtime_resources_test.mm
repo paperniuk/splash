@@ -543,6 +543,27 @@ void testPersistentCacheNamespace() {
               "--disable-ane shared the cache namespace of a start with the Neural Engine");
     }
   }
+  // Apple7/8 CPU attention isolates its pages from GPU-only runs and between distinct shares, ignoring thread count.
+  {
+    RuntimeCacheIdentity cpuAuto = identity('a', "build", kv::Format::Int8);
+    cpuAuto.cpuAttention = {.adaptive = true};
+    RuntimeCacheIdentity cpuAutoThreads = cpuAuto;
+    cpuAutoThreads.cpuAttention.threads = 4;
+    RuntimeCacheIdentity cpuFixed15 = identity('a', "build", kv::Format::Int8);
+    cpuFixed15.cpuAttention = {.share = 0.15};
+    RuntimeCacheIdentity cpuFixed15Threads = cpuFixed15;
+    cpuFixed15Threads.cpuAttention.threads = 6;
+    RuntimeCacheIdentity cpuFixed20 = identity('a', "build", kv::Format::Int8);
+    cpuFixed20.cpuAttention = {.share = 0.20};
+    const std::string autoName = persistentCacheNamespace(cpuAuto, model.stateLayout);
+    const std::string fixed15Name = persistentCacheNamespace(cpuFixed15, model.stateLayout);
+    const std::string fixed20Name = persistentCacheNamespace(cpuFixed20, model.stateLayout);
+    require(autoName != name && fixed15Name != name && fixed20Name != name && autoName != fixed15Name &&
+                fixed15Name != fixed20Name &&
+                persistentCacheNamespace(cpuAutoThreads, model.stateLayout) == autoName &&
+                persistentCacheNamespace(cpuFixed15Threads, model.stateLayout) == fixed15Name,
+            "CPU attention shared a cache namespace with GPU-only or another share, or changed with thread count");
+  }
   // Format 3's name was 0b4ff9eaa3b883eed2a98ac9a4fc5b93: 1.9.1 wrote copies computed from misread experts under it.
   // Format 4's was 615aee96cea4ae32683cf4f7085586e4: 1.9.2 writes plain text under it, and other GDN states.
   // Format 5's was 1c32ead7c1ff8ac9b1106538aa035063, which no release wrote.

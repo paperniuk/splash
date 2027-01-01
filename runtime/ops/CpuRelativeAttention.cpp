@@ -541,6 +541,19 @@ uint32_t CpuRelativeAttention::rowsFor(double share, uint32_t committed, uint32_
   return std::min(static_cast<uint32_t>(taken) / align * align, (rows - 1) / align * align);
 }
 
+uint32_t CpuRelativeAttention::selectRows(uint32_t committed, uint32_t rows) noexcept {
+  if (committed < kMinimumHistory || rows < kMinimumRows) return 0;
+  const uint32_t taken = rowsFor(currentShare(), committed, rows);
+  if (taken) {
+    zeroChunks_.store(0, std::memory_order_relaxed);
+    return taken;
+  }
+  if (!adaptive_) return 0;
+  if (zeroChunks_.fetch_add(1, std::memory_order_relaxed) % kAutoProbeInterval == kAutoProbeInterval - 1)
+    return RelativeAttention::kSkipRowAlignment;
+  return 0;
+}
+
 CpuRelativeAttention::Difference CpuRelativeAttention::compare(const uint16_t *expected, const uint16_t *actual,
                                                                uint64_t count) noexcept {
   const auto order = [](uint16_t bits) {
@@ -560,6 +573,18 @@ CpuRelativeAttention::Difference CpuRelativeAttention::compare(const uint16_t *e
   result.relative = norm > 0.0 ? std::sqrt(squares / norm) : 0.0;
   result.farShare = count ? double(far) / double(count) : 0.0;
   return result;
+}
+
+void CpuRelativeAttention::observeLayer(Chunk &chunk, const metal::HostStepTiming &timing) noexcept {
+  if (!chunk.layers || chunk.observed >= chunk.layers) return;
+  chunk.pickupSeconds += timing.pickupSeconds;
+  chunk.workSeconds += timing.workSeconds;
+  chunk.resumeSeconds += timing.resumeSeconds;
+  if (++chunk.observed < chunk.layers) return;
+  const double count = double(chunk.observed);
+  observe(chunk.appliedShare, {.pickupSeconds = chunk.pickupSeconds / count,
+                               .workSeconds = chunk.workSeconds / count,
+                               .resumeSeconds = chunk.resumeSeconds / count});
 }
 
 void CpuRelativeAttention::observe(double appliedShare, const metal::HostStepTiming &timing) noexcept {

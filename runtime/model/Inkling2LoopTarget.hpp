@@ -59,6 +59,7 @@ private:
     uint32_t cpuRows = 0;
     std::optional<ops::RelativeAttentionPlan> cpuAttention{};
     std::shared_ptr<const std::vector<kv::HostExtent>> hostExtents{};
+    std::shared_ptr<ops::CpuRelativeAttention::Chunk> cpuChunk{};
   };
 
   // Also runs the first application's input: the embedding through the table's norm.
