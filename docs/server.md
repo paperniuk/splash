@@ -160,8 +160,8 @@ Completion suggests commands, installed and suggested models
 | `--host` | `127.0.0.1` | Address to listen on: `0.0.0.0` for the network, `unix:PATH` for a UNIX socket. See [network and authentication](#network-and-authentication). |
 | `--allowed-host` | None | Another name clients may reach the server by, e.g. `mymac.local`; repeatable. |
 | `--allowed-origin` | None | A web page's or webview's origin that may call the API, e.g. `tauri://localhost`, or `'*'` for any; repeatable. |
-| `--api-key` | `SPLASH_API_KEY` or none | Require this key on every route but the chat page, `/health` and `/ready`. |
-| `--no-webui` | Off | Turn the chat page off. |
+| `--api-key` | `SPLASH_API_KEY` or none | Require this key on every route but the chat and dashboard pages, `/health` and `/ready`. |
+| `--no-webui` | Off | Turn the chat and dashboard pages off. |
 | `--max-memory` | Auto | The most memory Metal may take, e.g. `28G`. Set it to leave room for other applications or a second server. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | The context limit, e.g. `100K` or `1M`. Set it for a shorter context, or to go past a Qwen model's 256K window, which turns YaRN on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How BF16 and F16 projections, experts and heads load: `original` as stored, `auto` as Q8_0, in about half the memory. Pass `auto` where a 16-bit model does not fit; other models load the same under both. See [16-bit weights](models.md#16-bit-weights). |
@@ -291,13 +291,16 @@ The chat page works from other devices too: open `http://192.168.1.50:8000/`,
 with your Mac's address, as some Android networks do not resolve `.local` names.
 A Mac that sleeps does not answer. Behind a proxy that serves the page under a
 path, such as `https://example.com/splash/`, and strips the path, open it with
-its trailing slash.
+its trailing slash. The metrics dashboard at `/dashboard` reads `/status` and
+`/metrics`; like the chat page it asks for the API key when the server needs
+one and does not store it.
 
 **API key.** `SPLASH_API_KEY` in the server's environment, or `--api-key KEY`,
 requires a key. Clients send `Authorization: Bearer KEY` or `x-api-key: KEY`; one
-that sends both needs the key in both. Only the chat page, `/health`, `/ready`
-and browsers' `OPTIONS` requests stay public. The chat page asks for the key and
-does not store it. Without a key the server ignores any key a client sends.
+that sends both needs the key in both. Only the chat and dashboard pages,
+`/health`, `/ready` and browsers' `OPTIONS` requests stay public. Both pages ask
+for the key and do not store it. Without a key the server ignores any key a
+client sends.
 
 **Browser apps.** A page served elsewhere, or an app's webview such as Jan's,
 needs its origin admitted: `--allowed-origin tauri://localhost` or

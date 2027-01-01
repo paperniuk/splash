@@ -623,7 +623,8 @@ SERVE_OPTIONS = (
             type=parse_api_key,
             metavar="KEY",
             help="require this key as a bearer token or x-api-key on every route "
-            "but the chat page, /health and /ready (default: SPLASH_API_KEY)",
+            "but the chat and dashboard pages, /health and /ready "
+            "(default: SPLASH_API_KEY)",
         ),
         environment="SPLASH_API_KEY",
         secret=True,
@@ -631,7 +632,11 @@ SERVE_OPTIONS = (
     ServeOption(
         "--no-webui",
         "network",
-        dict(action="store_true", default=False, help="disable the chat page"),
+        dict(
+            action="store_true",
+            default=False,
+            help="disable the chat and dashboard pages",
+        ),
     ),
     ServeOption(
         "--max-memory",

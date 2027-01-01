@@ -9,6 +9,17 @@ New is Mistral 5 Nano; its figures are in the
 Qwen4-35B-A3B reads and writes as fast as in the table for 1.9.2 below, and Muse
 Glimmer 1.5's INT4 GGUF gives its first token 5 to 8% sooner.
 
+## Splash 1.9.3-m1 on M2 Max
+
+On an M2 Max (38-core GPU, 32 GB) serving Qwen4-35B-A3B GSQ-RCO `Q4_K_S`,
+recommended settings are `--kv-format nvfp4 --ple-memory auto --max-context 256K
+--max-concurrent-requests 2`. Decode was about 103 tok/s on short warm prompts,
+97 at 112K and 96 at 174K, with all experts resident and no KV spills. The
+strict-INT8 alternative, `--kv-format int8 --expert-memory 15G --max-context 256K
+--max-concurrent-requests 2`, kept 229,376 tokens of KV resident and decoded at
+80 to 92 tok/s with no spills; prefer it when INT8's closer rounding matters more
+than speed.
+
 ## Splash 1.9.2
 
 Tokens a second over HTTP, with no other work on the GPU:

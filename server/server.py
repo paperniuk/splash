@@ -106,6 +106,7 @@ TCP_KEEPALIVE_OPTIONS = (
 STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
+DASHBOARD_HTML = Path(__file__).with_name("dashboard.html").read_bytes()
 CHAT_ASSETS = {
     f"/chat-assets/{name}": (Path(__file__).parent / "chat-assets" / name).read_bytes()
     for name in (
@@ -117,6 +118,13 @@ CHAT_ASSETS = {
     )
 }
 FAVICON_SVG = Path(__file__).with_name("favicon.svg").read_bytes()
+# Pages served when --no-webui leaves them off.
+PAGES = {
+    "/": CHAT_HTML,
+    "/index.html": CHAT_HTML,
+    "/dashboard": DASHBOARD_HTML,
+    "/dashboard/": DASHBOARD_HTML,
+}
 
 
 def _content_length(value):
@@ -507,7 +515,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             mime = "text/css" if path.endswith(".css") else "text/javascript"
             self._send(200, CHAT_ASSETS[path], f"{mime}; charset=utf-8")
         else:
-            self._send(200, CHAT_HTML, "text/html; charset=utf-8")
+            self._send(200, PAGES[path], "text/html; charset=utf-8")
 
     def _get_health(self):
         if self.app.backend.runtime.exit_overdue:
@@ -930,10 +938,7 @@ _PAGE = Route(FrontendHandler._get_page, public=True)
 
 # Endpoints, by method and path or path pattern.
 ROUTES = {
-    **{
-        ("GET", path): _PAGE
-        for path in ("/", "/index.html", "/favicon.ico", *CHAT_ASSETS)
-    },
+    **{("GET", path): _PAGE for path in (*PAGES, "/favicon.ico", *CHAT_ASSETS)},
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),

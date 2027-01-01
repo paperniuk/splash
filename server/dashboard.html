@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="favicon.ico" type="image/svg+xml">
+<title>Splash Metrics</title>
+<style>
+  *{box-sizing:border-box}
+  :root{
+    color-scheme:light dark;
+    --bg:#fff;--bg2:#f9f9f9;--card:#fff;--card2:#f9f9f9;--text:#171717;--muted:#727272;--link:#2563eb;
+    --hover:#ececec;--bubble:#f1f1f1;--border:#e5e5e5;--border2:#d4d4d4;--shadow:0 8px 28px #00000012;
+    --accent:#2563eb;--green:#16a34a;--amber:#d97706;--red:#dc2626;--purple:#7c3aed;--cyan:#0891b2;
+    --chart-grid:#e9e9e9;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#212121;--bg2:#181818;--card:#2a2a2a;--card2:#303030;--text:#ececec;--muted:#9b9b9b;--link:#60a5fa;
+      --hover:#2b2b2b;--bubble:#303030;--border:#424242;--border2:#525252;--shadow:0 8px 28px #0005;
+      --accent:#60a5fa;--green:#4ade80;--amber:#fbbf24;--red:#f87171;--purple:#c084fc;--cyan:#22d3ee;
+      --chart-grid:#3a3a3a;
+    }
+  }
+  html[data-theme="light"]{
+    color-scheme:light;
+    --bg:#fff;--bg2:#f9f9f9;--card:#fff;--card2:#f9f9f9;--text:#171717;--muted:#727272;--link:#2563eb;
+    --hover:#ececec;--bubble:#f1f1f1;--border:#e5e5e5;--border2:#d4d4d4;--shadow:0 8px 28px #00000012;
+    --accent:#2563eb;--green:#16a34a;--amber:#d97706;--red:#dc2626;--purple:#7c3aed;--cyan:#0891b2;
+    --chart-grid:#e9e9e9;
+  }
+  html[data-theme="dark"]{
+    color-scheme:dark;
+    --bg:#212121;--bg2:#181818;--card:#2a2a2a;--card2:#303030;--text:#ececec;--muted:#9b9b9b;--link:#60a5fa;
+    --hover:#2b2b2b;--bubble:#303030;--border:#424242;--border2:#525252;--shadow:0 8px 28px #0005;
+    --accent:#60a5fa;--green:#4ade80;--amber:#fbbf24;--red:#f87171;--purple:#c084fc;--cyan:#22d3ee;
+    --chart-grid:#3a3a3a;
+  }
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+  header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 22px;background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+  .logo{font-size:17px;font-weight:650;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+  .logo i{display:inline-block;width:10px;height:10px;border-radius:3px;background:linear-gradient(135deg,var(--accent),var(--purple));box-shadow:0 0 12px color-mix(in srgb,var(--accent) 35%,transparent)}
+  .pill{padding:4px 10px;border-radius:999px;font-size:12px;border:1px solid var(--border);color:var(--muted);background:var(--card2);white-space:nowrap}
+  .pill.ok{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,transparent);background:color-mix(in srgb,var(--green) 10%,transparent)}
+  .pill.warn{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 40%,transparent);background:color-mix(in srgb,var(--amber) 10%,transparent)}
+  .pill.err{color:var(--red);border-color:color-mix(in srgb,var(--red) 40%,transparent);background:color-mix(in srgb,var(--red) 10%,transparent)}
+  .controls{margin-left:auto;display:flex;align-items:center;gap:6px}
+  button,select,input{color:inherit;font:inherit}
+  button,select{background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer}
+  button:hover,select:hover{background:var(--hover)}
+  button.active{border-color:var(--accent);color:var(--accent)}
+  nav{display:flex;gap:4px;padding:8px 22px;background:var(--bg2);border-bottom:1px solid var(--border);overflow-x:auto}
+  nav button{background:transparent;border:1px solid transparent;border-radius:8px;padding:7px 12px;color:var(--muted);font-size:13px;font-weight:500}
+  nav button:hover{color:var(--text);background:var(--hover)}
+  nav button.sel{background:var(--card);border-color:var(--border);color:var(--text);box-shadow:var(--shadow)}
+  main{padding:18px 22px 40px;max-width:1560px;margin:auto}
+  .tab{display:none}.tab.on{display:block}
+  #credentials{display:flex;align-items:center;gap:8px;margin:0 0 14px;color:var(--muted);font-size:13px}
+  #credentials[hidden]{display:none}
+  #credentials input{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:13px;min-width:220px}
+  #err{display:none;background:color-mix(in srgb,var(--red) 10%,var(--card));border:1px solid color-mix(in srgb,var(--red) 35%,var(--border));color:var(--red);padding:12px 16px;border-radius:10px;margin-bottom:14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(178px,1fr));gap:12px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 16px;box-shadow:var(--shadow)}
+  .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .value{font-size:26px;font-weight:680;margin:6px 0 2px;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .value .unit{font-size:12px;color:var(--muted);font-weight:500;margin-left:4px}
+  .small{font-size:12px;color:var(--muted);line-height:1.45}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:var(--green);box-shadow:0 0 8px color-mix(in srgb,var(--green) 60%,transparent)}
+  section{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:16px;box-shadow:var(--shadow)}
+  h2{font-size:12px;margin:0 0 14px;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;font-weight:650;display:flex;align-items:center;gap:8px}
+  h2::before{content:"";width:3px;height:13px;border-radius:2px;background:linear-gradient(var(--accent),var(--purple))}
+  .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}
+  .charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
+  .chart{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+  .chart .cap{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:6px}
+  .chart canvas{width:100%;height:78px;display:block}
+  .bar{height:8px;border-radius:5px;background:var(--bubble);overflow:hidden;margin:6px 0 4px;border:1px solid var(--border)}
+  .bar>div{height:100%;border-radius:5px;background:linear-gradient(90deg,var(--accent),var(--purple));transition:width .4s}
+  .bar.g>div{background:linear-gradient(90deg,var(--green),var(--cyan))}.bar.a>div{background:linear-gradient(90deg,var(--amber),#f0883e)}
+  .row{display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--border)}
+  .row:last-child{border-bottom:none}.row .k{color:var(--muted);font-size:13px}.row .v{font-size:13px;text-align:right}
+  .stack{display:flex;height:14px;border-radius:4px;overflow:hidden;background:var(--bubble);margin:10px 0 6px;border:1px solid var(--border)}
+  .stack i{display:block;height:100%}
+  .legend{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted)}
+  .legend b{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+  table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+  tr:hover td{background:var(--hover)}
+  .scroll{max-height:340px;overflow:auto}
+  input[type=search]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:13px;width:220px}
+  .phase{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);color:var(--muted);background:var(--card2)}
+  .phase.decode{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,transparent)}.phase.prefill{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,transparent)}
+  .empty{color:var(--muted);text-align:center;padding:18px;font-size:13px}
+</style></head><body>
+<header>
+  <div class="logo"><i></i>Splash Metrics</div>
+  <span class="pill" id="pModel">—</span>
+  <span class="pill" id="pCtx">—</span>
+  <span class="pill" id="pPressure">—</span>
+  <span class="pill" id="pThermal">—</span>
+  <span class="pill" id="pUptime">—</span>
+  <div class="controls">
+    <select id="poll" title="Polling interval"><option value="500">0.5s</option><option value="1000" selected>1s</option><option value="2000">2s</option><option value="5000">5s</option></select>
+    <button id="pause">Pause</button><button id="reset">Reset charts</button><button id="theme">☀</button>
+  </div>
+</header>
+<nav>
+  <button data-tab="overview" class="sel">Overview</button>
+  <button data-tab="performance">Performance</button>
+  <button data-tab="memory">Memory &amp; Streaming</button>
+  <button data-tab="cache">Cache &amp; Draft</button>
+  <button data-tab="requests">Requests</button>
+  <button data-tab="diag">Diagnostics</button>
+  <span class="pill" style="margin-left:auto" id="updated">—</span>
+</nav>
+<main>
+<label id="credentials" hidden>This server needs an API key
+  <input id="api-key" type="password" autocomplete="off" spellcheck="false" aria-label="API key">
+</label>
+<div id="err"></div>
+
+<div class="tab on" id="tab-overview">
+  <div class="grid">
+    <div class="card"><div class="label">Decode <span class="dot"></span></div><div class="value mono" id="kDecode">—<span class="unit">tok/s</span></div><div class="small" id="sDecode">—</div></div>
+    <div class="card"><div class="label">Prefill</div><div class="value mono" id="kPrefill">—<span class="unit">tok/s</span></div><div class="small" id="sPrefill">—</div></div>
+    <div class="card"><div class="label">TTFT p50 / p95</div><div class="value mono" id="kTtft">—<span class="unit">ms</span></div><div class="small" id="sTtft">—</div></div>
+    <div class="card"><div class="label">Draft acceptance</div><div class="value mono" id="kDraft">—<span class="unit">%</span></div><div class="small" id="sDraft">—</div></div>
+    <div class="card"><div class="label">Cache token hit</div><div class="value mono" id="kCache">—<span class="unit">%</span></div><div class="small" id="sCache">—</div></div>
+    <div class="card"><div class="label">Active requests</div><div class="value mono" id="kActive">—</div><div class="small" id="sActive">—</div></div>
+    <div class="card"><div class="label">Metal memory</div><div class="value mono" id="kMetal">—<span class="unit">GiB</span></div><div class="small" id="sMetal">—</div></div>
+    <div class="card"><div class="label">KV active</div><div class="value mono" id="kKv">—<span class="unit">GiB</span></div><div class="small" id="sKv">—</div></div>
+  </div>
+  <section><h2>Live trends (last 60 samples)</h2><div class="charts">
+    <div class="chart"><div class="cap"><span>Decode tok/s</span><span class="mono" id="l1">—</span></div><canvas id="g1"></canvas></div>
+    <div class="chart"><div class="cap"><span>Prefill tok/s</span><span class="mono" id="l2">—</span></div><canvas id="g2"></canvas></div>
+    <div class="chart"><div class="cap"><span>TTFT p95 ms</span><span class="mono" id="l3">—</span></div><canvas id="g3"></canvas></div>
+    <div class="chart"><div class="cap"><span>Draft acceptance %</span><span class="mono" id="l4">—</span></div><canvas id="g4"></canvas></div>
+  </div></section>
+  <div class="two">
+    <section><h2>TTFT breakdown (p50)</h2><div class="stack" id="ttftStack"></div><div class="legend" id="ttftLegend"></div><div id="ttftRows" style="margin-top:10px"></div></section>
+    <section><h2>Throughput &amp; requests</h2><div id="totals"></div></section>
+  </div>
+  <section><h2>Active requests</h2><div class="scroll"><table><thead><tr><th>ID</th><th>Phase</th><th>Prompt</th><th>Generated</th><th>Max new</th><th>KV</th><th>Age</th></tr></thead><tbody id="reqBody"></tbody></table></div></section>
+</div>
+
+<div class="tab" id="tab-performance">
+  <div class="charts" style="margin-bottom:15px">
+    <div class="chart"><div class="cap"><span>ITL p50 ms</span><span class="mono" id="l5">—</span></div><canvas id="g5"></canvas></div>
+    <div class="chart"><div class="cap"><span>Cache hit %</span><span class="mono" id="l6">—</span></div><canvas id="g6"></canvas></div>
+    <div class="chart"><div class="cap"><span>Metal memory GiB</span><span class="mono" id="l7">—</span></div><canvas id="g7"></canvas></div>
+    <div class="chart"><div class="cap"><span>Active requests</span><span class="mono" id="l8">—</span></div><canvas id="g8"></canvas></div>
+  </div>
+  <div class="two">
+    <section><h2>Generation &amp; drafting</h2><div id="genStats"></div></section>
+    <section><h2>Latency distribution</h2><div id="latStats"></div></section>
+  </div>
+  <section><h2>Scheduler</h2><div id="schedStats"></div></section>
+</div>
+
+<div class="tab" id="tab-memory">
+  <section><h2>Metal memory budget</h2>
+    <div class="row"><div><div class="k">Current / recommended working set</div><div class="bar g" id="barMetal"><div></div></div></div><div class="v mono" id="vMetal">—</div></div>
+    <div class="row"><div><div class="k">Max buffer / max allocation length</div><div class="bar" id="barBuf"><div></div></div></div><div class="v mono" id="vBuf">—</div></div>
+    <div id="accounts" style="margin-top:12px"></div>
+  </section>
+  <div class="two">
+    <section><h2>Streamed experts</h2><div id="expertStats"></div></section>
+    <section><h2>PLE n-gram table (SSD)</h2><div id="tableStats"></div></section>
+  </div>
+  <div class="two">
+    <section><h2>KV cache</h2><div id="kvStats"></div></section>
+    <section><h2>KV spill &amp; disk cache</h2><div id="diskStats"></div></section>
+  </div>
+</div>
+
+<div class="tab" id="tab-cache">
+  <div class="two">
+    <section><h2>Prompt cache</h2><div id="cacheStats"></div></section>
+    <section><h2>Cache reuse ends</h2><div id="reuseStats"></div></section>
+  </div>
+  <section><h2>Draft / speculative decoding</h2><div id="draftStats"></div></section>
+  <section><h2>Identity &amp; kernels</h2><div id="identityStats"></div></section>
+</div>
+
+<div class="tab" id="tab-requests">
+  <section><h2>Request counters</h2><div id="reqCounters"></div></section>
+  <section><h2>Active now</h2><div class="scroll"><table><thead><tr><th>ID</th><th>Phase</th><th>Prompt</th><th>Generated</th><th>KV</th><th>Age</th></tr></thead><tbody id="reqBody2"></tbody></table></div></section>
+  <section><h2>Recently finished (this session)</h2><div class="scroll"><table><thead><tr><th>ID</th><th>Prompt</th><th>Generated</th><th>Last phase</th><th>Seen age</th></tr></thead><tbody id="recentBody"></tbody></table></div></section>
+</div>
+
+<div class="tab" id="tab-diag">
+  <section><h2>Runtime &amp; transport</h2><div id="diagStats"></div></section>
+  <section><h2>Prometheus metrics (<span id="promCount">0</span>)</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span class="small">Live <span class="mono">/metrics</span> (splash_*)</span><input type="search" id="promFilter" placeholder="Filter metrics…"></div>
+    <div class="scroll"><table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody id="promBody"></tbody></table></div>
+  </section>
+</div>
+</main>
+<script>
+const N=60,S={decode:[],prefill:[],ttft:[],draft:[],itl:[],cache:[],metal:[],active:[]};
+const CH=[['g1','l1','decode','#3fb950'],['g2','l2','prefill','#58a6ff'],['g3','l3','ttft','#e3b341'],['g4','l4','draft','#bc8cff'],['g5','l5','itl','#39c5cf'],['g6','l6','cache','#3fb950'],['g7','l7','metal','#58a6ff'],['g8','l8','active','#f0883e']];
+const $=i=>document.getElementById(i),gi=i=>document.getElementById(i);
+const apiKey=$('api-key'),credentials=$('credentials');
+const endpoint=name=>(location.pathname.endsWith('/')?'../':'')+name;
+const authorization=()=>apiKey.value?{Authorization:`Bearer ${apiKey.value}`}:{};
+const askForKeyIfUnauthorized=response=>{if(response.status===401)credentials.hidden=false};
+const esc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const f=(x,d=1)=>{const n=Number(x);return Number.isFinite(n)?n.toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d}):'—'};
+const giB=b=>f((Number(b)||0)/1073741824,2);
+const MiB=b=>f((Number(b)||0)/1048576,0);
+const pct=x=>f((Number(x)||0)*100,1);
+const row=(k,v)=>'<div class="row"><div class="k">'+esc(k)+'</div><div class="v mono">'+esc(v)+'</div></div>';
+const rows=o=>Object.entries(o).map(([k,v])=>row(k,v)).join('');
+function spark(canvas,data,color){
+  const c=gi(canvas),x=c.getContext('2d');c.width=c.offsetWidth*2;c.height=156;
+  x.clearRect(0,0,c.width,c.height);
+  for(let i=1;i<4;i++){x.strokeStyle=(typeof getComputedStyle==='function'?getComputedStyle(document.documentElement).getPropertyValue('--chart-grid').trim():'')||'#8884';x.lineWidth=1;x.beginPath();x.moveTo(0,i*39);x.lineTo(c.width,i*39);x.stroke()}
+  if(!data.length)return;
+  const max=Math.max(...data,1)*1.18,w=c.width/(N-1),h=c.height-14;
+  const pt=i=>[i*w,h-(data[i]/max)*h];
+  x.beginPath();x.moveTo(0,h);data.forEach((_,i)=>{const [px,py]=pt(i);x.lineTo(px,py)});x.lineTo((data.length-1)*w,h);x.closePath();
+  x.fillStyle=color+'22';x.fill();
+  x.strokeStyle=color;x.lineWidth=3;x.beginPath();data.forEach((_,i)=>{const [px,py]=pt(i);i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke();
+  x.fillStyle=color;x.font='20px ui-monospace,monospace';x.fillText(f(data[data.length-1])+' / max '+f(max),12,20);
+}
+function push(k,v){S[k].push(Number(v)||0);if(S[k].length>N)S[k].shift()}
+function val(id,v,u){gi(id).innerHTML=esc(f(v))+'<span class="unit"> '+esc(u||'')+'</span>'}
+let paused=false,timer=null,seen=new Map(),recent=[];
+function tab(id){document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('sel',b.dataset.tab===id));document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.id==='tab-'+id))}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.tab));
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';$('pause').classList.toggle('active',paused)};
+$('reset').onclick=()=>Object.values(S).forEach(a=>a.length=0);
+const scheme=typeof matchMedia==='function'?matchMedia('(prefers-color-scheme: dark)'):null;
+const prefersDark=()=>scheme?scheme.matches:false;
+const currentTheme=()=>document.documentElement.dataset.theme||(prefersDark()?'dark':'light');
+const setThemeIcon=()=>{$('theme').textContent=currentTheme()==='dark'?'☀':'☾'};
+$('theme').onclick=()=>{const next=currentTheme()==='dark'?'light':'dark';document.documentElement.dataset.theme=next;setThemeIcon()};
+setThemeIcon();
+if(scheme&&scheme.addEventListener)scheme.addEventListener('change',()=>{if(!document.documentElement.dataset.theme)setThemeIcon()});
+$('poll').onchange=start;
+function start(){if(timer)clearInterval(timer);timer=setInterval(tick,Number($('poll').value))}
+function parseProm(text){
+  const out=[];for(const line of text.split('\n')){
+    if(!line||line[0]==='#')continue;const sp=line.split(' ');if(sp.length<2)continue;
+    out.push([sp[0],Number(sp[1])]);}
+  return out;
+}
+async function tick(){
+  if(paused)return;
+  try{
+    const [sr,mr]=await Promise.all([fetch(endpoint('status'),{cache:'no-store',headers:authorization()}),fetch(endpoint('metrics'),{cache:'no-store',headers:authorization()})]);
+    askForKeyIfUnauthorized(sr);askForKeyIfUnauthorized(mr);
+    if(sr.status===401||mr.status===401)throw new Error('the server needs an API key');
+    if(!sr.ok)throw new Error('/status HTTP '+sr.status);
+    if(!mr.ok)throw new Error('/metrics HTTP '+mr.status);
+    const d=await sr.json(),prom=mr.ok?parseProm(await mr.text()):[];
+    const m=d.metrics||{},c=d.cache||{},ma=d.memory_actual||{},kv=d.kv||{},ins=d.instance||{};
+    const sc=d.scheduler||{},rq=d.requests||{},plan=d.memory_plan||{},dev=plan.device||{},se=d.streamed_experts||{},st=d.streamed_table||{},dk=d.disk||{},sp=d.kv_spill||{};
+    const tt=m.ttft_ms||{},it=m.itl_ms||{},seHit=(m.ttft_parts_ms||{}).own_prefill||{};
+    $('err').style.display='none';
+    const uptime=(Date.now()/1000-(ins.started_at||Date.now()/1000))/60;
+    $('pModel').textContent=(ins.model||'—').split('/').pop();
+    $('pCtx').textContent=f((d.maximum_context_tokens||0)/1024,0)+'K ctx';
+    const p=d.memory_pressure||'unknown',th=d.thermal_state||'unknown';
+    $('pPressure').textContent='pressure: '+p;$('pPressure').className='pill '+(p==='normal'?'ok':p==='critical'?'err':'warn');
+    $('pThermal').textContent='thermal: '+th;$('pThermal').className='pill '+(th==='nominal'?'ok':'warn');
+    $('pUptime').textContent='up '+f(uptime,0)+' min';$('updated').textContent=new Date().toLocaleTimeString();
+    val('kDecode',m.decode_tokens_per_second,'tok/s');$('sDecode').textContent='ITL p50 '+f(it.p50)+' ms · p95 '+f(it.p95)+' ms';
+    val('kPrefill',m.prefill_tokens_per_second,'tok/s');$('sPrefill').textContent=f(m.prefill_input_tokens,0)+' prompt tokens · '+f(m.prefill_wall_ms,0)+' ms';
+    val('kTtft',tt.p50,'ms');$('sTtft').textContent='p95 '+f(tt.p95)+' ms · '+(tt.samples||0)+' samples';
+    val('kDraft',(m.draft_acceptance_rate||0)*100,'%');$('sDraft').textContent=f(m.accepted_draft_tokens,0)+' / '+f(m.drafted_tokens,0)+' accepted';
+    val('kCache',(c.token_hit_rate||0)*100,'%');$('sCache').textContent=f(c.kv_hit_tokens,0)+' / '+f(c.prompt_tokens,0)+' reused';
+    $('kActive').textContent=(d.active_requests||[]).length;$('sActive').textContent=(sc.prefilling||0)+' prefill · '+(sc.decoding||0)+' decode · '+(sc.queued||0)+' queued';
+    val('kMetal',giB(ma.current_bytes),'GiB');$('sMetal').textContent='alloc '+giB(ma.allocated_bytes)+' · peak '+giB(ma.peak_bytes)+' GiB';
+    val('kKv',giB(kv.active_bytes),'GiB');$('sKv').textContent=(kv.pages_active||0)+' / '+(kv.pages_allocated||0)+' pages · '+(kv.pages_cache||0)+' cached';
+    push('decode',m.decode_tokens_per_second);push('prefill',m.prefill_tokens_per_second);push('ttft',tt.p95);
+    push('draft',(m.draft_acceptance_rate||0)*100);push('itl',it.p50);push('cache',(c.token_hit_rate||0)*100);
+    push('metal',giB(ma.current_bytes));push('active',(d.active_requests||[]).length);
+    CH.forEach(([cv,lv,key,col])=>{spark(cv,S[key],col);$(lv).textContent=f(S[key][S[key].length-1])});
+    const parts=m.ttft_parts_ms||{},colors=['#58a6ff','#e3b341','#3fb950','#bc8cff','#39c5cf','#f0883e'];
+    const pkeys=['own_prefill','claim_wait','decode','other_prefill','unit_wait','rest'];
+    const tot=pkeys.reduce((a,k)=>a+(Number((parts[k]||{}).p50)||0),0)||1;
+    $('ttftStack').innerHTML=pkeys.map((k,i)=>'<i style="width:'+((parts[k]||{}).p50/tot*100)+'%;background:'+colors[i]+'" title="'+esc(k)+'"></i>').join('');
+    $('ttftLegend').innerHTML=pkeys.map((k,i)=>'<span><b style="background:'+colors[i]+'"></b>'+esc(k)+' '+f((parts[k]||{}).p50)+'ms</span>').join('');
+    $('ttftRows').innerHTML=rows(Object.fromEntries(pkeys.map(k=>[k,f((parts[k]||{}).p50)+' ms (p95 '+f((parts[k]||{}).p95)+')'])));
+    $('totals').innerHTML=rows({
+      'Output tokens':f(m.decode_output_tokens,0),'Output wall':f(m.decode_wall_ms/1000,1)+' s',
+      'Prompt tokens':f(m.prefill_input_tokens,0),'Prefill wall':f(m.prefill_wall_ms/1000,1)+' s',
+      'Decode cycles':f(sc.decode_batches,0),'Drafted / accepted':f(m.drafted_tokens,0)+' / '+f(m.accepted_draft_tokens,0),
+      'Requests done / failed':(rq.completed||0)+' / '+(rq.failed||0),'Timeouts / cancels':(rq.timed_out||0)+' / '+(rq.cancelled||0)
+    });
+    const activeHtml=(d.active_requests||[]).map(r=>'<tr><td class="mono">'+esc(r.id)+'</td><td><span class="phase '+esc(r.phase||'')+'">'+esc(r.phase||'—')+'</span></td><td class="mono">'+f(r.prompt_tokens,0)+'</td><td class="mono">'+f(r.generated_tokens,0)+'</td><td class="mono">'+f(r.max_new_tokens,0)+'</td><td>'+esc(r.kv_mode)+'</td><td class="mono">'+f((r.age_ms||0)/1000)+' s</td></tr>').join('')||'<tr><td colspan="7" class="empty">No active requests</td></tr>';
+    $('reqBody').innerHTML=activeHtml;$('reqBody2').innerHTML=activeHtml;
+    const now=new Set((d.active_requests||[]).map(r=>r.id));
+    for(const [id,rec] of seen){if(!now.has(id)){recent.unshift(rec);seen.delete(id)}}
+    for(const r of (d.active_requests||[]))seen.set(r.id,{id:r.id,prompt:r.prompt_tokens,gen:r.generated_tokens,phase:r.phase,age:f((r.age_ms||0)/1000)});
+    recent=recent.slice(0,20);
+    $('recentBody').innerHTML=recent.map(r=>'<tr><td class="mono">'+esc(r.id)+'</td><td class="mono">'+f(r.prompt,0)+'</td><td class="mono">'+f(r.gen,0)+'</td><td>'+esc(r.phase)+'</td><td class="mono">'+esc(r.age)+' s</td></tr>').join('')||'<tr><td colspan="5" class="empty">No completions observed yet</td></tr>';
+    $('genStats').innerHTML=rows({
+      'Decode tok/s':f(m.decode_tokens_per_second),'Prefill tok/s':f(m.prefill_tokens_per_second),
+      'Decode output tokens':f(m.decode_output_tokens,0),'Decode wall time':f(m.decode_wall_ms/1000,1)+' s',
+      'Prefill input tokens':f(m.prefill_input_tokens,0),'Prefill wall time':f(m.prefill_wall_ms/1000,1)+' s',
+      'Drafted tokens':f(m.drafted_tokens,0),'Accepted drafts':f(m.accepted_draft_tokens,0),
+      'Draft acceptance':pct(m.draft_acceptance_rate)+' %','Verify rows':d.verify_rows||'—',
+      'Capacity / metal failures':(m.capacity_failures||0)+' / '+(m.metal_failures||0)
+    });
+    $('latStats').innerHTML=rows({
+      'TTFT p50 / p95':f(tt.p50)+' / '+f(tt.p95)+' ms','TTFT samples':tt.samples||0,
+      'ITL p50 / p95':f(it.p50)+' / '+f(it.p95)+' ms','Decode gap p50 / p95':f((m.decode_gap_ms||{}).p50)+' / '+f((m.decode_gap_ms||{}).p95)+' ms',
+      'Step residual ms':f(d.step_residual_ms),'Contended prefill p99':f((sc.contended_prefill_ms||{}).p99)+' ms'
+    });
+    $('schedStats').innerHTML=rows({
+      'Queued / waiting resources / waiting prefix':(sc.queued||0)+' / '+(sc.waiting_resources||0)+' / '+(sc.waiting_prefix||0),
+      'Prefilling / decoding':(sc.prefilling||0)+' / '+(sc.decoding||0),
+      'Prefill batches / rows':(sc.prefill_batches||0)+' / '+f(sc.prefill_rows,0),
+      'Decode batches (b1 / b2)':f(sc.decode_batches,0)+' ('+((sc.decode_batches_by_width||{}).b1||0)+' / '+((sc.decode_batches_by_width||{}).b2||0)+')',
+      'Decode gap target':f(sc.decode_gap_target_ms,0)+' ms','Replans / bound cuts':(sc.replans||0)+' / '+(sc.bound_cuts||0)
+    });
+    const ws=dev.recommended_max_working_set_bytes||1,ml=dev.max_buffer_length_bytes||1;
+    $('barMetal').firstElementChild.style.width=Math.min(100,ma.current_bytes/ws*100)+'%';$('vMetal').textContent=giB(ma.current_bytes)+' / '+giB(ws)+' GiB';
+    $('barBuf').firstElementChild.style.width=Math.min(100,giB(ma.current_bytes)/giB(ml)*100)+'%';$('vBuf').textContent=giB(ml)+' GiB';
+    const acc={};for(const [name,val] of prom){const mm=name.match(/^splash_memory_account_bytes\{account="([^"]+)",measure="([^"]+)"\}$/);if(mm){(acc[mm[1]]||={})[mm[2]]=val}}
+    $('accounts').innerHTML=Object.entries(acc).map(([k,v])=>{
+      const used=Math.min(100,(v.current||0)/(v.cap||1)*100);
+      return '<div class="row"><div style="flex:1"><div class="k">'+esc(k)+' <span class="mono" style="margin-left:6px">'+giB(v.current)+' / '+giB(v.cap)+' GiB (floor '+giB(v.floor)+')</span></div><div class="bar '+(used>85?'a':'g')+'"><div style="width:'+used+'%"></div></div></div><div class="v mono">'+f(used,0)+'%</div></div>';
+    }).join('')||'<div class="empty">No memory account metrics</div>';
+    $('expertStats').innerHTML=rows({
+      'Resident / total experts':(se.resident||0)+' / '+(se.experts||0),
+      'Chunks / cap':(se.chunks||0)+' / '+(se.cap_chunks||0),'Arena / staging':giB(se.arena_bytes)+' / '+giB(se.staging_bytes)+' GiB',
+      'Cap / floor':giB(se.cap_bytes)+' / '+giB(se.floor_bytes)+' GiB','Shrinks / regrows':(se.shrinks||0)+' / '+(se.regrows||0),
+      'Prefill expert hit rate':pct((se.prefill||{}).hit_rate)+' %','Prefill read bytes':giB((se.prefill||{}).read_bytes)+' GiB',
+      'Decode expert hit rate':pct((se.decode||{}).hit_rate)+' %'
+    });
+    $('tableStats').innerHTML=rows({
+      'Table':st.table||'—','Table on SSD':giB(st.table_bytes)+' GiB','Row cache':giB(st.cache_bytes)+' GiB',
+      'Cached / capacity rows':f(st.cached_rows,0)+' / '+f(st.cache_capacity_rows,0),'Evictions':st.evictions||0,
+      'Prefill hit rate':pct((st.prefill||{}).hit_rate)+' %','Decode hit rate':pct((st.decode||{}).hit_rate)+' %',
+      'Total read':giB(st.read_bytes)+' GiB','Read errors / retries':(st.read_errors||0)+' / '+(st.read_retries||0)
+    });
+    $('kvStats').innerHTML=rows({
+      'Active / allocated':giB(kv.active_bytes)+' / '+giB(kv.allocated_bytes)+' GiB',
+      'Reclaimable':giB(kv.reclaimable_bytes)+' GiB','Block tokens':kv.block_tokens||'—',
+      'Pages active / allocated / cache / free':(kv.pages_active||0)+' / '+(kv.pages_allocated||0)+' / '+(kv.pages_cache||0)+' / '+(kv.pages_free||0),
+      'Extent allocations / releases':(kv.extent_allocations||0)+' / '+(kv.extent_releases||0),
+      'Extent compact max ms':f(kv.extent_compact_max_ms,1),'Spill requests':((sp.requests||{}).spill||0)+' · resident '+((sp.requests||{}).resident||0)
+    });
+    $('diskStats').innerHTML=rows({
+      'Used / limit / capacity':giB(dk.used_bytes)+' / '+giB(dk.limit_bytes)+' / '+giB(dk.capacity_bytes)+' GiB',
+      'Volume available':giB(dk.volume_available_bytes)+' GiB','Read / written':giB(dk.read_bytes)+' / '+giB(dk.written_bytes)+' GiB',
+      'Written last hour / day':giB(dk.written_last_hour_bytes)+' / '+giB(dk.written_last_day_bytes)+' GiB',
+      'Writes gated / deferred ms':dk.writes_gated||0+' / '+f(dk.writes_deferred_ms,0),
+      'KV blocks / bytes':f(dk.kv_blocks,0)+' / '+giB(dk.kv_bytes)+' GiB',
+      'Spill pages / bytes':((sp.pages||{}).spilled||0)+' / '+giB((sp.pages||{}).spilled_bytes)+' GiB'
+    });
+    $('cacheStats').innerHTML=rows({
+      'Cache hit rate':pct(c.hit_rate)+' %','Token hit rate':pct(c.token_hit_rate)+' %',
+      'KV hit tokens':f(c.kv_hit_tokens,0),'Prompt tokens':f(c.prompt_tokens,0),
+      'Reused tokens':f(c.reused_tokens,0),'Reused disk tokens':f(c.reused_disk_tokens,0),
+      'Deduplicated KV tokens':f(c.deduplicated_kv_tokens,0),'Lost state misses':c.lost_state_misses||0,
+      'Probed / hits / cold misses':f(c.probe_hashed_blocks,0)+' / '+f(c.hits,0)+' / '+f(c.cold_misses,0)
+    });
+    $('reuseStats').innerHTML=rows(Object.entries(c.reuse_ends||{}).map(([k,v])=>[k.replace(/_/g,' '),f(v,0)]));
+    $('draftStats').innerHTML=rows({
+      'Drafted / accepted':f(m.drafted_tokens,0)+' / '+f(m.accepted_draft_tokens,0),
+      'Acceptance rate':pct(m.draft_acceptance_rate)+' %',
+      'Tokens per decode cycle':f((m.decode_output_tokens||0)/Math.max(1,sc.decode_batches||1),2),
+      'Draft context':JSON.stringify(d.draft_context||{}).slice(0,180),
+      'Verify rows':d.verify_rows||'—'
+    });
+    const idc=(d.identity||{}).cache||{},idk=(d.identity||{}).kv||{};
+    $('identityStats').innerHTML=rows({
+      'Instance':ins.id||'—','Model':ins.model||'—','Host':(ins.host||'—')+':'+(ins.port||'—'),
+      'Cache dtype':idc.dtype||'—','KV format':idk.format||'—','KV quantization':idk.quantization||'—',
+      'KV scale type':idk.scale_type||'—','KV layout':(idk.key_layout||'—')+' / '+(idk.value_layout||'—'),
+      'GPU':(dev.device_name||'—')+' · family '+(dev.apple_gpu_family||'—')+' · '+(dev.gpu_core_count||'—')+' cores',
+      'macOS':dev.macos_version||'—','Physical memory':giB(dev.physical_memory_bytes)+' GiB'
+    });
+    $('reqCounters').innerHTML=rows({
+      'Submitted':rq.submitted||0,'Completed':rq.completed||0,'Cancelled':rq.cancelled||0,
+      'Timed out':rq.timed_out||0,'Failed':rq.failed||0,'Active now':(d.active_requests||[]).length
+    });
+    $('diagStats').innerHTML=rows({
+      'Ready':d.ready?'yes':'no','Metal healthy':(d.metal||{}).healthy?'yes':'no',
+      'Metal pipelines created while serving':(d.metal||{}).pipelines_created_while_serving||0,
+      'Transport ready / recovering / stopped':(d.transport||{}).ready+' / '+(d.transport||{}).recovering+' / '+(d.transport||{}).stopped,
+      'Transport restarts / pending':(d.transport||{}).restarts+' / '+(d.transport||{}).pending,
+      'Console dropped lines':(d.console||{}).dropped_lines||0,
+      'Warmup prepared steps':(d.warmup||{}).prepared_steps||0,
+      'Capabilities':Array.isArray(d.capabilities)?d.capabilities.join(', '):'—'
+    });
+    const q=($('promFilter').value||'').toLowerCase();
+    const show=prom.filter(([k])=>k.toLowerCase().includes(q));
+    $('promCount').textContent=show.length+' / '+prom.length;
+    $('promBody').innerHTML=show.slice(0,400).map(([k,v])=>'<tr><td class="mono">'+esc(k)+'</td><td class="mono">'+esc(v)+'</td></tr>').join('')||'<tr><td colspan="2" class="empty">No matching metrics</td></tr>';
+  }catch(e){$('err').style.display='block';$('err').textContent='Splash is not answering /status and /metrics ('+e.message+').'}
+}
+apiKey.addEventListener('change',tick);
+$('promFilter').oninput=tick;tick();start();
+</script></body></html>

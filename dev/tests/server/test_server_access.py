@@ -390,6 +390,8 @@ class ServerAccessTests(unittest.TestCase):
             for path in (
                 "/",
                 "/index.html?test=1",
+                "/dashboard",
+                "/dashboard/?test=1",
                 "/favicon.ico",
                 *server.CHAT_ASSETS,
             ):
