@@ -30,6 +30,7 @@ empty; Messages requires it.
 | `GET /health` | 200 while the server answers; public |
 | `GET /ready` | 200 while the server takes requests, else 503; public |
 | `GET /` | The chat page; public, off with `--no-webui` |
+| `GET /dashboard` | The metrics dashboard; public, off with `--no-webui` |
 
 ## Request fields
 
