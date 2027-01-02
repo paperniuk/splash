@@ -554,6 +554,246 @@ Splash.new(Pathname(ARGV[1]), Pathname(ARGV[2])).install
                 )
                 self.assertEqual(result.stdout, "new/model\n")
 
+    def test_formula_version_maps_the_m1_tag(self):
+        # Homebrew strips "-m1" as a suffix: 1.9.3-m1 parses as 1, and both
+        # 1.9.3-m1.1 and 1.9.2-m1.1 as 1.1, so the formula drops it itself.
+        for tag, declared in (
+            ("1.9.3-m1", "1.9.3"),
+            ("1.9.3-m1.1", "1.9.3.1"),
+            ("1.9.3-m1.10", "1.9.3.10"),
+            ("1.10.0-m1", "1.10.0"),
+        ):
+            self.assertEqual(package.formula_version(tag, "splash-m1"), declared)
+        self.assertEqual(package.formula_version("1.9.3", "splash"), "1.9.3")
+        for tag in ("1.9.3", "1.9-m1", "1.9.3-m2", "1.9.3-m1x"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                package.formula_version(tag, "splash-m1")
+
+    def test_m1_formula_names_the_command_and_declares_the_mapped_version(self):
+        text = package.formula(
+            "1.9.3-m1",
+            "https://example.org/splash-1.9.3-m1.tar.gz",
+            "a" * 64,
+            "26.4",
+            command="splash-m1",
+            repository="paperniuk/splash",
+        )
+        self.assertIn("class SplashM1 < Formula", text)
+        self.assertIn("class SplashM1MacOSRequirement < Requirement", text)
+        self.assertIn("depends_on SplashM1MacOSRequirement", text)
+        self.assertIn('homepage "https://github.com/paperniuk/splash"', text)
+        self.assertIn('version "1.9.3"', text)
+        self.assertIn('url "https://example.org/splash-1.9.3-m1.tar.gz"', text)
+        self.assertIn('chmod 0755, bin/"splash-m1"', text)
+        self.assertIn('(zsh_completion/"_splash-m1").write zsh', text)
+        self.assertIn('(bash_completion/"splash-m1").write bash', text)
+        self.assertIn('(fish_completion/"splash-m1.fish").write fish', text)
+        self.assertIn("splash-m1 serve --model", text)
+        self.assertNotIn("install_symlink", text)
+        # The default formula keeps upstream's shape: no declared version.
+        default = package.formula(
+            "1.0", "https://example.org/release.tar.gz", "a" * 64, "26.4"
+        )
+        self.assertIn("class Splash < Formula", default)
+        self.assertNotIn('version "', default)
+
+    def test_formula_only_writes_the_formula_for_a_published_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checksum = "b" * 64
+            with (
+                mock.patch.object(package, "ROOT", root),
+                mock.patch.object(
+                    package.subprocess,
+                    "run",
+                    side_effect=AssertionError("formula-only builds nothing"),
+                ),
+                mock.patch("sys.stdout"),
+            ):
+                package.main(
+                    [
+                        "--version",
+                        "1.9.3-m1",
+                        "--macos-min",
+                        "26.4",
+                        "--command",
+                        "splash-m1",
+                        "--repository",
+                        "paperniuk/splash",
+                        "--formula-only",
+                        "--sha256",
+                        checksum,
+                    ]
+                )
+            text = (root / "dist/splash-m1.rb").read_text()
+            self.assertIn(
+                'url "https://github.com/paperniuk/splash/releases/download/'
+                '1.9.3-m1/splash-1.9.3-m1-arm64-macos26.tar.gz"',
+                text,
+            )
+            self.assertIn(f'sha256 "{checksum}"', text)
+            self.assertIn('version "1.9.3"', text)
+            self.assertFalse(
+                (root / "dist/splash-1.9.3-m1-arm64-macos26.tar.gz").exists()
+            )
+
+    def test_formula_only_rejects_a_missing_checksum_or_a_non_m1_tag(self):
+        base = ["--macos-min", "26.4", "--command", "splash-m1", "--formula-only"]
+        for arguments, problem in (
+            ([*base, "--version", "1.9.3-m1"], "--sha256"),
+            (
+                [*base, "--version", "1.9.3", "--sha256", "c" * 64],
+                "not an m1 release tag",
+            ),
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(package, "ROOT", Path(temporary)),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    with self.assertRaises(SystemExit):
+                        package.main(arguments)
+                self.assertIn(problem, stderr.getvalue())
+
+    @unittest.skipUnless(shutil.which("ruby"), "Ruby is needed to exercise the formula")
+    def test_m1_formula_installs_renamed_completions(self):
+        with tempfile.TemporaryDirectory(prefix="splash m1 formula ") as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            assets = source / "install/completions"
+            assets.mkdir(parents=True)
+            for name in ("_splash", "splash.bash", "splash.fish"):
+                shutil.copy(package.ROOT / "install/completions" / name, assets / name)
+            prefix = root / "prefix"
+            prefix.mkdir()
+            opt = root / "opt"
+            formula = root / "splash-m1.rb"
+            formula.write_text(
+                package.formula(
+                    "1.9.3-m1",
+                    "https://example.org/splash.tar.gz",
+                    "a" * 64,
+                    "26.4",
+                    command="splash-m1",
+                    repository="paperniuk/splash",
+                )
+            )
+            driver = r"""
+require "fileutils"
+require "pathname"
+class Pathname
+  def install(files)
+    mkpath
+    FileUtils.cp_r(files, to_s)
+  end
+end
+module MacOS
+  def self.full_version; "26.4"; end
+end
+class Requirement
+  def self.fatal(*args); end
+  def self.satisfy(*args, &block); end
+end
+class Formula
+  [:desc, :homepage, :url, :version, :sha256, :license, :preserve_rpath, :depends_on, :test].each do |name|
+    define_singleton_method(name) { |*args, &block| }
+  end
+  attr_reader :libexec, :opt_libexec, :bin, :zsh_completion, :bash_completion, :fish_completion
+  def initialize(prefix, opt)
+    @libexec = prefix/"libexec"
+    @opt_libexec = opt/"libexec"
+    @bin = prefix/"bin"
+    @bin.mkpath
+    @zsh_completion = prefix/"share/zsh/site-functions"
+    @bash_completion = prefix/"etc/bash_completion.d"
+    @fish_completion = prefix/"share/fish/vendor_completions.d"
+    [@zsh_completion, @bash_completion, @fish_completion].each(&:mkpath)
+  end
+  def chmod(mode, path); File.chmod(mode, path); end
+end
+load ARGV[0]
+SplashM1.new(Pathname(ARGV[1]), Pathname(ARGV[2])).install
+"""
+            subprocess.run(
+                ["ruby", "-e", driver, str(formula), str(prefix), str(opt)],
+                cwd=source,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            zsh = (prefix / "share/zsh/site-functions/_splash-m1").read_text()
+            bash = (prefix / "etc/bash_completion.d/splash-m1").read_text()
+            fish = (
+                prefix / "share/fish/vendor_completions.d/splash-m1.fish"
+            ).read_text()
+            self.assertIn("#compdef splash-m1", zsh)
+            self.assertIn("compdef _splash_m1 splash-m1", zsh)
+            self.assertIn("complete -F _splash_m1 splash-m1", bash)
+            self.assertIn("complete -c splash-m1", fish)
+            self.assertIn("_splash_m1_completion_source", zsh)
+            self.assertIn("__splash_m1_models", fish)
+            for text in (zsh, bash, fish):
+                # No bare splash token remains; splash-m1 keeps its own.
+                self.assertNotRegex(text, r"\bsplash\b(?!-)")
+            self.assertNotIn("_splash_completion_source", zsh)
+            self.assertNotIn("_splash_completion_source", bash)
+            self.assertNotIn("__splash_models", fish)
+
+    def test_brew_check_uses_the_command_name_and_mapped_version(self):
+        for stable, problem in (
+            ("1.9.3", "formula has no bottle"),
+            ("1.9.3-m1", "formula version does not match"),
+        ):
+            with (
+                self.subTest(stable=stable),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                (root / "splash-m1.rb").write_text("fixture")
+                (root / "Formula").mkdir()
+                calls = []
+
+                def run(command, *, env, **kwargs):
+                    _, action, *args = command
+                    calls.append((action, *args))
+                    if action == "info":
+                        info = {"formulae": [{"versions": {"stable": stable}}]}
+                        return subprocess.CompletedProcess(
+                            command, 0, stdout=json.dumps(info)
+                        )
+                    output = str(root)
+                    if action == "commands":
+                        output = "install\ntrust\n"
+                    return subprocess.CompletedProcess(command, 0, stdout=output)
+
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(package_brew.subprocess, "run", run),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    with self.assertRaises(SystemExit):
+                        package_brew.main(
+                            [
+                                "check",
+                                "--version",
+                                "1.9.3-m1",
+                                "--command",
+                                "splash-m1",
+                                "--dist",
+                                tmp,
+                            ]
+                        )
+                self.assertIn(problem, stderr.getvalue())
+                self.assertTrue((root / "Formula/splash-m1.rb").is_file())
+                tap = calls[-1][1]
+                self.assertEqual(calls[-1][0], "untap")
+                trusts = [call for call in calls if call[0] == "trust"]
+                self.assertEqual(trusts, [("trust", "--formula", f"{tap}/splash-m1")])
+
 
 class InstallerTests(unittest.TestCase):
     def setUp(self):

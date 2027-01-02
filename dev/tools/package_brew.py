@@ -48,13 +48,16 @@ def main(argv=None):
     release = argparse.ArgumentParser(add_help=False)
     release.add_argument("--version", required=True)
     release.add_argument("--dist", type=Path, default=ROOT / "dist")
+    release.add_argument(
+        "--command", default="splash", help="command the formula installs"
+    )
     actions = parser.add_subparsers(dest="action", required=True)
     build = actions.add_parser("build", parents=[release])
     build.add_argument("--macos-min", required=True, help="minimum macOS, e.g. 26.4")
     actions.add_parser("check", parents=[release])
     args = parser.parse_args(argv)
     dist = args.dist.resolve()
-    formula_file = dist / "splash.rb"
+    formula_file = dist / f"{args.command}.rb"
     if not formula_file.is_file():
         parser.error(f"missing {formula_file}; run make package first")
     # Keep the temporary formula's trust entry out of the user's configuration.
@@ -65,23 +68,28 @@ def main(argv=None):
 def run(parser, args, dist, formula_file, brew):
     cellar = Path(brew("--cellar", capture=True).strip())
     prefix = Path(brew("--prefix", capture=True).strip())
-    if (cellar / "splash").exists() or os.path.lexists(prefix / "bin/splash"):
+    if (cellar / args.command).exists() or os.path.lexists(
+        prefix / "bin" / args.command
+    ):
         parser.error(
             "Splash is already installed; use a release machine without an existing installation"
         )
 
     tap = f"splash-check/package-{uuid.uuid4().hex[:8]}"
-    name = f"{tap}/splash"
+    name = f"{tap}/{args.command}"
     brew("tap-new", "--no-git", tap)
     try:
         tap_formula = (
-            Path(brew("--repository", tap, capture=True).strip()) / "Formula/splash.rb"
+            Path(brew("--repository", tap, capture=True).strip())
+            / f"Formula/{args.command}.rb"
         )
         shutil.copyfile(formula_file, tap_formula)
         if "trust" in brew("commands", "--quiet", capture=True).split():
             brew("trust", "--formula", name)
         info = json.loads(brew("info", "--json=v2", name, capture=True))["formulae"][0]
-        if info["versions"]["stable"] != args.version:
+        if info["versions"]["stable"] != package.formula_version(
+            args.version, args.command
+        ):
             parser.error("formula version does not match --version")
 
         if args.action == "build":
@@ -141,7 +149,7 @@ def run(parser, args, dist, formula_file, brew):
                 raise RuntimeError("Homebrew fell back to a source installation")
             # Not `brew test`, which needs a toolchain.
             help_text = subprocess.check_output(
-                [prefix / "bin/splash", "--help"], text=True
+                [prefix / "bin" / args.command, "--help"], text=True
             )
             if "serve" not in help_text:
                 raise RuntimeError("installed launcher did not list serve")
@@ -150,7 +158,7 @@ def run(parser, args, dist, formula_file, brew):
             )
     finally:
         try:
-            if (cellar / "splash").exists():
+            if (cellar / args.command).exists():
                 brew("uninstall", "--formula", name)
         finally:
             brew("untap", tap)
