@@ -1809,7 +1809,10 @@ matrix operations. Later families never take them.
   affine units split alike at every width, so that a row's sums do not change
   with the lanes beside it. Q4_K loads as stored, never in uniform planes
   (`model::readingValues`), and has kernels for three to eight rows
-  (`eightRowQ4k`) with the register tile's bits.
+  (`eightRowQ4k`) with the register tile's bits. The formats the register tile looks up
+  (IQ1_M, IQ2, IQ3) run a loop of their own there (`lookup_rows`), which takes a chunk's
+  signs by xor and its scale beside the weights: a cycle of Muse Glimmer's 3.1-bit Ora
+  GGUF fell from 187.5 to 143.6 ms on an M2 Pro.
 - **Attention.** The register tile (`AttentionTile::Register`) runs dense, sparse
   and relative attention. A dense prompt attends in pieces of about 2^23
   row-history pairs (`prefillAttentionPieceTiles`), so that no dispatch holds up

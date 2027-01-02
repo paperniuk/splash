@@ -85,38 +85,8 @@ template <class F, bool F32>
 using OperandType = metal::conditional_t<!F32, bfloat, metal::conditional_t<F::Kind == QuantFloat16, float, half>>;
 // The pair table's entries: as the operand, half for fp32 operands (no codebook format has them).
 template <class F, bool F32> using LutPair = vec<metal::conditional_t<F32, half, bfloat>, 2>;
-// The grids whose F32 instances read their magnitudes as half pairs from the pair table: entry e's four at lut[2e]
-// and lut[2e + 1], so the operand is a load instead of four byte-to-half conversions, and index(q) the entries of
-// pairs 0, 1 (x) and 2, 3 (y). On an M2 Max this takes 12-14% off the 27B's IQ3_S and IQ3_XXS projections at one
-// lane and 2-9% at two to four.
-template <uint Id> struct HalfGridOf { static constexpr constant uint Entries = 0; };
-template <> struct HalfGridOf<GGUF_FMT_IQ3S> {
-  static constexpr constant uint Entries = 512;
-  static uint word(uint e) { return kIQ3SGrid[e]; }
-};
-template <> struct HalfGridOf<GGUF_FMT_IQ3XXS> {
-  static constexpr constant uint Entries = 256;
-  static uint word(uint e) { return kIQ3XXSGrid[e]; }
-};
-template <class F> using HalfGrid = HalfGridOf<F::Id>;
-// The pair table's entries: a codebook's pairs, an F32 instance's half grid, or none.
-template <class F, bool F32>
-constant constexpr uint kLutEntries = F::Kind == QuantCodebook ? kQuantPairTableEntries
-                                      : F32 && HalfGrid<F>::Entries ? 2 * HalfGrid<F>::Entries
-                                                                    : 1;
-// Fills the pair table (quant_pair_table, or the half grid); called by all threads of the threadgroup.
-template <class F, bool F32, class T> inline void lut_table(threadgroup T *lut, uint thread_index, uint threads) {
-  if constexpr (F32 && HalfGrid<F>::Entries) {
-    for (uint e = thread_index; e < HalfGrid<F>::Entries; e += threads) {
-      const uchar4 m = as_type<uchar4>(HalfGrid<F>::word(e));
-      lut[2 * e] = T(half(m[0]), half(m[1]));
-      lut[2 * e + 1] = T(half(m[2]), half(m[3]));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  } else {
-    quant_pair_table<F>(lut, thread_index, threads);
-  }
-}
+// The pair table's entries: a codebook's pairs, or none.
+template <class F> constant constexpr uint kLutEntries = F::Kind == QuantCodebook ? kQuantPairTableEntries : 1;
 // The activation operand: the table's bf16, or on Apple7/8 its fp32 (Table16F), which enters the MMA as it is.
 template <bool F32> using InputType = metal::conditional_t<F32, float, bfloat>;
 template <bool F32> using TableElem = InputType<F32>;
@@ -137,17 +107,9 @@ inline vec<OperandType<F, true>, 2> operand_f32_value(typename F::Chunk ch, uint
   } else if constexpr (F::Kind == QuantFloat8) {
     const uint2 v = F::values(ch);
     return quant_e4m3_pair(quant_byte_pairs(((f < 2 ? v.x : v.y) >> (16 * (f & 1))) & 0xFFFFu).x);
-  } else if constexpr (F::Kind == QuantFloat16) {
+  } else {
     static_assert(is_same_v<typename F::Value, bfloat>, "the register tile takes bf16 values only");
     return float2(as_type<bfloat2>(F::values(ch)[f]));
-  } else if constexpr (HalfGrid<F>::Entries != 0) {
-    const uint2 e = F::words(ch);
-    const half2 v = lut[2 * (f < 2 ? e.x : e.y) + (f & 1)];
-    return select(v, -v, F::negated(ch, f));
-  } else {
-    const uint2 e = F::words(ch);
-    const half2 v = as_type<half2>(F::halves(f < 2 ? e.x : e.y)[f & 1]);
-    return select(v, -v, F::negated(ch, f));
   }
 }
 // Apple7/8's table holds the inputs of odd pairs at 1/16 of their value (gguf_sgmatrix.h write_input), so every F32
@@ -918,6 +880,258 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
   prepare_table_f(input, table, sums, width, tg, sg, lane);
 }
 
+// The formats decoded by lookups (IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M) on Apple7/8, in the shape of eight_rows
+// below: a lane reads the eight weights of its chunk as two table words of four half operands, which take their signs by
+// xor, and closes each chain by the scale found beside them, without coefficient staging or its barriers. On an M2 Pro
+// the 19968 x 6656 gate/up pair in IQ3_S took 1.06 ms at eight rows, against 1.45 by decode.
+namespace gguf_sg {
+// fn(0) ... fn(Count - 1) as straight code, which `#pragma unroll` does not promise.
+template <uint Count, class Fn> __attribute__((always_inline)) inline void repeat(Fn fn) {
+  if constexpr (Count > 1) repeat<Count - 1>(fn);
+  fn(Count - 1);
+}
+// The sign bits at 15 and 31 of a table word's two pairs, from bits 0..3.
+constexpr uint2 lookup_signs(uint s) { return uint2((s & 1) << 15 | (s & 2) << 30, (s & 4) << 13 | (s & 8) << 28); }
+// The 1 + 2 scale of bits 0..3 and 16..19, times 2^-24: a subnormal half needs no conversion.
+inline float2 lookup_scales(uint scales) { return float2(as_type<half2>((scales & 0x000F000Fu) << 1 | 0x00010001u)); }
+inline float2 lookup_scale(uint scale) { return float2(as_type<half>(ushort(scale << 1 | 1))); }
+// The word at a byte offset: the shift and mask that find an index leave it in place for one.
+inline uint2 lookup_word(threadgroup const uint2 *table, uint bytes) {
+  return *reinterpret_cast<threadgroup const uint2 *>(reinterpret_cast<threadgroup const uchar *>(table) + bytes);
+}
+// What a lane reads of a 32-input group: where the table holds its two words (a byte offset, or with Ternary an index);
+// their sign bits (IQ1_M's: which of the words take the negative delta); and the scales of inputs 0..15 and 16..31.
+struct LookupChunk { uint2 word; uint4 signs; float2 scales; };
+
+// By format, or no Words where the format takes decode. Words: table words, the grid's entries in halves of four
+// elements. Ternary: where a word takes three values (IQ1_M's times two deltas), the table holds it as their index in
+// base 3 and those 81 (162) operands, which leaves room for more threadgroups; else its operands. Signs: sign words, of
+// four bits or of both halves of a 7-bit sign index. Unit: 2^24 over the format's divisor of d (1 + 2 scale). load
+// reads chunk c of a column's 32-input group `at`, the `group`th of its meta unit.
+template <class F> struct Lookup { enum : uint { Words = 0, Ternary = 0, Signs = 0 }; };
+template <> struct Lookup<FmtIQ3S> {
+  enum : uint { Words = 512, Ternary = 0, Signs = 16 };
+  static constexpr constant float Unit = 0x1p24f;
+  static LookupChunk load(device uchar *w0, device uchar *w1, uint2, uint at, uint, uint c,
+                          threadgroup const uint2 *signs) {
+    const uint low = reinterpret_cast<device ushort *>(w0)[at * 6 + c], s = w0[at * 12 + 8 + c],
+               high = reinterpret_cast<device ushort *>(w1)[at], top = high >> (2 * c);
+    return {uint2((low << 3 & 0x7F8) | (top << 11 & 0x800), (low >> 5 & 0x7F8) | (top << 10 & 0x800)),
+            uint4(lookup_word(signs, s << 3 & 0x78), lookup_word(signs, s >> 1 & 0x78)), lookup_scale(high >> 8)};
+  }
+};
+// IQ3_XXS and IQ2_XXS, whose groups end in a word of sign indices and their scale.
+inline LookupChunk lookup_xxs(uint2 word, uint tail, uint c) {
+  const uint s = quant_xxs_signs(tail) >> (4 * (c & 1) + (c >> 1));
+  return {word, uint4(s << 15, s << 7, s << 13, s << 5) & 0x80008000u, lookup_scale(tail & 0xF)};
+}
+template <> struct Lookup<FmtIQ3XXS> {
+  enum : uint { Words = 256, Ternary = 0, Signs = 0 };
+  static constexpr constant float Unit = 0x1p22f;
+  static LookupChunk load(device uchar *w0, device uchar *, uint2, uint at, uint, uint c, threadgroup const uint2 *) {
+    const uint q = reinterpret_cast<device ushort *>(w0)[at * 6 + c];
+    return lookup_xxs(uint2(q << 3 & 0x7F8, q >> 5 & 0x7F8), reinterpret_cast<device uint *>(w0)[at * 3 + 2], c);
+  }
+};
+template <> struct Lookup<FmtIQ2XXS> {
+  enum : uint { Words = 512, Ternary = 0, Signs = 0 };
+  static constexpr constant float Unit = 0x1p21f;
+  static LookupChunk load(device uchar *w0, device uchar *, uint2, uint at, uint, uint c, threadgroup const uint2 *) {
+    const uint q = reinterpret_cast<device ushort *>(w0)[at * 4 + (c >> 1)];
+    return lookup_xxs(uint2(q << 4 & 0xFF0, q >> 4 & 0xFF0) | 8 * (c & 1),
+                      reinterpret_cast<device uint *>(w0)[at * 2 + 1], c);
+  }
+};
+template <> struct Lookup<FmtIQ2XS> {
+  enum : uint { Words = 1024, Ternary = 81, Signs = 256 };
+  static constexpr constant float Unit = 0x1p21f;
+  static LookupChunk load(device uchar *w0, device uchar *w1, uint2, uint at, uint, uint c,
+                          threadgroup const uint2 *signs) {
+    device const ushort *q = reinterpret_cast<device const ushort *>(w0);
+    const uint i = at * 4 + (c >> 1), a = q[i], b = q[i + 2], h = c & 1, scales = w1[at];
+    return {uint2(a << 1 & 0x3FE, b << 1 & 0x3FE) | h,
+            uint4(lookup_word(signs, (a >> 5 & 0x7F0) | 8 * h), lookup_word(signs, (b >> 5 & 0x7F0) | 8 * h)),
+            lookup_scales(scales | scales << 12)};
+  }
+};
+template <> struct Lookup<FmtIQ2S> {
+  enum : uint { Words = 2048, Ternary = 81, Signs = 16 };
+  static constexpr constant float Unit = 0x1p21f;
+  static LookupChunk load(device uchar *w0, device uchar *w1, uint2, uint at, uint, uint c,
+                          threadgroup const uint2 *signs) {
+    const uint l = c >> 1, h = c & 1, high = reinterpret_cast<device ushort *>(w1)[at], top = high >> (2 * l);
+    const uint2 q = reinterpret_cast<device uint2 *>(w0)[at] >> (8 * l);
+    const uint s = q.y >> (4 * h);
+    return {uint2((q.x << 1 & 0x1FE) | (top << 9 & 0x600), (q.x >> 15 & 0x1FE) | (top << 5 & 0x600)) | h,
+            uint4(lookup_word(signs, s << 3 & 0x78), lookup_word(signs, s >> 13 & 0x78)),
+            lookup_scales(high >> 8 | high << 4)};
+  }
+};
+template <> struct Lookup<FmtIQ1M> {
+  enum : uint { Words = 4096, Ternary = 162, Signs = 0 };
+  static constexpr constant float Unit = 0x1p21f;
+  static LookupChunk load(device uchar *w0, device uchar *w1, uint2 meta, uint at, uint group, uint c,
+                          threadgroup const uint2 *) {
+    const uint l = c >> 1, q = reinterpret_cast<device uint *>(w0)[at] >> (8 * l),
+               high = uint(reinterpret_cast<device ushort *>(w1)[at]) >> (4 * l),
+               scales = (group < 4 ? meta.x : meta.y) >> (16 * (group >> 1 & 1) + 6 * (group & 1));
+    return {uint2((q << 1 & 0x1FE) | (high << 9 & 0xE00), (q >> 15 & 0x1FE) | (high << 1 & 0xE00)) | (c & 1),
+            uint4(high >> 3 & 1, high >> 11 & 1, 0, 0), lookup_scales((scales & 7) | (scales << 13 & 0x70000))};
+  }
+};
+template <class F> constant constexpr bool kLookupRows = Lookup<F>::Words != 0;
+// The table, in uint2s: words of operands or bytes of indices, those indices' operands, then the sign words.
+template <class F> constant constexpr uint kLookupOperands = Lookup<F>::Ternary ? Lookup<F>::Words / 8 : 0;
+template <class F>
+constant constexpr uint kLookupSigns = Lookup<F>::Ternary ? kLookupOperands<F> + Lookup<F>::Ternary : Lookup<F>::Words;
+// What a threadgroup holds: the lookups' table, or the staged coefficients of decode.
+template <class F>
+constant constexpr uint kLookupTable = kLookupRows<F> ? kLookupSigns<F> + uint(Lookup<F>::Signs) : 1;
+template <class F> constant constexpr uint kStagedCoefs = kLookupRows<F> ? 1 : kCoefs<F, true>;
+// Operands of odd pairs are 16 times their values, as operand_f32's.
+inline uint2 lookup_operands(float4 v) { return as_type<uint2>(half4(v * float4(1, 1, 16, 16))); }
+// Called by all threads of the threadgroup.
+template <class F> inline void lookup_fill(threadgroup uint2 *table, uint tid) {
+  typedef Lookup<F> T;
+  constexpr uint threads = GGUF_REGISTER_THREADS;
+  if constexpr (T::Ternary != 0) {
+    constexpr uint4 powers = uint4(1, 3, 9, 27);
+    const auto index = [&](uint4 values) { return values.x + 3 * values.y + 9 * values.z + 27 * values.w; };
+    for (uint i = tid; i < T::Words / 2; i += threads) {
+      uint4 a, b;   // the values of the entry's halves, 0..2
+      if constexpr (F::Id == GGUF_FMT_IQ1M) {
+        a = uint4(as_type<uchar4>(kIQ1SGrid[i] & 0x0F0F0F0Fu));
+        b = uint4(as_type<uchar4>(kIQ1SGrid[i] >> 4 & 0x0F0F0F0Fu));
+      } else {
+        a = uint4(as_type<uchar4>(F::bytes(2 * i))) / 17;   // of 8, 25 and 43
+        b = uint4(as_type<uchar4>(F::bytes(2 * i + 1))) / 17;
+      }
+      reinterpret_cast<threadgroup ushort *>(table)[i] = ushort(index(a) | index(b) << 8);
+    }
+    for (uint i = tid; i < T::Ternary; i += threads) {
+      const int4 v = int4(i % 81 / powers % 3);
+      const int4 operand = F::Id == GGUF_FMT_IQ1M ? 8 * v - 8 + (i < 81 ? 1 : -1) : 8 + 17 * v + v / 2;
+      table[kLookupOperands<F> + i] = lookup_operands(float4(operand));
+    }
+  } else {
+    for (uint i = tid; i < T::Words; i += threads)
+      table[i] = lookup_operands(float4(as_type<uchar4>(F::bytes(i))));
+  }
+  for (uint i = tid; i < T::Signs; i += threads)
+    table[kLookupSigns<F> + i] = lookup_signs(T::Signs == 16 ? i : quant_signs7(i / 2) >> (4 * (i % 2)));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+// The operands of pairs 0..3.
+template <class F> inline uint4 lookup_pairs(threadgroup const uint2 *table, LookupChunk q) {
+  if constexpr (Lookup<F>::Ternary != 0) {
+    threadgroup const uchar *index = reinterpret_cast<threadgroup const uchar *>(table);
+    threadgroup const uint2 *operands = table + kLookupOperands<F>;
+    if constexpr (F::Id == GGUF_FMT_IQ1M)
+      return uint4(operands[index[q.word.x] + 81 * q.signs.x], operands[index[q.word.y] + 81 * q.signs.y]);
+    else return uint4(operands[index[q.word.x]], operands[index[q.word.y]]) ^ q.signs;
+  } else {
+    return uint4(lookup_word(table, q.word.x), lookup_word(table, q.word.y)) ^ q.signs;
+  }
+}
+
+// One threadgroup of decode, or with Pair of decode_fragment_paired: two fragments of eight columns a simdgroup, the
+// pair's first the gate's (g0, g1, gm) and its second the up's (u0, u1, um).
+template <class F, uint L, bool Pair, class Out>
+__attribute__((always_inline)) inline void
+lookup_rows(device const float *values, device uchar *g0, device uchar *g1, device uchar *gm, device uchar *u0,
+            device uchar *u1, device uchar *um, device Out *out, device coherent(device) float *partials,
+            device atomic_uint *counters, device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg,
+            uint tid, uint sg, uint lane, threadgroup const uint2 *words, threadgroup uint *arrival) {
+  constexpr uint Columns = Pair ? 1 : 2, N = 2, Step = 2, Row = QUANT_TILE_ROWS;
+  device const vec<float, 8> *table = reinterpret_cast<device const vec<float, 8> *>(values);
+  const auto l = sgmatrix::lane_map(lane);
+  const uint base = (tg.x * 4 + sg) * 8 * Columns, c = l.fn / 2, K = p.input_size;
+  const uint units = K / 256, splits = p.splits, stride = p.out_stride;
+  const uint first = tg.y * units / splits, last = (tg.y + 1) * units / splits;
+  uint groupAt[N], metaAt[N];
+  repeat<N>([&](uint t) {
+    const uint column = base + l.fm + 8 * (Pair ? 0 : t), tile = column / Row * units;
+    groupAt[t] = tile * 8 * Row + column % Row;
+    metaAt[t] = tile * Row + column % Row;
+  });
+  float2 acc[L][N] = {};
+  for (uint unit = first; unit < last; ++unit) {
+    float d[N];
+    uint2 meta[N] = {};
+    repeat<N>([&](uint t) {
+      device uchar *at = (Pair && t ? um : gm) + (metaAt[t] + unit * Row) * F::MetaBytes;
+      if constexpr (F::Id == GGUF_FMT_IQ1M) {
+        // The half lies in the top nibbles of the unit's four words of scales.
+        const uint2 m = meta[t] = *reinterpret_cast<device const uint2 *>(at);
+        const uint low = (m.x >> 12 & 0xF) | (m.x >> 24 & 0xF0), high = (m.y >> 4 & 0xF00) | (m.y >> 16 & 0xF000);
+        d[t] = as_type<half>(ushort(low | high));
+      } else {
+        d[t] = *reinterpret_cast<device const half *>(at);
+      }
+      d[t] *= Lookup<F>::Unit;
+    });
+#pragma clang loop unroll(disable)
+    for (uint from = 0; from < 8; from += Step) {
+      repeat<Step>([&](uint j) __attribute__((always_inline)) {
+        const uint group = unit * 8 + from + j;
+        uint4 a[N];
+        float2 s[N];
+        repeat<N>([&](uint t) __attribute__((always_inline)) {
+          const LookupChunk q = Lookup<F>::load(Pair && t ? u0 : g0, Pair && t ? u1 : g1, meta[t],
+                                                groupAt[t] + group * Row, from + j, c, words + kLookupSigns<F>);
+          a[t] = lookup_pairs<F>(words, q);
+          s[t] = d[t] * q.scales;
+        });
+        repeat<L>([&](uint r) __attribute__((always_inline)) {
+          const vec<float, 8> x = table[r * K + (group * 8 + l.fm) * 4 + c];
+          float2 dot[N] = {};
+          repeat<4>([&](uint f) __attribute__((always_inline)) {
+            if (F::Group == 16 && f == 2)
+              repeat<N>([&](uint t) { acc[r][t] = fma(dot[t], s[t].x, acc[r][t]); dot[t] = 0; });
+            const float2 b = reinterpret_cast<thread const float2 *>(&x)[f];
+            repeat<N>([&](uint t) { sgmatrix::mma_mixed(dot[t], as_type<half2>(a[t][f]), b); });
+          });
+          repeat<N>([&](uint t) { acc[r][t] = fma(dot[t], s[t].y, acc[r][t]); });
+        });
+      });
+    }
+  }
+  const uint column0 = p.out_offset + tg.x * 32 * Columns;
+  const auto store = [&](uint row, uint column, float v, float up) {
+    const ulong at = ulong(row) * stride + column0 + column;
+    if constexpr (Pair) out[at] = Out(float(bfloat(up)) * splash_silu(float(bfloat(v))));
+    else gguf_decode_store(reinterpret_cast<device bfloat *>(out), v, aux, at, epilogue);
+  };
+  if (splits == 1) {
+    repeat<L>([&](uint r) {
+      repeat<2>([&](uint i) {
+        if constexpr (Pair) store(8 * r + l.fn + i, sg * 8 + l.fm, acc[r][0][i], acc[r][1][i]);
+        else repeat<N>([&](uint t) { store(8 * r + l.fn + i, sg * 16 + t * 8 + l.fm, acc[r][t][i], 0); });
+      });
+    });
+    return;
+  }
+  // As decode's and decode_fragment_paired's: [lane][tensor][split][8 rows][columns].
+  constexpr uint Tensors = Pair ? 2 : 1;
+  const auto partial = [&](uint s, uint row, uint column, uint tensor) {
+    return partials + (((ulong(row / 8) * Tensors + tensor) * splits + s) * 8 + row % 8) * stride + column0 + column;
+  };
+  repeat<L>([&](uint r) {
+    repeat<N>([&](uint t) {
+      const uint column = sg * 8 * Columns + l.fm + (Pair ? 0 : t * 8);
+      repeat<2>([&](uint i) { *partial(tg.y, 8 * r + l.fn + i, column, Pair ? t : 0) = acc[r][t][i]; });
+    });
+  });
+  device atomic_uint *counter = counters + column0 / (32 * Columns);
+  if (!split_arrive_last(counter, splits, tid, arrival)) return;
+  if constexpr (Pair) split_add<32, 8 * L, GGUF_REGISTER_THREADS, 2>(splits, 8 * L, tid, partial, store);
+  else
+    split_add<64, 8 * L, GGUF_REGISTER_THREADS>(splits, 8 * L, tid, partial,
+                                                [&](uint row, uint column, float v) { store(row, column, v, 0); });
+  split_release(counter, tid);
+}
+} // namespace gguf_sg
+
 // Apple7/8's F32 instances (gguf_decode_sgf_*) of each format in F32Format's view, with each epilogue as above, and
 // their one-pass gate/up (_gu): grid {columns / 32, splits}, each simdgroup's fragment nf=0 is 8 gate columns, nf=1
 // the same 8 up columns.
@@ -930,13 +1144,21 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
                    constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
                    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],        \
                    uint lane [[thread_index_in_simdgroup]]) {                                                   \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
+    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F>];                                         \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kStagedCoefs<F>];                                               \
+    threadgroup uint2 words[gguf_sg::kLookupTable<F>];                                                          \
     threadgroup uint arrival;                                                                                   \
-    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
-    gguf_sg::decode<F, L, true, is_same_v<Out, float>>(table, sums, w0, w1, meta,                               \
-                                                       reinterpret_cast<device bfloat *>(out), partials, counters, \
-                                                       aux, p, EP, tg, tid, sg, lane, lut, coefs, &arrival);    \
+    if constexpr (gguf_sg::kLookupRows<F>) {                                                                    \
+      gguf_sg::lookup_fill<F>(words, tid);                                                                      \
+      gguf_sg::lookup_rows<F, L, false>(table, w0, w1, meta, w0, w1, meta, out, partials, counters, aux, p, EP, \
+                                        tg, tid, sg, lane, words, &arrival);                                    \
+    } else {                                                                                                    \
+      quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                     \
+      gguf_sg::decode<F, L, true, is_same_v<Out, float>>(table, sums, w0, w1, meta,                             \
+                                                         reinterpret_cast<device bfloat *>(out), partials,      \
+                                                         counters, aux, p, EP, tg, tid, sg, lane, lut, coefs,   \
+                                                         &arrival);                                             \
+    }                                                                                                           \
   }
 #define GGUF_SGF_GATE_UP_KERNEL(Name, F, L)                                                                     \
   kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],             \
@@ -946,12 +1168,20 @@ kernel void decode_linear_gguf_prepare_f(device const bfloat *input [[buffer(0)]
                    device atomic_uint *counters [[buffer(10)]], constant GgufDecodeParams &p [[buffer(11)]],    \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],         \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {       \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                   \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                               \
+    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F>];                                         \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kStagedCoefs<F>];                                               \
+    threadgroup uint2 words[gguf_sg::kLookupTable<F>];                                                          \
     threadgroup uint arrival;                                                                                   \
-    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                               \
-    gguf_sg::decode_fragment_paired<F, L, true, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials,     \
-                                                        counters, p, tg, tid, sg, lane, lut, coefs, &arrival);  \
+    if constexpr (gguf_sg::kLookupRows<F>) {                                                                    \
+      gguf_sg::lookup_fill<F>(words, tid);                                                                      \
+      gguf_sg::lookup_rows<F, L, true>(table, g0, g1, gm, u0, u1, um, out, partials, counters, nullptr, p,      \
+                                       GGUF_DECODE_PLAIN, tg, tid, sg, lane, words, &arrival);                  \
+    } else {                                                                                                    \
+      quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                     \
+      gguf_sg::decode_fragment_paired<F, L, true, bfloat>(table, sums, g0, g1, gm, u0, u1, um, out, partials,   \
+                                                          counters, p, tg, tid, sg, lane, lut, coefs,           \
+                                                          &arrival);                                            \
+    }                                                                                                           \
   }
 #define GGUF_SGF_EPILOGUES(F, f, L)                                                                             \
   GGUF_SGF_KERNEL(gguf_decode_sgf_##f##_l##L##_a, F, L, GGUF_DECODE_PLAIN, bfloat)                              \
@@ -984,19 +1214,26 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
                    device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]], \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],           \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {         \
-    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                     \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];                                                 \
+    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F>];                                           \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kStagedCoefs<F>];                                                 \
+    threadgroup uint2 words[gguf_sg::kLookupTable<F>];                                                            \
     threadgroup uint arrival;                                                                                     \
-    gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);                                                 \
     const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;                       \
     const uint s = tg.x < t0 ? 0 : tg.x < t1 ? 1 : 2;                                                             \
     device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;                                                         \
     device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;                                                         \
     device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;                                                          \
-    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s]};                               \
+    const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s]};                                  \
     const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);                                              \
-    gguf_sg::decode<F, L, true>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, \
-                                local, tid, sg, lane, lut, coefs, &arrival);                                      \
+    if constexpr (gguf_sg::kLookupRows<F>) {                                                                      \
+      gguf_sg::lookup_fill<F>(words, tid);                                                                        \
+      gguf_sg::lookup_rows<F, L, false>(table, w0, w1, meta, w0, w1, meta, out, partials, counters, nullptr, q,   \
+                                        GGUF_DECODE_PLAIN, local, tid, sg, lane, words, &arrival);                \
+    } else {                                                                                                      \
+      quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                       \
+      gguf_sg::decode<F, L, true>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q,                 \
+                                  GGUF_DECODE_PLAIN, local, tid, sg, lane, lut, coefs, &arrival);                 \
+    }                                                                                                             \
   }
 #define GGUF_SGF_FUSED(F, f)                                                                                      \
   GGUF_SGF_FUSED_KERNEL(gguf_decode_sgf_##f##_l1_fused, gguf_sg::F32Format<F>::type, 1)                           \
@@ -1012,11 +1249,6 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FUSED)
 // conversion, coefficient staging or its barriers, and the loop unrolls two of a header's eight groups, which keeps
 // fewer registers live than all of them.
 namespace gguf_sg {
-// fn(0) ... fn(Count - 1) as straight code, which `#pragma unroll` does not promise.
-template <uint Count, class Fn> __attribute__((always_inline)) inline void repeat(Fn fn) {
-  if constexpr (Count > 1) repeat<Count - 1>(fn);
-  fn(Count - 1);
-}
 inline half2 code_pair(uint bytes, uint odd) { return as_type<half2>((odd ? bytes >> 8 : bytes) & 0x003f003fu); }
 
 // N fragments of eight columns; a gate/up pair's even ones are the gate's (w[0], meta[0]) and its odd ones the up's.
