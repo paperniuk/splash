@@ -3,17 +3,22 @@ DEV_STAMP = $(VENV)/.dev-requirements-installed
 RELEASE_VERSION ?= $(shell git describe --tags --always)
 # The release archive's name holds both (package.archive_name).
 PACKAGE_ARGS = --version "$(RELEASE_VERSION)" --macos-min "$(MACOS_MIN_VERSION)"
+# The m1 port packages as splash-m1 from its own repository; the defaults
+# keep upstream's packaging (docs/package.md).
+PACKAGE_COMMAND ?= splash
+PACKAGE_REPOSITORY ?= incoai/splash
+PACKAGE_ID_ARGS = --command "$(PACKAGE_COMMAND)" --repository "$(PACKAGE_REPOSITORY)"
 
 .PHONY: package package-bottle package-check
 package: install-environment verify-build-identity
-	$(PYTHON) dev/tools/package.py $(PACKAGE_ARGS)
+	$(PYTHON) dev/tools/package.py $(PACKAGE_ARGS) $(PACKAGE_ID_ARGS)
 
 package-bottle:
-	$(PYTHON) dev/tools/package_brew.py build $(PACKAGE_ARGS)
+	$(PYTHON) dev/tools/package_brew.py build $(PACKAGE_ARGS) --command "$(PACKAGE_COMMAND)"
 
 # Both Homebrew targets use a temporary tap and remove their installation.
 package-check:
-	$(PYTHON) dev/tools/package_brew.py check --version "$(RELEASE_VERSION)"
+	$(PYTHON) dev/tools/package_brew.py check --version "$(RELEASE_VERSION)" --command "$(PACKAGE_COMMAND)"
 
 # dist/Splash.app, app/ around the runtime make package ships, signed ad hoc
 # or, with SIGN_IDENTITY, a Developer ID Application identity, for the
